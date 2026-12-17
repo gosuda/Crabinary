@@ -1,0 +1,25 @@
+[package]
+name = "crabinary"
+version = "0.1.0"
+publish = false
+edition = "2024"
+rust-version = "1.85"
+
+[workspace]
+resolver = "3"
+exclude = [".agent-tasks"]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+unused_lifetimes = "warn"
+
+[lints.clippy]
+correctness = { level = "deny", priority = -1 }
+suspicious  = { level = "warn", priority = -1 }
+complexity  = { level = "warn", priority = -1 }
+perf        = { level = "warn", priority = -1 }
+pedantic    = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "warn"
+panic       = "warn"

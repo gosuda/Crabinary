@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+
+rustup toolchain install --no-update --no-self-update
+compiler=$(rustup which rustc)
+export PATH="${compiler%/*}:$PATH"
+rustc --version
+
+cargo fmt --all -- --check
+cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+cargo test --locked --workspace --all-features
+
+acceptance=.agent-tasks/task-ca35d0a78cd9/Cargo.toml
+cargo fmt --manifest-path "$acceptance" -- --check
+cargo clippy --locked --manifest-path "$acceptance" --all-targets -- -D warnings
+cargo test --locked --manifest-path "$acceptance" --no-run
