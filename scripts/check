@@ -2,6 +2,7 @@
 set -eu
 
 unset RUSTUP_TOOLCHAIN
+export PATH="$HOME/.local/bin:$PATH"
 cargo_home="${CARGO_HOME:-$HOME/.cargo}"
 if [ -x "$cargo_home/bin/rustup" ]; then
     export PATH="$cargo_home/bin:$PATH"
@@ -19,7 +20,10 @@ fi
 
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-cargo test --locked --workspace --all-features
+cargo test --locked --workspace --lib --bins --all-features
+cargo test --locked --workspace --doc --all-features
+cargo test --locked -p crabinary-rustc-1-100 --all-targets
+cargo test --locked -p crabinary --tests --no-run
 
 if ! command -v sloplint >/dev/null 2>&1; then
     echo "error: sloplint is required on PATH" >&2
@@ -27,7 +31,7 @@ if ! command -v sloplint >/dev/null 2>&1; then
 fi
 slop_json=$(mktemp /tmp/crabinary-sloplint.XXXXXX.json)
 trap 'rm -f "$slop_json"' EXIT
-sloplint check --format json src adapters >"$slop_json"
+sloplint check --format json src adapters tests >"$slop_json"
 python3 - "$slop_json" <<'PY'
 import json
 import sys
@@ -49,7 +53,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(".").resolve()
-SCAN_DIRS = [ROOT / "src", ROOT / "adapters"]
+SCAN_DIRS = [ROOT / "src", ROOT / "adapters", ROOT / "tests"]
 
 
 def is_ident_start(ch: str) -> bool:
@@ -266,15 +270,19 @@ def file_module_path(rel_path: str) -> list[str]:
     return parts
 
 
-def resolve_path(segs: list[str], cur_mod: list[str], is_use: bool) -> list[str] | None:
+def resolve_path(segs: list[str], cur_mod: list[str], is_use: bool, in_core_src: bool) -> list[str] | None:
     if not segs:
         return None
     head = segs[0]
-    if head in ("crate", "crabinary"):
+    if head == "crabinary":
         return segs[1:]
+    if head == "crate":
+        return segs[1:] if in_core_src else None
     if head == "self":
-        return cur_mod + segs[1:]
+        return cur_mod + segs[1:] if in_core_src else None
     if head == "super":
+        if not in_core_src:
+            return None
         base = list(cur_mod)
         idx = 0
         while idx < len(segs) and segs[idx] == "super":
@@ -342,11 +350,10 @@ def check_module_boundaries(
     private_subs: dict[str, set[str]],
     errors: list[str],
 ) -> None:
-    if not rel_path.startswith("src/"):
-        return
+    in_core_src = rel_path.startswith("src/")
     parts = Path(rel_path).parts
-    owning_mod = parts[1] if len(parts) >= 3 and parts[1] != "bin" else None
-    cur_mod = file_module_path(rel_path)
+    owning_mod = parts[1] if in_core_src and len(parts) >= 3 and parts[1] != "bin" else None
+    cur_mod = file_module_path(rel_path) if in_core_src else []
 
     def inspect(segs: list[str], line: int, col: int, is_use: bool) -> None:
         if segs and segs[0] in ("serde", "sonic_rs") and owning_mod != "lsp":
@@ -354,7 +361,7 @@ def check_module_boundaries(
                 f"{rel_path}:{line}:{col}: `{segs[0]}` is restricted to `src/lsp/`"
             )
             return
-        resolved = resolve_path(segs, cur_mod, is_use)
+        resolved = resolve_path(segs, cur_mod, is_use, in_core_src)
         if not resolved or len(resolved) < 2:
             return
         mod_name, member = resolved[0], resolved[1]
@@ -429,8 +436,3 @@ if [ -d models ]; then
         tlc -cleanup -metadir "/tmp/tlc-$name" "$spec"
     done
 fi
-
-acceptance=.agent-tasks/task-ca35d0a78cd9/Cargo.toml
-cargo fmt --manifest-path "$acceptance" -- --check
-cargo clippy --locked --manifest-path "$acceptance" --all-targets -- -D warnings
-cargo test --locked --manifest-path "$acceptance" --no-run

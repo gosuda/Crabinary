@@ -38,6 +38,12 @@ pub fn dispatch_request(request: &AdapterRequest<'_>) -> Result<AdapterResponse,
         AdapterRequest::ProbeCargoLayout { .. } => {
             Err(CrabinaryError::Unimplemented("adapter::probe_cargo_layout"))
         }
+        AdapterRequest::SyncOverlay { .. } => {
+            Err(CrabinaryError::Unimplemented("adapter::sync_overlay"))
+        }
+        AdapterRequest::CloseOverlay { .. } => {
+            Err(CrabinaryError::Unimplemented("adapter::close_overlay"))
+        }
     }
 }
 
@@ -122,6 +128,27 @@ mod tests {
         };
         assert!(matches!(
             dispatch_request(&probe),
+            Err(CrabinaryError::Unimplemented(_))
+        ));
+        let sync = AdapterRequest::SyncOverlay {
+            session_id: 1,
+            document_generation: 1,
+            base: SavedDisk(SnapshotHash::ZERO),
+            overlay_hash: SnapshotHash::ZERO,
+            document_path: "x.rs",
+            document_version: 1,
+            document_text: "",
+        };
+        assert!(matches!(
+            dispatch_request(&sync),
+            Err(CrabinaryError::Unimplemented(_))
+        ));
+        let close = AdapterRequest::CloseOverlay {
+            session_id: 1,
+            document_path: "x.rs",
+        };
+        assert!(matches!(
+            dispatch_request(&close),
             Err(CrabinaryError::Unimplemented(_))
         ));
     }

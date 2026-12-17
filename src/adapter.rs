@@ -191,7 +191,7 @@ pub struct ConfigId(pub SnapshotHash);
 pub struct UnitId(pub SnapshotHash);
 
 /// Trust boundary controlling execution of project build scripts, procedural macros, and external tools.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Hash)]
 pub enum WorkspaceTrust {
     /// Syntax-only workspace with no execution of project-supplied code.
     #[default]
@@ -1105,6 +1105,193 @@ pub struct CompileUnitRequest<'a> {
     pub check_only: bool,
 }
 
+/// Borrowed zero-copy view over a sequence of little-endian `u32` byte offsets.
+#[derive(Clone, Copy)]
+pub struct U32SliceView<'a>(U32SliceInner<'a>);
+
+#[derive(Clone, Copy)]
+enum U32SliceInner<'a> {
+    Slice(&'a [u32]),
+    Wire { count: u32, bytes: &'a [u8] },
+}
+
+impl<'a> U32SliceView<'a> {
+    /// Empty offset list containing zero entries.
+    pub const EMPTY: Self = Self(U32SliceInner::Slice(&[]));
+
+    /// Wraps a borrowed host slice of `u32` byte offsets with zero allocation.
+    #[must_use]
+    pub const fn from_slice(offsets: &'a [u32]) -> Self {
+        Self(U32SliceInner::Slice(offsets))
+    }
+
+    /// Validates raw little-endian bytes for `count` `u32` offsets without allocating.
+    ///
+    /// # Errors
+    ///
+    /// Returns a wire error if `count * 4` overflows `usize` or `bytes.len()` does not match.
+    pub fn from_wire(count: u32, bytes: &'a [u8]) -> Result<Self, CrabinaryError> {
+        let expected = u32_list_byte_len(count)?;
+        if bytes.len() < expected {
+            return Err(CrabinaryError::WireTruncated {
+                needed: expected,
+                remaining: bytes.len(),
+            });
+        }
+        if bytes.len() > expected {
+            return Err(CrabinaryError::WireTrailingBytes(bytes.len() - expected));
+        }
+        Ok(Self(U32SliceInner::Wire { count, bytes }))
+    }
+
+    /// Encodes the count as `u32` followed by little-endian `u32` offsets.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireLengthExceeded`] if the slice length exceeds `u32::MAX`.
+    pub fn encode(self, writer: &mut WireWriter<'_>) -> Result<(), CrabinaryError> {
+        match self.0 {
+            U32SliceInner::Slice(items) => {
+                writer.write_count(items.len())?;
+                for &offset in items {
+                    writer.write_u32(offset);
+                }
+            }
+            U32SliceInner::Wire { count, bytes } => {
+                writer.write_u32(count);
+                writer.write_raw(bytes);
+            }
+        }
+        Ok(())
+    }
+
+    /// Decodes a `u32` count and borrows the following little-endian `u32` bytes without allocation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireLengthExceeded`] or [`CrabinaryError::WireTruncated`].
+    pub fn decode(reader: &mut WireReader<'a>) -> Result<Self, CrabinaryError> {
+        let count = reader.read_u32()?;
+        let byte_len = u32_list_byte_len(count)?;
+        let bytes = reader.read_exact_slice(byte_len)?;
+        Ok(Self(U32SliceInner::Wire { count, bytes }))
+    }
+
+    /// Returns the number of `u32` offsets in the view.
+    #[must_use]
+    pub const fn len(self) -> usize {
+        match self.0 {
+            U32SliceInner::Slice(items) => items.len(),
+            U32SliceInner::Wire { count, .. } => count as usize,
+        }
+    }
+
+    /// Returns `true` when zero offsets are present.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.len() == 0
+    }
+
+    /// Iterates over decoded `u32` offsets in order without heap allocation.
+    #[must_use]
+    pub fn iter(self) -> U32SliceIter<'a> {
+        match self.0 {
+            U32SliceInner::Slice(items) => U32SliceIter(U32SliceIterInner::Slice(items.iter())),
+            U32SliceInner::Wire { count, bytes } => U32SliceIter(U32SliceIterInner::Wire {
+                reader: WireReader::new(bytes),
+                remaining: count,
+            }),
+        }
+    }
+
+    /// Collects all offsets into an owned `Vec<u32>`.
+    #[must_use]
+    pub fn to_vec(self) -> Vec<u32> {
+        self.iter().collect()
+    }
+}
+
+fn u32_list_byte_len(count: u32) -> Result<usize, CrabinaryError> {
+    let elems = usize::try_from(count).map_err(|_| CrabinaryError::WireLengthExceeded {
+        length: usize::MAX,
+        limit: usize::MAX,
+    })?;
+    elems
+        .checked_mul(4)
+        .ok_or(CrabinaryError::WireLengthExceeded {
+            length: elems,
+            limit: usize::MAX / 4,
+        })
+}
+
+impl Default for U32SliceView<'_> {
+    fn default() -> Self {
+        Self::EMPTY
+    }
+}
+
+impl<'a> From<&'a [u32]> for U32SliceView<'a> {
+    fn from(offsets: &'a [u32]) -> Self {
+        Self::from_slice(offsets)
+    }
+}
+
+impl PartialEq for U32SliceView<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().eq(other.iter())
+    }
+}
+
+impl Eq for U32SliceView<'_> {}
+
+impl fmt::Debug for U32SliceView<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+/// Zero-allocation iterator over a [`U32SliceView`].
+#[derive(Clone, Debug)]
+pub struct U32SliceIter<'a>(U32SliceIterInner<'a>);
+
+#[derive(Clone, Debug)]
+enum U32SliceIterInner<'a> {
+    Slice(std::slice::Iter<'a, u32>),
+    Wire {
+        reader: WireReader<'a>,
+        remaining: u32,
+    },
+}
+
+impl Iterator for U32SliceIter<'_> {
+    type Item = u32;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match &mut self.0 {
+            U32SliceIterInner::Slice(iter) => iter.next().copied(),
+            U32SliceIterInner::Wire { reader, remaining } => {
+                if *remaining == 0 {
+                    return None;
+                }
+                *remaining -= 1;
+                reader.read_u32().ok()
+            }
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match &self.0 {
+            U32SliceIterInner::Slice(iter) => iter.size_hint(),
+            U32SliceIterInner::Wire { remaining, .. } => {
+                let left = *remaining as usize;
+                (left, Some(left))
+            }
+        }
+    }
+}
+
+impl ExactSizeIterator for U32SliceIter<'_> {}
+
 /// Editor query dispatched against an unsaved overlay document.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OverlayQuery<'a> {
@@ -1155,6 +1342,13 @@ pub enum OverlayQuery<'a> {
     SemanticTokens,
     /// Full-document inlay hints.
     InlayHints,
+    /// Structural folding ranges within the document.
+    FoldingRanges,
+    /// Enclosing syntax selection ranges for each queried UTF-8 byte offset.
+    SelectionRanges {
+        /// Zero-based UTF-8 byte offsets queried by the editor.
+        byte_offsets: U32SliceView<'a>,
+    },
 }
 
 impl<'a> OverlayQuery<'a> {
@@ -1181,6 +1375,11 @@ impl<'a> OverlayQuery<'a> {
             Self::SignatureHelp { byte_offset } => write_offset_query(9, byte_offset, writer),
             Self::SemanticTokens => writer.write_u8(10),
             Self::InlayHints => writer.write_u8(11),
+            Self::FoldingRanges => writer.write_u8(12),
+            Self::SelectionRanges { byte_offsets } => {
+                writer.write_u8(13);
+                byte_offsets.encode(writer)?;
+            }
         }
         Ok(())
     }
@@ -1214,6 +1413,10 @@ impl<'a> OverlayQuery<'a> {
             }),
             10 => Ok(Self::SemanticTokens),
             11 => Ok(Self::InlayHints),
+            12 => Ok(Self::FoldingRanges),
+            13 => Ok(Self::SelectionRanges {
+                byte_offsets: U32SliceView::decode(reader)?,
+            }),
             tag => Err(CrabinaryError::WireInvalidTag {
                 kind: "OverlayQuery",
                 tag,
@@ -1279,6 +1482,30 @@ pub enum AdapterRequest<'a> {
     },
     /// Ask the adapter worker loop to exit cleanly.
     Shutdown,
+    /// Synchronize or update an open unsaved overlay in a long-lived worker.
+    SyncOverlay {
+        /// Owning LSP session identifier.
+        session_id: u64,
+        /// Monotonic open-document generation number.
+        document_generation: u64,
+        /// Base saved snapshot hash.
+        base: SavedDisk,
+        /// BLAKE3 digest of `document_text`.
+        overlay_hash: SnapshotHash,
+        /// Path of the open document.
+        document_path: &'a str,
+        /// LSP document version number.
+        document_version: i32,
+        /// Full UTF-8 unsaved document text.
+        document_text: &'a str,
+    },
+    /// Evict a closed document overlay and restore saved-disk visibility.
+    CloseOverlay {
+        /// Owning LSP session identifier.
+        session_id: u64,
+        /// Path of the closed document.
+        document_path: &'a str,
+    },
 }
 
 impl<'a> AdapterRequest<'a> {
@@ -1312,6 +1539,32 @@ impl<'a> AdapterRequest<'a> {
                 writer.write_bool(*fetch_if_missing);
             }
             Self::Shutdown => writer.write_u8(4),
+            Self::SyncOverlay {
+                session_id,
+                document_generation,
+                base,
+                overlay_hash,
+                document_path,
+                document_version,
+                document_text,
+            } => {
+                writer.write_u8(5);
+                writer.write_u64(*session_id);
+                writer.write_u64(*document_generation);
+                base.0.encode(writer);
+                overlay_hash.encode(writer);
+                writer.write_str(document_path)?;
+                writer.write_i32(*document_version);
+                writer.write_str(document_text)?;
+            }
+            Self::CloseOverlay {
+                session_id,
+                document_path,
+            } => {
+                writer.write_u8(6);
+                writer.write_u64(*session_id);
+                writer.write_str(document_path)?;
+            }
         }
         Ok(())
     }
@@ -1334,6 +1587,19 @@ impl<'a> AdapterRequest<'a> {
                 fetch_if_missing: reader.read_bool()?,
             }),
             4 => Ok(Self::Shutdown),
+            5 => Ok(Self::SyncOverlay {
+                session_id: reader.read_u64()?,
+                document_generation: reader.read_u64()?,
+                base: SavedDisk(SnapshotHash::decode(reader)?),
+                overlay_hash: SnapshotHash::decode(reader)?,
+                document_path: reader.read_str()?,
+                document_version: reader.read_i32()?,
+                document_text: reader.read_str()?,
+            }),
+            6 => Ok(Self::CloseOverlay {
+                session_id: reader.read_u64()?,
+                document_path: reader.read_str()?,
+            }),
             tag => Err(CrabinaryError::WireInvalidTag {
                 kind: "AdapterRequest",
                 tag,
@@ -1559,6 +1825,13 @@ pub enum AdapterResponse {
         /// Failure message.
         message: String,
     },
+    /// Acknowledgment matching [`AdapterRequest::SyncOverlay`] or [`AdapterRequest::CloseOverlay`].
+    OverlaySynced {
+        /// Echoed session identifier.
+        session_id: u64,
+        /// Synchronized document generation (`0` after close).
+        document_generation: u64,
+    },
 }
 
 impl AdapterResponse {
@@ -1623,6 +1896,14 @@ impl AdapterResponse {
                 writer.write_u16(*code);
                 writer.write_str(message)?;
             }
+            Self::OverlaySynced {
+                session_id,
+                document_generation,
+            } => {
+                writer.write_u8(5);
+                writer.write_u64(*session_id);
+                writer.write_u64(*document_generation);
+            }
         }
         Ok(())
     }
@@ -1659,6 +1940,10 @@ impl AdapterResponse {
             4 => Ok(Self::Error {
                 code: reader.read_u16()?,
                 message: reader.read_str()?.to_owned(),
+            }),
+            5 => Ok(Self::OverlaySynced {
+                session_id: reader.read_u64()?,
+                document_generation: reader.read_u64()?,
             }),
             tag => Err(CrabinaryError::WireInvalidTag {
                 kind: "AdapterResponse",
@@ -1751,6 +2036,1406 @@ fn decode_cargo_layout(reader: &mut WireReader<'_>) -> Result<AdapterResponse, C
         target_dir,
         config_files,
     })
+}
+
+fn decode_bounded_vec<T>(
+    reader: &mut WireReader<'_>,
+    min_item_bytes: usize,
+    mut decode_item: impl FnMut(&mut WireReader<'_>) -> Result<T, CrabinaryError>,
+) -> Result<Vec<T>, CrabinaryError> {
+    let count = reader.read_count()?;
+    let min_bytes = min_item_bytes.max(1);
+    let remaining = reader.remaining_len();
+    if count > remaining / min_bytes {
+        return Err(CrabinaryError::WireTruncated {
+            needed: count.saturating_mul(min_bytes),
+            remaining,
+        });
+    }
+    let mut items = Vec::with_capacity(count);
+    for _ in 0..count {
+        items.push(decode_item(reader)?);
+    }
+    Ok(items)
+}
+
+fn encode_payload_vec<T>(
+    items: &[T],
+    writer: &mut WireWriter<'_>,
+    mut encode_item: impl FnMut(&T, &mut WireWriter<'_>) -> Result<(), CrabinaryError>,
+) -> Result<(), CrabinaryError> {
+    writer.write_count(items.len())?;
+    for item in items {
+        encode_item(item, writer)?;
+    }
+    Ok(())
+}
+
+/// Source byte span inside a single file for typed overlay payloads (UTF-8 byte offsets only).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct OverlaySpan {
+    /// Source file path.
+    pub file: String,
+    /// Inclusive UTF-8 start byte offset.
+    pub byte_start: u32,
+    /// Exclusive UTF-8 end byte offset.
+    pub byte_end: u32,
+}
+
+impl OverlaySpan {
+    const MIN_WIRE_BYTES: usize = 12;
+
+    /// Encodes this span into `writer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireLengthExceeded`] if `file` exceeds `u32::MAX` bytes.
+    pub fn encode(&self, writer: &mut WireWriter<'_>) -> Result<(), CrabinaryError> {
+        writer.write_str(&self.file)?;
+        writer.write_u32(self.byte_start);
+        writer.write_u32(self.byte_end);
+        Ok(())
+    }
+
+    /// Decodes an [`OverlaySpan`] from `reader`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a wire error on truncation or invalid UTF-8.
+    pub fn decode(reader: &mut WireReader<'_>) -> Result<Self, CrabinaryError> {
+        Ok(Self {
+            file: reader.read_str()?.to_owned(),
+            byte_start: reader.read_u32()?,
+            byte_end: reader.read_u32()?,
+        })
+    }
+}
+
+/// Pre-order symbol node returned by [`OverlayQuery::DocumentSymbols`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct DocumentSymbolItem {
+    /// Symbol display name.
+    pub name: String,
+    /// Optional detail string (signature or type).
+    pub detail: Option<String>,
+    /// LSP `SymbolKind` numeric tag.
+    pub kind: u8,
+    /// Full symbol declaration span.
+    pub span: OverlaySpan,
+    /// Identifier selection span.
+    pub selection_span: OverlaySpan,
+    /// Number of immediate child symbols following this node in pre-order.
+    pub child_count: u32,
+}
+
+impl DocumentSymbolItem {
+    const MIN_WIRE_BYTES: usize = 34;
+
+    /// Encodes this symbol node into `writer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireLengthExceeded`] if any string exceeds `u32::MAX` bytes.
+    pub fn encode(&self, writer: &mut WireWriter<'_>) -> Result<(), CrabinaryError> {
+        writer.write_str(&self.name)?;
+        writer.write_opt_str(self.detail.as_deref())?;
+        writer.write_u8(self.kind);
+        self.span.encode(writer)?;
+        self.selection_span.encode(writer)?;
+        writer.write_u32(self.child_count);
+        Ok(())
+    }
+
+    /// Decodes a [`DocumentSymbolItem`] from `reader`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a wire error on truncation, invalid boolean tag, or invalid UTF-8.
+    pub fn decode(reader: &mut WireReader<'_>) -> Result<Self, CrabinaryError> {
+        Ok(Self {
+            name: reader.read_str()?.to_owned(),
+            detail: reader.read_opt_str()?.map(str::to_owned),
+            kind: reader.read_u8()?,
+            span: OverlaySpan::decode(reader)?,
+            selection_span: OverlaySpan::decode(reader)?,
+            child_count: reader.read_u32()?,
+        })
+    }
+}
+
+/// Binary payload for [`OverlayQuery::DocumentSymbols`] encoded in pre-order.
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct DocumentSymbolsPayload(pub Vec<DocumentSymbolItem>);
+
+impl DocumentSymbolsPayload {
+    /// Encodes all symbols into `writer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireLengthExceeded`] if the list or any string exceeds `u32::MAX`.
+    pub fn encode(&self, writer: &mut WireWriter<'_>) -> Result<(), CrabinaryError> {
+        encode_payload_vec(&self.0, writer, DocumentSymbolItem::encode)
+    }
+
+    /// Decodes all symbols from `reader`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a wire error on truncation, invalid tags, or invalid UTF-8.
+    pub fn decode(reader: &mut WireReader<'_>) -> Result<Self, CrabinaryError> {
+        Ok(Self(decode_bounded_vec(
+            reader,
+            DocumentSymbolItem::MIN_WIRE_BYTES,
+            DocumentSymbolItem::decode,
+        )?))
+    }
+
+    /// Encodes this payload into an owned byte buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireLengthExceeded`] if serialization exceeds `u32::MAX`.
+    pub fn to_payload_bytes(&self) -> Result<Vec<u8>, CrabinaryError> {
+        let mut buf = Vec::new();
+        self.encode(&mut WireWriter::new(&mut buf))?;
+        Ok(buf)
+    }
+
+    /// Decodes this payload from a complete byte slice, rejecting trailing bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a wire error on truncation, trailing bytes, or malformed entries.
+    pub fn from_payload_bytes(bytes: &[u8]) -> Result<Self, CrabinaryError> {
+        let mut reader = WireReader::new(bytes);
+        let value = Self::decode(&mut reader)?;
+        reader.finish()?;
+        Ok(value)
+    }
+}
+
+/// Folding region returned by [`OverlayQuery::FoldingRanges`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FoldingRangeItem {
+    /// Inclusive UTF-8 start byte offset.
+    pub byte_start: u32,
+    /// Exclusive UTF-8 end byte offset.
+    pub byte_end: u32,
+    /// Folding range kind (`0` region, `1` comment, `2` imports).
+    pub kind: u8,
+}
+
+impl FoldingRangeItem {
+    const MIN_WIRE_BYTES: usize = 9;
+
+    /// Encodes this folding range into `writer`.
+    pub fn encode(&self, writer: &mut WireWriter<'_>) {
+        writer.write_u32(self.byte_start);
+        writer.write_u32(self.byte_end);
+        writer.write_u8(self.kind);
+    }
+
+    /// Decodes a [`FoldingRangeItem`] from `reader`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireTruncated`] if fewer than 9 bytes remain.
+    pub fn decode(reader: &mut WireReader<'_>) -> Result<Self, CrabinaryError> {
+        Ok(Self {
+            byte_start: reader.read_u32()?,
+            byte_end: reader.read_u32()?,
+            kind: reader.read_u8()?,
+        })
+    }
+}
+
+/// Binary payload for [`OverlayQuery::FoldingRanges`].
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct FoldingRangesPayload(pub Vec<FoldingRangeItem>);
+
+impl FoldingRangesPayload {
+    /// Encodes all folding ranges into `writer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireLengthExceeded`] if the item count exceeds `u32::MAX`.
+    pub fn encode(&self, writer: &mut WireWriter<'_>) -> Result<(), CrabinaryError> {
+        encode_payload_vec(&self.0, writer, |item, w| {
+            item.encode(w);
+            Ok(())
+        })
+    }
+
+    /// Decodes all folding ranges from `reader`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireTruncated`] if the buffer ends early.
+    pub fn decode(reader: &mut WireReader<'_>) -> Result<Self, CrabinaryError> {
+        Ok(Self(decode_bounded_vec(
+            reader,
+            FoldingRangeItem::MIN_WIRE_BYTES,
+            FoldingRangeItem::decode,
+        )?))
+    }
+
+    /// Encodes this payload into an owned byte buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireLengthExceeded`] if the item count exceeds `u32::MAX`.
+    pub fn to_payload_bytes(&self) -> Result<Vec<u8>, CrabinaryError> {
+        let mut buf = Vec::new();
+        self.encode(&mut WireWriter::new(&mut buf))?;
+        Ok(buf)
+    }
+
+    /// Decodes this payload from a complete byte slice, rejecting trailing bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a wire error on truncation or trailing bytes.
+    pub fn from_payload_bytes(bytes: &[u8]) -> Result<Self, CrabinaryError> {
+        let mut reader = WireReader::new(bytes);
+        let value = Self::decode(&mut reader)?;
+        reader.finish()?;
+        Ok(value)
+    }
+}
+
+/// Selection range node returned by [`OverlayQuery::SelectionRanges`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SelectionRangeItem {
+    /// Inclusive UTF-8 start byte offset.
+    pub byte_start: u32,
+    /// Exclusive UTF-8 end byte offset.
+    pub byte_end: u32,
+    /// Optional index of the enclosing parent node inside [`SelectionRangesPayload`].
+    pub parent: Option<u32>,
+}
+
+impl SelectionRangeItem {
+    const MIN_WIRE_BYTES: usize = 9;
+
+    /// Encodes this selection range node into `writer`.
+    pub fn encode(&self, writer: &mut WireWriter<'_>) {
+        writer.write_u32(self.byte_start);
+        writer.write_u32(self.byte_end);
+        match self.parent {
+            Some(parent) => {
+                writer.write_bool(true);
+                writer.write_u32(parent);
+            }
+            None => writer.write_bool(false),
+        }
+    }
+
+    /// Decodes a [`SelectionRangeItem`] from `reader`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a wire error on truncation or non-canonical parent presence tag.
+    pub fn decode(reader: &mut WireReader<'_>) -> Result<Self, CrabinaryError> {
+        let byte_start = reader.read_u32()?;
+        let byte_end = reader.read_u32()?;
+        let parent = if reader.read_bool()? {
+            Some(reader.read_u32()?)
+        } else {
+            None
+        };
+        Ok(Self {
+            byte_start,
+            byte_end,
+            parent,
+        })
+    }
+}
+
+/// Binary payload for [`OverlayQuery::SelectionRanges`].
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct SelectionRangesPayload(pub Vec<SelectionRangeItem>);
+
+impl SelectionRangesPayload {
+    /// Encodes all selection range nodes into `writer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireLengthExceeded`] if the item count exceeds `u32::MAX`.
+    pub fn encode(&self, writer: &mut WireWriter<'_>) -> Result<(), CrabinaryError> {
+        encode_payload_vec(&self.0, writer, |item, w| {
+            item.encode(w);
+            Ok(())
+        })
+    }
+
+    /// Decodes all selection range nodes from `reader`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a wire error on truncation or invalid parent tags.
+    pub fn decode(reader: &mut WireReader<'_>) -> Result<Self, CrabinaryError> {
+        Ok(Self(decode_bounded_vec(
+            reader,
+            SelectionRangeItem::MIN_WIRE_BYTES,
+            SelectionRangeItem::decode,
+        )?))
+    }
+
+    /// Encodes this payload into an owned byte buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireLengthExceeded`] if the item count exceeds `u32::MAX`.
+    pub fn to_payload_bytes(&self) -> Result<Vec<u8>, CrabinaryError> {
+        let mut buf = Vec::new();
+        self.encode(&mut WireWriter::new(&mut buf))?;
+        Ok(buf)
+    }
+
+    /// Decodes this payload from a complete byte slice, rejecting trailing bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a wire error on truncation, trailing bytes, or invalid tags.
+    pub fn from_payload_bytes(bytes: &[u8]) -> Result<Self, CrabinaryError> {
+        let mut reader = WireReader::new(bytes);
+        let value = Self::decode(&mut reader)?;
+        reader.finish()?;
+        Ok(value)
+    }
+}
+
+/// Binary payload for [`OverlayQuery::Hover`].
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct HoverPayload {
+    /// Markdown hover text when a symbol or type was resolved.
+    pub contents: Option<String>,
+    /// Highlighted source span for the hovered token.
+    pub span: Option<OverlaySpan>,
+}
+
+impl HoverPayload {
+    /// Encodes this hover payload into `writer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireLengthExceeded`] if any string exceeds `u32::MAX` bytes.
+    pub fn encode(&self, writer: &mut WireWriter<'_>) -> Result<(), CrabinaryError> {
+        writer.write_opt_str(self.contents.as_deref())?;
+        match &self.span {
+            Some(span) => {
+                writer.write_bool(true);
+                span.encode(writer)?;
+            }
+            None => writer.write_bool(false),
+        }
+        Ok(())
+    }
+
+    /// Decodes a [`HoverPayload`] from `reader`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a wire error on truncation, invalid tags, or invalid UTF-8.
+    pub fn decode(reader: &mut WireReader<'_>) -> Result<Self, CrabinaryError> {
+        let contents = reader.read_opt_str()?.map(str::to_owned);
+        let span = if reader.read_bool()? {
+            Some(OverlaySpan::decode(reader)?)
+        } else {
+            None
+        };
+        Ok(Self { contents, span })
+    }
+
+    /// Encodes this payload into an owned byte buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireLengthExceeded`] if any string exceeds `u32::MAX`.
+    pub fn to_payload_bytes(&self) -> Result<Vec<u8>, CrabinaryError> {
+        let mut buf = Vec::new();
+        self.encode(&mut WireWriter::new(&mut buf))?;
+        Ok(buf)
+    }
+
+    /// Decodes this payload from a complete byte slice, rejecting trailing bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a wire error on truncation, trailing bytes, or invalid UTF-8.
+    pub fn from_payload_bytes(bytes: &[u8]) -> Result<Self, CrabinaryError> {
+        let mut reader = WireReader::new(bytes);
+        let value = Self::decode(&mut reader)?;
+        reader.finish()?;
+        Ok(value)
+    }
+}
+
+/// Binary payload for [`OverlayQuery::Definition`] and [`OverlayQuery::References`].
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct LocationsPayload(pub Vec<OverlaySpan>);
+
+impl LocationsPayload {
+    /// Encodes all target spans into `writer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireLengthExceeded`] if the list or any path exceeds `u32::MAX`.
+    pub fn encode(&self, writer: &mut WireWriter<'_>) -> Result<(), CrabinaryError> {
+        encode_payload_vec(&self.0, writer, OverlaySpan::encode)
+    }
+
+    /// Decodes all target spans from `reader`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a wire error on truncation or invalid UTF-8.
+    pub fn decode(reader: &mut WireReader<'_>) -> Result<Self, CrabinaryError> {
+        Ok(Self(decode_bounded_vec(
+            reader,
+            OverlaySpan::MIN_WIRE_BYTES,
+            OverlaySpan::decode,
+        )?))
+    }
+
+    /// Encodes this payload into an owned byte buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireLengthExceeded`] if serialization exceeds `u32::MAX`.
+    pub fn to_payload_bytes(&self) -> Result<Vec<u8>, CrabinaryError> {
+        let mut buf = Vec::new();
+        self.encode(&mut WireWriter::new(&mut buf))?;
+        Ok(buf)
+    }
+
+    /// Decodes this payload from a complete byte slice, rejecting trailing bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a wire error on truncation, trailing bytes, or invalid UTF-8.
+    pub fn from_payload_bytes(bytes: &[u8]) -> Result<Self, CrabinaryError> {
+        let mut reader = WireReader::new(bytes);
+        let value = Self::decode(&mut reader)?;
+        reader.finish()?;
+        Ok(value)
+    }
+}
+
+/// Completion item returned inside [`CompletionPayload`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CompletionItemPayload {
+    /// Completion display label.
+    pub label: String,
+    /// Optional type signature or module path detail.
+    pub detail: Option<String>,
+    /// LSP `CompletionItemKind` numeric tag.
+    pub kind: u8,
+    /// Optional replacement text inserted instead of `label`.
+    pub insert_text: Option<String>,
+    /// Deterministic sort key ordering items.
+    pub sort_key: String,
+}
+
+impl CompletionItemPayload {
+    const MIN_WIRE_BYTES: usize = 11;
+
+    /// Encodes this completion item into `writer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireLengthExceeded`] if any string exceeds `u32::MAX` bytes.
+    pub fn encode(&self, writer: &mut WireWriter<'_>) -> Result<(), CrabinaryError> {
+        writer.write_str(&self.label)?;
+        writer.write_opt_str(self.detail.as_deref())?;
+        writer.write_u8(self.kind);
+        writer.write_opt_str(self.insert_text.as_deref())?;
+        writer.write_str(&self.sort_key)?;
+        Ok(())
+    }
+
+    /// Decodes a [`CompletionItemPayload`] from `reader`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a wire error on truncation, invalid tags, or invalid UTF-8.
+    pub fn decode(reader: &mut WireReader<'_>) -> Result<Self, CrabinaryError> {
+        Ok(Self {
+            label: reader.read_str()?.to_owned(),
+            detail: reader.read_opt_str()?.map(str::to_owned),
+            kind: reader.read_u8()?,
+            insert_text: reader.read_opt_str()?.map(str::to_owned),
+            sort_key: reader.read_str()?.to_owned(),
+        })
+    }
+}
+
+/// Binary payload for [`OverlayQuery::Completion`].
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct CompletionPayload {
+    /// Whether further typing should re-query the worker for more items.
+    pub is_incomplete: bool,
+    /// Candidate completion items.
+    pub items: Vec<CompletionItemPayload>,
+}
+
+impl CompletionPayload {
+    /// Encodes this completion list into `writer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireLengthExceeded`] if the list or any string exceeds `u32::MAX`.
+    pub fn encode(&self, writer: &mut WireWriter<'_>) -> Result<(), CrabinaryError> {
+        writer.write_bool(self.is_incomplete);
+        encode_payload_vec(&self.items, writer, CompletionItemPayload::encode)
+    }
+
+    /// Decodes a [`CompletionPayload`] from `reader`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a wire error on truncation, invalid tags, or invalid UTF-8.
+    pub fn decode(reader: &mut WireReader<'_>) -> Result<Self, CrabinaryError> {
+        Ok(Self {
+            is_incomplete: reader.read_bool()?,
+            items: decode_bounded_vec(
+                reader,
+                CompletionItemPayload::MIN_WIRE_BYTES,
+                CompletionItemPayload::decode,
+            )?,
+        })
+    }
+
+    /// Encodes this payload into an owned byte buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireLengthExceeded`] if serialization exceeds `u32::MAX`.
+    pub fn to_payload_bytes(&self) -> Result<Vec<u8>, CrabinaryError> {
+        let mut buf = Vec::new();
+        self.encode(&mut WireWriter::new(&mut buf))?;
+        Ok(buf)
+    }
+
+    /// Decodes this payload from a complete byte slice, rejecting trailing bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a wire error on truncation, trailing bytes, or invalid UTF-8.
+    pub fn from_payload_bytes(bytes: &[u8]) -> Result<Self, CrabinaryError> {
+        let mut reader = WireReader::new(bytes);
+        let value = Self::decode(&mut reader)?;
+        reader.finish()?;
+        Ok(value)
+    }
+}
+
+/// Single UTF-8 byte-span text edit produced by [`OverlayQuery::Rename`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct WorkspaceTextEdit {
+    /// Target file path.
+    pub file: String,
+    /// Optional BLAKE3 digest of the file expected before applying the edit (`I12`).
+    pub expected_file_hash: Option<SnapshotHash>,
+    /// Inclusive UTF-8 start byte offset.
+    pub byte_start: u32,
+    /// Exclusive UTF-8 end byte offset.
+    pub byte_end: u32,
+    /// Replacement UTF-8 text.
+    pub new_text: String,
+}
+
+impl WorkspaceTextEdit {
+    const MIN_WIRE_BYTES: usize = 17;
+
+    /// Encodes this edit into `writer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireLengthExceeded`] if `file` or `new_text` exceeds `u32::MAX`.
+    pub fn encode(&self, writer: &mut WireWriter<'_>) -> Result<(), CrabinaryError> {
+        writer.write_str(&self.file)?;
+        match self.expected_file_hash {
+            Some(hash) => {
+                writer.write_bool(true);
+                hash.encode(writer);
+            }
+            None => writer.write_bool(false),
+        }
+        writer.write_u32(self.byte_start);
+        writer.write_u32(self.byte_end);
+        writer.write_str(&self.new_text)?;
+        Ok(())
+    }
+
+    /// Decodes a [`WorkspaceTextEdit`] from `reader`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a wire error on truncation, invalid tags, or invalid UTF-8.
+    pub fn decode(reader: &mut WireReader<'_>) -> Result<Self, CrabinaryError> {
+        let file = reader.read_str()?.to_owned();
+        let expected_file_hash = if reader.read_bool()? {
+            Some(SnapshotHash::decode(reader)?)
+        } else {
+            None
+        };
+        let byte_start = reader.read_u32()?;
+        let byte_end = reader.read_u32()?;
+        let new_text = reader.read_str()?.to_owned();
+        Ok(Self {
+            file,
+            expected_file_hash,
+            byte_start,
+            byte_end,
+            new_text,
+        })
+    }
+}
+
+/// Binary payload for [`OverlayQuery::Rename`].
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct RenamePayload {
+    /// Verified edits across workspace files.
+    pub edits: Vec<WorkspaceTextEdit>,
+    /// Reason rename was refused (`None` when `edits` is valid).
+    pub refusal_reason: Option<String>,
+}
+
+impl RenamePayload {
+    /// Encodes this rename result into `writer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireLengthExceeded`] if serialization exceeds `u32::MAX`.
+    pub fn encode(&self, writer: &mut WireWriter<'_>) -> Result<(), CrabinaryError> {
+        encode_payload_vec(&self.edits, writer, WorkspaceTextEdit::encode)?;
+        writer.write_opt_str(self.refusal_reason.as_deref())
+    }
+
+    /// Decodes a [`RenamePayload`] from `reader`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a wire error on truncation, invalid tags, or invalid UTF-8.
+    pub fn decode(reader: &mut WireReader<'_>) -> Result<Self, CrabinaryError> {
+        Ok(Self {
+            edits: decode_bounded_vec(
+                reader,
+                WorkspaceTextEdit::MIN_WIRE_BYTES,
+                WorkspaceTextEdit::decode,
+            )?,
+            refusal_reason: reader.read_opt_str()?.map(str::to_owned),
+        })
+    }
+
+    /// Encodes this payload into an owned byte buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireLengthExceeded`] if serialization exceeds `u32::MAX`.
+    pub fn to_payload_bytes(&self) -> Result<Vec<u8>, CrabinaryError> {
+        let mut buf = Vec::new();
+        self.encode(&mut WireWriter::new(&mut buf))?;
+        Ok(buf)
+    }
+
+    /// Decodes this payload from a complete byte slice, rejecting trailing bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a wire error on truncation, trailing bytes, or invalid UTF-8.
+    pub fn from_payload_bytes(bytes: &[u8]) -> Result<Self, CrabinaryError> {
+        let mut reader = WireReader::new(bytes);
+        let value = Self::decode(&mut reader)?;
+        reader.finish()?;
+        Ok(value)
+    }
+}
+
+/// Workspace symbol entry returned by [`OverlayQuery::WorkspaceSymbols`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct WorkspaceSymbolItem {
+    /// Symbol name.
+    pub name: String,
+    /// LSP `SymbolKind` numeric tag.
+    pub kind: u8,
+    /// Optional enclosing module or type path.
+    pub container: Option<String>,
+    /// Symbol definition span.
+    pub span: OverlaySpan,
+}
+
+impl WorkspaceSymbolItem {
+    const MIN_WIRE_BYTES: usize = 18;
+
+    /// Encodes this workspace symbol into `writer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireLengthExceeded`] if any string exceeds `u32::MAX` bytes.
+    pub fn encode(&self, writer: &mut WireWriter<'_>) -> Result<(), CrabinaryError> {
+        writer.write_str(&self.name)?;
+        writer.write_u8(self.kind);
+        writer.write_opt_str(self.container.as_deref())?;
+        self.span.encode(writer)
+    }
+
+    /// Decodes a [`WorkspaceSymbolItem`] from `reader`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a wire error on truncation, invalid tags, or invalid UTF-8.
+    pub fn decode(reader: &mut WireReader<'_>) -> Result<Self, CrabinaryError> {
+        Ok(Self {
+            name: reader.read_str()?.to_owned(),
+            kind: reader.read_u8()?,
+            container: reader.read_opt_str()?.map(str::to_owned),
+            span: OverlaySpan::decode(reader)?,
+        })
+    }
+}
+
+/// Binary payload for [`OverlayQuery::WorkspaceSymbols`].
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct WorkspaceSymbolsPayload(pub Vec<WorkspaceSymbolItem>);
+
+impl WorkspaceSymbolsPayload {
+    /// Encodes all workspace symbols into `writer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireLengthExceeded`] if serialization exceeds `u32::MAX`.
+    pub fn encode(&self, writer: &mut WireWriter<'_>) -> Result<(), CrabinaryError> {
+        encode_payload_vec(&self.0, writer, WorkspaceSymbolItem::encode)
+    }
+
+    /// Decodes all workspace symbols from `reader`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a wire error on truncation, invalid tags, or invalid UTF-8.
+    pub fn decode(reader: &mut WireReader<'_>) -> Result<Self, CrabinaryError> {
+        Ok(Self(decode_bounded_vec(
+            reader,
+            WorkspaceSymbolItem::MIN_WIRE_BYTES,
+            WorkspaceSymbolItem::decode,
+        )?))
+    }
+
+    /// Encodes this payload into an owned byte buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireLengthExceeded`] if serialization exceeds `u32::MAX`.
+    pub fn to_payload_bytes(&self) -> Result<Vec<u8>, CrabinaryError> {
+        let mut buf = Vec::new();
+        self.encode(&mut WireWriter::new(&mut buf))?;
+        Ok(buf)
+    }
+
+    /// Decodes this payload from a complete byte slice, rejecting trailing bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a wire error on truncation, trailing bytes, or invalid UTF-8.
+    pub fn from_payload_bytes(bytes: &[u8]) -> Result<Self, CrabinaryError> {
+        let mut reader = WireReader::new(bytes);
+        let value = Self::decode(&mut reader)?;
+        reader.finish()?;
+        Ok(value)
+    }
+}
+
+/// Parameter UTF-8 byte range inside a [`SignatureItem`] label.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SignatureParam {
+    /// Inclusive UTF-8 start byte offset within [`SignatureItem::label`].
+    pub label_start: u32,
+    /// Exclusive UTF-8 end byte offset within [`SignatureItem::label`].
+    pub label_end: u32,
+}
+
+impl SignatureParam {
+    const MIN_WIRE_BYTES: usize = 8;
+
+    /// Encodes this parameter range into `writer`.
+    pub fn encode(&self, writer: &mut WireWriter<'_>) {
+        writer.write_u32(self.label_start);
+        writer.write_u32(self.label_end);
+    }
+
+    /// Decodes a [`SignatureParam`] from `reader`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireTruncated`] if fewer than 8 bytes remain.
+    pub fn decode(reader: &mut WireReader<'_>) -> Result<Self, CrabinaryError> {
+        Ok(Self {
+            label_start: reader.read_u32()?,
+            label_end: reader.read_u32()?,
+        })
+    }
+}
+
+/// Single callable signature returned inside [`SignatureHelpPayload`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct SignatureItem {
+    /// Full signature display string.
+    pub label: String,
+    /// Optional documentation text.
+    pub documentation: Option<String>,
+    /// Parameter byte ranges inside `label`.
+    pub params: Vec<SignatureParam>,
+}
+
+impl SignatureItem {
+    const MIN_WIRE_BYTES: usize = 9;
+
+    /// Encodes this signature item into `writer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireLengthExceeded`] if any string or parameter list exceeds `u32::MAX`.
+    pub fn encode(&self, writer: &mut WireWriter<'_>) -> Result<(), CrabinaryError> {
+        writer.write_str(&self.label)?;
+        writer.write_opt_str(self.documentation.as_deref())?;
+        encode_payload_vec(&self.params, writer, |param, w| {
+            param.encode(w);
+            Ok(())
+        })
+    }
+
+    /// Decodes a [`SignatureItem`] from `reader`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a wire error on truncation, invalid tags, or invalid UTF-8.
+    pub fn decode(reader: &mut WireReader<'_>) -> Result<Self, CrabinaryError> {
+        Ok(Self {
+            label: reader.read_str()?.to_owned(),
+            documentation: reader.read_opt_str()?.map(str::to_owned),
+            params: decode_bounded_vec(
+                reader,
+                SignatureParam::MIN_WIRE_BYTES,
+                SignatureParam::decode,
+            )?,
+        })
+    }
+}
+
+/// Binary payload for [`OverlayQuery::SignatureHelp`].
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct SignatureHelpPayload {
+    /// Candidate signatures at the call site.
+    pub signatures: Vec<SignatureItem>,
+    /// Zero-based index of the active signature.
+    pub active_signature: u32,
+    /// Zero-based index of the active parameter.
+    pub active_parameter: u32,
+}
+
+impl SignatureHelpPayload {
+    /// Encodes this signature help payload into `writer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireLengthExceeded`] if serialization exceeds `u32::MAX`.
+    pub fn encode(&self, writer: &mut WireWriter<'_>) -> Result<(), CrabinaryError> {
+        encode_payload_vec(&self.signatures, writer, SignatureItem::encode)?;
+        writer.write_u32(self.active_signature);
+        writer.write_u32(self.active_parameter);
+        Ok(())
+    }
+
+    /// Decodes a [`SignatureHelpPayload`] from `reader`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a wire error on truncation, invalid tags, or invalid UTF-8.
+    pub fn decode(reader: &mut WireReader<'_>) -> Result<Self, CrabinaryError> {
+        Ok(Self {
+            signatures: decode_bounded_vec(
+                reader,
+                SignatureItem::MIN_WIRE_BYTES,
+                SignatureItem::decode,
+            )?,
+            active_signature: reader.read_u32()?,
+            active_parameter: reader.read_u32()?,
+        })
+    }
+
+    /// Encodes this payload into an owned byte buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireLengthExceeded`] if serialization exceeds `u32::MAX`.
+    pub fn to_payload_bytes(&self) -> Result<Vec<u8>, CrabinaryError> {
+        let mut buf = Vec::new();
+        self.encode(&mut WireWriter::new(&mut buf))?;
+        Ok(buf)
+    }
+
+    /// Decodes this payload from a complete byte slice, rejecting trailing bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a wire error on truncation, trailing bytes, or invalid UTF-8.
+    pub fn from_payload_bytes(bytes: &[u8]) -> Result<Self, CrabinaryError> {
+        let mut reader = WireReader::new(bytes);
+        let value = Self::decode(&mut reader)?;
+        reader.finish()?;
+        Ok(value)
+    }
+}
+
+/// Semantic token entry returned by [`OverlayQuery::SemanticTokens`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct SemanticTokenSpan {
+    /// Inclusive UTF-8 start byte offset.
+    pub byte_start: u32,
+    /// UTF-8 byte length of the token.
+    pub byte_len: u32,
+    /// Token type legend index.
+    pub token_type: u32,
+    /// Bitset of token modifier legend indices.
+    pub token_modifiers: u32,
+}
+
+impl SemanticTokenSpan {
+    const MIN_WIRE_BYTES: usize = 16;
+
+    /// Encodes this semantic token into `writer`.
+    pub fn encode(&self, writer: &mut WireWriter<'_>) {
+        writer.write_u32(self.byte_start);
+        writer.write_u32(self.byte_len);
+        writer.write_u32(self.token_type);
+        writer.write_u32(self.token_modifiers);
+    }
+
+    /// Decodes a [`SemanticTokenSpan`] from `reader`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireTruncated`] if fewer than 16 bytes remain.
+    pub fn decode(reader: &mut WireReader<'_>) -> Result<Self, CrabinaryError> {
+        Ok(Self {
+            byte_start: reader.read_u32()?,
+            byte_len: reader.read_u32()?,
+            token_type: reader.read_u32()?,
+            token_modifiers: reader.read_u32()?,
+        })
+    }
+}
+
+/// Binary payload for [`OverlayQuery::SemanticTokens`].
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct SemanticTokensPayload(pub Vec<SemanticTokenSpan>);
+
+impl SemanticTokensPayload {
+    /// Encodes all semantic tokens into `writer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireLengthExceeded`] if the item count exceeds `u32::MAX`.
+    pub fn encode(&self, writer: &mut WireWriter<'_>) -> Result<(), CrabinaryError> {
+        encode_payload_vec(&self.0, writer, |item, w| {
+            item.encode(w);
+            Ok(())
+        })
+    }
+
+    /// Decodes all semantic tokens from `reader`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireTruncated`] if the buffer ends early.
+    pub fn decode(reader: &mut WireReader<'_>) -> Result<Self, CrabinaryError> {
+        Ok(Self(decode_bounded_vec(
+            reader,
+            SemanticTokenSpan::MIN_WIRE_BYTES,
+            SemanticTokenSpan::decode,
+        )?))
+    }
+
+    /// Encodes this payload into an owned byte buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireLengthExceeded`] if the item count exceeds `u32::MAX`.
+    pub fn to_payload_bytes(&self) -> Result<Vec<u8>, CrabinaryError> {
+        let mut buf = Vec::new();
+        self.encode(&mut WireWriter::new(&mut buf))?;
+        Ok(buf)
+    }
+
+    /// Decodes this payload from a complete byte slice, rejecting trailing bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a wire error on truncation or trailing bytes.
+    pub fn from_payload_bytes(bytes: &[u8]) -> Result<Self, CrabinaryError> {
+        let mut reader = WireReader::new(bytes);
+        let value = Self::decode(&mut reader)?;
+        reader.finish()?;
+        Ok(value)
+    }
+}
+
+/// Inlay hint returned by [`OverlayQuery::InlayHints`].
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct InlayHintItem {
+    /// Zero-based UTF-8 anchor byte offset.
+    pub byte_offset: u32,
+    /// Display label for the hint.
+    pub label: String,
+    /// Hint kind (`1` type, `2` parameter).
+    pub kind: u8,
+    /// Whether to insert leading padding.
+    pub padding_left: bool,
+    /// Whether to insert trailing padding.
+    pub padding_right: bool,
+}
+
+impl InlayHintItem {
+    const MIN_WIRE_BYTES: usize = 11;
+
+    /// Encodes this inlay hint into `writer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireLengthExceeded`] if `label` exceeds `u32::MAX` bytes.
+    pub fn encode(&self, writer: &mut WireWriter<'_>) -> Result<(), CrabinaryError> {
+        writer.write_u32(self.byte_offset);
+        writer.write_str(&self.label)?;
+        writer.write_u8(self.kind);
+        writer.write_bool(self.padding_left);
+        writer.write_bool(self.padding_right);
+        Ok(())
+    }
+
+    /// Decodes an [`InlayHintItem`] from `reader`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a wire error on truncation, invalid booleans, or invalid UTF-8.
+    pub fn decode(reader: &mut WireReader<'_>) -> Result<Self, CrabinaryError> {
+        Ok(Self {
+            byte_offset: reader.read_u32()?,
+            label: reader.read_str()?.to_owned(),
+            kind: reader.read_u8()?,
+            padding_left: reader.read_bool()?,
+            padding_right: reader.read_bool()?,
+        })
+    }
+}
+
+/// Binary payload for [`OverlayQuery::InlayHints`].
+#[derive(Clone, Debug, PartialEq, Eq, Default)]
+pub struct InlayHintsPayload(pub Vec<InlayHintItem>);
+
+impl InlayHintsPayload {
+    /// Encodes all inlay hints into `writer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireLengthExceeded`] if serialization exceeds `u32::MAX`.
+    pub fn encode(&self, writer: &mut WireWriter<'_>) -> Result<(), CrabinaryError> {
+        encode_payload_vec(&self.0, writer, InlayHintItem::encode)
+    }
+
+    /// Decodes all inlay hints from `reader`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a wire error on truncation, invalid tags, or invalid UTF-8.
+    pub fn decode(reader: &mut WireReader<'_>) -> Result<Self, CrabinaryError> {
+        Ok(Self(decode_bounded_vec(
+            reader,
+            InlayHintItem::MIN_WIRE_BYTES,
+            InlayHintItem::decode,
+        )?))
+    }
+
+    /// Encodes this payload into an owned byte buffer.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireLengthExceeded`] if serialization exceeds `u32::MAX`.
+    pub fn to_payload_bytes(&self) -> Result<Vec<u8>, CrabinaryError> {
+        let mut buf = Vec::new();
+        self.encode(&mut WireWriter::new(&mut buf))?;
+        Ok(buf)
+    }
+
+    /// Decodes this payload from a complete byte slice, rejecting trailing bytes.
+    ///
+    /// # Errors
+    ///
+    /// Returns a wire error on truncation, trailing bytes, or invalid UTF-8.
+    pub fn from_payload_bytes(bytes: &[u8]) -> Result<Self, CrabinaryError> {
+        let mut reader = WireReader::new(bytes);
+        let value = Self::decode(&mut reader)?;
+        reader.finish()?;
+        Ok(value)
+    }
+}
+
+/// Trust-gated framed IPC request sent to `crabinary worker --role external`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExternalWorkerRequest<'a> {
+    /// Format a Rust document using the workspace formatter.
+    Format {
+        /// Workspace root directory.
+        workspace_root: &'a str,
+        /// Target document path.
+        document_path: &'a str,
+        /// UTF-8 document text to format.
+        document_text: &'a str,
+        /// Rust edition string (for example `"2024"`).
+        edition: &'a str,
+        /// Optional explicit `rustfmt` executable override.
+        rustfmt_path: Option<&'a str>,
+    },
+    /// Execute a compiled `build.rs` script inside the trusted worker.
+    RunBuildScript {
+        /// Workspace root directory.
+        workspace_root: &'a str,
+        /// Owning package name.
+        package_name: &'a str,
+        /// Compiled build script executable path.
+        binary_path: &'a str,
+        /// Output directory supplied via `OUT_DIR`.
+        out_dir: &'a str,
+        /// Alternating environment variable key and value strings.
+        env_pairs: StrListView<'a>,
+    },
+    /// Expand a procedural macro invocation inside the trusted worker.
+    ExpandProcMacro {
+        /// Workspace root directory.
+        workspace_root: &'a str,
+        /// Compiled procedural macro shared library path.
+        dylib_path: &'a str,
+        /// Macro name to invoke.
+        macro_name: &'a str,
+        /// Token stream source text.
+        input_tokens: &'a str,
+    },
+    /// Ask the external worker loop to exit cleanly.
+    Shutdown,
+}
+
+impl<'a> ExternalWorkerRequest<'a> {
+    /// Encodes the external worker request into `writer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireLengthExceeded`] if any string or list exceeds `u32::MAX`.
+    pub fn encode(&self, writer: &mut WireWriter<'_>) -> Result<(), CrabinaryError> {
+        match self {
+            Self::Format {
+                workspace_root,
+                document_path,
+                document_text,
+                edition,
+                rustfmt_path,
+            } => {
+                writer.write_u8(0);
+                writer.write_str(workspace_root)?;
+                writer.write_str(document_path)?;
+                writer.write_str(document_text)?;
+                writer.write_str(edition)?;
+                writer.write_opt_str(*rustfmt_path)?;
+            }
+            Self::RunBuildScript {
+                workspace_root,
+                package_name,
+                binary_path,
+                out_dir,
+                env_pairs,
+            } => {
+                writer.write_u8(1);
+                writer.write_str(workspace_root)?;
+                writer.write_str(package_name)?;
+                writer.write_str(binary_path)?;
+                writer.write_str(out_dir)?;
+                env_pairs.encode_into(writer)?;
+            }
+            Self::ExpandProcMacro {
+                workspace_root,
+                dylib_path,
+                macro_name,
+                input_tokens,
+            } => {
+                writer.write_u8(2);
+                writer.write_str(workspace_root)?;
+                writer.write_str(dylib_path)?;
+                writer.write_str(macro_name)?;
+                writer.write_str(input_tokens)?;
+            }
+            Self::Shutdown => writer.write_u8(3),
+        }
+        Ok(())
+    }
+
+    /// Decodes an [`ExternalWorkerRequest`] borrowing slices directly from `reader`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a wire error on truncation, invalid UTF-8, or unknown tags.
+    pub fn decode(reader: &mut WireReader<'a>) -> Result<Self, CrabinaryError> {
+        match reader.read_u8()? {
+            0 => Ok(Self::Format {
+                workspace_root: reader.read_str()?,
+                document_path: reader.read_str()?,
+                document_text: reader.read_str()?,
+                edition: reader.read_str()?,
+                rustfmt_path: reader.read_opt_str()?,
+            }),
+            1 => Ok(Self::RunBuildScript {
+                workspace_root: reader.read_str()?,
+                package_name: reader.read_str()?,
+                binary_path: reader.read_str()?,
+                out_dir: reader.read_str()?,
+                env_pairs: StrListView::decode(reader)?,
+            }),
+            2 => Ok(Self::ExpandProcMacro {
+                workspace_root: reader.read_str()?,
+                dylib_path: reader.read_str()?,
+                macro_name: reader.read_str()?,
+                input_tokens: reader.read_str()?,
+            }),
+            3 => Ok(Self::Shutdown),
+            tag => Err(CrabinaryError::WireInvalidTag {
+                kind: "ExternalWorkerRequest",
+                tag,
+            }),
+        }
+    }
+}
+
+/// Framed IPC response returned by `crabinary worker --role external`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ExternalWorkerResponse {
+    /// Result from [`ExternalWorkerRequest::Format`].
+    Formatted {
+        /// Formatter process exit code.
+        exit_code: i32,
+        /// Formatted UTF-8 text when formatting succeeded.
+        formatted_text: String,
+        /// Captured formatter stderr output.
+        stderr: String,
+    },
+    /// Result from [`ExternalWorkerRequest::RunBuildScript`].
+    BuildScriptRan {
+        /// Build script process exit code.
+        exit_code: i32,
+        /// Captured build script stdout directives.
+        stdout: String,
+        /// Captured build script stderr output.
+        stderr: String,
+    },
+    /// Result from [`ExternalWorkerRequest::ExpandProcMacro`].
+    MacroExpanded {
+        /// Whether expansion succeeded.
+        ok: bool,
+        /// Expanded token source text.
+        expanded_text: String,
+        /// Captured diagnostics or stderr output.
+        stderr: String,
+    },
+    /// Explicit error reply from the external worker.
+    Error {
+        /// Worker-defined numeric error code.
+        code: u16,
+        /// Failure message.
+        message: String,
+    },
+    /// Clean acknowledgment matching [`ExternalWorkerRequest::Shutdown`].
+    ShutdownAck,
+}
+
+impl ExternalWorkerResponse {
+    /// Encodes the external worker response into `writer`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::WireLengthExceeded`] if any string exceeds `u32::MAX` bytes.
+    pub fn encode(&self, writer: &mut WireWriter<'_>) -> Result<(), CrabinaryError> {
+        match self {
+            Self::Formatted {
+                exit_code,
+                formatted_text,
+                stderr,
+            } => {
+                writer.write_u8(0);
+                writer.write_i32(*exit_code);
+                writer.write_str(formatted_text)?;
+                writer.write_str(stderr)?;
+            }
+            Self::BuildScriptRan {
+                exit_code,
+                stdout,
+                stderr,
+            } => {
+                writer.write_u8(1);
+                writer.write_i32(*exit_code);
+                writer.write_str(stdout)?;
+                writer.write_str(stderr)?;
+            }
+            Self::MacroExpanded {
+                ok,
+                expanded_text,
+                stderr,
+            } => {
+                writer.write_u8(2);
+                writer.write_bool(*ok);
+                writer.write_str(expanded_text)?;
+                writer.write_str(stderr)?;
+            }
+            Self::Error { code, message } => {
+                writer.write_u8(3);
+                writer.write_u16(*code);
+                writer.write_str(message)?;
+            }
+            Self::ShutdownAck => writer.write_u8(4),
+        }
+        Ok(())
+    }
+
+    /// Decodes an [`ExternalWorkerResponse`] from `reader`.
+    ///
+    /// # Errors
+    ///
+    /// Returns a wire error on truncation, invalid booleans, invalid UTF-8, or unknown tags.
+    pub fn decode(reader: &mut WireReader<'_>) -> Result<Self, CrabinaryError> {
+        match reader.read_u8()? {
+            0 => Ok(Self::Formatted {
+                exit_code: reader.read_i32()?,
+                formatted_text: reader.read_str()?.to_owned(),
+                stderr: reader.read_str()?.to_owned(),
+            }),
+            1 => Ok(Self::BuildScriptRan {
+                exit_code: reader.read_i32()?,
+                stdout: reader.read_str()?.to_owned(),
+                stderr: reader.read_str()?.to_owned(),
+            }),
+            2 => Ok(Self::MacroExpanded {
+                ok: reader.read_bool()?,
+                expanded_text: reader.read_str()?.to_owned(),
+                stderr: reader.read_str()?.to_owned(),
+            }),
+            3 => Ok(Self::Error {
+                code: reader.read_u16()?,
+                message: reader.read_str()?.to_owned(),
+            }),
+            4 => Ok(Self::ShutdownAck),
+            tag => Err(CrabinaryError::WireInvalidTag {
+                kind: "ExternalWorkerResponse",
+                tag,
+            }),
+        }
+    }
 }
 
 /// Locates the `crabinary` CLI executable via `CRABINARY_BIN`, sibling directories, or `PATH`.
@@ -2083,5 +3768,443 @@ mod tests {
                 })
             ));
         }
+    }
+
+    /// Property: Section 2.0 `OverlayQuery` (`FoldingRanges`, `SelectionRanges`) round-trips zero-copy and rejects invalid tags/counts.
+    /// Seam: [`OverlayQuery`], [`U32SliceView`], and [`InspectOverlayRequest`].
+    /// Oracle: `SPEC.md` Section 2.0 wire layout (`u32` count + little-endian offsets, borrowed slices, exact tag rejection).
+    /// Fault: silent truncation, integer overflow allocation on `u32::MAX` counts, or `Copy` loss breaking zero-alloc decode.
+    /// Probe: removing `u32_list_byte_len` overflow guard triggers allocation panic or silent acceptance.
+    #[test]
+    fn section_2_0_overlay_queries_round_trip_and_reject_bad_tags() {
+        let offsets = [0_u32, 42, 1024, u32::MAX];
+        let inspect_sel = AdapterRequest::InspectOverlay(InspectOverlayRequest {
+            session_id: 9,
+            request_id: 17,
+            document_generation: 3,
+            base: SavedDisk(SnapshotHash::hash_bytes(b"disk")),
+            overlay_hash: SnapshotHash::hash_bytes(b"overlay"),
+            document_path: "src/main.rs",
+            document_version: 5,
+            document_text: "fn main() {}",
+            workspace_root: "/ws",
+            trusted: true,
+            rustc_args: StrListView::EMPTY,
+            query: OverlayQuery::SelectionRanges {
+                byte_offsets: U32SliceView::from_slice(&offsets),
+            },
+        });
+        let mut wire = Vec::new();
+        inspect_sel.encode(&mut WireWriter::new(&mut wire)).unwrap();
+        let mut reader = WireReader::new(&wire);
+        let decoded = AdapterRequest::decode(&mut reader).unwrap();
+        reader.finish().unwrap();
+        assert_eq!(decoded, inspect_sel);
+        if let AdapterRequest::InspectOverlay(inner) = decoded {
+            assert!(wire.as_ptr_range().contains(&inner.document_text.as_ptr()));
+            assert_eq!(
+                inner.query,
+                OverlayQuery::SelectionRanges {
+                    byte_offsets: U32SliceView::from_slice(&offsets)
+                }
+            );
+        }
+
+        let folding = OverlayQuery::FoldingRanges;
+        let mut qbuf = Vec::new();
+        folding.encode(&mut WireWriter::new(&mut qbuf)).unwrap();
+        assert_eq!(qbuf, [12]);
+        let mut qreader = WireReader::new(&qbuf);
+        assert_eq!(OverlayQuery::decode(&mut qreader).unwrap(), folding);
+        qreader.finish().unwrap();
+        assert!(matches!(
+            OverlayQuery::decode(&mut WireReader::new(&[14])),
+            Err(CrabinaryError::WireInvalidTag {
+                kind: "OverlayQuery",
+                tag: 14
+            })
+        ));
+
+        let crafted_offsets = [0xff_u8, 0xff, 0xff, 0xff, 0, 0, 0, 0];
+        assert!(matches!(
+            U32SliceView::decode(&mut WireReader::new(&crafted_offsets)),
+            Err(CrabinaryError::WireTruncated { .. })
+        ));
+        assert!(matches!(
+            U32SliceView::from_wire(1, &[1, 2, 3]),
+            Err(CrabinaryError::WireTruncated {
+                needed: 4,
+                remaining: 3
+            })
+        ));
+        assert!(matches!(
+            U32SliceView::from_wire(1, &[1, 2, 3, 4, 5]),
+            Err(CrabinaryError::WireTrailingBytes(1))
+        ));
+    }
+
+    /// Property: `SyncOverlay`, `CloseOverlay`, and `OverlaySynced` round-trip zero-copy and reject truncation or bad tags.
+    /// Seam: [`AdapterRequest`] and [`AdapterResponse`].
+    /// Oracle: exact equality on valid frames and `Err(...)` on truncated frames or unknown tag `6`.
+    /// Fault: silent overlay state divergence across `SessionSupervisor` and worker `FileLoader`.
+    /// Probe: dropping tag `5`/`6` handling in `AdapterRequest::decode` fails round-trip.
+    #[test]
+    fn section_2_0_sync_and_close_overlay_round_trip() {
+        let sync_req = AdapterRequest::SyncOverlay {
+            session_id: 11,
+            document_generation: 2,
+            base: SavedDisk(SnapshotHash::hash_bytes(b"b")),
+            overlay_hash: SnapshotHash::hash_bytes(b"h"),
+            document_path: "src/lib.rs",
+            document_version: 4,
+            document_text: "pub fn f() {}\n",
+        };
+        let close_req = AdapterRequest::CloseOverlay {
+            session_id: 11,
+            document_path: "src/lib.rs",
+        };
+        let synced_resp = AdapterResponse::OverlaySynced {
+            session_id: 11,
+            document_generation: 2,
+        };
+
+        for req in [sync_req, close_req] {
+            let mut buf = Vec::new();
+            req.encode(&mut WireWriter::new(&mut buf)).unwrap();
+            let mut r = WireReader::new(&buf);
+            assert_eq!(AdapterRequest::decode(&mut r).unwrap(), req);
+            r.finish().unwrap();
+            assert!(AdapterRequest::decode(&mut WireReader::new(&buf[..buf.len() - 1])).is_err());
+        }
+
+        let mut resp_buf = Vec::new();
+        synced_resp
+            .encode(&mut WireWriter::new(&mut resp_buf))
+            .unwrap();
+        let mut rr = WireReader::new(&resp_buf);
+        assert_eq!(AdapterResponse::decode(&mut rr).unwrap(), synced_resp);
+        rr.finish().unwrap();
+        assert!(matches!(
+            AdapterResponse::decode(&mut WireReader::new(&[6])),
+            Err(CrabinaryError::WireInvalidTag {
+                kind: "AdapterResponse",
+                tag: 6
+            })
+        ));
+    }
+
+    /// Property: structural overlay payloads (`DocumentSymbols`, `FoldingRanges`, `SelectionRanges`, `Hover`, `Locations`) round-trip and fail closed on corrupt frames.
+    /// Seam: [`DocumentSymbolsPayload`], [`FoldingRangesPayload`], [`SelectionRangesPayload`], [`HoverPayload`], [`LocationsPayload`].
+    /// Oracle: exact structural equality on valid payloads and `Err(...)` on truncated, trailing, or crafted-count buffers.
+    /// Fault: OOM panic from crafted item counts or silent acceptance of trailing bytes.
+    /// Probe: removing `decode_bounded_vec` check or `reader.finish()` passes `[0xff, 0xff, 0xff, 0xff, 0x00]` or trailing byte `[0x00]`.
+    #[test]
+    fn overlay_structural_payloads_round_trip_and_reject_corrupt_frames() {
+        let span = OverlaySpan {
+            file: "src/lib.rs".to_owned(),
+            byte_start: 10,
+            byte_end: 24,
+        };
+        let doc_syms = DocumentSymbolsPayload(vec![DocumentSymbolItem {
+            name: "alpha".to_owned(),
+            detail: Some("fn()".to_owned()),
+            kind: 12,
+            span: span.clone(),
+            selection_span: span.clone(),
+            child_count: 0,
+        }]);
+        let folding = FoldingRangesPayload(vec![FoldingRangeItem {
+            byte_start: 0,
+            byte_end: 50,
+            kind: 1,
+        }]);
+        let selection = SelectionRangesPayload(vec![
+            SelectionRangeItem {
+                byte_start: 5,
+                byte_end: 10,
+                parent: Some(1),
+            },
+            SelectionRangeItem {
+                byte_start: 0,
+                byte_end: 20,
+                parent: None,
+            },
+        ]);
+        let hover = HoverPayload {
+            contents: Some("```rust\nfn alpha()\n```".to_owned()),
+            span: Some(span.clone()),
+        };
+        let locs = LocationsPayload(vec![span]);
+
+        let bytes = doc_syms.to_payload_bytes().unwrap();
+        assert_eq!(
+            DocumentSymbolsPayload::from_payload_bytes(&bytes).unwrap(),
+            doc_syms
+        );
+        assert!(DocumentSymbolsPayload::from_payload_bytes(&bytes[..bytes.len() - 1]).is_err());
+
+        let bytes = folding.to_payload_bytes().unwrap();
+        assert_eq!(
+            FoldingRangesPayload::from_payload_bytes(&bytes).unwrap(),
+            folding
+        );
+        assert!(FoldingRangesPayload::from_payload_bytes(&bytes[..bytes.len() - 1]).is_err());
+
+        let bytes = selection.to_payload_bytes().unwrap();
+        assert_eq!(
+            SelectionRangesPayload::from_payload_bytes(&bytes).unwrap(),
+            selection
+        );
+        assert!(SelectionRangesPayload::from_payload_bytes(&bytes[..bytes.len() - 1]).is_err());
+
+        let bytes = hover.to_payload_bytes().unwrap();
+        assert_eq!(HoverPayload::from_payload_bytes(&bytes).unwrap(), hover);
+        let empty_hover = HoverPayload::default();
+        assert_eq!(
+            HoverPayload::from_payload_bytes(&empty_hover.to_payload_bytes().unwrap()).unwrap(),
+            empty_hover
+        );
+
+        let bytes = locs.to_payload_bytes().unwrap();
+        assert_eq!(LocationsPayload::from_payload_bytes(&bytes).unwrap(), locs);
+        let mut with_trailing = bytes;
+        with_trailing.push(0);
+        assert!(matches!(
+            LocationsPayload::from_payload_bytes(&with_trailing),
+            Err(CrabinaryError::WireTrailingBytes(1))
+        ));
+
+        let huge_count = [0xff_u8, 0xff, 0xff, 0xff, 0x00];
+        assert!(matches!(
+            DocumentSymbolsPayload::from_payload_bytes(&huge_count),
+            Err(CrabinaryError::WireTruncated { .. })
+        ));
+    }
+
+    /// Property: completion, rename, and workspace-symbol payloads round-trip and reject crafted counts or bad booleans.
+    /// Seam: [`CompletionPayload`], [`RenamePayload`], [`WorkspaceSymbolsPayload`].
+    /// Oracle: exact structural equality on valid payloads and `Err(...)` on bad booleans or crafted item counts.
+    /// Fault: silent data corruption across LSP worker boundaries or OOM panic from crafted item counts.
+    /// Probe: removing `decode_bounded_vec` check passes `[0xff, 0xff, 0xff, 0xff, 0x00]`.
+    #[test]
+    fn overlay_completion_rename_workspace_payloads_round_trip() {
+        let span = OverlaySpan {
+            file: "src/lib.rs".to_owned(),
+            byte_start: 10,
+            byte_end: 24,
+        };
+        let completion = CompletionPayload {
+            is_incomplete: true,
+            items: vec![CompletionItemPayload {
+                label: "alpha".to_owned(),
+                detail: None,
+                kind: 3,
+                insert_text: Some("alpha()".to_owned()),
+                sort_key: "0001".to_owned(),
+            }],
+        };
+        let rename = RenamePayload {
+            edits: vec![WorkspaceTextEdit {
+                file: "src/lib.rs".to_owned(),
+                expected_file_hash: Some(SnapshotHash::hash_bytes(b"file")),
+                byte_start: 3,
+                byte_end: 8,
+                new_text: "beta".to_owned(),
+            }],
+            refusal_reason: None,
+        };
+        let ws_syms = WorkspaceSymbolsPayload(vec![WorkspaceSymbolItem {
+            name: "alpha".to_owned(),
+            kind: 12,
+            container: Some("crate::m".to_owned()),
+            span,
+        }]);
+
+        let bytes = completion.to_payload_bytes().unwrap();
+        assert_eq!(
+            CompletionPayload::from_payload_bytes(&bytes).unwrap(),
+            completion
+        );
+        let mut bad_bool = bytes;
+        bad_bool[0] = 2;
+        assert!(matches!(
+            CompletionPayload::from_payload_bytes(&bad_bool),
+            Err(CrabinaryError::WireInvalidTag {
+                kind: "bool",
+                tag: 2
+            })
+        ));
+
+        let bytes = rename.to_payload_bytes().unwrap();
+        assert_eq!(RenamePayload::from_payload_bytes(&bytes).unwrap(), rename);
+        let bytes = ws_syms.to_payload_bytes().unwrap();
+        assert_eq!(
+            WorkspaceSymbolsPayload::from_payload_bytes(&bytes).unwrap(),
+            ws_syms
+        );
+    }
+
+    /// Property: signature help, semantic tokens, and inlay hints round-trip and reject crafted counts.
+    /// Seam: [`SignatureHelpPayload`], [`SemanticTokensPayload`], [`InlayHintsPayload`].
+    /// Oracle: exact structural equality on valid payloads and `WireTruncated` on crafted item counts.
+    /// Fault: silent data corruption across LSP worker boundaries or OOM panic from crafted item counts.
+    /// Probe: removing `decode_bounded_vec` check passes `[0xff, 0xff, 0xff, 0xff, 0x00]`.
+    #[test]
+    fn overlay_signature_tokens_and_inlay_payloads_round_trip() {
+        let sig_help = SignatureHelpPayload {
+            signatures: vec![SignatureItem {
+                label: "fn alpha(x: u32)".to_owned(),
+                documentation: Some("doc".to_owned()),
+                params: vec![SignatureParam {
+                    label_start: 9,
+                    label_end: 15,
+                }],
+            }],
+            active_signature: 0,
+            active_parameter: 0,
+        };
+        let sem_tokens = SemanticTokensPayload(vec![SemanticTokenSpan {
+            byte_start: 3,
+            byte_len: 5,
+            token_type: 2,
+            token_modifiers: 1,
+        }]);
+        let inlay = InlayHintsPayload(vec![InlayHintItem {
+            byte_offset: 12,
+            label: ": u32".to_owned(),
+            kind: 1,
+            padding_left: false,
+            padding_right: true,
+        }]);
+
+        let bytes = sig_help.to_payload_bytes().unwrap();
+        assert_eq!(
+            SignatureHelpPayload::from_payload_bytes(&bytes).unwrap(),
+            sig_help
+        );
+        let bytes = sem_tokens.to_payload_bytes().unwrap();
+        assert_eq!(
+            SemanticTokensPayload::from_payload_bytes(&bytes).unwrap(),
+            sem_tokens
+        );
+        let bytes = inlay.to_payload_bytes().unwrap();
+        assert_eq!(
+            InlayHintsPayload::from_payload_bytes(&bytes).unwrap(),
+            inlay
+        );
+
+        let huge_count = [0xff_u8, 0xff, 0xff, 0xff, 0x00];
+        assert!(matches!(
+            SemanticTokensPayload::from_payload_bytes(&huge_count),
+            Err(CrabinaryError::WireTruncated { .. })
+        ));
+        assert!(matches!(
+            InlayHintsPayload::from_payload_bytes(&huge_count),
+            Err(CrabinaryError::WireTruncated { .. })
+        ));
+    }
+
+    /// Property: `ExternalWorkerRequest` and `ExternalWorkerResponse` round-trip zero-copy on requests and fail closed on unknown tags or truncation.
+    /// Seam: [`ExternalWorkerRequest`] and [`ExternalWorkerResponse`].
+    /// Oracle: exact equality, `as_ptr_range` borrowing, and `WireInvalidTag` / `WireTruncated` errors.
+    /// Fault: silent corruption of build-script env pairs, formatter input, or proc-macro output.
+    /// Probe: omitting tag validation in `ExternalWorkerRequest::decode` accepts `[99]`.
+    #[test]
+    fn external_worker_ipc_round_trips_and_rejects_bad_tags() {
+        let mut env_buf = Vec::new();
+        StrListView::encode_slice(
+            &["CARGO_PKG_NAME", "demo"],
+            &mut WireWriter::new(&mut env_buf),
+        )
+        .unwrap();
+        let mut env_reader = WireReader::new(&env_buf);
+        let env_pairs = StrListView::decode(&mut env_reader).unwrap();
+
+        let requests = [
+            ExternalWorkerRequest::Format {
+                workspace_root: "/ws",
+                document_path: "src/lib.rs",
+                document_text: "fn main(){}",
+                edition: "2024",
+                rustfmt_path: Some("/usr/bin/rustfmt"),
+            },
+            ExternalWorkerRequest::RunBuildScript {
+                workspace_root: "/ws",
+                package_name: "demo",
+                binary_path: "/ws/target/build-script-build",
+                out_dir: "/ws/target/out",
+                env_pairs,
+            },
+            ExternalWorkerRequest::ExpandProcMacro {
+                workspace_root: "/ws",
+                dylib_path: "/ws/target/libm.so",
+                macro_name: "derive_demo",
+                input_tokens: "struct S;",
+            },
+            ExternalWorkerRequest::Shutdown,
+        ];
+
+        for req in requests {
+            let mut buf = Vec::new();
+            req.encode(&mut WireWriter::new(&mut buf)).unwrap();
+            let mut reader = WireReader::new(&buf);
+            let decoded = ExternalWorkerRequest::decode(&mut reader).unwrap();
+            reader.finish().unwrap();
+            assert_eq!(decoded, req);
+            if let ExternalWorkerRequest::Format { document_text, .. } = decoded {
+                assert!(buf.as_ptr_range().contains(&document_text.as_ptr()));
+            }
+            if buf.len() > 1 {
+                assert!(
+                    ExternalWorkerRequest::decode(&mut WireReader::new(&buf[..buf.len() - 1]))
+                        .is_err()
+                );
+            }
+        }
+        assert!(matches!(
+            ExternalWorkerRequest::decode(&mut WireReader::new(&[4])),
+            Err(CrabinaryError::WireInvalidTag {
+                kind: "ExternalWorkerRequest",
+                tag: 4
+            })
+        ));
+
+        let responses = [
+            ExternalWorkerResponse::Formatted {
+                exit_code: 0,
+                formatted_text: "fn main() {}\n".to_owned(),
+                stderr: String::new(),
+            },
+            ExternalWorkerResponse::BuildScriptRan {
+                exit_code: 0,
+                stdout: "cargo::rustc-cfg=feature=\"a\"\n".to_owned(),
+                stderr: String::new(),
+            },
+            ExternalWorkerResponse::MacroExpanded {
+                ok: true,
+                expanded_text: "impl Demo for S {}".to_owned(),
+                stderr: String::new(),
+            },
+            ExternalWorkerResponse::Error {
+                code: 403,
+                message: "untrusted workspace".to_owned(),
+            },
+            ExternalWorkerResponse::ShutdownAck,
+        ];
+
+        for resp in responses {
+            let mut buf = Vec::new();
+            resp.encode(&mut WireWriter::new(&mut buf)).unwrap();
+            let mut reader = WireReader::new(&buf);
+            assert_eq!(ExternalWorkerResponse::decode(&mut reader).unwrap(), resp);
+            reader.finish().unwrap();
+        }
+        assert!(matches!(
+            ExternalWorkerResponse::decode(&mut WireReader::new(&[5])),
+            Err(CrabinaryError::WireInvalidTag {
+                kind: "ExternalWorkerResponse",
+                tag: 5
+            })
+        ));
     }
 }

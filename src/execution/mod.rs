@@ -1,8 +1,11 @@
 //! Cargo-integrated DAG execution, ephemeral workspace coordinator, and test runner (`SPEC.md` 2.2, 5.4).
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use crate::adapter::{UnitId, WorkExplanationRecord, WorkspaceTrust};
+use crate::adapter::{
+    ConfigId, SavedDisk, SnapshotHash, UnitId, WorkExplanationRecord, WorkspaceTrust,
+};
 use crate::error::CrabinaryError;
 
 /// Top-level CLI operation dispatched by the `crabinary` binary.
@@ -42,6 +45,61 @@ pub struct CliOutcome {
     pub explanations: Vec<WorkExplanationRecord>,
 }
 
+/// Key deduplicating matching active requests inside the workspace coordinator (`SPEC.md` 4.3, 7.4).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct CoordinatorKey {
+    /// Saved-disk workspace snapshot identity.
+    pub snapshot: SavedDisk,
+    /// Effective build configuration identity.
+    pub config_id: ConfigId,
+    /// Trust state governing external execution during the request.
+    pub trust: WorkspaceTrust,
+    /// Whether the request only checks metadata and diagnostics without linking artifacts.
+    pub check_only: bool,
+    /// Hash of requested targets and output kinds.
+    pub requested_outputs_hash: SnapshotHash,
+}
+
+/// Client handle connected to an ephemeral per-workspace coordinator process (`SPEC.md` 4.3).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CoordinatorClient {
+    workspace_root: PathBuf,
+}
+
+impl CoordinatorClient {
+    /// Connects to a live workspace coordinator or starts one if none is running.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::Unimplemented`] until Wave 2 implements the coordinator.
+    pub fn connect_or_start(_workspace_root: &Path) -> Result<Self, CrabinaryError> {
+        Err(CrabinaryError::Unimplemented(
+            "execution::CoordinatorClient::connect_or_start",
+        ))
+    }
+
+    /// Returns the canonical workspace root associated with this coordinator client.
+    #[must_use]
+    pub fn workspace_root(&self) -> &Path {
+        &self.workspace_root
+    }
+
+    /// Subscribes to an active matching check or build task or starts a new one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::Unimplemented`] until Wave 2 implements the coordinator.
+    pub fn subscribe_check(
+        &self,
+        _key: CoordinatorKey,
+        _args: &[String],
+    ) -> Result<CoordinatorSubscription, CrabinaryError> {
+        Err(CrabinaryError::Unimplemented(
+            "execution::CoordinatorClient::subscribe_check",
+        ))
+    }
+}
+
 /// Client subscription handle attached to an in-flight workspace coordinator task.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CoordinatorSubscription {
@@ -52,6 +110,20 @@ pub struct CoordinatorSubscription {
 }
 
 impl CoordinatorSubscription {
+    /// Polls for completion of the subscribed task up to `timeout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CrabinaryError::Unimplemented`] until Wave 2 implements the coordinator.
+    pub fn poll_result(
+        &mut self,
+        _timeout: Duration,
+    ) -> Result<Option<CliOutcome>, CrabinaryError> {
+        Err(CrabinaryError::Unimplemented(
+            "execution::CoordinatorSubscription::poll_result",
+        ))
+    }
+
     /// Cancels only this subscriber's interest without aborting other clients (`SPEC.md` 4.3, 7.4).
     ///
     /// # Errors

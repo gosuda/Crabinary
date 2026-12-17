@@ -9,7 +9,6 @@ rust-version = "1.100.1"
 [workspace]
 resolver = "3"
 members = [".", "adapters/rustc-1-100"]
-exclude = [".agent-tasks"]
 
 [dependencies]
 blake3 = "1.8.7"
