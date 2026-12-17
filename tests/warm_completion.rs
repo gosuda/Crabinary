@@ -1,3 +1,5 @@
+//! Acceptance suite for LSP warm completion latency, accuracy, and chaos recovery (`SPEC.md` `L1`-`L8`, `I12`).
+
 #[test]
 fn warm_completion() {
     panic!(

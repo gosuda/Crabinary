@@ -1,3 +1,5 @@
+//! Acceptance suite for checked dev execution speed, pass ablation, and debug parity (`SPEC.md` `R1`-`R5`, `B4`).
+
 #[test]
 fn checked_execution() {
     panic!(

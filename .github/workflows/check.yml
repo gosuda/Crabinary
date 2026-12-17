@@ -1,17 +1,38 @@
-name: Check
+name: "Check"
 on:
   pull_request:
   push:
-    branches: [main]
+    branches: ["main"]
 
 permissions:
-  contents: read
+  contents: "read"
 
 jobs:
   rust:
-    runs-on: ubuntu-latest
+    runs-on: "ubuntu-latest"
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
         with:
           persist-credentials: false
-      - run: ./scripts/check
+      - name: "Install pinned sloplint and tlc"
+        run: |
+          set -eu
+          mkdir -p "$HOME/.local/bin" "$HOME/.local/share/tlaplus"
+          tmp_dir=$(mktemp -d)
+          trap 'rm -rf "$tmp_dir"' EXIT
+          curl -fsSL -o "$tmp_dir/sloplint.tar.gz" \
+            "https://github.com/gosuda/sloplint/releases/download/v0.2.0/sloplint-v0.2.0-x86_64-unknown-linux-gnu.tar.gz"
+          printf '%s  %s\n' \
+            "614d74015d603adc4b34335f61d3d408c5e515f54d5a9a2cd3112d1ee82dfd85" \
+            "$tmp_dir/sloplint.tar.gz" | sha256sum -c -
+          tar -xzf "$tmp_dir/sloplint.tar.gz" -C "$tmp_dir" sloplint
+          install -m 0755 "$tmp_dir/sloplint" "$HOME/.local/bin/sloplint"
+          curl -fsSL -o "$HOME/.local/share/tlaplus/tla2tools.jar" \
+            "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"
+          printf '%s  %s\n' \
+            "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88" \
+            "$HOME/.local/share/tlaplus/tla2tools.jar" | sha256sum -c -
+          printf '#!/bin/sh\nexec java -XX:+UseParallelGC -cp "$HOME/.local/share/tlaplus/tla2tools.jar" tlc2.TLC "$@"\n' \
+            >"$HOME/.local/bin/tlc"
+          chmod 0755 "$HOME/.local/bin/tlc"
+      - run: "./scripts/check"

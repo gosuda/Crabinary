@@ -1,3 +1,5 @@
+//! Acceptance suite for edit-sequence storage, CPU, and release parity (`SPEC.md` `B5`-`B8`, `I11`).
+
 #[test]
 fn edit_cost() {
     panic!(

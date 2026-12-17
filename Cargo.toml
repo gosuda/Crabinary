@@ -1,13 +1,27 @@
 [package]
 name = "crabinary"
 version = "0.1.0"
+license = "Apache-2.0"
 publish = false
 edition = "2024"
-rust-version = "1.85"
+rust-version = "1.100.1"
 
 [workspace]
 resolver = "3"
-exclude = [".agent-tasks"]
+members = [".", "adapters/rustc-1-100"]
+
+[dependencies]
+blake3 = "1.8.7"
+rustix = { version = "1.1.6", default-features = false, features = ["std", "fs", "process", "param"] }
+serde = { version = "1.0.230", features = ["derive"] }
+sonic-rs = "0.5.12"
+thiserror = "2.0.21"
+
+[profile.dev.package.blake3]
+opt-level = 3
+
+[profile.dev.package.sonic-rs]
+opt-level = 2
 
 [lints.rust]
 unsafe_code = "forbid"

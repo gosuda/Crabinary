@@ -1,3 +1,5 @@
+//! Acceptance suite for overlay isolation and dependency invalidation (`SPEC.md` `I01`-`I04`, `I07`, `I08`, `I12`).
+
 #[test]
 fn overlay_isolation() {
     panic!(

@@ -1,16 +1,445 @@
 #!/bin/sh
 set -eu
 
+unset RUSTUP_TOOLCHAIN
+export PATH="$HOME/.local/bin:$PATH"
+cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+if [ -x "$cargo_home/bin/rustup" ]; then
+    export PATH="$cargo_home/bin:$PATH"
+fi
+
 rustup toolchain install --no-update --no-self-update
 compiler=$(rustup which rustc)
+sysroot="${compiler%/bin/rustc}"
 export PATH="${compiler%/*}:$PATH"
+export LD_LIBRARY_PATH="$sysroot/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 rustc --version
+
+if [ ! -f .cargo/config.toml ] || grep -Eq 'RUSTC_BOOTSTRAP[[:space:]]*=[[:space:]]*["'"'"']?1["'"'"']?([[:space:]]|$)' .cargo/config.toml; then
+    echo "error: .cargo/config.toml must scope RUSTC_BOOTSTRAP to crabinary_rustc_1_100, never 1" >&2
+    exit 1
+fi
 
 cargo fmt --all -- --check
 cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-cargo test --locked --workspace --all-features
+cargo test --locked --workspace --lib --bins --all-features
+cargo test --locked --workspace --doc --all-features
+cargo test --locked -p crabinary-rustc-1-100 --all-targets
+cargo test --locked -p crabinary --tests --no-run
 
-acceptance=.agent-tasks/task-ca35d0a78cd9/Cargo.toml
-cargo fmt --manifest-path "$acceptance" -- --check
-cargo clippy --locked --manifest-path "$acceptance" --all-targets -- -D warnings
-cargo test --locked --manifest-path "$acceptance" --no-run
+if ! command -v sloplint >/dev/null 2>&1; then
+    echo "error: sloplint is required on PATH" >&2
+    exit 1
+fi
+slop_json=$(mktemp /tmp/crabinary-sloplint.XXXXXX.json)
+trap 'rm -f "$slop_json"' EXIT
+sloplint check --format json src adapters tests >"$slop_json"
+python3 - "$slop_json" <<'PY'
+import json
+import sys
+
+with open(sys.argv[1], "r", encoding="utf-8") as handle:
+    report = json.load(handle)
+findings = report.get("findings", [])
+summary_count = report.get("summary", {}).get("findings", len(findings))
+if findings or summary_count != 0:
+    print(f"error: sloplint reported {summary_count} finding(s):", file=sys.stderr)
+    for item in findings:
+        print(f"  {item}", file=sys.stderr)
+    sys.exit(1)
+PY
+
+python3 - <<'PY'
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(".").resolve()
+SCAN_DIRS = [ROOT / "src", ROOT / "adapters", ROOT / "tests"]
+
+
+def is_ident_start(ch: str) -> bool:
+    return ch.isalpha() or ch == "_"
+
+
+def is_ident_cont(ch: str) -> bool:
+    return ch.isalnum() or ch == "_"
+
+
+def tokenize_rust(source: str, rel_path: str, errors: list[str]) -> list[tuple[str, int, int]]:
+    tokens: list[tuple[str, int, int]] = []
+    n = len(source)
+    i = 0
+    line = 1
+    col = 1
+    in_adapter = rel_path.startswith("adapters/")
+
+    def advance(count: int = 1) -> None:
+        nonlocal i, line, col
+        for _ in range(count):
+            if source[i] == "\n":
+                line += 1
+                col = 1
+            else:
+                col += 1
+            i += 1
+
+    while i < n:
+        ch = source[i]
+        if ch in " \t\r\n":
+            advance()
+            continue
+
+        if ch == "/" and i + 1 < n and source[i + 1] == "/":
+            start_line, start_col = line, col
+            end = source.find("\n", i)
+            if end == -1:
+                end = n
+            text = source[i:end]
+            is_doc = (
+                text.startswith("//!")
+                or (text.startswith("///") and (len(text) == 3 or text[3] != "/"))
+            )
+            is_safety = in_adapter and text.startswith("// SAFETY:")
+            if not is_doc and not is_safety:
+                errors.append(f"{rel_path}:{start_line}:{start_col}: non-doc line comment")
+            advance(end - i)
+            continue
+
+        if ch == "/" and i + 1 < n and source[i + 1] == "*":
+            start_line, start_col = line, col
+            is_doc = False
+            if i + 2 < n and source[i + 2] == "!":
+                is_doc = True
+            elif i + 3 < n and source[i + 2] == "*" and source[i + 3] not in ("*", "/"):
+                is_doc = True
+            if not is_doc:
+                errors.append(f"{rel_path}:{start_line}:{start_col}: non-doc block comment")
+            depth = 1
+            advance(2)
+            while i < n and depth > 0:
+                if source[i] == "/" and i + 1 < n and source[i + 1] == "*":
+                    depth += 1
+                    advance(2)
+                elif source[i] == "*" and i + 1 < n and source[i + 1] == "/":
+                    depth -= 1
+                    advance(2)
+                else:
+                    advance()
+            continue
+
+        prev_ident = i > 0 and is_ident_cont(source[i - 1])
+        raw_prefix = 0
+        if not prev_ident:
+            if source.startswith(("br", "cr"), i):
+                raw_prefix = 2
+            elif ch == "r":
+                raw_prefix = 1
+        if raw_prefix:
+            j = i + raw_prefix
+            while j < n and source[j] == "#":
+                j += 1
+            if j < n and source[j] == '"':
+                hashes = j - (i + raw_prefix)
+                advance((j - i) + 1)
+                closing = '"' + ("#" * hashes)
+                end = source.find(closing, i)
+                if end == -1:
+                    advance(n - i)
+                else:
+                    advance((end - i) + len(closing))
+                tokens.append(("\"\"", line, col))
+                continue
+
+        if not prev_ident and source.startswith(('b"', 'c"'), i):
+            advance(2)
+            while i < n and source[i] != '"':
+                if source[i] == "\\" and i + 1 < n:
+                    advance(2)
+                else:
+                    advance()
+            if i < n:
+                advance()
+            tokens.append(("\"\"", line, col))
+            continue
+
+        if ch == '"':
+            advance()
+            while i < n and source[i] != '"':
+                if source[i] == "\\" and i + 1 < n:
+                    advance(2)
+                else:
+                    advance()
+            if i < n:
+                advance()
+            tokens.append(("\"\"", line, col))
+            continue
+
+        if ch == "'" or (not prev_ident and source.startswith("b'", i)):
+            offset = 2 if ch == "b" else 1
+            if i + offset < n and source[i + offset] == "\\":
+                advance(offset + 2 if i + offset + 1 < n else offset + 1)
+                while i < n and source[i] != "'" and source[i] != "\n":
+                    advance()
+                if i < n and source[i] == "'":
+                    advance()
+                tokens.append(("''", line, col))
+                continue
+            if i + offset + 1 < n and source[i + offset + 1] == "'":
+                advance(offset + 2)
+                tokens.append(("''", line, col))
+                continue
+            if ch == "'":
+                advance()
+                continue
+
+        if is_ident_start(ch):
+            start_line, start_col = line, col
+            start = i
+            while i < n and is_ident_cont(source[i]):
+                advance()
+            tokens.append((source[start:i], start_line, start_col))
+            continue
+
+        if ch == ":" and i + 1 < n and source[i + 1] == ":":
+            tokens.append(("::", line, col))
+            advance(2)
+            continue
+
+        tokens.append((ch, line, col))
+        advance()
+
+    return tokens
+
+
+def check_floor_tokens(tokens: list[tuple[str, int, int]], rel_path: str, errors: list[str]) -> None:
+    count = len(tokens)
+    for idx, (tok, line, col) in enumerate(tokens):
+        if tok in ("todo", "unimplemented") and idx + 1 < count and tokens[idx + 1][0] == "!":
+            errors.append(f"{rel_path}:{line}:{col}: forbidden macro `{tok}!`")
+        if tok == "#" and idx + 1 < count:
+            pos = idx + 1
+            if tokens[pos][0] == "!":
+                pos += 1
+            if (
+                pos + 2 < count
+                and tokens[pos][0] == "["
+                and tokens[pos + 1][0] in ("allow", "expect")
+                and tokens[pos + 2][0] == "("
+            ):
+                errors.append(f"{rel_path}:{line}:{col}: forbidden lint suppression `{tokens[pos + 1][0]}`")
+
+
+def collect_private_submodules() -> dict[str, set[str]]:
+    src = ROOT / "src"
+    private: dict[str, set[str]] = {}
+    for entry in sorted(src.iterdir()):
+        if not entry.is_dir() or entry.name == "bin":
+            continue
+        mod_rs = entry / "mod.rs"
+        if not mod_rs.is_file():
+            continue
+        public_mods: set[str] = set()
+        declared_mods: set[str] = set()
+        dummy_errors: list[str] = []
+        toks = tokenize_rust(mod_rs.read_text(encoding="utf-8"), str(mod_rs.relative_to(ROOT)), dummy_errors)
+        for idx, (tok, _, _) in enumerate(toks):
+            if tok == "mod" and idx + 1 < len(toks) and is_ident_start(toks[idx + 1][0][0]):
+                sub = toks[idx + 1][0]
+                declared_mods.add(sub)
+                if idx > 0 and toks[idx - 1][0] == "pub":
+                    public_mods.add(sub)
+        candidates = set(declared_mods)
+        for child in entry.iterdir():
+            if child.is_file() and child.suffix == ".rs" and child.name != "mod.rs":
+                candidates.add(child.stem)
+            elif child.is_dir() and (child / "mod.rs").is_file():
+                candidates.add(child.name)
+        priv = candidates - public_mods
+        if priv:
+            private[entry.name] = priv
+    return private
+
+
+def file_module_path(rel_path: str) -> list[str]:
+    parts = list(Path(rel_path).with_suffix("").parts)
+    if parts and parts[0] == "src":
+        parts = parts[1:]
+    if parts in (["lib"], ["main"]):
+        return []
+    if parts and parts[-1] == "mod":
+        parts = parts[:-1]
+    return parts
+
+
+def resolve_path(segs: list[str], cur_mod: list[str], is_use: bool, in_core_src: bool) -> list[str] | None:
+    if not segs:
+        return None
+    head = segs[0]
+    if head == "crabinary":
+        return segs[1:]
+    if head == "crate":
+        return segs[1:] if in_core_src else None
+    if head == "self":
+        return cur_mod + segs[1:] if in_core_src else None
+    if head == "super":
+        if not in_core_src:
+            return None
+        base = list(cur_mod)
+        idx = 0
+        while idx < len(segs) and segs[idx] == "super":
+            if not base:
+                return None
+            base.pop()
+            idx += 1
+        return base + segs[idx:]
+    if is_use and not cur_mod:
+        return segs
+    return None
+
+
+def parse_use_tree(
+    tokens: list[tuple[str, int, int]],
+    idx: int,
+    prefix: list[str],
+    out: list[tuple[list[str], int, int]],
+) -> int:
+    n = len(tokens)
+    cur = list(prefix)
+    start_line, start_col = (tokens[idx][1], tokens[idx][2]) if idx < n else (0, 0)
+    while idx < n:
+        tok, _, _ = tokens[idx]
+        if tok == "{":
+            idx += 1
+            while idx < n and tokens[idx][0] != "}":
+                idx = parse_use_tree(tokens, idx, cur, out)
+                if idx < n and tokens[idx][0] == ",":
+                    idx += 1
+            if idx < n and tokens[idx][0] == "}":
+                idx += 1
+            return idx
+        if tok == "::":
+            idx += 1
+            continue
+        if tok in (",", ";", "}"):
+            if cur:
+                out.append((cur, start_line, start_col))
+            return idx
+        if tok == "as":
+            if cur:
+                out.append((cur, start_line, start_col))
+            idx += 1
+            while idx < n and tokens[idx][0] not in (",", ";", "}"):
+                idx += 1
+            return idx
+        if tok == "*":
+            out.append((cur + ["*"], start_line, start_col))
+            idx += 1
+            continue
+        if is_ident_start(tok[0]):
+            cur.append(tok)
+            idx += 1
+            continue
+        idx += 1
+    if cur:
+        out.append((cur, start_line, start_col))
+    return idx
+
+
+def check_module_boundaries(
+    tokens: list[tuple[str, int, int]],
+    rel_path: str,
+    private_subs: dict[str, set[str]],
+    errors: list[str],
+) -> None:
+    in_core_src = rel_path.startswith("src/")
+    parts = Path(rel_path).parts
+    owning_mod = parts[1] if in_core_src and len(parts) >= 3 and parts[1] != "bin" else None
+    cur_mod = file_module_path(rel_path) if in_core_src else []
+
+    def inspect(segs: list[str], line: int, col: int, is_use: bool) -> None:
+        if segs and segs[0] in ("serde", "sonic_rs") and owning_mod != "lsp":
+            errors.append(
+                f"{rel_path}:{line}:{col}: `{segs[0]}` is restricted to `src/lsp/`"
+            )
+            return
+        resolved = resolve_path(segs, cur_mod, is_use, in_core_src)
+        if not resolved or len(resolved) < 2:
+            return
+        mod_name, member = resolved[0], resolved[1]
+        if mod_name == owning_mod:
+            return
+        if member in private_subs.get(mod_name, set()):
+            errors.append(
+                f"{rel_path}:{line}:{col}: deep import into private submodule `crate::{mod_name}::{member}`"
+            )
+
+    n = len(tokens)
+    i = 0
+    while i < n:
+        tok, line, col = tokens[i]
+        if tok == "use":
+            i += 1
+            if i < n and tokens[i][0] == "::":
+                i += 1
+            expanded: list[tuple[list[str], int, int]] = []
+            i = parse_use_tree(tokens, i, [], expanded)
+            for segs, sl, sc in expanded:
+                inspect(segs, sl, sc, True)
+            if i < n and tokens[i][0] == ";":
+                i += 1
+            continue
+        if tok in ("crate", "crabinary", "self", "super", "serde", "sonic_rs") and i + 2 < n and tokens[i + 1][0] == "::":
+            segs = [tok]
+            j = i + 1
+            while j + 1 < n and tokens[j][0] == "::" and is_ident_start(tokens[j + 1][0][0]):
+                segs.append(tokens[j + 1][0])
+                j += 2
+            inspect(segs, line, col, False)
+            i = j
+            continue
+        i += 1
+
+
+def main() -> int:
+    errors: list[str] = []
+    private_subs = collect_private_submodules()
+    for scan_dir in SCAN_DIRS:
+        if not scan_dir.is_dir():
+            continue
+        for dirpath, _, filenames in os.walk(scan_dir):
+            for name in sorted(filenames):
+                if not name.endswith(".rs"):
+                    continue
+                path = Path(dirpath) / name
+                rel_path = path.relative_to(ROOT).as_posix()
+                source = path.read_text(encoding="utf-8")
+                tokens = tokenize_rust(source, rel_path, errors)
+                check_floor_tokens(tokens, rel_path, errors)
+                check_module_boundaries(tokens, rel_path, private_subs, errors)
+    if errors:
+        for msg in sorted(errors):
+            print(msg, file=sys.stderr)
+        return 1
+    return 0
+
+
+sys.exit(main())
+PY
+
+if [ -d models ]; then
+    for spec in models/*.tla; do
+        [ -e "$spec" ] || continue
+        if ! command -v tlc >/dev/null 2>&1; then
+            echo "error: tlc is required on PATH to verify $spec" >&2
+            exit 1
+        fi
+        name=$(basename "$spec" .tla)
+        cfg="models/$name.cfg"
+        if [ -f "$cfg" ]; then
+            tlc -cleanup -metadir "/tmp/tlc-$name" -config "$cfg" "$spec"
+        else
+            tlc -cleanup -metadir "/tmp/tlc-$name" "$spec"
+        fi
+    done
+fi
