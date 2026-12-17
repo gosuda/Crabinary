@@ -160,15 +160,22 @@ impl ProjectArchetype {
         let target = root.join(edit.target_file);
         match edit.kind {
             EditKind::PrivateBody => {
+                let current = fs::read_to_string(&target)
+                    .map_err(|err| CrabinaryError::io_path("read private_math.rs", &target, err))?;
+                let leading_newlines = current.bytes().take_while(|&b| b == b'\n').count();
+                let prefix = "\n".repeat(leading_newlines);
                 let delta = edit.revision;
                 let source = format!(
-                    "pub(crate) fn hidden_bias() -> i64 {{\n    let step = {delta}_i64;\n    step - step + 3\n}}\n"
+                    "{prefix}pub(crate) fn hidden_bias() -> i64 {{\n    let step = {delta}_i64;\n    step - step + 3\n}}\n"
                 );
                 write_file(&target, &source)?;
             }
             EditKind::WhitespacePosition => {
+                let current = fs::read_to_string(&target)
+                    .map_err(|err| CrabinaryError::io_path("read private_math.rs", &target, err))?;
+                let body = current.trim_start_matches('\n');
                 let blanks = "\n".repeat(usize::try_from(edit.revision % 5 + 1).unwrap_or(1));
-                let source = format!("{blanks}pub(crate) fn hidden_bias() -> i64 {{\n    3\n}}\n");
+                let source = format!("{blanks}{body}");
                 write_file(&target, &source)?;
             }
             EditKind::GenericInline => {
@@ -206,7 +213,16 @@ impl ProjectArchetype {
             EditKind::GeneratorInput => {
                 write_file(&target, &format!("{}\n", edit.revision))?;
             }
-            EditKind::FeatureSelection => {}
+            EditKind::FeatureSelection => {
+                let current = fs::read_to_string(&target)
+                    .map_err(|err| CrabinaryError::io_path("read Cargo.toml", &target, err))?;
+                let replacement = match edit.feature_flag {
+                    Some(flag) => format!("default = [\"{flag}\"]"),
+                    None => "default = []".to_owned(),
+                };
+                let updated = replace_marker_line(&current, "default = ", &replacement);
+                write_file(&target, &updated)?;
+            }
         }
         Ok(target)
     }
@@ -487,16 +503,25 @@ mod tests {
             let root = temp_root(archetype.name());
             archetype.materialize(&root).unwrap();
             let seq = generate_edit_sequence(archetype, 11);
+            let mut last_private_body =
+                String::from("pub(crate) fn hidden_bias() -> i64 {\n    3\n}\n");
+            let mut last_leading_blanks = 0_usize;
             for edit in &seq {
                 let touched = archetype.apply_edit(&root, edit).unwrap();
                 let text = fs::read_to_string(&touched).unwrap();
                 match edit.kind {
                     EditKind::PrivateBody => {
+                        let actual_blanks = text.bytes().take_while(|&b| b == b'\n').count();
+                        assert_eq!(actual_blanks, last_leading_blanks);
                         assert!(text.contains(&format!("let step = {}_i64;", edit.revision)));
+                        last_private_body = text.trim_start_matches('\n').to_owned();
                     }
                     EditKind::WhitespacePosition => {
                         let expected_blanks = usize::try_from(edit.revision % 5 + 1).unwrap();
-                        assert!(text.starts_with(&"\n".repeat(expected_blanks)));
+                        let actual_blanks = text.bytes().take_while(|&b| b == b'\n').count();
+                        assert_eq!(actual_blanks, expected_blanks);
+                        assert_eq!(text.trim_start_matches('\n'), last_private_body);
+                        last_leading_blanks = actual_blanks;
                     }
                     EditKind::GenericInline => {
                         assert!(
@@ -517,10 +542,46 @@ mod tests {
                     }
                     EditKind::FeatureSelection => {
                         assert!(text.contains("[package]"));
+                        match edit.feature_flag {
+                            Some(flag) => {
+                                assert!(text.contains(&format!("default = [\"{flag}\"]")));
+                            }
+                            None => {
+                                assert!(text.contains("default = []"));
+                            }
+                        }
                     }
                 }
             }
             let _ = fs::remove_dir_all(&root);
         }
+    }
+
+    /// Property: consecutive feature-selection edits toggle `default = ["extra-check"]` and `default = []` in the target manifest.
+    /// Seam: [`ProjectArchetype::apply_edit`] for [`EditKind::FeatureSelection`].
+    /// Oracle: alternating `feature_flag` values in [`generate_edit_sequence`].
+    /// Fault: no-op `FeatureSelection` branch leaves `Cargo.toml` unchanged across all five feature edits.
+    /// Probe: removing the manifest rewrite keeps `default = []` on revision 1.
+    #[test]
+    fn feature_selection_edits_toggle_manifest_defaults() {
+        let root = temp_root("feature-toggle");
+        ProjectArchetype::SingleCrate.materialize(&root).unwrap();
+        let edits: Vec<ScheduledEdit> = generate_edit_sequence(ProjectArchetype::SingleCrate, 11)
+            .into_iter()
+            .filter(|e| e.kind == EditKind::FeatureSelection)
+            .collect();
+        assert_eq!(edits.len(), 5);
+        for edit in edits {
+            let touched = ProjectArchetype::SingleCrate
+                .apply_edit(&root, &edit)
+                .unwrap();
+            let text = fs::read_to_string(&touched).unwrap();
+            if edit.feature_flag == Some("extra-check") {
+                assert!(text.contains("default = [\"extra-check\"]"));
+            } else {
+                assert!(text.contains("default = []"));
+            }
+        }
+        let _ = fs::remove_dir_all(&root);
     }
 }

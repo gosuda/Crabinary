@@ -208,7 +208,7 @@ fn apply_side_update(
             target = idx;
             break;
         }
-        if target == ORDER_BOOK_LEVELS && qtys[idx] == 0 {
+        if target == ORDER_BOOK_LEVELS && prices[idx] == 0 {
             target = idx;
         }
         idx += 1;
@@ -226,7 +226,6 @@ fn apply_side_update(
             })?;
     if updated <= 0 {
         qtys[target] = 0;
-        prices[target] = 0;
     } else {
         qtys[target] = updated;
     }
@@ -260,16 +259,18 @@ pub fn run_order_book(events: &[OrderBookEvent]) -> Result<OrderBookOutcome, Cra
         }
     }
 
-    let mut checksum = 0_i64;
-    let modulus = 1_000_000_007_i64;
+    let mut checksum = 0_i128;
+    let modulus = 1_000_000_007_i128;
     for i in 0..ORDER_BOOK_LEVELS {
-        let weight = i64::try_from(i + 1).unwrap_or(1);
-        checksum = (checksum + bid_qty[i] * weight + ask_qty[i] * (weight + 25)) % modulus;
+        let weight = i128::try_from(i + 1).unwrap_or(1);
+        checksum =
+            (checksum + i128::from(bid_qty[i]) * weight + i128::from(ask_qty[i]) * (weight + 25))
+                .rem_euclid(modulus);
     }
     Ok(OrderBookOutcome {
         bid_qty,
         ask_qty,
-        checksum,
+        checksum: i64::try_from(checksum).unwrap_or(0),
     })
 }
 
@@ -448,8 +449,8 @@ fn rem_euclid_3(value: i64) -> i64 {
 pub fn run_iterator_pipeline(values: &[i64]) -> Result<IteratorOutcome, CrabinaryError> {
     let mut count = 0_u64;
     let mut sum = 0_i64;
-    let mut checksum = 0_i64;
-    let modulus = 1_000_000_007_i64;
+    let mut checksum = 0_i128;
+    let modulus = 1_000_000_007_i128;
 
     let mapped = values
         .iter()
@@ -473,14 +474,14 @@ pub fn run_iterator_pipeline(values: &[i64]) -> Result<IteratorOutcome, Crabinar
                 context: "run_iterator_pipeline",
                 detail: "iterator sum overflow".to_owned(),
             })?;
-        let idx = i64::try_from(count).unwrap_or(0);
-        checksum = (checksum + value * (idx % 97 + 1)).rem_euclid(modulus);
+        let idx = i128::from(count);
+        checksum = (checksum + i128::from(value) * (idx % 97 + 1)).rem_euclid(modulus);
     }
 
     Ok(IteratorOutcome {
         count,
         sum,
-        checksum,
+        checksum: i64::try_from(checksum).unwrap_or(0),
     })
 }
 
@@ -530,7 +531,7 @@ fn apply(prices: &mut [i64; LEVELS], qtys: &mut [i64; LEVELS], price: i64, delta
             target = idx;
             break;
         }
-        if target == LEVELS && qtys[idx] == 0 {
+        if target == LEVELS && prices[idx] == 0 {
             target = idx;
         }
         idx += 1;
@@ -542,7 +543,6 @@ fn apply(prices: &mut [i64; LEVELS], qtys: &mut [i64; LEVELS], price: i64, delta
     let updated = qtys[target] + delta;
     if updated <= 0 {
         qtys[target] = 0;
-        prices[target] = 0;
     } else {
         qtys[target] = updated;
     }
@@ -565,12 +565,13 @@ fn execute(events: &[Event]) -> ([i64; LEVELS], [i64; LEVELS], i64) {
             apply(&mut ask_p, &mut ask_q, ev.price, ev.qty_delta);
         }
     }
-    let mut checksum = 0_i64;
+    let mut checksum = 0_i128;
     for i in 0..LEVELS {
-        let w = (i + 1) as i64;
-        checksum = (checksum + bid_q[i] * w + ask_q[i] * (w + 25)) % 1_000_000_007;
+        let w = (i + 1) as i128;
+        checksum = (checksum + i128::from(bid_q[i]) * w + i128::from(ask_q[i]) * (w + 25))
+            .rem_euclid(1_000_000_007);
     }
-    (bid_q, ask_q, checksum)
+    (bid_q, ask_q, checksum as i64)
 }
 
 fn format_out(bq: &[i64; LEVELS], aq: &[i64; LEVELS], cs: i64) -> String {
@@ -657,7 +658,7 @@ def apply(prices, qtys, price, delta):
         if prices[idx] == price:
             target = idx
             break
-        if target == LEVELS and qtys[idx] == 0:
+        if target == LEVELS and prices[idx] == 0:
             target = idx
         idx += 1
     if target == LEVELS:
@@ -668,7 +669,6 @@ def apply(prices, qtys, price, delta):
         raise OverflowError("i64 quantity overflow")
     if updated <= 0:
         qtys[target] = 0
-        prices[target] = 0
     else:
         qtys[target] = updated
 
@@ -884,8 +884,8 @@ use std::time::Instant;
 fn execute(values: &[i64]) -> (u64, i64, i64) {
     let mut count = 0_u64;
     let mut sum = 0_i64;
-    let mut checksum = 0_i64;
-    let modulus = 1_000_000_007_i64;
+    let mut checksum = 0_i128;
+    let modulus = 1_000_000_007_i128;
     for v in values
         .iter()
         .copied()
@@ -894,10 +894,10 @@ fn execute(values: &[i64]) -> (u64, i64, i64) {
     {
         count += 1;
         sum += v;
-        let idx = count as i64;
-        checksum = (checksum + v * (idx % 97 + 1)).rem_euclid(modulus);
+        let idx = i128::from(count);
+        checksum = (checksum + i128::from(v) * (idx % 97 + 1)).rem_euclid(modulus);
     }
-    (count, sum, checksum)
+    (count, sum, checksum as i64)
 }
 
 fn main() {
@@ -1089,5 +1089,126 @@ mod tests {
         );
         assert_eq!(neg_rust, neg_py);
         assert!(run_iterator_pipeline(&[i64::MAX]).is_err());
+    }
+
+    fn run_standalone_rust_oracle(source: &str, stdin_bytes: &[u8]) -> String {
+        static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let dir =
+            std::env::temp_dir().join(format!("crabinary-standalone-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let src_path = dir.join("main.rs");
+        let bin_path = dir.join("workload");
+        std::fs::write(&src_path, source).unwrap();
+        let compile = Command::new("rustc")
+            .args(["--edition", "2024", "-C", "overflow-checks=on", "-o"])
+            .arg(&bin_path)
+            .arg(&src_path)
+            .output()
+            .unwrap();
+        assert!(
+            compile.status.success(),
+            "rustc failed: {}",
+            String::from_utf8_lossy(&compile.stderr)
+        );
+        let mut child = Command::new(&bin_path)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(stdin_bytes).unwrap();
+        let output = child.wait_with_output().unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(
+            output.status.success(),
+            "standalone rust workload failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let line = String::from_utf8(output.stdout).unwrap();
+        let trimmed = line.trim();
+        let (payload, _elapsed) = trimmed.rsplit_once('|').unwrap();
+        payload.to_owned()
+    }
+
+    /// Property: reopened price levels preserve their fixed level index and checksum across zero-quantity updates.
+    /// Seam: [`run_order_book`], [`ORDER_BOOK_RUST_SOURCE`], and [`ORDER_BOOK_PYTHON_SOURCE`].
+    /// Oracle: fixed 25-level bid price table (`bid[1] == 9995`, weight `2`) plus `CPython` and standalone Rust execution.
+    /// Fault: erasing `prices[target]` on zero quantity shifts reopened prices into earlier vacant slots.
+    /// Probe: resetting `prices[target] = 0` places `+10` at `bid_qty[0]` with checksum `10` instead of `bid_qty[1]` with checksum `20`.
+    #[test]
+    fn order_book_reopen_preserves_fixed_price_level_and_checksum() {
+        let events = [
+            OrderBookEvent {
+                side: OrderSide::Bid,
+                price: 9_995,
+                qty_delta: -1,
+            },
+            OrderBookEvent {
+                side: OrderSide::Bid,
+                price: 9_995,
+                qty_delta: 10,
+            },
+        ];
+        let outcome = run_order_book(&events).unwrap();
+        assert_eq!(outcome.bid_qty[0], 0);
+        assert_eq!(outcome.bid_qty[1], 10);
+        assert_eq!(outcome.checksum, 20);
+
+        let encoded = format_order_book_events(&events);
+        let rust_out = format_order_book_outcome(&outcome);
+        let py_out = run_python_oracle(WorkloadKind::OrderBook.python_source(), encoded.as_bytes());
+        let standalone_out =
+            run_standalone_rust_oracle(WorkloadKind::OrderBook.rust_source(), encoded.as_bytes());
+        assert_eq!(rust_out, py_out);
+        assert_eq!(rust_out, standalone_out);
+    }
+
+    /// Property: valid `i64::MAX` quantities compute exact modular checksums without intermediate multiplication overflow.
+    /// Seam: [`run_order_book`], [`ORDER_BOOK_RUST_SOURCE`], and [`ORDER_BOOK_PYTHON_SOURCE`].
+    /// Oracle: `CPython` arbitrary-precision modular arithmetic (`i64::MAX * 26 % 1_000_000_007 == 570472029`).
+    /// Fault: `i64` multiplication overflow panics in checked builds and diverges from `CPython` in unchecked builds.
+    /// Probe: narrowing checksum accumulation back to `i64` panics on `ask_qty[0] * 26`.
+    #[test]
+    fn order_book_large_quantity_checksum_does_not_overflow() {
+        let events = [OrderBookEvent {
+            side: OrderSide::Ask,
+            price: 10_005,
+            qty_delta: i64::MAX,
+        }];
+        let outcome = run_order_book(&events).unwrap();
+        assert_eq!(outcome.ask_qty[0], i64::MAX);
+        assert_eq!(outcome.checksum, 570_472_029);
+
+        let encoded = format_order_book_events(&events);
+        let rust_out = format_order_book_outcome(&outcome);
+        let py_out = run_python_oracle(WorkloadKind::OrderBook.python_source(), encoded.as_bytes());
+        let standalone_out =
+            run_standalone_rust_oracle(WorkloadKind::OrderBook.rust_source(), encoded.as_bytes());
+        assert_eq!(rust_out, py_out);
+        assert_eq!(rust_out, standalone_out);
+    }
+
+    /// Property: valid large `i64` iterator values compute exact modular checksums without intermediate overflow.
+    /// Seam: [`run_iterator_pipeline`], [`ITERATOR_PIPELINE_RUST_SOURCE`], and [`ITERATOR_PIPELINE_PYTHON_SOURCE`].
+    /// Oracle: `CPython` arbitrary-precision modular checksum over the same input stream.
+    /// Fault: `i64` checksum weighting `value * (idx % 97 + 1)` overflows even when `value` and `sum` fit in `i64`.
+    /// Probe: narrowing iterator checksum accumulation back to `i64` overflows on `value * 2`.
+    #[test]
+    fn iterator_pipeline_large_valid_value_checksum_does_not_overflow() {
+        let values = [1_i64, 4_611_686_018_427_387_853_i64];
+        let encoded = format_iterator_input(&values);
+        let rust_out = format_iterator_outcome(&run_iterator_pipeline(&values).unwrap());
+        let py_out = run_python_oracle(
+            WorkloadKind::IteratorPipeline.python_source(),
+            encoded.as_bytes(),
+        );
+        let standalone_out = run_standalone_rust_oracle(
+            WorkloadKind::IteratorPipeline.rust_source(),
+            encoded.as_bytes(),
+        );
+        assert_eq!(rust_out, py_out);
+        assert_eq!(rust_out, standalone_out);
     }
 }

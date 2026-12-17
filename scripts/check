@@ -10,7 +10,9 @@ fi
 
 rustup toolchain install --no-update --no-self-update
 compiler=$(rustup which rustc)
+sysroot="${compiler%/bin/rustc}"
 export PATH="${compiler%/*}:$PATH"
+export LD_LIBRARY_PATH="$sysroot/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 rustc --version
 
 if [ ! -f .cargo/config.toml ] || grep -Eq 'RUSTC_BOOTSTRAP[[:space:]]*=[[:space:]]*["'"'"']?1["'"'"']?([[:space:]]|$)' .cargo/config.toml; then
@@ -433,6 +435,11 @@ if [ -d models ]; then
             exit 1
         fi
         name=$(basename "$spec" .tla)
-        tlc -cleanup -metadir "/tmp/tlc-$name" "$spec"
+        cfg="models/$name.cfg"
+        if [ -f "$cfg" ]; then
+            tlc -cleanup -metadir "/tmp/tlc-$name" -config "$cfg" "$spec"
+        else
+            tlc -cleanup -metadir "/tmp/tlc-$name" "$spec"
+        fi
     done
 fi
