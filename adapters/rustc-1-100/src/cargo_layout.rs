@@ -2,13 +2,16 @@
 
 use std::env;
 use std::fs;
-use std::io::ErrorKind;
+use std::io::{self, ErrorKind};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crabinary::adapter::{AdapterResponse, DependencyManifestPath};
 use crabinary::error::CrabinaryError;
 use crabinary::plan::{LockPackage, Lockfile, TomlArena, TomlDoc, TomlLimits};
+use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
+use rustix::io::Errno;
 
 mod checksum;
 mod config;
@@ -46,31 +49,23 @@ pub fn probe_cargo_layout(
     let invocation = fs::canonicalize(&ws_root)
         .map_err(|err| CrabinaryError::io_path("resolve Cargo invocation", &ws_root, err))?;
     let selected_home = invocation.join(resolve_cargo_home(cargo_home_override)?);
-    let cargo_home = match fs::canonicalize(&selected_home) {
-        Ok(home) => home,
-        Err(err) if err.kind() == ErrorKind::NotFound => selected_home.clone(),
-        Err(err) => {
-            return Err(CrabinaryError::io_path(
-                "resolve Cargo home",
-                &selected_home,
-                err,
-            ));
-        }
-    };
+    let home = CargoHome::resolve(&selected_home)?;
     let config = CargoConfig::discover(&invocation, &selected_home)?;
-    let registry = cargo_home.join("registry");
-    let sources = PackageSources {
+    let registry = Path::new(&home.storage).join("registry");
+    let mut sources = PackageSources {
         config: &config,
+        home,
         src: registry.join("src"),
         cache: registry.join("cache"),
     };
-    let manifests = sources.discover(&invocation, &selected_home, fetch_if_missing)?;
+    let manifests = sources.discover(&invocation, fetch_if_missing)?;
+    sources.check_home()?;
     let target_dir = ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"]
         .into_iter()
         .find_map(|key| env::var_os(key).filter(|value| !value.is_empty()))
         .map(|target| invocation.join(target));
     Ok(AdapterResponse::CargoLayout {
-        cargo_home: cargo_home.display().to_string(),
+        cargo_home: sources.home.storage,
         registry_src: sources.src.display().to_string(),
         registry_cache: sources.cache.display().to_string(),
         vendor_dir: config.sources.vendor_dir().map(|p| p.display().to_string()),
@@ -100,6 +95,38 @@ fn resolve_cargo_home(override_home: Option<&str>) -> Result<PathBuf, CrabinaryE
     })
 }
 
+struct CargoHome<'a> {
+    selected: &'a Path,
+    storage: String,
+    identity: Option<(u64, u64)>,
+}
+
+impl<'a> CargoHome<'a> {
+    fn resolve(selected: &'a Path) -> Result<Self, CrabinaryError> {
+        let (path, identity) = match fs::canonicalize(selected) {
+            Ok(path) => {
+                let metadata = fs::symlink_metadata(&path)
+                    .map_err(|err| CrabinaryError::io_path("inspect Cargo home", &path, err))?;
+                if !metadata.is_dir() {
+                    return Err(invalid("Cargo home is not a directory"));
+                }
+                (path, Some((metadata.dev(), metadata.ino())))
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => (selected.to_owned(), None),
+            Err(err) => return Err(CrabinaryError::io_path("resolve Cargo home", selected, err)),
+        };
+        let storage = path
+            .into_os_string()
+            .into_string()
+            .map_err(|_| invalid("Cargo home is not a UTF-8 path"))?;
+        Ok(Self {
+            selected,
+            storage,
+            identity,
+        })
+    }
+}
+
 #[derive(Default)]
 struct Inventory {
     manifests: Vec<DependencyManifestPath>,
@@ -126,15 +153,30 @@ impl Inventory {
 
 struct PackageSources<'a> {
     config: &'a CargoConfig,
+    home: CargoHome<'a>,
     src: PathBuf,
     cache: PathBuf,
 }
 
 impl PackageSources<'_> {
+    fn check_home(&mut self) -> Result<(), CrabinaryError> {
+        let current = CargoHome::resolve(self.home.selected)?;
+        if self.home.identity.is_some() {
+            if current.storage != self.home.storage || current.identity != self.home.identity {
+                return Err(invalid("Cargo home changed during layout discovery"));
+            }
+        } else if current.identity.is_some() {
+            let registry = Path::new(&current.storage).join("registry");
+            self.src = registry.join("src");
+            self.cache = registry.join("cache");
+            self.home = current;
+        }
+        Ok(())
+    }
+
     fn discover(
-        &self,
+        &mut self,
         invocation: &Path,
-        home: &Path,
         fetch_if_missing: bool,
     ) -> Result<Vec<DependencyManifestPath>, CrabinaryError> {
         let manifest = self.config.workspace.join("Cargo.toml");
@@ -147,9 +189,10 @@ impl PackageSources<'_> {
             run_cargo_subcommand(
                 &["generate-lockfile", "--manifest-path"],
                 &manifest,
-                home,
+                self.home.selected,
                 invocation,
             )?;
+            self.check_home()?;
         }
         let text = fs::read_to_string(&path)
             .map_err(|err| CrabinaryError::io_path("read Cargo.lock", &path, err))?;
@@ -171,9 +214,10 @@ impl PackageSources<'_> {
         run_cargo_subcommand(
             &["fetch", "--locked", "--manifest-path"],
             &manifest,
-            home,
+            self.home.selected,
             invocation,
         )?;
+        self.check_home()?;
         let inventory = self.resolve(&lock)?;
         if inventory.needs_fetch()? {
             return Err(invalid(
@@ -202,8 +246,13 @@ impl PackageSources<'_> {
                 }
                 continue;
             };
-            let canonical = fs::canonicalize(&path)
-                .map_err(|err| CrabinaryError::io_path("resolve locked manifest", &path, err))?;
+            let manifest_path = path.display().to_string();
+            let canonical = match location {
+                Location::Registry(_) => path,
+                Location::Directory(_) => fs::canonicalize(&path).map_err(|err| {
+                    CrabinaryError::io_path("resolve locked manifest", &path, err)
+                })?,
+            };
             if !resolved.insert(canonical) {
                 return Err(invalid(
                     "one manifest was assigned to several locked packages",
@@ -213,7 +262,7 @@ impl PackageSources<'_> {
                 name: package.name.clone(),
                 version: package.version.clone(),
                 source: source.to_owned(),
-                path: path.display().to_string(),
+                path: manifest_path,
             });
         }
         Ok(inventory)
@@ -230,7 +279,7 @@ impl PackageSources<'_> {
                 let mut found = None;
                 for name in [&dir_name, &package.name] {
                     let dir = vendor.join(name);
-                    let Some(item) = matching_manifest(package, &dir)? else {
+                    let Some(item) = matching_manifest(package, &dir, location)? else {
                         continue;
                     };
                     checksum::verify_directory(&dir, locked_checksum(package)?)?;
@@ -244,7 +293,7 @@ impl PackageSources<'_> {
                 let Some(dir) = self.registry_package(origin, &dir_name, package)? else {
                     return Ok(None);
                 };
-                let manifest = matching_manifest(package, &dir)?.ok_or_else(|| {
+                let manifest = matching_manifest(package, &dir, location)?.ok_or_else(|| {
                     invalid("cached registry manifest does not match the locked package")
                 })?;
                 Ok(Some(manifest))
@@ -262,16 +311,22 @@ impl PackageSources<'_> {
         if indices.peek().is_none() {
             return Err(invalid("unsupported registry origin"));
         }
+        if self.home.identity.is_none() {
+            return Ok(None);
+        }
         let mut unpacked = None;
         for index in indices {
             let archive = self.cache.join(&index).join(format!("{dir_name}.crate"));
             let destination = self.src.join(index);
             let dir = destination.join(dir_name);
-            let extracted = registry_file(&dir.join(".cargo-ok"))?;
-            if registry_file(&archive)? {
-                checksum::verify_file(&archive, locked_checksum(package)?)?;
+            let extracted = registry_file(&dir.join(".cargo-ok"), OFlags::PATH)?.is_some();
+            if !extracted {
+                let _ = registry_file(&dir.join("Cargo.toml"), OFlags::PATH)?;
+            }
+            if let Some(file) = registry_file(&archive, OFlags::RDONLY | OFlags::NONBLOCK)? {
+                checksum::verify_digest(&file, &archive, locked_checksum(package)?)?;
                 if !extracted {
-                    extraction::extract_cached_crate(&destination, &archive, dir_name)?;
+                    extraction::extract_cached_crate(&destination, &archive, file, dir_name)?;
                 }
                 return Ok(Some(dir));
             }
@@ -286,13 +341,33 @@ impl PackageSources<'_> {
     }
 }
 
-fn registry_file(path: &Path) -> Result<bool, CrabinaryError> {
-    match fs::metadata(path) {
-        Ok(meta) if meta.is_file() => Ok(true),
-        Ok(_) => Err(invalid("registry input is not a regular file")),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
-        Err(err) => Err(CrabinaryError::io_path("inspect registry input", path, err)),
+fn registry_file(path: &Path, flags: OFlags) -> Result<Option<fs::File>, CrabinaryError> {
+    let file = match openat2(
+        CWD,
+        path,
+        flags | OFlags::CLOEXEC,
+        Mode::empty(),
+        ResolveFlags::NO_SYMLINKS,
+    ) {
+        Ok(fd) => fs::File::from(fd),
+        Err(Errno::NOENT) => return Ok(None),
+        Err(Errno::LOOP | Errno::NOTDIR) => return Err(invalid("unsafe registry path")),
+        Err(err) => {
+            return Err(CrabinaryError::io_path(
+                "open registry input",
+                path,
+                err.into(),
+            ));
+        }
+    };
+    if !file
+        .metadata()
+        .map_err(|err| CrabinaryError::io_path("inspect registry input", path, err))?
+        .is_file()
+    {
+        return Err(invalid("registry input is not a regular file"));
     }
+    Ok(Some(file))
 }
 
 fn locked_checksum(package: &LockPackage) -> Result<&str, CrabinaryError> {
@@ -302,19 +377,31 @@ fn locked_checksum(package: &LockPackage) -> Result<&str, CrabinaryError> {
         .ok_or_else(|| invalid("registry package has no SHA-256 checksum in Cargo.lock"))
 }
 
-fn matching_manifest(package: &LockPackage, dir: &Path) -> Result<Option<PathBuf>, CrabinaryError> {
+fn matching_manifest(
+    package: &LockPackage,
+    dir: &Path,
+    location: &Location<'_>,
+) -> Result<Option<PathBuf>, CrabinaryError> {
     let path = dir.join("Cargo.toml");
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(err) => {
-            return Err(CrabinaryError::io_path(
-                "read dependency manifest",
-                &path,
-                err,
-            ));
-        }
+    let file = match location {
+        Location::Registry(_) => registry_file(&path, OFlags::RDONLY | OFlags::NONBLOCK)?,
+        Location::Directory(_) => match fs::File::open(&path) {
+            Ok(file) => Some(file),
+            Err(err) if err.kind() == ErrorKind::NotFound => None,
+            Err(err) => {
+                return Err(CrabinaryError::io_path(
+                    "open dependency manifest",
+                    &path,
+                    err,
+                ));
+            }
+        },
     };
+    let Some(file) = file else {
+        return Ok(None);
+    };
+    let text = io::read_to_string(file)
+        .map_err(|err| CrabinaryError::io_path("read dependency manifest", &path, err))?;
     let mut arena = TomlArena::new();
     let doc = TomlDoc::parse_into(&text, TomlLimits::CARGO, &mut arena)?;
     let mut scratch = String::new();
@@ -412,6 +499,143 @@ mod tests {
         tmp.write("src/lib.rs", "");
         tmp.write("Cargo.lock", &format!("version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['demo-dep']\n[[package]]\nname='demo-dep'\nversion='0.1.0'\nsource='registry+https://github.com/rust-lang/crates.io-index'\nchecksum='{checksum}'\n"));
         (home, checksum)
+    }
+
+    #[test]
+    fn contract_non_utf8_physical_home_is_rejected_before_extraction_or_layout() {
+        use std::ffi::OsStr;
+        use std::mem::DropGuard;
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::{DirBuilderExt, symlink};
+
+        let tmp = TempTestDir::new("non-utf8-storage");
+        let (home, _) = locked_registry(&tmp);
+        let private = Path::new("/tmp").join(format!("crabinary-byte-home-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&private).unwrap();
+        let _cleanup = DropGuard::new(&private, |dir| fs::remove_dir_all(dir).unwrap());
+        let physical = private.join(OsStr::from_bytes(b"home-\xff"));
+        let cache = "registry/cache/index.crates.io-1949cf8c6b5b557f";
+        fs::create_dir_all(physical.join(cache)).unwrap();
+        let archive = Path::new(cache).join("demo-dep-0.1.0.crate");
+        fs::copy(home.join(&archive), physical.join(&archive)).unwrap();
+        symlink(&physical, tmp.path().join("linked-home")).unwrap();
+
+        let probe = || probe_cargo_layout(tmp.path().to_str().unwrap(), Some("linked-home"), false);
+        let result = probe();
+        assert!(!physical.join("registry/src").try_exists().unwrap());
+        assert!(matches!(result, Err(CrabinaryError::InvalidInput { .. })));
+        fs::remove_file(tmp.path().join("Cargo.lock")).unwrap();
+        assert!(matches!(probe(), Err(CrabinaryError::InvalidInput { .. })));
+    }
+
+    #[test]
+    fn contract_missing_home_below_a_logical_parent_is_not_a_bad_registry_entry() {
+        let tmp = TempTestDir::new("missing-logical-home");
+        let (home, _) = locked_registry(&tmp);
+        std::os::unix::fs::symlink(&home, tmp.path().join("logical")).unwrap();
+        let result = probe_cargo_layout(
+            tmp.path().to_str().unwrap(),
+            Some("logical/not-created"),
+            false,
+        );
+        assert!(
+            matches!(result, Ok(AdapterResponse::CargoLayout { manifests, .. }) if manifests.is_empty())
+        );
+        assert!(!home.join("not-created").try_exists().unwrap());
+        let registry = home.join("not-created/registry");
+        fs::create_dir_all(&registry).unwrap();
+        std::os::unix::fs::symlink("absent", registry.join("cache")).unwrap();
+        assert!(matches!(
+            probe_cargo_layout(
+                tmp.path().to_str().unwrap(),
+                Some("logical/not-created"),
+                false
+            ),
+            Err(CrabinaryError::InvalidInput { .. })
+        ));
+    }
+
+    #[test]
+    fn contract_warm_registry_never_follows_links_even_with_a_matching_archive() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempTestDir::new("warm-links");
+        let (home, _) = locked_registry(&tmp);
+        symlink(&home, tmp.path().join("linked-home")).unwrap();
+        let probe = || probe_cargo_layout(tmp.path().to_str().unwrap(), Some("linked-home"), false);
+        let registry = home.join("registry");
+        let cache = registry.join("cache/index.crates.io-1949cf8c6b5b557f");
+        let src = registry.join("src/index.crates.io-1949cf8c6b5b557f");
+        let package = src.join("demo-dep-0.1.0");
+        let manifest = package.join("Cargo.toml");
+        let outside = tmp.path().join("outside");
+        assert!(
+            matches!(probe(), Ok(AdapterResponse::CargoLayout { manifests, .. })
+            if manifests.len() == 1 && Path::new(&manifests[0].path) == manifest)
+        );
+        for entry in [
+            manifest,
+            package.join(".cargo-ok"),
+            package,
+            src,
+            registry.join("src"),
+            cache.join("demo-dep-0.1.0.crate"),
+            cache,
+            registry.join("cache"),
+            registry,
+        ] {
+            fs::rename(&entry, &outside).unwrap();
+            symlink(&outside, &entry).unwrap();
+            assert!(
+                matches!(probe(), Err(CrabinaryError::InvalidInput { .. })),
+                "{entry:?}"
+            );
+            fs::remove_file(&entry).unwrap();
+            fs::rename(&outside, &entry).unwrap();
+        }
+    }
+
+    #[test]
+    fn contract_cold_registry_rejects_linked_inputs_instead_of_replacing_or_fetching_them() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempTestDir::new("cold-links");
+        let (home, _) = locked_registry(&tmp);
+        let probe = || probe_cargo_layout(tmp.path().to_str().unwrap(), home.to_str(), false);
+        let registry = home.join("registry");
+        let cache = registry.join("cache/index.crates.io-1949cf8c6b5b557f");
+        let src = registry.join("src/index.crates.io-1949cf8c6b5b557f");
+        let package = src.join("demo-dep-0.1.0");
+        fs::create_dir_all(&package).unwrap();
+        let outside = tmp.path().join("absent");
+        for entry in [package.join(".cargo-ok"), package.join("Cargo.toml")] {
+            symlink(&outside, &entry).unwrap();
+            assert!(
+                matches!(probe(), Err(CrabinaryError::InvalidInput { .. })),
+                "{entry:?}"
+            );
+            assert_eq!(fs::read_link(&entry).unwrap(), outside);
+            fs::remove_file(entry).unwrap();
+        }
+        for entry in [
+            package.clone(),
+            src,
+            registry.join("src"),
+            cache.join("demo-dep-0.1.0.crate"),
+            cache,
+            registry.join("cache"),
+            registry,
+        ] {
+            fs::rename(&entry, &outside).unwrap();
+            symlink(&outside, &entry).unwrap();
+            assert!(
+                matches!(probe(), Err(CrabinaryError::InvalidInput { .. })),
+                "{entry:?}"
+            );
+            fs::remove_file(&entry).unwrap();
+            fs::rename(&outside, &entry).unwrap();
+            assert!(!package.join(".cargo-ok").try_exists().unwrap());
+        }
     }
 
     #[test]

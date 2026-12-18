@@ -6,17 +6,15 @@ use std::path::Path;
 use crabinary::adapter::SnapshotHash;
 use crabinary::error::CrabinaryError;
 use rustc_span::{SourceFileHash, SourceFileHashAlgorithm};
-use rustix::fs::{Dir, FileType, Mode, OFlags, ResolveFlags, open, openat2};
+use rustix::fs::{CWD, Dir, FileType, Mode, OFlags, ResolveFlags, openat2};
 
 use super::sources::invalid;
 
-pub(super) fn verify_file(path: &Path, expected: &str) -> Result<(), CrabinaryError> {
-    let file =
-        File::open(path).map_err(|err| CrabinaryError::io_path("open Cargo input", path, err))?;
-    verify_digest(file, path, expected)
-}
-
-fn verify_digest(file: File, path: &Path, expected: &str) -> Result<(), CrabinaryError> {
+pub(super) fn verify_digest(
+    file: impl Read,
+    path: &Path,
+    expected: &str,
+) -> Result<(), CrabinaryError> {
     let digest = SourceFileHash::new(SourceFileHashAlgorithm::Sha256, file)
         .map_err(|err| CrabinaryError::io_path("checksum Cargo input", path, err))?;
     if digest.hash_bytes() != SnapshotHash::from_hex(expected)?.as_bytes() {
@@ -29,7 +27,7 @@ type FileChecksums<'a> = BTreeMap<&'a str, &'a str>;
 
 pub(super) fn verify_directory(dir: &Path, locked: &str) -> Result<usize, CrabinaryError> {
     let mut metadata = String::new();
-    let (root, files) = package_files(dir, locked, &mut metadata)?;
+    let (root, files) = package_files(dir, locked, &mut metadata, ResolveFlags::empty())?;
     let file_count = files.len();
     for (name, digest) in files {
         verify_digest(member(&root, name)?, Path::new(name), digest)?;
@@ -39,7 +37,7 @@ pub(super) fn verify_directory(dir: &Path, locked: &str) -> Result<usize, Crabin
 
 pub(super) fn verify_unpacked(dir: &Path, locked: &str) -> Result<(), CrabinaryError> {
     let mut metadata = String::new();
-    let (root, mut files) = package_files(dir, locked, &mut metadata)?;
+    let (root, mut files) = package_files(dir, locked, &mut metadata, ResolveFlags::NO_SYMLINKS)?;
     if files.is_empty() {
         return Err(invalid(
             "unpacked registry package without a .crate requires file checksums",
@@ -96,11 +94,14 @@ fn package_files<'a>(
     dir: &Path,
     locked: &str,
     metadata: &'a mut String,
+    resolve: ResolveFlags,
 ) -> Result<(File, FileChecksums<'a>), CrabinaryError> {
-    let root = open(
+    let root = openat2(
+        CWD,
         dir,
         OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
+        resolve,
     )
     .map(File::from)
     .map_err(|err| CrabinaryError::io_path("open Cargo source directory", dir, err.into()))?;

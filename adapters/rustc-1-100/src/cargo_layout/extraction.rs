@@ -1,5 +1,5 @@
 use std::fs::{self, DirBuilder, File};
-use std::io::{self, ErrorKind, Write};
+use std::io::{self, ErrorKind, Seek, Write};
 use std::mem::DropGuard;
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
@@ -7,34 +7,19 @@ use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crabinary::error::CrabinaryError;
-use rustix::fs::{
-    CWD, FlockOperation, Mode, OFlags, RenameFlags, ResolveFlags, flock, openat2, renameat_with,
-};
+use rustix::fs::{CWD, FlockOperation, OFlags, RenameFlags, flock, renameat_with};
 
 use super::sources::invalid;
 
 pub(super) fn extract_cached_crate(
     index_src_dir: &Path,
     crate_archive: &Path,
+    mut archive: File,
     dir_name: &str,
 ) -> Result<(), CrabinaryError> {
-    let archive = File::from(
-        openat2(
-            CWD,
-            crate_archive,
-            OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
-            Mode::empty(),
-            ResolveFlags::NO_SYMLINKS,
-        )
-        .map_err(|err| CrabinaryError::io_path("open crate archive", crate_archive, err.into()))?,
-    );
-    if !archive
-        .metadata()
-        .map_err(|err| CrabinaryError::io_path("inspect crate archive", crate_archive, err))?
-        .is_file()
-    {
-        return Err(invalid("crate archive is not a regular file"));
-    }
+    archive.rewind().map_err(|err| {
+        CrabinaryError::io_path("rewind verified crate archive", crate_archive, err)
+    })?;
     let _lock = extraction_lock(index_src_dir)?;
     let target = index_src_dir.join(dir_name);
     if matches!(package_state(&target)?, PackageState::Complete) {
