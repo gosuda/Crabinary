@@ -311,7 +311,7 @@ def parse_use_tree(
         tok, _, _ = tokens[idx]
         if tok == "{":
             idx += 1
-            while idx < n and tokens[idx][0] != "}":
+            while idx < n and tokens[idx][0] not in ("}", ";"):
                 idx = parse_use_tree(tokens, idx, cur, out)
                 if idx < n and tokens[idx][0] == ",":
                     idx += 1
@@ -378,9 +378,9 @@ def check_module_boundaries(
     i = 0
     while i < n:
         tok, line, col = tokens[i]
-        if tok == "use":
+        if tok == "use" and i + 1 < n and tokens[i + 1][0] != "<":
             i += 1
-            if i < n and tokens[i][0] == "::":
+            if tokens[i][0] == "::":
                 i += 1
             expanded: list[tuple[list[str], int, int]] = []
             i = parse_use_tree(tokens, i, [], expanded)
