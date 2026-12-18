@@ -605,7 +605,10 @@ impl<'a> Packages<'a> {
         };
         let defaults = workspace
             .and_then(|w| w.get("default-members"))
-            .map(|n| read_string_array(path, n, "default-members", &mut scratch))
+            .map(|n| {
+                let patterns = read_string_array(path, n, "default-members", &mut scratch)?;
+                self.default_members(path, &patterns, input.workspace_root)
+            })
             .transpose()?;
         if let Some(members) = workspace.and_then(|w| w.get("members")) {
             let excluded = workspace
@@ -628,13 +631,13 @@ impl<'a> Packages<'a> {
             }
         }
         let requested = input.package_filter;
-        if requested.is_empty()
-            && let Some(defaults) = defaults
-        {
-            self.select_defaults(path, &defaults)?;
-        } else if requested.is_empty() {
+        if requested.is_empty() {
             for (idx, pkg) in self.entries.iter().enumerate() {
-                if pkg.member && (edition.is_none() || pkg.dir.as_os_str().is_empty()) {
+                let selected = defaults.as_ref().map_or_else(
+                    || pkg.member && (edition.is_none() || pkg.dir.as_os_str().is_empty()),
+                    |members| members[idx],
+                );
+                if selected {
                     self.selected.push(idx);
                 }
             }
@@ -662,11 +665,46 @@ impl<'a> Packages<'a> {
         Ok(())
     }
 
-    fn select_defaults(&mut self, path: &Path, defaults: &[String]) -> Result<(), CrabinaryError> {
+    fn default_members(
+        &self,
+        path: &Path,
+        defaults: &[String],
+        workspace_root: &str,
+    ) -> Result<Vec<bool>, CrabinaryError> {
+        let mut dirs = BTreeMap::new();
+        for (idx, pkg) in self.entries.iter().enumerate() {
+            if pkg.member {
+                dirs.insert(pkg.dir.as_path(), Some(idx));
+            }
+        }
+        let is_glob = |s: &str| s.contains(['*', '?', '[']);
+        if defaults.iter().any(|s| is_glob(s)) {
+            let root = normalized(Path::new(workspace_root));
+            let files = self
+                .files
+                .iter()
+                .filter_map(|file| Some((file.parent()?, None)));
+            let manifests = self
+                .entries
+                .iter()
+                .enumerate()
+                .map(|(idx, pkg)| (pkg.dir.as_path(), pkg.member.then_some(idx)));
+            for (dir, member) in files.chain(manifests) {
+                let Some(relative) = workspace_dir(&root, dir) else {
+                    continue;
+                };
+                if member.is_some() && relative != dir {
+                    dirs.insert(relative, member);
+                }
+                for ancestor in relative.ancestors() {
+                    dirs.entry(ancestor).or_default();
+                }
+            }
+        }
         let mut selected = vec![false; self.entries.len()];
         for default in defaults {
             let pattern = Path::new(default);
-            let glob = default.contains(['*', '?', '[']);
+            let glob = is_glob(default);
             if default.is_empty()
                 || default.contains("**")
                 || pattern.is_absolute()
@@ -679,36 +717,40 @@ impl<'a> Packages<'a> {
                 ));
             }
             let pattern = normalized(pattern);
+            let missing =
+                || manifest_err(path, 1, format!("no workspace member matches {default}"));
+            if !glob {
+                let idx = dirs
+                    .get(pattern.as_path())
+                    .copied()
+                    .flatten()
+                    .ok_or_else(missing)?;
+                selected[idx] = true;
+                continue;
+            }
             let mut found = false;
-            for (idx, pkg) in self
-                .entries
-                .iter()
-                .enumerate()
-                .filter(|(_, pkg)| pkg.member)
-            {
-                let matched = if glob {
-                    member_matches(&pattern, &pkg.dir)
-                } else {
-                    pattern == pkg.dir
+            for (&dir, &member) in &dirs {
+                if !member_matches(&pattern, dir) {
+                    continue;
+                }
+                let Some(idx) = member else {
+                    return Err(manifest_err(
+                        path,
+                        1,
+                        format!(
+                            "default member {} via {default} is not a workspace member",
+                            dir.display()
+                        ),
+                    ));
                 };
-                selected[idx] |= matched;
-                found |= matched;
+                selected[idx] = true;
+                found = true;
             }
             if !found {
-                return Err(manifest_err(
-                    path,
-                    1,
-                    format!("no workspace member matches {default}"),
-                ));
+                return Err(missing());
             }
         }
-        self.selected.extend(
-            selected
-                .into_iter()
-                .enumerate()
-                .filter_map(|(idx, yes)| yes.then_some(idx)),
-        );
-        Ok(())
+        Ok(selected)
     }
 
     pub fn dependency(&self, owner: &Package, dep: &Dependency) -> Result<usize, CrabinaryError> {
@@ -747,6 +789,29 @@ impl<'a> Packages<'a> {
             ))
         })
     }
+}
+
+fn workspace_dir<'a>(root: &Path, mut dir: &'a Path) -> Option<&'a Path> {
+    if dir.is_absolute() {
+        return dir
+            .strip_prefix(root)
+            .ok()
+            .filter(|path| path.is_relative());
+    }
+    if !dir.starts_with("..") {
+        return Some(dir);
+    }
+    let mut base = root;
+    while let Ok(rest) = dir.strip_prefix("..") {
+        if base.file_name().is_some() {
+            base = base.parent()?;
+        } else if base.is_relative() {
+            return None;
+        }
+        dir = rest;
+    }
+    let reentry = root.strip_prefix(base).ok()?;
+    dir.strip_prefix(reentry).ok()
 }
 
 fn member_matches(pattern: &Path, path: &Path) -> bool {
