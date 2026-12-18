@@ -631,6 +631,102 @@ fn pinned_archived_child_keeps_missing_successor_bytes_until_lineage_repair() {
 }
 
 #[test]
+fn resolve_enriched_successor_releases_unrelated_blobs_only_after_exact_repair() {
+    for child_first in [false, true] {
+        let store = sandbox();
+        let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+        publish(&store, &sample()).unwrap();
+        let first = successor_with_companion(&store);
+        let mut enriched = first.manifest().clone();
+        if child_first {
+            drop(disputed_child(&store, &first));
+        }
+        drop(first);
+
+        let incoming = publish_names(&store);
+        enriched.artifacts.push(incoming.artifacts[1].clone());
+        if !child_first {
+            let parent = lookup(&store).outcome.into_stored().unwrap();
+            assert_eq!(parent.manifest(), &enriched);
+            drop(disputed_child(&store, &parent));
+        }
+        substitute(&store, &enriched, "missing");
+        drop(descendant(&store, b"obsolete", &[]));
+        let obsolete = store.blob_path(hash(b"obsolete"));
+        let collector = GenerationStore::open(store.root().to_owned()).unwrap();
+        for _ in 0..2 {
+            collector.gc_unreferenced(|_| true).unwrap();
+            for bytes in [PAYLOAD, b"names", NAMES, b"obsolete"] {
+                assert_eq!(fs::read(store.blob_path(hash(bytes))).unwrap(), bytes);
+            }
+        }
+
+        publish(&store, &enriched).unwrap();
+        for _ in 0..2 {
+            collector.gc_unreferenced(|_| true).unwrap();
+            assert!(!obsolete.try_exists().unwrap());
+            let restored = lookup(&store).outcome.into_stored().unwrap();
+            assert_eq!(restored.manifest(), &enriched);
+            for (entry, bytes) in enriched.artifacts.iter().zip([PAYLOAD, b"names", NAMES]) {
+                assert_eq!(
+                    restored.read_optional_artifact(entry),
+                    ReadOutcome::Stored(bytes.to_vec())
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn resolve_enrichment_preserves_a_missing_same_key_predecessors_distinct_companion() {
+    let store = sandbox();
+    let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+    publish(&store, &sample()).unwrap();
+    let parent = successor_with_companion(&store);
+    drop(disputed_child(&store, &parent));
+    substitute(&store, parent.manifest(), "missing");
+    drop(parent);
+
+    publish(&store, &sample()).unwrap();
+    drop(lookup(&store).outcome.into_stored().unwrap());
+    publish_names(&store);
+    drop(lookup(&store).outcome.into_stored().unwrap());
+    for _ in 0..2 {
+        store.gc_unreferenced(|_| true).unwrap();
+        for bytes in [PAYLOAD, b"names", NAMES] {
+            assert_eq!(fs::read(store.blob_path(hash(bytes))).unwrap(), bytes);
+        }
+    }
+}
+
+#[test]
+fn resolve_enrichment_cannot_replace_a_live_reader_through_a_substituted_slot_lock() {
+    let store = sandbox();
+    let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+    let original = sample();
+    publish(&store, &original).unwrap();
+    let reader = lookup(&store).outcome.into_stored().unwrap();
+    substitute(&store, &original, "lock");
+    let mut staged = stage(&store);
+    let mut enriched = original.clone();
+    stage_names(&mut staged, &mut enriched);
+    assert!(
+        matches!(staged.commit(&enriched, || Ok(true)), Err(CrabinaryError::Io { source, .. })
+        if source.kind() == io::ErrorKind::WouldBlock)
+    );
+    assert_eq!(
+        lookup(&store).outcome.into_stored().unwrap().manifest(),
+        &original
+    );
+    drop(reader);
+    assert_eq!(publish_names(&store), enriched);
+    assert_eq!(
+        lookup(&store).outcome.into_stored().unwrap().manifest(),
+        &enriched
+    );
+}
+
+#[test]
 fn pinned_unrelated_archive_does_not_retain_a_lost_successors_companion() {
     let store = sandbox();
     let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());

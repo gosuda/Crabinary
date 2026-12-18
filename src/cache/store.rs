@@ -245,6 +245,10 @@ fn lock_current(held: &File, path: &Path) -> Result<bool, CrabinaryError> {
         ))
 }
 
+fn reader_path(manifest: &Path, digest: SnapshotHash) -> PathBuf {
+    manifest.with_extension(format!("{digest}.lease"))
+}
+
 fn manifest_metadata(path: &Path) -> Result<Option<fs::Metadata>, CrabinaryError> {
     match fs::symlink_metadata(path) {
         Ok(meta) => Ok(Some(meta)),
@@ -761,10 +765,7 @@ impl GenerationStore {
         if let Err(error) = self.verify_artifacts(&manifest) {
             return Ok(Eligibility::Rejected(artifact_failure(error)?));
         }
-        let reader = lock(
-            &path.with_file_name(format!("{gen_key}.{}.lease", pin.digest)),
-            FlockOperation::LockShared,
-        )?;
+        let reader = lock(&reader_path(path, pin.digest), FlockOperation::LockShared)?;
         let pins = LeasePins {
             lock: file,
             _reader: reader,

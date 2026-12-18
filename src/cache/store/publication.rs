@@ -1,4 +1,5 @@
 use std::io;
+use std::path::Path;
 
 use rustix::fs::{CWD, FlockOperation, RenameFlags};
 use rustix::io::Errno;
@@ -6,8 +7,9 @@ use rustix::io::Errno;
 use super::{
     CachePublishStatus, CrabinaryError, Disputes, GenerationManifest, ManifestPin, PublishOutcome,
     ReadOutcome, SnapshotHash, StagedGeneration, artifact_failure, conflict, ensure_private_dir,
-    entries, invalid, load_manifest, lock_current, open_immutable, open_lock_file, replace,
-    sync_parent, unique_dir, validate_manifest, verify_blob, write_synced_readonly_file,
+    entries, invalid, load_manifest, lock, lock_current, manifest_metadata, open_immutable,
+    open_lock_file, reader_path, replace, sync_parent, unique_dir, validate_manifest, verify_blob,
+    write_synced_readonly_file,
 };
 
 enum PublishError {
@@ -179,17 +181,49 @@ impl StagedGeneration<'_> {
             }
             exclusive?;
             if enriched {
-                let merged = self.staging_dir.join("enriched.manifest");
-                write_synced_readonly_file(&merged, &existing.to_bytes()?)
-                    .map_err(PublishError::Write)?;
-                sync_parent(&merged).map_err(PublishError::Write)?;
-                replace(&merged, &dst).map_err(PublishError::Write)?;
+                self.install_enriched(&dst, &original, &existing)?;
                 return Ok(PublishOutcome::Published { k1, gen_key });
             }
             sync_parent(&dst).map_err(PublishError::Write)?;
             return Ok(PublishOutcome::AlreadyPublished { k1, gen_key });
         }
         self.isolate_conflict(gen_key, &original, pin)
+    }
+
+    /// The merged manifest covers every stored output of the original. Move only that
+    /// publication's idle witness, and only once its replacement is durable.
+    fn install_enriched(
+        &self,
+        dst: &Path,
+        original: &ManifestPin,
+        existing: &GenerationManifest,
+    ) -> Result<(), PublishError> {
+        let prior = reader_path(dst, original.digest);
+        let reader = manifest_metadata(&prior)?
+            .map(|_| lock(&prior, FlockOperation::NonBlockingLockExclusive))
+            .transpose()?;
+        let merged = self.staging_dir.join("enriched.manifest");
+        let bytes = existing.to_bytes()?;
+        write_synced_readonly_file(&merged, &bytes).map_err(PublishError::Write)?;
+        sync_parent(&merged).map_err(PublishError::Write)?;
+        replace(&merged, dst).map_err(PublishError::Write)?;
+        if let Some(reader) = reader {
+            if !lock_current(&reader, &prior)? {
+                return Err(invalid("generation reader changed during enrichment").into());
+            }
+            let next = reader_path(dst, SnapshotHash::hash_bytes(&bytes));
+            match rustix::fs::renameat_with(CWD, &prior, CWD, &next, RenameFlags::NOREPLACE) {
+                Err(Errno::EXIST) => {
+                    open_lock_file(&next)?;
+                    std::fs::remove_file(&prior)
+                }
+                result => result.map_err(io::Error::from),
+            }
+            .map_err(|err| CrabinaryError::io_path("transfer generation reader", &prior, err))
+            .map_err(PublishError::Write)?;
+            sync_parent(&next).map_err(PublishError::Write)?;
+        }
+        Ok(())
     }
 
     fn verify_outputs(&self, manifest: &GenerationManifest) -> Result<(), CrabinaryError> {
