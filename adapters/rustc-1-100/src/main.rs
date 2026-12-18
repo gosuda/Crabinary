@@ -2,7 +2,14 @@
 
 #![feature(rustc_private)]
 
+extern crate rustc_ast;
 extern crate rustc_driver;
+extern crate rustc_errors;
+extern crate rustc_parse;
+extern crate rustc_session;
+extern crate rustc_span;
+
+mod fragment;
 
 use std::env;
 use std::fs::File;
@@ -19,6 +26,9 @@ fn main() -> ExitCode {
     match (args.next().as_deref(), args.next().as_deref(), args.count()) {
         (Some("--print-sysroot"), None, 0) => {
             run_under_driver_guard(|| println!("{DEFAULT_SYSROOT}"))
+        }
+        (Some("--boundary-fragments"), None, 0) => {
+            rustc_driver::catch_with_exit_code(fragment::run)
         }
         (Some("--ipc"), None, 0) => run_worker(AdapterWorkerMode::Full),
         (Some("--worker"), Some("syntax"), 0) => run_worker(AdapterWorkerMode::Syntax),
