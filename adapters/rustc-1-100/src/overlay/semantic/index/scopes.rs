@@ -78,6 +78,11 @@ impl<'tcx> HirSemanticVisitor<'_, 'tcx> {
         self.index.bodies.push(BodyScope {
             span,
             module,
+            capture_parent: if tcx.def_kind(owner) == hir::def::DefKind::Closure {
+                self.body_scope
+            } else {
+                None
+            },
             bindings: Vec::new(),
         });
         Some(n)

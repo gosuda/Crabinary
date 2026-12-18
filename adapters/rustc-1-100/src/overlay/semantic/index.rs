@@ -54,7 +54,7 @@ pub(super) fn extract_semantic_index_from_tcx(
             span: def_span.clone(),
             contents: hover.clone(),
         });
-        index.record_occurrence(&def_span, key);
+        index.record_occurrence(&def_span, key, false);
         if let Some(trait_item) = tcx.trait_item_of(def_id) {
             index.unmapped.insert(def_key(tcx, trait_item));
             index.unmapped.insert(key);
@@ -81,9 +81,23 @@ pub(super) fn extract_semantic_index_from_tcx(
         index: &mut index,
         current_typeck: None,
         body_scope: None,
+        in_shorthand: false,
     };
     tcx.hir_visit_all_item_likes_in_crate(&mut visitor);
 
+    reconcile_sites(&mut index);
+    if local_document.is_some() {
+        index.field_sites.clear();
+    }
+    for hints in index.hints_by_file.values_mut() {
+        hints.sort_by_key(|h| h.byte_offset);
+        hints.dedup();
+    }
+
+    index
+}
+
+fn reconcile_sites(index: &mut SemanticIndex) {
     let range = |token: &SemanticTokenSpan| (token.byte_start, token.byte_start + token.byte_len);
     for (file, tokens) in &mut index.tokens_by_file {
         tokens.sort_unstable_by_key(range);
@@ -98,26 +112,38 @@ pub(super) fn extract_semantic_index_from_tcx(
                     .entry(file.clone())
                     .or_default()
                     .insert(site);
-                if let Some(key) = index
-                    .occurrences
-                    .get(file)
-                    .and_then(|sites| sites.get(&site))
-                {
-                    index.unmapped.insert(*key);
-                }
             }
             true
         });
-        if let Some(conflicts) = index.ambiguous.get(file) {
+    }
+    for (file, fields) in &index.field_sites {
+        let occurrences = index.occurrences.get(file);
+        let tokens = index.tokens_by_file.get(file);
+        for &site in fields {
+            if occurrences.is_some_and(|sites| sites.contains_key(&site))
+                || tokens.is_some_and(|spans| spans.binary_search_by_key(&site, range).is_ok())
+            {
+                index
+                    .ambiguous
+                    .entry(file.clone())
+                    .or_default()
+                    .insert(site);
+            }
+        }
+    }
+    for (file, conflicts) in &index.ambiguous {
+        if let Some(sites) = index.occurrences.get(file) {
+            index.unmapped.extend(
+                conflicts
+                    .iter()
+                    .filter_map(|site| sites.get(site))
+                    .map(|occurrence| occurrence.target),
+            );
+        }
+        if let Some(tokens) = index.tokens_by_file.get_mut(file) {
             tokens.retain(|token| !conflicts.contains(&range(token)));
         }
     }
-    for hints in index.hints_by_file.values_mut() {
-        hints.sort_by_key(|h| h.byte_offset);
-        hints.dedup();
-    }
-
-    index
 }
 
 fn describe_def(
@@ -239,6 +265,7 @@ struct HirSemanticVisitor<'a, 'tcx> {
     index: &'a mut SemanticIndex,
     current_typeck: Option<&'tcx ty::TypeckResults<'tcx>>,
     body_scope: Option<usize>,
+    in_shorthand: bool,
 }
 
 impl HirSemanticVisitor<'_, '_> {
@@ -247,15 +274,31 @@ impl HirSemanticVisitor<'_, '_> {
     }
 
     fn record_field_label(&mut self, ident: rustc_span::Ident) {
-        if self.local_document.is_none()
-            && let Some(span) = span_to_overlay_span(self.sm(), self.ws_root, ident.span)
+        if let Some(span) = span_to_overlay_span(self.sm(), self.ws_root, ident.span)
+            && self
+                .local_document
+                .is_none_or(|doc| Path::new(&span.file) == doc)
         {
             self.index
-                .field_only_sites
+                .field_sites
                 .entry(span.file)
                 .or_default()
                 .insert((span.byte_start, span.byte_end));
         }
+    }
+
+    fn visit_field(
+        &mut self,
+        ident: rustc_span::Ident,
+        shorthand: bool,
+        walk: impl FnOnce(&mut Self),
+    ) {
+        if !shorthand {
+            self.record_field_label(ident);
+        }
+        let previous = std::mem::replace(&mut self.in_shorthand, shorthand);
+        walk(self);
+        self.in_shorthand = previous;
     }
 
     fn record_token(&mut self, span: &OverlaySpan, res: Res) {
@@ -281,7 +324,8 @@ impl HirSemanticVisitor<'_, '_> {
     fn record_res(&mut self, res: Res, use_span: OverlaySpan) {
         self.record_token(&use_span, res);
         let Some(key) = self.target(res) else { return };
-        self.index.record_occurrence(&use_span, key);
+        self.index
+            .record_occurrence(&use_span, key, self.in_shorthand);
         if let Res::Def(_, def_id) = res
             && !self.index.defs.contains_key(&key)
             && let Some(def_span) =
@@ -461,7 +505,7 @@ impl<'tcx> HirVisitor<'tcx> for HirSemanticVisitor<'_, 'tcx> {
                 contents: hover,
             });
             self.record_token(&span, Res::Local(canonical_hir_id));
-            self.index.record_occurrence(&span, key);
+            self.index.record_occurrence(&span, key, self.in_shorthand);
         }
         hir_visit::walk_pat(self, pat);
     }
@@ -527,26 +571,15 @@ impl<'tcx> HirVisitor<'tcx> for HirSemanticVisitor<'_, 'tcx> {
     }
 
     fn visit_expr_field(&mut self, field: &'tcx hir::ExprField<'tcx>) {
-        if !field.is_shorthand {
-            self.record_field_label(field.ident);
-        } else if let hir::ExprKind::Path(path) = &field.expr.kind
-            && let Some(typeck) = self.current_typeck
-            && let Some(target) = self.target(typeck.qpath_res(path, field.expr.hir_id))
-        {
-            self.index.shorthand.insert(target);
-        }
-        hir_visit::walk_expr_field(self, field);
+        self.visit_field(field.ident, field.is_shorthand, |visitor| {
+            hir_visit::walk_expr_field(visitor, field);
+        });
     }
 
     fn visit_pat_field(&mut self, field: &'tcx hir::PatField<'tcx>) {
-        if field.is_shorthand {
-            field.pat.each_binding(|_, id, _, _| {
-                self.index.shorthand.insert(DefTargetKey::Local(id));
-            });
-        } else {
-            self.record_field_label(field.ident);
-        }
-        hir_visit::walk_pat_field(self, field);
+        self.visit_field(field.ident, field.is_shorthand, |visitor| {
+            hir_visit::walk_pat_field(visitor, field);
+        });
     }
 
     fn visit_path(&mut self, path: &hir::Path<'tcx>, _: hir::HirId) {

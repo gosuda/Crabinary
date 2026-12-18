@@ -99,6 +99,12 @@ enum DefTargetKey {
     Local(rustc_hir::HirId),
 }
 
+#[derive(PartialEq, Eq)]
+struct Occurrence {
+    target: DefTargetKey,
+    shorthand: bool,
+}
+
 #[derive(Clone, Debug)]
 struct ResolvedDefInfo {
     name: String,
@@ -126,6 +132,7 @@ struct HoverEntry {
 struct BodyScope {
     span: OverlaySpan,
     module: u128,
+    capture_parent: Option<usize>,
     bindings: Vec<(OverlaySpan, DefTargetKey)>,
 }
 
@@ -137,13 +144,13 @@ pub(super) struct SemanticIndex {
     untrusted_macro_seen: bool,
     diagnostics: Vec<AdapterDiagnostic>,
     defs: HashMap<DefTargetKey, ResolvedDefInfo>,
-    occurrences: BTreeMap<String, BTreeMap<(u32, u32), DefTargetKey>>,
+    occurrences: BTreeMap<String, BTreeMap<(u32, u32), Occurrence>>,
     ambiguous: HashMap<String, HashSet<(u32, u32)>>,
     hovers: Vec<HoverEntry>,
     call_sites: Vec<CallSite>,
     unmapped: HashSet<DefTargetKey>,
     shorthand: HashSet<DefTargetKey>,
-    field_only_sites: HashMap<String, HashSet<(u32, u32)>>,
+    field_sites: HashMap<String, HashSet<(u32, u32)>>,
     bodies: Vec<BodyScope>,
     modules: HashMap<u128, Vec<(String, DefTargetKey)>>,
     receivers: Vec<(OverlaySpan, Vec<DefTargetKey>)>,
@@ -171,15 +178,18 @@ impl SemanticIndex {
                 })
     }
 
-    fn record_occurrence(&mut self, span: &OverlaySpan, target: DefTargetKey) {
+    fn record_occurrence(&mut self, span: &OverlaySpan, target: DefTargetKey, shorthand: bool) {
         use std::collections::btree_map::Entry;
+        if shorthand {
+            self.shorthand.insert(target);
+        }
+        let occurrence = Occurrence { target, shorthand };
         let file = self.occurrences.entry(span.file.clone()).or_default();
         match file.entry((span.byte_start, span.byte_end)) {
             Entry::Vacant(slot) => {
-                slot.insert(target);
+                slot.insert(occurrence);
             }
-            Entry::Occupied(slot) if slot.get() != &target => {
-                self.unmapped.insert(*slot.get());
+            Entry::Occupied(slot) if slot.get() != &occurrence => {
                 self.unmapped.insert(target);
                 self.ambiguous
                     .entry(span.file.clone())

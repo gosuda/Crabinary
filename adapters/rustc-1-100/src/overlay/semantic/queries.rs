@@ -180,7 +180,7 @@ fn find_target_at<'a>(
         .iter()
         .filter(|&(&(start, end), _)| start <= byte_offset && byte_offset <= end)
         .min_by_key(|&(&(start, end), _)| end - start)
-        .map(|(_, key)| key)
+        .map(|(_, occurrence)| &occurrence.target)
 }
 
 fn build_completions(
@@ -247,9 +247,13 @@ fn build_completions(
         .filter(|scope| contains(&scope.span))
         .min_by_key(|scope| scope.span.byte_end - scope.span.byte_start)
     {
-        for (range, binding) in body.bindings.iter().rev() {
-            if contains(range) {
-                add(binding, None, 0);
+        for scope in std::iter::successors(Some(body), |scope| {
+            scope.capture_parent.map(|parent| &source.bodies[parent])
+        }) {
+            for (range, binding) in scope.bindings.iter().rev() {
+                if contains(range) {
+                    add(binding, None, 0);
+                }
             }
         }
         if let Some(module) = source.modules.get(&body.module) {
@@ -310,10 +314,11 @@ impl SemanticIndex {
             delta: i64::try_from(new_name.len()).ok()? - i64::try_from(def.name.len()).ok()?,
         };
         let anchor = &def.def_span;
-        let resolved = checked
+        let resolved = &checked
             .occurrences
             .get(&anchor.file)?
-            .get(&positions.site(anchor)?)?;
+            .get(&positions.site(anchor)?)?
+            .target;
         let renamed = checked.defs.get(resolved)?;
         if std::mem::discriminant(target) != std::mem::discriminant(resolved)
             || renamed.kind != def.kind
@@ -360,11 +365,14 @@ impl SemanticIndex {
             }
             for ((&range, old), (&mapped, new)) in original.iter().zip(edited) {
                 if positions.range(file, range) != Some(mapped)
-                    || (old == target) != (new == resolved)
+                    || old.shorthand != new.shorthand
+                    || (&old.target == target) != (&new.target == resolved)
                 {
                     return false;
                 }
-                if old != target && !positions.same_binding((self, old), (checked, new)) {
+                if &old.target != target
+                    && !positions.same_binding((self, &old.target), (checked, &new.target))
+                {
                     return false;
                 }
             }
@@ -527,8 +535,8 @@ fn checked_occurrences(
     }
     let mut result = Vec::new();
     for (file, occurrences) in &index.occurrences {
-        for (&(byte_start, byte_end), key) in occurrences {
-            if key == target {
+        for (&(byte_start, byte_end), occurrence) in occurrences {
+            if &occurrence.target == target {
                 index.inputs.sources.get(Path::new(file))?;
                 result.push(OverlaySpan {
                     file: file.clone(),
@@ -547,7 +555,7 @@ fn checked_occurrences(
         let text = verified_source(overlays, path, *expected)?;
         let file = path.to_str()?;
         let occurrences = index.occurrences.get(file);
-        let fields = index.field_only_sites.get(file);
+        let fields = index.field_sites.get(file);
         let mut macro_input = MacroInput::default();
         let mut end = 0_u32;
         for token in tokenize(&text, FrontmatterAllowed::No) {
@@ -565,7 +573,9 @@ fn checked_occurrences(
                 continue;
             }
             let range = (start, end);
-            let binding = occurrences.and_then(|sites| sites.get(&range));
+            let binding = occurrences
+                .and_then(|sites| sites.get(&range))
+                .map(|occurrence| &occurrence.target);
             if fields.is_some_and(|sites| sites.contains(&range)) {
                 if binding.is_some() || !local || macro_input.depth != 0 {
                     return None;

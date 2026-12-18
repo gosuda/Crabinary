@@ -148,6 +148,251 @@ fn contract_shared_macro_site_blocks_references_and_rename_from_either_end() {
 }
 
 #[test]
+fn boundary_field_and_path_substitutions_cannot_share_a_source_answer() {
+    let text = "struct S { x: u8, y: u8, bool: bool }
+        fn x() -> u8 { 1 }
+        macro_rules! m { ($s:ident,$i:ident) => { $s.$i + $i() } }
+        macro_rules! rev { ($s:ident,$i:ident) => { $i() + $s.$i } }
+        macro_rules! typed { ($s:ident,$i:ident) => {{ let _: $i = $s.$i; }} }
+        fn f(s: S) -> u8 { typed!(s,bool); m!(s,x) + rev!(s,x) + x() }
+        fn other(y: u8, s: S) -> u8 { y + s.y }";
+    let mut ask = session(text);
+    let tokens =
+        SemanticTokensPayload::from_payload_bytes(&ask(OverlayQuery::SemanticTokens).unwrap())
+            .unwrap()
+            .0;
+    let direct = offset(text, "rev!(s,x) + ");
+    let declaration = offset(text, "fn ");
+    let def = ask(OverlayQuery::Definition {
+        byte_offset: direct,
+    })
+    .unwrap();
+    assert_eq!(
+        LocationsPayload::from_payload_bytes(&def).unwrap().0[0].byte_start,
+        declaration
+    );
+    let hover = ask(OverlayQuery::Hover {
+        byte_offset: direct,
+    })
+    .unwrap();
+    assert!(
+        HoverPayload::from_payload_bytes(&hover)
+            .unwrap()
+            .contents
+            .unwrap()
+            .contains("fn x")
+    );
+    assert!(tokens.iter().any(|t| t.byte_start == direct
+        && SEMANTIC_TOKEN_TYPES[usize::try_from(t.token_type).unwrap()] == "function"));
+
+    let local = offset(text, "fn other(");
+    let expected = [local, offset(text, "fn other(y: u8, s: S) -> u8 { ")];
+    let refs = ask(OverlayQuery::References { byte_offset: local }).unwrap();
+    let refs = LocationsPayload::from_payload_bytes(&refs).unwrap();
+    assert_eq!(
+        refs.0
+            .iter()
+            .map(|span| span.byte_start)
+            .collect::<Vec<_>>(),
+        expected
+    );
+    let rename = ask(OverlayQuery::Rename {
+        byte_offset: local,
+        new_name: "value",
+    })
+    .unwrap();
+    let rename = RenamePayload::from_payload_bytes(&rename).unwrap();
+    assert!(rename.refusal_reason.is_none());
+    assert_eq!(
+        rename
+            .edits
+            .iter()
+            .map(|edit| edit.byte_start)
+            .collect::<Vec<_>>(),
+        expected
+    );
+
+    for byte_offset in [
+        declaration,
+        direct,
+        offset(text, "m!(s,"),
+        offset(text, "rev!(s,"),
+    ] {
+        assert!(matches!(
+            ask(OverlayQuery::References { byte_offset }),
+            Err(CrabinaryError::InvalidInput { .. })
+        ));
+        let rename = ask(OverlayQuery::Rename {
+            byte_offset,
+            new_name: "changed",
+        })
+        .unwrap();
+        let rename = RenamePayload::from_payload_bytes(&rename).unwrap();
+        assert!(rename.edits.is_empty() && rename.refusal_reason.is_some());
+    }
+    for prefix in ["m!(s,", "rev!(s,", "typed!(s,"] {
+        let byte_offset = offset(text, prefix);
+        let def = ask(OverlayQuery::Definition { byte_offset }).unwrap();
+        let hover = ask(OverlayQuery::Hover { byte_offset }).unwrap();
+        assert_eq!(
+            LocationsPayload::from_payload_bytes(&def).unwrap(),
+            LocationsPayload::default(),
+            "{prefix}"
+        );
+        assert_eq!(
+            HoverPayload::from_payload_bytes(&hover).unwrap(),
+            HoverPayload::default(),
+            "{prefix}"
+        );
+        assert!(
+            !tokens
+                .iter()
+                .any(|t| t.byte_start <= byte_offset && byte_offset < t.byte_start + t.byte_len),
+            "{prefix}"
+        );
+    }
+}
+
+#[test]
+fn emission_shorthand_and_independent_uses_cannot_share_a_source_answer() {
+    let text = "struct S { x: fn() }
+        fn x() {}
+        macro_rules! make { ($i:ident) => { (S { $i }, $i()) } }
+        macro_rules! reverse { ($i:ident) => { ($i(), S { $i }) } }
+        macro_rules! repeat { ($i:ident) => { (S { $i }, S { $i }) } }
+        macro_rules! call { ($i:ident) => { $i() } }
+        macro_rules! bind { ($i:ident, $s:expr) => {{ let S { $i } = $s; $i() }} }
+        macro_rules! first { ($i:ident, $s:expr) => { match $s { S { $i } | S { x: $i } => () } } }
+        macro_rules! last { ($i:ident, $s:expr) => { match $s { S { x: $i } | S { $i } => () } } }
+        fn f() {
+            let _ = make!(x);
+            let _ = reverse!(x);
+            let _ = repeat!(x);
+            call!(x);
+            x();
+            let direct = S { x };
+            bind!(x, direct);
+            first!(x, S { x });
+            last!(x, S { x });
+        }
+        fn ordinary(s: S) { let S { x } = s; x(); }";
+    let mut ask = session(text);
+    let tokens =
+        SemanticTokensPayload::from_payload_bytes(&ask(OverlayQuery::SemanticTokens).unwrap())
+            .unwrap()
+            .0;
+    let roles = |start| {
+        tokens
+            .iter()
+            .filter(|t| t.byte_start <= start && start < t.byte_start + t.byte_len)
+            .map(|t| SEMANTIC_TOKEN_TYPES[usize::try_from(t.token_type).unwrap()])
+            .collect::<Vec<_>>()
+    };
+    let function = offset(text, "fn ");
+    let binding = offset(text, "fn ordinary(s: S) { let S { ");
+    for (prefix, target, role) in [
+        ("repeat!(", function, "function"),
+        ("call!(", function, "function"),
+        ("call!(x);\n            ", function, "function"),
+        ("let direct = S { ", function, "function"),
+        ("fn ordinary(s: S) { let S { ", binding, "variable"),
+        ("let S { x } = s; ", binding, "variable"),
+    ] {
+        let byte_offset = offset(text, prefix);
+        let def = ask(OverlayQuery::Definition { byte_offset }).unwrap();
+        let locations = LocationsPayload::from_payload_bytes(&def).unwrap().0;
+        assert_eq!(locations.len(), 1, "{prefix}");
+        assert_eq!(locations[0].byte_start, target, "{prefix}");
+        let hover = ask(OverlayQuery::Hover { byte_offset }).unwrap();
+        let hover = HoverPayload::from_payload_bytes(&hover).unwrap();
+        assert_eq!(hover.span.unwrap().byte_start, byte_offset, "{prefix}");
+        assert!(hover.contents.unwrap().contains("fn"), "{prefix}");
+        assert_eq!(roles(byte_offset), [role], "{prefix}");
+    }
+
+    let conflicts =
+        ["make!(", "reverse!(", "bind!(", "first!(", "last!("].map(|prefix| offset(text, prefix));
+    for byte_offset in conflicts {
+        let def = ask(OverlayQuery::Definition { byte_offset }).unwrap();
+        let hover = ask(OverlayQuery::Hover { byte_offset }).unwrap();
+        assert_eq!(
+            LocationsPayload::from_payload_bytes(&def).unwrap(),
+            LocationsPayload::default(),
+            "{byte_offset}"
+        );
+        assert_eq!(
+            HoverPayload::from_payload_bytes(&hover).unwrap(),
+            HoverPayload::default(),
+            "{byte_offset}"
+        );
+        assert!(roles(byte_offset).is_empty(), "{byte_offset}");
+    }
+    for byte_offset in conflicts.into_iter().chain([function, binding]) {
+        assert!(matches!(
+            ask(OverlayQuery::References { byte_offset }),
+            Err(CrabinaryError::InvalidInput { .. })
+        ));
+        let rename = ask(OverlayQuery::Rename {
+            byte_offset,
+            new_name: "changed",
+        })
+        .unwrap();
+        let rename = RenamePayload::from_payload_bytes(&rename).unwrap();
+        assert!(
+            rename.edits.is_empty() && rename.refusal_reason.is_some(),
+            "{byte_offset}"
+        );
+    }
+}
+
+#[test]
+fn boundary_closure_completion_follows_visible_bindings_only_until_an_item() {
+    let text = "fn x() {}
+        fn xray() {}
+        fn f() {
+            if let Some(x) = Some(1u8) {
+                let _ = || x;
+                let _nested = || move || x;
+                let _param = |x: bool| x;
+                let _shadow = |x: u16| move || x;
+                fn inner() { let _ = || xray(); }
+            } else { let _else = || x(); }
+            match Some(1u32) {
+                Some(x) if (|| x > 0)() => { let _arm = || x; }
+                _ => { let _fallback = || x(); }
+            }
+        }";
+    let mut ask = session(text);
+    for (prefix, ty) in [
+        ("let _ = || ", Some("u8")),
+        ("_nested = || move || ", Some("u8")),
+        ("_param = |x: bool| ", Some("bool")),
+        ("_shadow = |x: u16| move || ", Some("u16")),
+        ("fn inner() { let _ = || ", None),
+        ("_else = || ", None),
+        ("Some(x) if (|| ", Some("u32")),
+        ("_arm = || ", Some("u32")),
+        ("_fallback = || ", None),
+    ] {
+        let byte_offset = offset(text, prefix) + 1;
+        let payload = ask(OverlayQuery::Completion { byte_offset }).unwrap();
+        let completion = CompletionPayload::from_payload_bytes(&payload).unwrap();
+        let mut matches = completion.items.iter().filter(|item| item.label == "x");
+        let item = matches.next().unwrap();
+        if let Some(ty) = ty {
+            assert_eq!(
+                item.detail.as_deref().unwrap().split_whitespace().last(),
+                Some(ty),
+                "{prefix}"
+            );
+        } else {
+            assert_eq!(item.kind, 3, "{prefix}");
+        }
+        assert!(matches.next().is_none(), "{prefix}");
+    }
+}
+
+#[test]
 fn contract_completion_tracks_conditional_bindings_from_guard_through_body_only() {
     let text = "pub fn f(x: i32) {
         if let Some(x) = Some(true) { let _plain: bool = x; }
