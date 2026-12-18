@@ -25,9 +25,39 @@ mod tests;
 
 #[derive(Default)]
 struct Inputs {
+    physical_root: Option<PathBuf>,
+    unverified_scope: bool,
+    disk_aliases: Vec<PathBuf>,
     sources: HashMap<PathBuf, SnapshotHash>,
     dependencies: HashMap<PathBuf, SnapshotHash>,
     lookups: HashMap<PathBuf, bool>,
+}
+
+impl Inputs {
+    fn contains_disk_path(&self, path: &Path) -> bool {
+        let Some(root) = &self.physical_root else {
+            return false;
+        };
+        path.canonicalize()
+            .is_ok_and(|target| target.starts_with(root))
+    }
+
+    fn contains_overlay_path(&self, mut path: &Path) -> bool {
+        while path
+            .symlink_metadata()
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+        {
+            let Some(parent) = path.parent() else {
+                return false;
+            };
+            path = if parent.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                parent
+            };
+        }
+        self.contains_disk_path(path)
+    }
 }
 
 struct OverlayFileLoader {
@@ -52,7 +82,8 @@ impl FileLoader for OverlayFileLoader {
 
     fn read_file(&self, path: &Path) -> io::Result<String> {
         let norm = normalize_lexically(&self.ws_root.join(path));
-        let text = match self.overlays.get(&norm) {
+        let overlay = self.overlays.get(&norm);
+        let text = match overlay {
             Some(text) => text.to_string(),
             None => self.real.read_file(path)?,
         };
@@ -61,13 +92,26 @@ impl FileLoader for OverlayFileLoader {
             .inputs
             .lock()
             .map_err(|_| io::Error::other("source tracking failed"))?;
-        if norm.starts_with(normalize_lexically(&self.ws_root))
-            && !norm
+        if !norm.starts_with(normalize_lexically(&self.ws_root))
+            || norm
                 .components()
                 .any(|c| c == std::path::Component::ParentDir)
         {
+            inputs.dependencies.insert(norm, hash);
+            return Ok(text);
+        }
+        let local = if overlay.is_some() {
+            inputs.contains_overlay_path(&norm)
+        } else {
+            if path != norm {
+                inputs.disk_aliases.push(path.to_owned());
+            }
+            inputs.contains_disk_path(&norm) && (path == norm || inputs.contains_disk_path(path))
+        };
+        if local {
             inputs.sources.insert(norm, hash);
         } else {
+            inputs.unverified_scope = true;
             inputs.dependencies.insert(norm, hash);
         }
         Ok(text)
@@ -161,6 +205,7 @@ pub(super) struct SemanticIndex {
 impl SemanticIndex {
     pub(super) fn current(&self, overlays: &HashMap<PathBuf, Arc<str>>) -> bool {
         !self.has_errors
+            && !self.inputs.unverified_scope
             && self
                 .inputs
                 .lookups
@@ -176,6 +221,18 @@ impl SemanticIndex {
                         || std::fs::read(path)
                             .is_ok_and(|bytes| SnapshotHash::hash_bytes(&bytes) == *expected)
                 })
+            && self
+                .inputs
+                .disk_aliases
+                .iter()
+                .all(|path| self.inputs.contains_disk_path(path))
+            && self.inputs.sources.keys().all(|path| {
+                if overlays.contains_key(path) {
+                    self.inputs.contains_overlay_path(path)
+                } else {
+                    self.inputs.contains_disk_path(path)
+                }
+            })
     }
 
     fn record_occurrence(&mut self, span: &OverlaySpan, target: DefTargetKey, shorthand: bool) {
@@ -260,7 +317,10 @@ pub(super) fn build_semantic_index(
 
     let diag_sink = Arc::new(Mutex::new(CapturedDiagnostics::default()));
     let diags_for_psess = Arc::clone(&diag_sink);
-    let inputs = Arc::new(Mutex::new(Inputs::default()));
+    let inputs = Arc::new(Mutex::new(Inputs {
+        physical_root: ws_root.canonicalize().ok(),
+        ..Inputs::default()
+    }));
     let loader = OverlayFileLoader {
         inputs: Arc::clone(&inputs),
         ws_root: ws_root.to_path_buf(),

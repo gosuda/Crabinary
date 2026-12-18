@@ -1071,6 +1071,173 @@ fn a_standalone_unknown_target_needs_an_explicit_owner_type_for_certification() 
 }
 
 #[test]
+fn pinned_rename_refuses_every_edit_for_a_linked_external_definition() {
+    let ws = Workspace::new("rename-linked-file");
+    let outside = Workspace::new("rename-linked-file-outside");
+    let target = outside.0.join("helper.rs");
+    let source = "pub fn original() {}";
+    fs::write(&target, source).unwrap();
+    std::os::unix::fs::symlink(&target, ws.0.join("helper.rs")).unwrap();
+
+    let rename = propose_rename(
+        &ws,
+        "mod helper; pub fn run() { helper::original(); }",
+        "original",
+        "replacement",
+    );
+    assert!(
+        rename.refusal_reason.is_some() && rename.edits.is_empty(),
+        "{rename:?}"
+    );
+    assert_eq!(fs::read_to_string(target).unwrap(), source);
+    assert!(!ws.0.join("lib.rs").exists());
+}
+
+#[test]
+fn pinned_rename_revalidates_a_warm_directory_link_with_identical_bytes() {
+    use std::os::unix::fs::symlink;
+
+    let ws = Workspace::new("rename-warm-link");
+    let outside = Workspace::new("rename-warm-link-outside");
+    let inside = ws.0.join("inside");
+    fs::create_dir(&inside).unwrap();
+    let helper = "pub fn original() {}";
+    fs::write(inside.join("mod.rs"), helper).unwrap();
+    fs::write(outside.0.join("mod.rs"), helper).unwrap();
+    let link = ws.0.join("helper");
+    symlink(&inside, &link).unwrap();
+    let text = "mod helper; pub fn run() { helper::original(); }";
+    let req = overlay(
+        &ws,
+        text,
+        OverlayQuery::Rename {
+            byte_offset: u32::try_from(text.find("original").unwrap()).unwrap(),
+            new_name: "replacement",
+        },
+    );
+    let mut client = worker("semantic");
+    let reply = client.inspect_overlay(&req).unwrap();
+    let rename = RenamePayload::from_payload_bytes(&reply.payload).unwrap();
+    assert!(
+        reply.complete && rename.refusal_reason.is_none(),
+        "{rename:?}"
+    );
+    assert_eq!(rename.edits.len(), 2);
+    for (path, original, expected) in [
+        (
+            ws.0.join("lib.rs"),
+            text,
+            "mod helper; pub fn run() { helper::replacement(); }",
+        ),
+        (link.join("mod.rs"), helper, "pub fn replacement() {}"),
+    ] {
+        let edit = rename
+            .edits
+            .iter()
+            .find(|e| Path::new(&e.file) == path)
+            .unwrap();
+        assert_eq!(
+            edit.expected_file_hash,
+            Some(SnapshotHash::hash_bytes(original.as_bytes()))
+        );
+        let mut proposed = original.to_owned();
+        let start = usize::try_from(edit.byte_start).unwrap();
+        let end = usize::try_from(edit.byte_end).unwrap();
+        proposed.replace_range(start..end, &edit.new_text);
+        assert_eq!(proposed, expected);
+    }
+
+    fs::remove_file(&link).unwrap();
+    symlink(&outside.0, &link).unwrap();
+    let stale = client.inspect_overlay(&req).unwrap();
+    let refused = RenamePayload::from_payload_bytes(&stale.payload).unwrap();
+    assert!(
+        !stale.complete && refused.refusal_reason.is_some() && refused.edits.is_empty(),
+        "{refused:?}"
+    );
+    assert_eq!(fs::read_to_string(inside.join("mod.rs")).unwrap(), helper);
+    assert_eq!(
+        fs::read_to_string(outside.0.join("mod.rs")).unwrap(),
+        helper
+    );
+    assert!(!ws.0.join("lib.rs").exists());
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn pinned_rename_does_not_treat_a_dangling_link_as_a_new_document() {
+    let ws = Workspace::new("rename-dangling");
+    let outside = Workspace::new("rename-dangling-outside");
+    let missing = outside.0.join("missing.rs");
+    std::os::unix::fs::symlink(&missing, ws.0.join("lib.rs")).unwrap();
+    let mut client = worker("semantic");
+    let req = overlay(
+        &ws,
+        "pub fn original() {}",
+        OverlayQuery::Rename {
+            byte_offset: 7,
+            new_name: "replacement",
+        },
+    );
+    let reply = client.inspect_overlay(&req).unwrap();
+    let refused = RenamePayload::from_payload_bytes(&reply.payload).unwrap();
+    assert!(
+        refused.refusal_reason.is_some() && refused.edits.is_empty(),
+        "{refused:?}"
+    );
+    assert!(!missing.exists());
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn pinned_rename_requires_a_local_destination_for_an_unsaved_document() {
+    use std::os::unix::fs::symlink;
+
+    let ws = Workspace::new("rename-new-document");
+    let outside = Workspace::new("rename-new-document-outside");
+    let mut client = worker("semantic");
+    let req = InspectOverlayRequest {
+        document_path: "src/lib.rs",
+        ..overlay(
+            &ws,
+            "pub fn original() {}",
+            OverlayQuery::Rename {
+                byte_offset: 7,
+                new_name: "replacement",
+            },
+        )
+    };
+    let first = client.inspect_overlay(&req).unwrap();
+    let rename = RenamePayload::from_payload_bytes(&first.payload).unwrap();
+    assert_eq!(rename.edits.len(), 1, "{rename:?}");
+    assert_eq!(rename.edits[0].new_text, "replacement");
+    symlink(&outside.0, ws.0.join("src")).unwrap();
+    for _ in 0..2 {
+        let reply = client.inspect_overlay(&req).unwrap();
+        let refused = RenamePayload::from_payload_bytes(&reply.payload).unwrap();
+        assert!(
+            refused.refusal_reason.is_some() && refused.edits.is_empty(),
+            "{refused:?}"
+        );
+    }
+    assert!(!outside.0.join("lib.rs").exists());
+    fs::remove_file(ws.0.join("src")).unwrap();
+    let restored = client
+        .inspect_overlay(&InspectOverlayRequest {
+            query: OverlayQuery::SemanticDiagnostics,
+            ..req
+        })
+        .unwrap();
+    assert!(restored.complete, "{restored:?}");
+    let reply = client.inspect_overlay(&req).unwrap();
+    let local = RenamePayload::from_payload_bytes(&reply.payload).unwrap();
+    assert_eq!(local.edits.len(), 1, "{local:?}");
+    assert_eq!(local.edits[0].file, rename.edits[0].file);
+    assert_eq!(local.edits[0].new_text, "replacement");
+    client.shutdown().unwrap();
+}
+
+#[test]
 fn closed_module_changes_invalidate_warm_analysis_even_for_an_unchanged_overlay() {
     let ws = Workspace::new("closed-source-revalidation");
     let helper = ws.0.join("helper.rs");
