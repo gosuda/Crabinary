@@ -1,0 +1,136 @@
+use crate::adapter::{SavedDisk, SnapshotHash};
+use crate::error::CrabinaryError;
+use crate::plan::{
+    BuildPlan, CargoConfigInputs, DependencyManifest, PlanCommand, PlanOptions, WorkspacePlanInput,
+    plan_from_saved_disk,
+};
+
+fn release_plan(
+    version: &str,
+    profiles: &str,
+    profile: Option<&str>,
+) -> Result<BuildPlan, CrabinaryError> {
+    let root = format!(
+        "[package]\nname='top'\nversion='0.1.0'\nedition='2024'\n\
+         [dependencies]\nleaf={{path='leaf'}}\n{profiles}"
+    );
+    let leaf = format!("[package]\nname='leaf'\nversion='{version}'\nedition='2024'");
+    plan_from_saved_disk(&WorkspacePlanInput {
+        snapshot: SavedDisk(SnapshotHash::hash_bytes(root.as_bytes())),
+        toolchain: SnapshotHash::hash_bytes(b"rustc-1.100.1"),
+        workspace_root: "/ws",
+        root_manifest_toml: &root,
+        member_manifests: &[],
+        dependency_manifests: &[DependencyManifest {
+            path: "leaf/Cargo.toml",
+            text: &leaf,
+            source: None,
+        }],
+        lockfile_toml: "",
+        files: &["src/main.rs", "leaf/src/lib.rs"],
+        options: PlanOptions {
+            profile,
+            ..PlanOptions::default()
+        },
+        config: CargoConfigInputs::default(),
+        target_triple: "x86_64-unknown-linux-gnu",
+        host_triple: "x86_64-unknown-linux-gnu",
+        command: PlanCommand::Run,
+        package_filter: &[],
+        features: &[],
+        all_features: false,
+        no_default_features: false,
+        release: profile.is_none(),
+    })
+}
+
+#[test]
+fn pinned_release_package_overflow_checks_match_version_components() -> Result<(), CrabinaryError> {
+    for (version, selector, checked) in [
+        ("1.2.3", "leaf@1", true),
+        ("1.2.3", "leaf@1.2", true),
+        ("1.2.3", "leaf@1.2.3", true),
+        ("1.2.3", "leaf@2", false),
+        ("1.2.3", "leaf:1", true),
+        ("1.2.3", "leaf:1.2", true),
+        ("1.2.3", "leaf:1.2.3", true),
+        ("1.2.3", "leaf", true),
+        ("1.2.3", "leaflet@1", false),
+        ("10.2.3", "leaf@1", false),
+        ("1.20.3", "leaf:1.2", false),
+        ("1.2.30", "leaf@1.2.3", false),
+        ("1.2.3+linux.07", "leaf@1.2.3", true),
+        ("1.2.3-beta.1+linux.07", "leaf@1.2.3-beta.1", true),
+        ("1.2.3-beta.1+linux.07", "leaf@1.2.3-beta.1+linux.07", true),
+        ("1.2.3-beta.1+linux.07", "leaf@1.2.3-beta.1+linux.7", false),
+        ("1.2.3-beta.1", "leaf@1.2.3-beta", false),
+    ] {
+        let profiles = format!("[profile.release.package.'{selector}']\noverflow-checks=true");
+        let plan = release_plan(version, &profiles, None)?;
+        assert_eq!(
+            plan.units
+                .iter()
+                .map(|unit| (unit.package_name.as_str(), unit.profile.overflow_checks))
+                .collect::<Vec<_>>(),
+            [("leaf", checked), ("top", false)],
+            "{selector} against leaf {version}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn pinned_package_override_preserves_inheritance_and_wildcard_scope() -> Result<(), CrabinaryError>
+{
+    let plan = release_plan(
+        "1.2.3",
+        "[profile.release.package.'*']\ndebug-assertions=true\n\
+         [profile.release.package.leaf]\noverflow-checks=false\n\
+         [profile.fast]\ninherits='release'\n\
+         [profile.fast.package.'leaf@1.2']\noverflow-checks=true\n\
+         [profile.fast.package.'leaf@2']\noverflow-checks=false\n\
+         [profile.fast.package.'leaf:2.1']\noverflow-checks=false",
+        Some("fast"),
+    )?;
+    let leaf = &plan.units[0].profile;
+    let top = &plan.units[1].profile;
+    assert!(leaf.overflow_checks && leaf.debug_assertions);
+    assert!(!top.overflow_checks && !top.debug_assertions);
+    Ok(())
+}
+
+#[test]
+fn pinned_invalid_package_specs_cannot_silently_drop_overflow_checks() {
+    for selector in [
+        "@1",
+        "leaf@",
+        "leaf@01",
+        "leaf@1.02",
+        "leaf@1.",
+        "leaf@1.2.*",
+        "leaf@>=1",
+        "leaf@1.2+gpu",
+        "leaf@1.2.3-01",
+        "leaf@1.2.3+",
+        "leaf@1.2.3.4",
+        "leaf:1@2",
+        "leaf@18446744073709551616",
+        "other@bad",
+        "https://example.org/repo#leaf@1",
+    ] {
+        let profiles = format!("[profile.release.package.'{selector}']\noverflow-checks=true");
+        assert!(
+            matches!(release_plan("1.2.3", &profiles, None),
+                Err(CrabinaryError::Manifest { message, .. }) if message.contains(selector)),
+            "invalid package spec {selector}"
+        );
+    }
+}
+
+#[test]
+fn pinned_overlapping_package_specs_cannot_choose_safety_by_key_order() {
+    let profiles = "[profile.release.package.'leaf@1']\noverflow-checks=true\n\
+                    [profile.release.package.'leaf:1.2']\noverflow-checks=false";
+    assert!(matches!(release_plan("1.2.3", profiles, None),
+        Err(CrabinaryError::Manifest { message, .. }) if message.contains("leaf")));
+}

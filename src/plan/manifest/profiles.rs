@@ -3,6 +3,7 @@ use super::{
     CrabinaryError, LtoMode, PanicStrategy, Path, PlanCommand, ProfileSettings, TomlArena, TomlDoc,
     TomlLimits, TomlNode, WorkspacePlanInput, manifest_err, read_bool, read_string,
 };
+use crate::plan::lock::is_valid_semver;
 use std::collections::{BTreeMap, HashSet};
 #[derive(Clone, Debug, Default)]
 struct ProfileOptions {
@@ -14,6 +15,12 @@ struct ProfileOptions {
     overflow_checks: Option<bool>,
 }
 
+#[derive(Clone, Debug)]
+struct PackageOverride {
+    version: Option<String>,
+    options: ProfileOptions,
+}
+
 #[derive(Clone, Debug, Default)]
 struct ParsedProfile {
     inherits: Option<String>,
@@ -22,7 +29,7 @@ struct ParsedProfile {
     panic: Option<PanicStrategy>,
     build: Option<ProfileOptions>,
     wildcard_pkg: Option<ProfileOptions>,
-    pkg_overrides: BTreeMap<String, ProfileOptions>,
+    pkg_overrides: BTreeMap<String, Vec<PackageOverride>>,
 }
 
 fn parse_profiles(
@@ -137,10 +144,78 @@ fn parse_profile_pkg_overrides(
         if entry.key() == "*" {
             out.wildcard_pkg = Some(ov);
         } else {
-            out.pkg_overrides.insert(entry.key().to_owned(), ov);
+            let spec = entry.key();
+            let (name, version) = spec
+                .split_once(['@', ':'])
+                .map_or((spec, None), |(name, version)| (name, Some(version)));
+            if !super::valid_artifact_name(name)
+                || version.is_some_and(|v| !valid_package_version(v))
+            {
+                return Err(manifest_err(
+                    path,
+                    entry.line(),
+                    format!("invalid or unsupported profile package spec `{spec}`"),
+                ));
+            }
+            out.pkg_overrides
+                .entry(name.to_owned())
+                .or_default()
+                .push(PackageOverride {
+                    version: version.map(str::to_owned),
+                    options: ov,
+                });
         }
     }
     Ok(())
+}
+
+fn valid_package_version(version: &str) -> bool {
+    if version.split('.').nth(2).is_some() {
+        return is_valid_semver(version);
+    }
+    version.split('.').all(|part| {
+        (part.len() == 1 || !part.starts_with('0'))
+            && part.bytes().all(|b| b.is_ascii_digit())
+            && part.parse::<u64>().is_ok()
+    })
+}
+
+fn version_parts(version: &str) -> (&str, Option<&str>, Option<&str>) {
+    let (base, build) = version
+        .split_once('+')
+        .map_or((version, None), |(base, build)| (base, Some(build)));
+    let (core, pre) = base
+        .split_once('-')
+        .map_or((base, None), |(core, pre)| (core, Some(pre)));
+    (core, pre, build)
+}
+
+fn same_version_prefix(left: &str, right: &str) -> bool {
+    left.split('.').zip(right.split('.')).all(|(a, b)| a == b)
+}
+
+impl PackageOverride {
+    fn matches(&self, version: &str) -> bool {
+        let Some(spec) = self.version.as_deref() else {
+            return true;
+        };
+        let (core, pre, build) = version_parts(spec);
+        let (actual, actual_pre, actual_build) = version_parts(version);
+        same_version_prefix(core, actual)
+            && (pre.is_none() || pre == actual_pre)
+            && (build.is_none() || build == actual_build)
+    }
+}
+
+impl ParsedProfile {
+    fn package_options(&self, pkg: &Package) -> impl Iterator<Item = &ProfileOptions> {
+        self.pkg_overrides
+            .get(&pkg.name)
+            .into_iter()
+            .flatten()
+            .filter(move |ov| ov.matches(&pkg.version))
+            .map(|ov| &ov.options)
+    }
 }
 
 fn validate_profile_inheritance(
@@ -480,6 +555,24 @@ impl Profiles {
         })
     }
 
+    pub(super) fn validate_package_overrides(&self, pkg: &Package) -> Result<(), CrabinaryError> {
+        if self
+            .layers
+            .iter()
+            .any(|layer| layer.package_options(pkg).nth(1).is_some())
+        {
+            return Err(manifest_err(
+                Path::new("Cargo.toml"),
+                1,
+                format!(
+                    "multiple profile overrides match {}@{}",
+                    pkg.name, pkg.version
+                ),
+            ));
+        }
+        Ok(())
+    }
+
     pub(super) fn for_package(&self, pkg: &Package, host: bool) -> ProfileSettings {
         let mut settings = ProfileSettings {
             opt_level: if self.release && !host { 3 } else { 0 },
@@ -520,14 +613,8 @@ impl Profiles {
             }
         }
         for layer in &self.layers {
-            for (name, ov) in &layer.pkg_overrides {
-                if *name == pkg.name
-                    || name
-                        .split_once(['@', ':'])
-                        .is_some_and(|(n, v)| n == pkg.name && v == pkg.version)
-                {
-                    apply_options(&mut settings, ov);
-                }
+            if let Some(ov) = layer.package_options(pkg).next() {
+                apply_options(&mut settings, ov);
             }
         }
         settings
@@ -561,3 +648,6 @@ fn parse_codegen(
     }
     Ok(values)
 }
+
+#[cfg(test)]
+mod tests;

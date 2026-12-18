@@ -429,6 +429,7 @@ pub fn plan_from_saved_disk(input: &WorkspacePlanInput<'_>) -> Result<BuildPlan,
     let profiles = profiles::Profiles::parse(input, doc, &mut flags, &mut settings_audit)?;
     let packages = packages::Packages::parse(input, doc, &lock)?;
     for package in &packages.entries {
+        profiles.validate_package_overrides(package)?;
         if let Some(lints) = &package.lints {
             flags::audit_flag_tokens(lints, &mut settings_audit, &mut flags);
         }
