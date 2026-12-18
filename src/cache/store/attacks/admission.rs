@@ -378,6 +378,60 @@ fn contract_ambiguous_output_identity_does_not_hide_unrelated_obsolete_manifests
     assert_eq!(store.gc_unreferenced(|_| true).unwrap().retained_blobs, 0);
 }
 
+#[test]
+fn boundary_direct_reader_of_a_substituted_ancestor_does_not_pin_obsolete_manifests() {
+    for replace_lock in [false, true] {
+        let store = sandbox();
+        let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+        let original = sample();
+        publish(&store, &original).unwrap();
+        let base = lookup(&store).outcome.into_stored().unwrap();
+        let leaf = descendant(&store, b"retained", &[&base]);
+        let obsolete = descendant(&store, b"obsolete", &[&base]);
+        let path = store.manifest_path(obsolete.manifest().k1, obsolete.gen_key());
+        let ancestor = store.manifest_path(original.k1, base.gen_key());
+        let retained = store.manifest_path(leaf.manifest().k1, leaf.gen_key());
+        drop(obsolete);
+        substitute(&store, &original, "same-key");
+        if replace_lock {
+            substitute(&store, &original, "lock");
+        }
+
+        for removed in [1, 0] {
+            let report = store.gc_unreferenced(|_| true).unwrap();
+            assert_eq!(report.removed_generations, removed);
+            assert!(!path.try_exists().unwrap());
+            assert_eq!(report.removed_blobs, 0);
+            assert!(ancestor.try_exists().unwrap() && retained.try_exists().unwrap());
+            assert_eq!(
+                base.read_optional_artifact(&original.artifacts[0]),
+                ReadOutcome::Stored(PAYLOAD.to_vec())
+            );
+            assert_eq!(
+                leaf.read_optional_artifact(&leaf.manifest().artifacts[0]),
+                ReadOutcome::Stored(b"retained".to_vec())
+            );
+        }
+
+        drop(base);
+        for _ in 0..2 {
+            let report = store.gc_unreferenced(|_| true).unwrap();
+            assert_eq!((report.removed_generations, report.removed_blobs), (0, 0));
+            assert!(ancestor.try_exists().unwrap() && retained.try_exists().unwrap());
+            for bytes in [PAYLOAD, b"alternate", b"retained"] {
+                assert_eq!(fs::read(store.blob_path(hash(bytes))).unwrap(), bytes);
+            }
+        }
+        drop(leaf);
+        let report = store.gc_unreferenced(|_| true).unwrap();
+        assert_eq!((report.removed_generations, report.retained_blobs), (2, 0));
+        assert!(!ancestor.try_exists().unwrap() && !retained.try_exists().unwrap());
+        for bytes in [PAYLOAD, b"alternate", b"retained", b"obsolete"] {
+            assert!(!store.blob_path(hash(bytes)).try_exists().unwrap());
+        }
+    }
+}
+
 fn check_ancestor_release(fault: &str, prior_collections: usize) {
     let mut lost = Vec::new();
     for (middle, leased) in [(false, false), (false, true), (true, false), (true, true)] {

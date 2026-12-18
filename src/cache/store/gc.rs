@@ -26,7 +26,7 @@ struct Collection {
     archive_predecessors: Vec<SnapshotHash>,
     records: HashMap<SnapshotHash, Candidate>,
     witnessed: HashSet<SnapshotHash>,
-    outputs_verified: bool,
+    ambiguous_outputs: bool,
     expired: Vec<(SnapshotHash, PathBuf)>,
     blobs: HashSet<SnapshotHash>,
 }
@@ -55,14 +55,15 @@ impl Collection {
             mark_artifacts(&mut self.blobs, &artifacts);
         }
         self.expired.retain(|(key, _)| !referenced.contains(key));
-        self.outputs_verified = referenced.is_subset(&self.witnessed);
+        self.ambiguous_outputs |= !referenced.is_subset(&self.witnessed);
         true
     }
 }
 
 impl GenerationStore {
     /// Collects obsolete unleased generations after tracing retained predecessor references.
-    /// A missing lineage defers collection. An unverified predecessor digest defers only blob removal.
+    /// A missing lineage defers collection. An unverified reader or predecessor digest
+    /// defers only blob removal.
     ///
     /// # Errors
     /// Reports I/O failures and refuses to sweep with incomplete conflict evidence.
@@ -111,8 +112,7 @@ impl GenerationStore {
                     continue;
                 };
                 if active && !active_digests.eq([pin.digest]) {
-                    defer_sweep = true;
-                    continue;
+                    live.ambiguous_outputs = true;
                 }
                 if matches!(readers.as_slice(), [reader] if reader.digest == pin.digest) {
                     live.witnessed.insert(key);
@@ -145,7 +145,10 @@ impl GenerationStore {
                 CrabinaryError::io_path("remove expired generation reader", &path, err)
             })?;
         }
-        self.sweep_blobs(live.outputs_verified.then_some(&live.blobs), &mut report)?;
+        self.sweep_blobs(
+            (!live.ambiguous_outputs).then_some(&live.blobs),
+            &mut report,
+        )?;
         Ok(report)
     }
 
