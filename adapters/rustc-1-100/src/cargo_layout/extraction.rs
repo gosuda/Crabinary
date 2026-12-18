@@ -1,14 +1,15 @@
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, ErrorKind, Seek, Write};
 use std::mem::DropGuard;
-use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use crabinary::error::CrabinaryError;
-use rustix::fs::{CWD, FlockOperation, OFlags, RenameFlags, flock, renameat_with};
+use rustix::fs::{CWD, FlockOperation, RenameFlags, ResolveFlags, flock, renameat_with};
 
+use super::checksum;
 use super::sources::invalid;
 
 pub(super) fn extract_cached_crate(
@@ -22,13 +23,13 @@ pub(super) fn extract_cached_crate(
     })?;
     let _lock = extraction_lock(index_src_dir)?;
     let target = index_src_dir.join(dir_name);
-    if matches!(package_state(&target)?, PackageState::Complete) {
-        return Ok(());
-    }
-
-    let stage = claim_sibling(index_src_dir, "extract", |dir| {
-        DirBuilder::new().mode(0o700).create(dir)
-    })?;
+    let scratch =
+        matches!(package_state(&target)?, PackageState::Complete).then(std::env::temp_dir);
+    let stage = claim_sibling(
+        scratch.as_deref().unwrap_or(index_src_dir),
+        "extract",
+        |dir| DirBuilder::new().mode(0o700).create(dir),
+    )?;
     let _cleanup = DropGuard::new(&stage, |dir| {
         let _ = fs::remove_dir_all(dir);
     });
@@ -52,7 +53,10 @@ pub(super) fn extract_cached_crate(
     if !directory_exists(&prepared)? {
         return Err(invalid("archive has no package directory"));
     }
-    check_members(&prepared)?;
+    let members = check_members(&prepared)?;
+    if scratch.is_some() {
+        return checksum::verify_extracted(&target, &prepared, members);
+    }
     let marker = prepared.join(".cargo-ok");
     File::create_new(&marker)
         .and_then(|mut file| {
@@ -65,7 +69,7 @@ pub(super) fn extract_cached_crate(
         renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE).map_err(io::Error::from)
     };
     let previous = match package_state(&target)? {
-        PackageState::Complete => return Ok(()),
+        PackageState::Complete => return checksum::verify_extracted(&target, &prepared, members),
         PackageState::Missing => None,
         PackageState::Interrupted => Some(claim_sibling(index_src_dir, "interrupted", |dir| {
             install(&target, dir)
@@ -95,31 +99,16 @@ fn extraction_lock(index: &Path) -> Result<File, CrabinaryError> {
         .parent()
         .ok_or_else(|| invalid("missing registry src path"))?;
     for dir in [src, index] {
-        if let Err(err) = fs::create_dir(dir)
+        if !directory_exists(dir)?
+            && let Err(err) = fs::create_dir(dir)
             && (err.kind() != ErrorKind::AlreadyExists || !directory_exists(dir)?)
         {
             return Err(CrabinaryError::io_path("create registry src dir", dir, err));
         }
     }
-    let path = index.join(".crabinary-extract.lock");
-    let file = File::options()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .mode(0o600)
-        .custom_flags((OFlags::NOFOLLOW | OFlags::NONBLOCK).bits().cast_signed())
-        .open(&path)
-        .map_err(|err| CrabinaryError::io_path("open crate extract lock", &path, err))?;
-    if !file
-        .metadata()
-        .map_err(|err| CrabinaryError::io_path("inspect crate extract lock", &path, err))?
-        .is_file()
-    {
-        return Err(invalid("crate extract lock is not a regular file"));
-    }
+    let file = checksum::source_root(index, ResolveFlags::NO_SYMLINKS)?;
     flock(&file, FlockOperation::LockExclusive)
-        .map_err(|err| CrabinaryError::io_path("lock crate extraction", &path, err.into()))?;
+        .map_err(|err| CrabinaryError::io_path("lock crate extraction", index, err.into()))?;
     Ok(file)
 }
 
@@ -178,16 +167,18 @@ fn claim_sibling(
     }
 }
 
-fn check_members(dir: &Path) -> Result<(), CrabinaryError> {
+fn check_members(dir: &Path) -> Result<usize, CrabinaryError> {
     let inspect = |err| CrabinaryError::io_path("inspect extracted crate", dir, err);
+    let mut members = 0;
     for entry in fs::read_dir(dir).map_err(inspect)? {
         let entry = entry.map_err(inspect)?;
         let kind = entry.file_type().map_err(inspect)?;
+        members += 1;
         if kind.is_dir() {
-            check_members(&entry.path())?;
+            members += check_members(&entry.path())?;
         } else if !kind.is_file() {
             return Err(invalid("crate contains a link or special file"));
         }
     }
-    Ok(())
+    Ok(members)
 }

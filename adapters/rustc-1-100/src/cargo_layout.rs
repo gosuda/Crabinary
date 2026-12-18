@@ -188,8 +188,13 @@ impl PackageSources<'_> {
         let path = self.config.workspace.join("Cargo.lock");
         let can_fetch = fetch_if_missing && manifest.is_file();
         if !path.is_file() {
-            if !can_fetch {
+            if !fetch_if_missing {
                 return Ok(Vec::new());
+            }
+            if !can_fetch {
+                return Err(invalid(
+                    "cannot generate a missing Cargo.lock without Cargo.toml",
+                ));
             }
             run_cargo_subcommand(
                 &["generate-lockfile", "--manifest-path"],
@@ -330,9 +335,7 @@ impl PackageSources<'_> {
             }
             if let Some(file) = registry_file(&archive, OFlags::RDONLY | OFlags::NONBLOCK)? {
                 checksum::verify_digest(&file, &archive, locked_checksum(package)?)?;
-                if !extracted {
-                    extraction::extract_cached_crate(&destination, &archive, file, dir_name)?;
-                }
+                extraction::extract_cached_crate(&destination, &archive, file, dir_name)?;
                 return Ok(Some(dir));
             }
             if extracted && unpacked.is_none() {
@@ -504,6 +507,125 @@ mod tests {
         tmp.write("src/lib.rs", "");
         tmp.write("Cargo.lock", &format!("version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['demo-dep']\n[[package]]\nname='demo-dep'\nversion='0.1.0'\nsource='registry+https://github.com/rust-lang/crates.io-index'\nchecksum='{checksum}'\n"));
         (home, checksum)
+    }
+
+    #[test]
+    fn pinned_empty_workspace_allows_inventory_but_not_complete_layout() {
+        let tmp = TempTestDir::new("empty-workspace");
+        let probe = |fetch| probe_cargo_layout(tmp.path().to_str().unwrap(), Some("home"), fetch);
+        let AdapterResponse::CargoLayout { manifests, .. } = probe(false).unwrap() else {
+            panic!("expected inventory")
+        };
+        assert_eq!(manifests, []);
+        assert!(matches!(
+            probe(true),
+            Err(CrabinaryError::InvalidInput { .. })
+        ));
+        assert!(!tmp.path().join("Cargo.lock").try_exists().unwrap());
+        assert!(!tmp.path().join("home").try_exists().unwrap());
+    }
+
+    fn marked_registry(tmp: &TempTestDir) -> PathBuf {
+        let (home, _) = locked_registry(tmp);
+        let dir = home.join("registry/src/index.crates.io-1949cf8c6b5b557f/demo-dep-0.1.0");
+        assert!(!dir.try_exists().unwrap());
+        let AdapterResponse::CargoLayout { manifests, .. } =
+            probe_cargo_layout(tmp.path().to_str().unwrap(), home.to_str(), false).unwrap()
+        else {
+            panic!("expected extracted registry source")
+        };
+        assert_eq!(manifests.len(), 1);
+        assert_eq!(Path::new(&manifests[0].path), dir.join("Cargo.toml"));
+        assert_eq!(
+            fs::read(dir.join("src/lib.rs")).unwrap(),
+            b"pub fn dep() -> u32 { 7 }\n"
+        );
+        assert_eq!(fs::read(dir.join(".cargo-ok")).unwrap(), br#"{"v":1}"#);
+        dir
+    }
+
+    fn reject_marked_tree(tmp: &TempTestDir, dir: &Path) {
+        let marker = dir.join(".cargo-ok");
+        let original = fs::metadata(&marker).unwrap().ino();
+        for fetch in [false, true] {
+            assert!(
+                matches!(
+                    probe_cargo_layout(tmp.path().to_str().unwrap(), Some("home"), fetch),
+                    Err(CrabinaryError::InvalidInput { .. })
+                ),
+                "fetch={fetch}, {dir:?}"
+            );
+            assert_eq!(fs::metadata(&marker).unwrap().ino(), original);
+            assert_eq!(fs::read(&marker).unwrap(), br#"{"v":1}"#);
+        }
+    }
+
+    #[test]
+    fn pinned_intact_archive_reuses_the_marked_source_in_place() {
+        let tmp = TempTestDir::new("reuse-marked");
+        let dir = marked_registry(&tmp);
+        let library = dir.join("src/lib.rs");
+        let original = fs::metadata(&library).unwrap().ino();
+        for fetch in [false, true] {
+            let AdapterResponse::CargoLayout { manifests, .. } =
+                probe_cargo_layout(tmp.path().to_str().unwrap(), Some("home"), fetch).unwrap()
+            else {
+                panic!("expected warm registry source")
+            };
+            assert_eq!(manifests.len(), 1);
+            assert_eq!(Path::new(&manifests[0].path), dir.join("Cargo.toml"));
+            assert_eq!(fs::metadata(&library).unwrap().ino(), original);
+            assert_eq!(fs::read(&library).unwrap(), b"pub fn dep() -> u32 { 7 }\n");
+        }
+    }
+
+    #[test]
+    fn pinned_marked_archive_rejects_an_added_build_script_without_removing_it() {
+        let tmp = TempTestDir::new("marked-build-script");
+        let dir = marked_registry(&tmp);
+        let script = dir.join("build.rs");
+        fs::write(&script, b"fn main() {}\n").unwrap();
+        reject_marked_tree(&tmp, &dir);
+        assert_eq!(fs::read(script).unwrap(), b"fn main() {}\n");
+    }
+
+    #[test]
+    fn pinned_marked_archive_rejects_same_size_source_edits_without_repair() {
+        let tmp = TempTestDir::new("marked-edited");
+        let dir = marked_registry(&tmp);
+        let library = dir.join("src/lib.rs");
+        let changed = b"pub fn dep() -> u32 { 8 }\n";
+        fs::write(&library, changed).unwrap();
+        reject_marked_tree(&tmp, &dir);
+        assert_eq!(fs::read(library).unwrap(), changed);
+    }
+
+    #[test]
+    fn pinned_marked_archive_requires_each_file_with_its_original_kind() {
+        let tmp = TempTestDir::new("marked-missing");
+        let dir = marked_registry(&tmp);
+        let library = dir.join("src/lib.rs");
+        fs::remove_file(&library).unwrap();
+        reject_marked_tree(&tmp, &dir);
+        assert!(!library.try_exists().unwrap());
+        fs::create_dir(&library).unwrap();
+        reject_marked_tree(&tmp, &dir);
+        assert!(library.is_dir());
+    }
+
+    #[test]
+    fn pinned_marked_archive_rejects_hidden_nested_links_and_empty_directories() {
+        let tmp = TempTestDir::new("marked-hidden");
+        let dir = marked_registry(&tmp);
+        let hidden = dir.join("src/.hidden");
+        let outside = tmp.write("outside", "unrelated");
+        std::os::unix::fs::symlink(&outside, &hidden).unwrap();
+        reject_marked_tree(&tmp, &dir);
+        assert_eq!(fs::read_link(&hidden).unwrap(), outside);
+        fs::remove_file(&hidden).unwrap();
+        fs::create_dir(&hidden).unwrap();
+        reject_marked_tree(&tmp, &dir);
+        assert!(hidden.is_dir());
     }
 
     #[test]

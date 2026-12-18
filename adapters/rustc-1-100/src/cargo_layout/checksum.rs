@@ -1,6 +1,8 @@
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fs::File;
 use std::io::Read;
+use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
 use crabinary::adapter::SnapshotHash;
@@ -10,13 +12,17 @@ use rustix::fs::{CWD, Dir, FileType, Mode, OFlags, ResolveFlags, openat2};
 
 use super::sources::invalid;
 
+fn sha256(file: impl Read, path: &Path) -> Result<SourceFileHash, CrabinaryError> {
+    SourceFileHash::new(SourceFileHashAlgorithm::Sha256, file)
+        .map_err(|err| CrabinaryError::io_path("checksum Cargo input", path, err))
+}
+
 pub(super) fn verify_digest(
     file: impl Read,
     path: &Path,
     expected: &str,
 ) -> Result<(), CrabinaryError> {
-    let digest = SourceFileHash::new(SourceFileHashAlgorithm::Sha256, file)
-        .map_err(|err| CrabinaryError::io_path("checksum Cargo input", path, err))?;
+    let digest = sha256(file, path)?;
     if digest.hash_bytes() != SnapshotHash::from_hex(expected)?.as_bytes() {
         return Err(invalid("Cargo input checksum mismatch"));
     }
@@ -44,22 +50,76 @@ pub(super) fn verify_unpacked(dir: &Path, locked: &str) -> Result<(), CrabinaryE
         ));
     }
 
+    visit_members(&root, dir, |path, file, kind| {
+        let name = path
+            .to_str()
+            .ok_or_else(|| invalid("non-UTF-8 Cargo source file name"))?;
+        if matches!(name, ".cargo-ok" | ".cargo-checksum.json") {
+            if !kind.is_file() {
+                return Err(invalid("Cargo source input is not a regular file"));
+            }
+        } else if kind.is_file() {
+            let digest = files
+                .remove(name)
+                .ok_or_else(|| invalid("unlisted Cargo source file"))?;
+            verify_digest(file, path, digest)?;
+        }
+        Ok(())
+    })?;
+    if !files.is_empty() {
+        return Err(invalid("missing Cargo source file listed in checksums"));
+    }
+    Ok(())
+}
+
+pub(super) fn verify_extracted(
+    dir: &Path,
+    prepared: &Path,
+    expected_members: usize,
+) -> Result<(), CrabinaryError> {
+    let root = source_root(dir, ResolveFlags::NO_SYMLINKS)?;
+    let archive = source_root(prepared, ResolveFlags::NO_SYMLINKS)?;
+    let mut marked = false;
+    let mut members = 0;
+    visit_members(&root, dir, |path, file, kind| {
+        if path == Path::new(".cargo-ok") {
+            marked = kind.is_file();
+            return Ok(());
+        }
+        let (expected, expected_kind) = open_entry(&archive, path)?;
+        if kind != expected_kind
+            || (kind.is_file()
+                && sha256(file, path)?.hash_bytes() != sha256(expected, path)?.hash_bytes())
+        {
+            return Err(invalid("registry source differs from the locked archive"));
+        }
+        members += 1;
+        Ok(())
+    })?;
+    if !marked || members != expected_members {
+        return Err(invalid("incomplete registry source for the locked archive"));
+    }
+    Ok(())
+}
+
+fn visit_members(
+    root: &File,
+    dir: &Path,
+    mut visit: impl FnMut(&Path, &File, std::fs::FileType) -> Result<(), CrabinaryError>,
+) -> Result<(), CrabinaryError> {
     let read_error = |err: rustix::io::Errno| {
         CrabinaryError::io_path("read Cargo source directory", dir, err.into())
     };
-    let mut stack = vec![(Dir::read_from(&root).map_err(read_error)?, 0)];
-    let mut path = String::new();
+    let mut stack = vec![(Dir::read_from(root).map_err(read_error)?, 0)];
+    let mut path = Vec::new();
     while let Some((entries, prefix)) = stack.last_mut() {
         let Some(entry) = entries.next() else {
             stack.pop();
             continue;
         };
         let entry = entry.map_err(read_error)?;
-        let name = entry
-            .file_name()
-            .to_str()
-            .map_err(|_| invalid("non-UTF-8 Cargo source file name"))?;
-        if matches!(name, "." | "..") {
+        let name = entry.file_name().to_bytes();
+        if matches!(name, b"." | b"..") {
             continue;
         }
         if !matches!(
@@ -69,25 +129,31 @@ pub(super) fn verify_unpacked(dir: &Path, locked: &str) -> Result<(), CrabinaryE
             return Err(invalid("unsafe Cargo source entry"));
         }
         path.truncate(*prefix);
-        path.push_str(name);
-        let bookkeeping = matches!(path.as_str(), ".cargo-ok" | ".cargo-checksum.json");
-        let (file, kind) = open_entry(&root, &path)?;
-        if kind.is_dir() && !bookkeeping {
-            path.push('/');
+        path.extend_from_slice(name);
+        let relative = Path::new(OsStr::from_bytes(&path));
+        let (file, kind) = open_entry(root, relative)?;
+        if !kind.is_dir() && !kind.is_file() {
+            return Err(invalid("unsafe Cargo source entry"));
+        }
+        visit(relative, &file, kind)?;
+        if kind.is_dir() {
+            path.push(b'/');
             stack.push((Dir::new(file).map_err(read_error)?, path.len()));
-        } else if !kind.is_file() {
-            return Err(invalid("Cargo source input is not a regular file"));
-        } else if !bookkeeping {
-            let digest = files
-                .remove(path.as_str())
-                .ok_or_else(|| invalid("unlisted Cargo source file"))?;
-            verify_digest(file, Path::new(&path), digest)?;
         }
     }
-    if !files.is_empty() {
-        return Err(invalid("missing Cargo source file listed in checksums"));
-    }
     Ok(())
+}
+
+pub(super) fn source_root(dir: &Path, resolve: ResolveFlags) -> Result<File, CrabinaryError> {
+    openat2(
+        CWD,
+        dir,
+        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+        resolve,
+    )
+    .map(File::from)
+    .map_err(|err| CrabinaryError::io_path("open Cargo source directory", dir, err.into()))
 }
 
 fn package_files<'a>(
@@ -96,15 +162,7 @@ fn package_files<'a>(
     metadata: &'a mut String,
     resolve: ResolveFlags,
 ) -> Result<(File, FileChecksums<'a>), CrabinaryError> {
-    let root = openat2(
-        CWD,
-        dir,
-        OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-        resolve,
-    )
-    .map(File::from)
-    .map_err(|err| CrabinaryError::io_path("open Cargo source directory", dir, err.into()))?;
+    let root = source_root(dir, resolve)?;
     member(&root, ".cargo-checksum.json")?
         .read_to_string(metadata)
         .map_err(|err| CrabinaryError::io_path("read Cargo source checksums", dir, err))?;
@@ -121,14 +179,14 @@ fn member(root: &File, name: &str) -> Result<File, CrabinaryError> {
     if name.split('/').any(|part| matches!(part, "" | "." | "..")) {
         return Err(invalid("invalid Cargo source file path"));
     }
-    let (file, kind) = open_entry(root, name)?;
+    let (file, kind) = open_entry(root, Path::new(name))?;
     if !kind.is_file() {
         return Err(invalid("Cargo source input is not a regular file"));
     }
     Ok(file)
 }
 
-fn open_entry(root: &File, name: &str) -> Result<(File, std::fs::FileType), CrabinaryError> {
+fn open_entry(root: &File, name: &Path) -> Result<(File, std::fs::FileType), CrabinaryError> {
     let file = File::from(
         openat2(
             root,
@@ -139,7 +197,7 @@ fn open_entry(root: &File, name: &str) -> Result<(File, std::fs::FileType), Crab
         )
         .map_err(|_| CrabinaryError::InvalidInput {
             context: "Cargo source",
-            detail: format!("missing or unsafe Cargo source file: {name}"),
+            detail: format!("missing or unsafe Cargo source file: {}", name.display()),
         })?,
     );
     let kind = file
