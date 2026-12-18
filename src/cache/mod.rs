@@ -1,55 +1,25 @@
-//! Content-addressed generation store and dependency validation (`SPEC.md` 4, 6).
+//! Content-addressed generation store and ordered dependency validation (`SPEC.md` 4, 6).
 
-use std::path::{Path, PathBuf};
+mod manifest;
+mod policy;
+mod read_log;
+mod store;
 
-use crate::adapter::{ReuseDecision, SavedDisk, UnitId};
-use crate::error::CrabinaryError;
-
-/// Handle to the local shared artifact store rooted at a mode-`0700` directory.
-#[derive(Clone, Debug)]
-pub struct GenerationStore {
-    root: PathBuf,
-}
-
-impl GenerationStore {
-    /// Opens or initializes a generation store at `root`.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CrabinaryError::Unimplemented`] until Wave 1 implements the cache store.
-    pub fn open(_root: PathBuf) -> Result<Self, CrabinaryError> {
-        Err(CrabinaryError::Unimplemented(
-            "cache::GenerationStore::open",
-        ))
-    }
-
-    /// Returns the filesystem root of the store.
-    #[must_use]
-    pub fn root(&self) -> &Path {
-        &self.root
-    }
-
-    /// Looks up a published generation for `unit` against a [`SavedDisk`] snapshot.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`CrabinaryError::Unimplemented`] until Wave 1 implements `K1`/`K2` lookup.
-    pub fn lookup(
-        &self,
-        _unit: UnitId,
-        _snapshot: SavedDisk,
-    ) -> Result<ReuseDecision, CrabinaryError> {
-        Err(CrabinaryError::Unimplemented(
-            "cache::GenerationStore::lookup",
-        ))
-    }
-}
-
-/// Resolves the default store directory from `CRABINARY_STORE_DIR`, `XDG_CACHE_HOME`, or `HOME`.
-///
-/// # Errors
-///
-/// Returns [`CrabinaryError::Unimplemented`] until Wave 1 implements store initialization.
-pub fn default_store_dir() -> Result<PathBuf, CrabinaryError> {
-    Err(CrabinaryError::Unimplemented("cache::default_store_dir"))
-}
+pub use manifest::{
+    GenerationManifest, K1Input, LOGICAL_TARGET, LOGICAL_WORKSPACE, MANIFEST_FORMAT_VERSION,
+    StoredArtifactEntry, UpstreamArtifactKey, compute_k1, hash_dir_tree, is_safe_relative_subpath,
+    remap_arg_to_logical, remap_from_logical, remap_to_logical,
+};
+pub use policy::{
+    BucketStats, BuildPolicySnapshot, CachePolicyKind, CostSample, DEFAULT_MIN_POLICY_SAMPLES,
+    PolicyDecision, PolicySampleLedger, ReadOutcome, RejectionReason, fixed33_default_for_query,
+};
+pub use read_log::{
+    DepReadResolver, OrderedValidationOutcome, is_negative_lookup_kind, record_negative_lookup,
+    validate_ordered,
+};
+pub use store::{
+    CachePublishStatus, ComparisonLease, GcReport, GenerationLease, GenerationRequest,
+    GenerationStore, LookupResult, MaterializeMethod, PublishOutcome, StagedGeneration,
+    default_store_dir,
+};
