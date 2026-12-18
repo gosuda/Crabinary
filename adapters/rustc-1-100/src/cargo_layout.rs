@@ -48,9 +48,18 @@ pub fn probe_cargo_layout(
 
     let invocation = fs::canonicalize(&ws_root)
         .map_err(|err| CrabinaryError::io_path("resolve Cargo invocation", &ws_root, err))?;
-    let selected_home = invocation.join(resolve_cargo_home(cargo_home_override)?);
-    let home = CargoHome::resolve(&selected_home)?;
-    let config = CargoConfig::discover(&invocation, &selected_home)?;
+    let selected_home = layout_path(invocation.join(resolve_cargo_home(cargo_home_override)?))?;
+    let target_override = ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"]
+        .into_iter()
+        .find_map(|key| env::var_os(key).filter(|value| !value.is_empty()))
+        .map(|target| layout_path(invocation.join(target)))
+        .transpose()?;
+    let home = CargoHome::resolve(Path::new(&selected_home))?;
+    let config = CargoConfig::discover(&invocation, home.selected)?;
+    let target_dir = match target_override {
+        Some(path) => path,
+        None => layout_path(config.target_dir.as_path())?,
+    };
     let registry = Path::new(&home.storage).join("registry");
     let mut sources = PackageSources {
         config: &config,
@@ -60,23 +69,22 @@ pub fn probe_cargo_layout(
     };
     let manifests = sources.discover(&invocation, fetch_if_missing)?;
     sources.check_home()?;
-    let target_dir = ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"]
-        .into_iter()
-        .find_map(|key| env::var_os(key).filter(|value| !value.is_empty()))
-        .map(|target| invocation.join(target));
     Ok(AdapterResponse::CargoLayout {
         cargo_home: sources.home.storage,
-        registry_src: sources.src.display().to_string(),
-        registry_cache: sources.cache.display().to_string(),
-        vendor_dir: config.sources.vendor_dir().map(|p| p.display().to_string()),
-        target_dir: target_dir
-            .as_ref()
-            .unwrap_or(&config.target_dir)
-            .display()
-            .to_string(),
+        registry_src: layout_path(sources.src)?,
+        registry_cache: layout_path(sources.cache)?,
+        vendor_dir: config.sources.vendor_dir().map(layout_path).transpose()?,
+        target_dir,
         config_files: config.files,
         manifests,
     })
+}
+
+fn layout_path(path: impl Into<PathBuf>) -> Result<String, CrabinaryError> {
+    path.into()
+        .into_os_string()
+        .into_string()
+        .map_err(|_| invalid("Cargo layout path is not UTF-8"))
 }
 
 fn resolve_cargo_home(override_home: Option<&str>) -> Result<PathBuf, CrabinaryError> {
@@ -115,10 +123,7 @@ impl<'a> CargoHome<'a> {
             Err(err) if err.kind() == ErrorKind::NotFound => (selected.to_owned(), None),
             Err(err) => return Err(CrabinaryError::io_path("resolve Cargo home", selected, err)),
         };
-        let storage = path
-            .into_os_string()
-            .into_string()
-            .map_err(|_| invalid("Cargo home is not a UTF-8 path"))?;
+        let storage = layout_path(path)?;
         Ok(Self {
             selected,
             storage,
@@ -246,7 +251,7 @@ impl PackageSources<'_> {
                 }
                 continue;
             };
-            let manifest_path = path.display().to_string();
+            let manifest_path = layout_path(path.as_path())?;
             let canonical = match location {
                 Location::Registry(_) => path,
                 Location::Directory(_) => fs::canonicalize(&path).map_err(|err| {

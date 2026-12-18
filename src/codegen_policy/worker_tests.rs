@@ -938,6 +938,130 @@ fn missing_companion_and_changed_auto_traits_force_fresh_svh_across_processes() 
     worker.shutdown().unwrap();
 }
 
+fn probe_layout_env(
+    ws: &Workspace,
+    cargo_home: Option<&str>,
+    vars: &[(&str, &Path)],
+) -> crate::adapter::AdapterResponse {
+    use crate::adapter::{AdapterRequest, AdapterResponse};
+    use crate::wire::{DEFAULT_MAX_FRAME_BYTES, WireReader, read_frame, write_frame};
+
+    let mut bytes = Vec::new();
+    AdapterRequest::ProbeCargoLayout {
+        workspace_root: ws.path(),
+        cargo_home,
+        fetch_if_missing: false,
+    }
+    .encode(&mut WireWriter::clear(&mut bytes))
+    .unwrap();
+    let mut child = Command::new(adapter_binary())
+        .arg("--ipc")
+        .env_remove("CARGO_HOME")
+        .env_remove("HOME")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .envs(vars.iter().copied())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    write_frame(&mut child.stdin.take().unwrap(), &bytes).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let mut stdout = output.stdout.as_slice();
+    let frame = read_frame(&mut stdout, &mut bytes, DEFAULT_MAX_FRAME_BYTES)
+        .unwrap()
+        .unwrap();
+    let mut reader = WireReader::new(frame);
+    let response = AdapterResponse::decode(&mut reader).unwrap();
+    reader.finish().unwrap();
+    assert_eq!(stdout, b"");
+    response
+}
+
+#[test]
+fn boundary_layout_rejects_only_selected_non_utf8_paths_before_config_discovery() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+    use std::os::unix::fs::{DirBuilderExt, symlink};
+
+    use crate::adapter::AdapterResponse;
+
+    let root = Path::new("/tmp").join(format!("worker-layout-bytes-{}", std::process::id()));
+    fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+    let ws = Workspace(root);
+    let storage = ws.0.join("storage");
+    let home = storage.join(".cargo");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir(storage.join("vendor")).unwrap();
+    let config = home.join("config.toml");
+    fs::write(
+        &config,
+        "[build]\ntarget-dir = 'out'\n[source.local]\ndirectory = 'vendor'\n",
+    )
+    .unwrap();
+    let valid = ws.0.join("alias-\u{fffd}");
+    let invalid = ws.0.join(OsStr::from_bytes(b"alias-\xff"));
+    symlink(&storage, &valid).unwrap();
+    symlink(&storage, &invalid).unwrap();
+    let valid_home = valid.join(".cargo");
+    let invalid_home = invalid.join(".cargo");
+    let selected = Some(valid_home.to_str().unwrap());
+    let AdapterResponse::CargoLayout {
+        cargo_home,
+        vendor_dir,
+        target_dir,
+        config_files,
+        ..
+    } = probe_layout_env(&ws, selected, &[("CARGO_HOME", &invalid_home)])
+    else {
+        panic!("an explicit Cargo home must override the environment");
+    };
+    assert_eq!(Path::new(&cargo_home), home);
+    assert_eq!(vendor_dir.map(PathBuf::from), Some(valid.join("vendor")));
+    assert_eq!(Path::new(&target_dir), valid.join("out"));
+    let logical_config = valid_home.join("config.toml");
+    assert!(
+        config_files
+            .iter()
+            .any(|file| Path::new(file) == logical_config)
+    );
+
+    let reply = probe_layout_env(
+        &ws,
+        None,
+        &[
+            ("HOME", &invalid),
+            ("CARGO_HOME", &valid_home),
+            ("CARGO_BUILD_TARGET_DIR", &invalid),
+            ("CARGO_TARGET_DIR", Path::new("chosen")),
+        ],
+    );
+    std::assert_matches!(reply, AdapterResponse::CargoLayout { cargo_home, target_dir, .. }
+        if Path::new(&cargo_home) == home && Path::new(&target_dir) == ws.0.join("chosen"));
+
+    let reject_selected = || {
+        let replies = [
+            ("CARGO_HOME", &invalid_home, None),
+            ("HOME", &invalid, None),
+            ("CARGO_TARGET_DIR", &invalid, selected),
+            ("CARGO_BUILD_TARGET_DIR", &invalid, selected),
+        ]
+        .map(|(key, path, override_home)| {
+            (key, probe_layout_env(&ws, override_home, &[(key, path)]))
+        });
+        assert!(
+            replies.iter().all(|(_, reply)| matches!(reply,
+                AdapterResponse::Error { code: 1, message } if message.contains("UTF-8")
+            )),
+            "{replies:?}"
+        );
+    };
+    reject_selected();
+    fs::write(config, "[invalid").unwrap();
+    reject_selected();
+}
+
 #[test]
 fn offline_layout_matches_vendor_identity_and_rejects_wrong_versions() {
     let ws = Workspace::new("vendor");

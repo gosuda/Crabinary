@@ -73,7 +73,7 @@ impl CargoConfig {
             self.target_dir = base.join(target);
         }
         self.sources.read(&doc, base)?;
-        self.files.push(path.display().to_string());
+        self.files.push(super::layout_path(path)?);
         stack.pop();
         Ok(())
     }
