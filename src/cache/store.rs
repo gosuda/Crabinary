@@ -706,7 +706,7 @@ impl GenerationStore {
     }
 
     fn verify_artifacts(&self, m: &impl ManifestRecord) -> Result<(), CrabinaryError> {
-        for entry in m.artifacts().filter(|a| a.mandatory) {
+        for entry in m.artifacts().filter(|a| !a.optional_omitted) {
             self.verify_artifact(entry)?;
         }
         Ok(())
@@ -775,7 +775,7 @@ impl GenerationStore {
         Ok(Eligibility::Pinned((manifest, pins)))
     }
 
-    /// Checks eligibility and mandatory outputs before resolving each candidate's reads in order.
+    /// Checks eligibility and all stored outputs before resolving each candidate's reads in order.
     /// Validation stops at the first divergence and rechecks the publication and parents before grant.
     /// A hit grants reuse; an intact divergent candidate is pinned only for proof comparison.
     ///

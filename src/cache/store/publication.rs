@@ -5,9 +5,9 @@ use rustix::io::Errno;
 
 use super::{
     CachePublishStatus, CrabinaryError, Disputes, GenerationManifest, ManifestPin, PublishOutcome,
-    ReadOutcome, SnapshotHash, StagedGeneration, conflict, ensure_private_dir, entries, invalid,
-    load_manifest, lock_current, open_immutable, open_lock_file, replace, sync_parent, unique_dir,
-    validate_manifest, verify_blob, write_synced_readonly_file,
+    ReadOutcome, SnapshotHash, StagedGeneration, artifact_failure, conflict, ensure_private_dir,
+    entries, invalid, load_manifest, lock_current, open_immutable, open_lock_file, replace,
+    sync_parent, unique_dir, validate_manifest, verify_blob, write_synced_readonly_file,
 };
 
 enum PublishError {
@@ -157,19 +157,26 @@ impl StagedGeneration<'_> {
                 Err(err) => return Err(write_error(err)),
             }
         }
-        let ReadOutcome::Stored((mut existing, original)) = load_manifest(&dst, k1, gen_key, None)?
-        else {
+        let repair = |exclusive: Result<(), CrabinaryError>| -> Result<_, PublishError> {
             exclusive?;
             self.store.isolate_rejected(k1, gen_key, &dst)?;
             install().map_err(write_error)?;
             sync_parent(&dst).map_err(PublishError::Write)?;
-            return Ok(PublishOutcome::Published { k1, gen_key });
+            Ok(PublishOutcome::Published { k1, gen_key })
+        };
+        let ReadOutcome::Stored((mut existing, original)) = load_manifest(&dst, k1, gen_key, None)?
+        else {
+            return repair(exclusive);
         };
         if self.request.matches(&existing)
             && existing.deterministic_outputs_digest() == manifest.deterministic_outputs_digest()
             && let Some(enriched) = merge_optional(&mut existing, manifest)
         {
-            self.store.verify_artifacts(&existing)?;
+            if let Err(error) = self.store.verify_artifacts(&existing) {
+                artifact_failure(error)?;
+                self.store.verify_artifacts(manifest)?;
+                return repair(exclusive);
+            }
             exclusive?;
             if enriched {
                 let merged = self.staging_dir.join("enriched.manifest");

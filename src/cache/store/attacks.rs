@@ -1380,6 +1380,201 @@ fn equal_upstream_bytes_do_not_conflict_across_ordered_lineages() {
     );
 }
 
+const NAMES: &[u8] = b"symbol names";
+
+fn stage_names(staged: &mut StagedGeneration<'_>, record: &mut GenerationManifest) {
+    record.artifacts.push(StoredArtifactEntry {
+        kind: ArtifactKind::Other,
+        logical_path: "$TARGET/debug/names".into(),
+        blob_digest: staged.stage_blob_bytes(NAMES).unwrap(),
+        byte_len: NAMES.len() as u64,
+        mandatory: false,
+        optional_omitted: false,
+    });
+}
+
+fn publish_names(store: &GenerationStore) -> GenerationManifest {
+    let mut staged = stage(store);
+    let mut record = sample();
+    stage_names(&mut staged, &mut record);
+    staged.commit(&record, || Ok(true)).unwrap();
+    record
+}
+
+#[test]
+fn pinned_damaged_optional_value_blocks_reuse_until_unleased_quarantine_and_repair() {
+    for reason in [
+        RejectionReason::MissingMandatoryFile,
+        RejectionReason::CorruptDigest,
+    ] {
+        let store = sandbox();
+        let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+        let record = publish_names(&store);
+        let observer = lookup(&store).outcome.into_stored().unwrap();
+        let reader = lookup(&store).outcome.into_stored().unwrap();
+        let names = &record.artifacts[1];
+        let path = store.blob_path(names.blob_digest);
+        fs::remove_file(&path).unwrap();
+        if reason == RejectionReason::CorruptDigest {
+            fs::write(&path, b"broken names").unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o444)).unwrap();
+        }
+        assert_eq!(
+            observer.read_optional_artifact(names),
+            ReadOutcome::Rejected(reason)
+        );
+        let rejected = lookup(&store);
+        assert!(matches!(rejected.outcome, ReadOutcome::Rejected(r) if r == reason));
+        assert!(rejected.isolated_path.is_none());
+        drop(observer);
+
+        let changed = store
+            .lookup_k1(request(), &mut |_: &DepReadEntry<'_>| Some(None))
+            .unwrap();
+        assert!(changed.comparison.is_none());
+        assert!(changed.isolated_path.is_none());
+        assert_eq!(
+            reader.read_optional_artifact(&record.artifacts[0]),
+            ReadOutcome::Stored(PAYLOAD.to_vec())
+        );
+        drop(reader);
+
+        let isolated = lookup(&store);
+        assert_eq!(isolated.decision, ReuseDecision::RecomputedCorruptIsolated);
+        assert!(isolated.isolated_path.unwrap().is_dir());
+        assert_eq!(lookup(&store).decision, ReuseDecision::RecomputedCacheMiss);
+        publish_names(&store);
+        let repaired = lookup(&store).outcome.into_stored().unwrap();
+        assert_eq!(repaired.gen_key(), record.generation_key());
+        assert_eq!(
+            repaired.read_optional_artifact(names),
+            ReadOutcome::Stored(NAMES.to_vec())
+        );
+    }
+}
+
+#[test]
+fn pinned_optional_damage_during_resolution_withholds_hits_and_comparisons() {
+    for observed in [Some(hash(b"mod a;")), None] {
+        let store = sandbox();
+        let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+        publish_names(&store);
+        let result = store
+            .lookup_k1(request(), &mut |_: &DepReadEntry<'_>| {
+                fs::remove_file(store.blob_path(hash(NAMES))).unwrap();
+                Some(observed)
+            })
+            .unwrap();
+        assert!(matches!(
+            result.outcome,
+            ReadOutcome::Rejected(RejectionReason::MissingMandatoryFile)
+        ));
+        assert!(result.comparison.is_none());
+        assert_eq!(result.decision, ReuseDecision::RecomputedCorruptIsolated);
+    }
+}
+
+#[test]
+fn pinned_optional_loss_during_recheck_blocks_parent_and_output_admission() {
+    for parent_loses_value in [true, false] {
+        let store = sandbox();
+        let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+        if parent_loses_value {
+            publish_names(&store);
+        } else {
+            publish(&store, &sample()).unwrap();
+        }
+        let mut child = sample();
+        let parent = lookup(&store).outcome.into_stored().unwrap();
+        child.k1 = hash(b"child");
+        child.predecessor_generations.push(parent.gen_key());
+        let plan = GenerationRequest {
+            k1: child.k1,
+            predecessors: &[&parent],
+            ..request()
+        };
+        let mut staged = store.begin_stage(plan).unwrap();
+        if !parent_loses_value {
+            stage_names(&mut staged, &mut child);
+        }
+        let missing = store.blob_path(hash(NAMES));
+        let result = staged.commit_or_degrade(&child, true, || {
+            fs::remove_file(&missing).unwrap();
+            Ok(true)
+        });
+        assert!(
+            matches!(result, Err(CrabinaryError::Io { source, path: Some(path), .. })
+            if source.kind() == io::ErrorKind::NotFound && path == missing)
+        );
+        assert!(
+            !store
+                .manifest_path(child.k1, child.generation_key())
+                .try_exists()
+                .unwrap()
+        );
+    }
+}
+
+#[test]
+fn pinned_republication_can_omit_a_damaged_optional_value_but_not_evict_a_reader() {
+    let store = sandbox();
+    let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+    let mut omitted = publish_names(&store);
+    let reader = lookup(&store).outcome.into_stored().unwrap();
+    let names = &mut omitted.artifacts[1];
+    fs::remove_file(store.blob_path(names.blob_digest)).unwrap();
+    names.optional_omitted = true;
+    names.blob_digest = SnapshotHash::ZERO;
+    names.byte_len = 0;
+    assert!(
+        matches!(publish(&store, &omitted), Err(CrabinaryError::Io { source, .. })
+        if source.kind() == io::ErrorKind::WouldBlock)
+    );
+    drop(reader);
+    assert!(matches!(
+        publish(&store, &omitted),
+        Ok(PublishOutcome::Published { .. })
+    ));
+    let successor = lookup(&store).outcome.into_stored().unwrap();
+    assert_eq!(successor.manifest(), &omitted);
+    assert_eq!(
+        successor.read_optional_artifact(&omitted.artifacts[1]),
+        ReadOutcome::IntentionallyOmitted
+    );
+    drop(successor);
+    let enriched = publish_names(&store);
+    assert_eq!(
+        lookup(&store).outcome.into_stored().unwrap().manifest(),
+        &enriched
+    );
+}
+
+#[test]
+fn pinned_optional_io_error_does_not_retire_a_valid_generation() {
+    let store = sandbox();
+    let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+    let record = publish_names(&store);
+    let blob = store.blob_path(hash(NAMES));
+    fs::set_permissions(&blob, fs::Permissions::from_mode(0o000)).unwrap();
+    let result = store.lookup_k1(request(), &mut |_: &DepReadEntry<'_>| {
+        Some(Some(hash(b"mod a;")))
+    });
+    let retry = publish(&store, &sample());
+    fs::set_permissions(&blob, fs::Permissions::from_mode(0o444)).unwrap();
+    assert!(
+        matches!(result, Err(CrabinaryError::Io { source, .. }) if source.kind() == io::ErrorKind::PermissionDenied)
+    );
+    assert!(
+        matches!(retry, Err(CrabinaryError::Io { source, .. }) if source.kind() == io::ErrorKind::PermissionDenied)
+    );
+    let current = lookup(&store).outcome.into_stored().unwrap();
+    assert_eq!(current.manifest(), &record);
+    assert_eq!(
+        current.read_optional_artifact(&record.artifacts[1]),
+        ReadOutcome::Stored(NAMES.to_vec())
+    );
+}
+
 #[test]
 fn admitted_optional_outputs_accumulate_across_republication_and_gc() {
     let store = sandbox();
