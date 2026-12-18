@@ -432,6 +432,70 @@ fn pinned_completion_uses_the_resolved_path_spelling_for_reexports() {
 }
 
 #[test]
+fn resolve_completion_block_imports_shadow_captures_only_in_their_value_scope() {
+    let text = "fn original() -> u16 { 1 }
+        mod api {
+            pub fn x() -> i32 { 2 }
+            pub type OnlyType = bool;
+        }
+        fn f(x: u8) {
+            let _direct = || { use crate::original as x; x() };
+            let _plain = || { use crate::api::x; x() };
+            let _group = || {
+                xray();
+                use crate::{api::{x as xray}, original as x};
+                move || x()
+            };
+            let _local = || { let x = true; use crate::original as x; x };
+            let _sibling = || { { use crate::original as x; x(); } x };
+            let _type = || { use crate::api::OnlyType as x; x };
+            let _raw = || { use crate::original as r#type; r#type() };
+        }";
+    let mut ask = session(text);
+    for (prefix, label, kind, ty) in [
+        ("_direct = || { use crate::original as x; x", "x", 3, "u16"),
+        ("_plain = || { use crate::api::x; x", "x", 3, "i32"),
+        ("_group = || {\n                x", "x", 3, "u16"),
+        ("_group = || {\n                x", "xray", 3, "i32"),
+        ("move || x", "x", 3, "u16"),
+        ("true; use crate::original as x; x", "x", 6, "bool"),
+        ("x(); } x", "x", 6, "u8"),
+        ("OnlyType as x; x", "x", 6, "u8"),
+        ("as r#type; r#ty", "r#type", 3, "u16"),
+    ] {
+        let byte_offset = offset(text, prefix);
+        let payload = ask(OverlayQuery::Completion { byte_offset }).unwrap();
+        let completion = CompletionPayload::from_payload_bytes(&payload).unwrap();
+        let mut matches = completion.items.iter().filter(|item| item.label == label);
+        let item = matches.next().unwrap();
+        assert_eq!(item.kind, kind, "{prefix}");
+        assert_eq!(
+            item.detail.as_deref().unwrap().split_whitespace().last(),
+            Some(ty),
+            "{prefix}"
+        );
+        assert!(matches.next().is_none(), "{prefix}");
+    }
+}
+
+#[test]
+fn resolve_completion_raw_qualified_segments_keep_the_resolved_alias_and_exclude_locals() {
+    let text = "mod b { pub use crate::original as r#type; }
+        pub fn original() {}
+        fn f(typo: u8) { b::r#type(); }";
+    let mut ask = session(text);
+    for prefix in ["b::", "b::r", "b::r#", "b::r#ty", "b::r#type"] {
+        let byte_offset = offset(text, prefix);
+        let payload = ask(OverlayQuery::Completion { byte_offset }).unwrap();
+        let completion = CompletionPayload::from_payload_bytes(&payload).unwrap();
+        let [item] = completion.items.as_slice() else {
+            panic!("expected only the qualified function at {prefix}");
+        };
+        assert_eq!((item.label.as_str(), item.kind), ("r#type", 3), "{prefix}");
+    }
+}
+
+#[test]
 fn boundary_closure_completion_follows_visible_bindings_only_until_an_item() {
     let text = "fn x() {}
         fn xray() {}

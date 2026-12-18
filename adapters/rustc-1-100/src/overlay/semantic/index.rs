@@ -15,8 +15,12 @@ use crate::overlay::normalize_overlay_path;
 
 mod scopes;
 
+fn def_hash(tcx: TyCtxt<'_>, id: DefId) -> u128 {
+    u128::from_le_bytes(tcx.def_path_hash(id).0.to_le_bytes())
+}
+
 fn def_key(tcx: TyCtxt<'_>, id: DefId) -> DefTargetKey {
-    DefTargetKey::Def(u128::from_le_bytes(tcx.def_path_hash(id).0.to_le_bytes()))
+    DefTargetKey::Def(def_hash(tcx, id))
 }
 
 pub(super) fn extract_semantic_index_from_tcx(

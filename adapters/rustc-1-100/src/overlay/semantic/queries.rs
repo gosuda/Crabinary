@@ -201,6 +201,7 @@ fn build_completions(
         .rmatch_indices(|c: char| !c.is_alphanumeric() && c != '_')
         .next()
         .map_or(0, |(idx, c)| idx + c.len());
+    let start = prefix[..start].strip_suffix("r#").map_or(start, str::len);
     let typed = &prefix[start..];
     let before = prefix[..start].trim_end();
     let contains = |span: &OverlaySpan| {
@@ -258,7 +259,16 @@ fn build_completions(
             scope.capture_parent.map(|parent| &source.bodies[parent])
         }) {
             for (range, binding) in scope.bindings.iter().rev() {
-                if contains(range) {
+                if !contains(range) {
+                    continue;
+                }
+                if let DefTargetKey::Def(key) = binding
+                    && let Some(imports) = source.modules.get(key)
+                {
+                    for (name, target) in imports {
+                        add(target, Some(name), 0);
+                    }
+                } else {
                     add(binding, None, 0);
                 }
             }
