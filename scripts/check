@@ -241,13 +241,14 @@ def collect_private_children(tokens: list[tuple[str, int, int]], children: set[s
             depth += 1
         elif tok in (")", "]", "}"):
             depth -= 1
-        elif depth == 0 and tok == "mod" and idx + 1 < len(tokens):
+        elif tok == "mod" and idx + 1 < len(tokens):
             name = tokens[idx + 1][0]
             if not is_ident_start(name[0]):
                 continue
             sub = name.removeprefix("r#")
             if idx > 0 and tokens[idx - 1][0] == "pub":
-                public_mods.add(sub)
+                if depth == 0:
+                    public_mods.add(sub)
             else:
                 children.add(sub)
     children.difference_update(public_mods)
@@ -417,29 +418,29 @@ def check_module_boundaries(
 
 
 def check_direct_module_visibility(errors: list[str]) -> None:
-    declarations = tokenize_rust(
+    direct = (
         "pub(crate) mod stats { pub fn median() {} } "
         "pub mod api { pub mod r#stats {} } "
         "const _: &str = stringify!(pub mod stats {}); "
         "const _: &str = stringify![pub mod stats {}]; "
-        "pub mod r#visible;",
-        "src/measurement/mod.rs",
-        errors,
+        "pub mod r#visible;"
     )
-    children = {"visible"}
-    collect_private_children(declarations, children)
+    macro = "macro_rules! define { () => { mod r#stats { pub fn median() {} } } } define!();"
     imports = tokenize_rust(
         "pub mod measurement; use measurement::stats::median; "
         "pub fn run() { median(); crate::measurement::visible::run(); }",
         "src/lib.rs",
         errors,
     )
-    findings: list[str] = []
-    check_module_boundaries(imports, "src/lib.rs", {"measurement": children}, findings)
-    if len(findings) != 1 or not findings[0].endswith(
-        "deep import into private submodule `crate::measurement::stats`"
-    ):
-        errors.append(f"expected only a deep import into measurement::stats, got {findings}")
+    for source, children in ((direct, {"visible"}), (macro, set())):
+        declarations = tokenize_rust(source, "src/measurement/mod.rs", errors)
+        collect_private_children(declarations, children)
+        findings: list[str] = []
+        check_module_boundaries(imports, "src/lib.rs", {"measurement": children}, findings)
+        if len(findings) != 1 or not findings[0].endswith(
+            "deep import into private submodule `crate::measurement::stats`"
+        ):
+            errors.append(f"{source}: expected only a deep import into measurement::stats, got {findings}")
 
 
 def main() -> int:
