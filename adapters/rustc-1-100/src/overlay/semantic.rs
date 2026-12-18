@@ -27,36 +27,38 @@ mod tests;
 struct Inputs {
     physical_root: Option<PathBuf>,
     unverified_scope: bool,
-    disk_aliases: Vec<PathBuf>,
+    source_aliases: Vec<(PathBuf, PathBuf)>,
     sources: HashMap<PathBuf, SnapshotHash>,
     dependencies: HashMap<PathBuf, SnapshotHash>,
     lookups: HashMap<PathBuf, bool>,
 }
 
 impl Inputs {
-    fn contains_disk_path(&self, path: &Path) -> bool {
+    fn contains_disk_path(&self, read: &Path, edit: &Path) -> bool {
         let Some(root) = &self.physical_root else {
             return false;
         };
-        path.canonicalize()
-            .is_ok_and(|target| target.starts_with(root))
+        edit.canonicalize().is_ok_and(|target| {
+            target.starts_with(root)
+                && (read == edit || read.canonicalize().is_ok_and(|actual| actual == target))
+        })
     }
 
-    fn contains_overlay_path(&self, mut path: &Path) -> bool {
-        while path
+    fn contains_overlay_path(&self, mut read: &Path, mut edit: &Path) -> bool {
+        while edit
             .symlink_metadata()
             .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
         {
-            let Some(parent) = path.parent() else {
+            if read.file_name() != edit.file_name() {
+                return false;
+            }
+            let (Some(read_parent), Some(edit_parent)) = (read.parent(), edit.parent()) else {
                 return false;
             };
-            path = if parent.as_os_str().is_empty() {
-                Path::new(".")
-            } else {
-                parent
-            };
+            read = read_parent;
+            edit = edit_parent;
         }
-        self.contains_disk_path(path)
+        self.contains_disk_path(read, edit)
     }
 }
 
@@ -81,11 +83,16 @@ impl FileLoader for OverlayFileLoader {
     }
 
     fn read_file(&self, path: &Path) -> io::Result<String> {
-        let norm = normalize_lexically(&self.ws_root.join(path));
+        let spelling = if path.is_absolute() {
+            std::borrow::Cow::Borrowed(path)
+        } else {
+            std::borrow::Cow::Owned(self.ws_root.join(path))
+        };
+        let norm = normalize_lexically(&spelling);
         let overlay = self.overlays.get(&norm);
-        let text = match overlay {
-            Some(text) => text.to_string(),
-            None => self.real.read_file(path)?,
+        let (text, read) = match overlay {
+            Some(text) => (text.to_string(), spelling.as_ref()),
+            None => (self.real.read_file(path)?, path),
         };
         let hash = SnapshotHash::hash_bytes(text.as_bytes());
         let mut inputs = self
@@ -101,14 +108,14 @@ impl FileLoader for OverlayFileLoader {
             return Ok(text);
         }
         let local = if overlay.is_some() {
-            inputs.contains_overlay_path(&norm)
+            inputs.contains_overlay_path(read, &norm)
         } else {
-            if path != norm {
-                inputs.disk_aliases.push(path.to_owned());
-            }
-            inputs.contains_disk_path(&norm) && (path == norm || inputs.contains_disk_path(path))
+            inputs.contains_disk_path(read, &norm)
         };
         if local {
+            if read != norm {
+                inputs.source_aliases.push((read.to_owned(), norm.clone()));
+            }
             inputs.sources.insert(norm, hash);
         } else {
             inputs.unverified_scope = true;
@@ -204,6 +211,13 @@ pub(super) struct SemanticIndex {
 
 impl SemanticIndex {
     pub(super) fn current(&self, overlays: &HashMap<PathBuf, Arc<str>>) -> bool {
+        let local = |read: &Path, edit: &Path| {
+            if overlays.contains_key(edit) {
+                self.inputs.contains_overlay_path(read, edit)
+            } else {
+                self.inputs.contains_disk_path(read, edit)
+            }
+        };
         !self.has_errors
             && !self.inputs.unverified_scope
             && self
@@ -223,16 +237,10 @@ impl SemanticIndex {
                 })
             && self
                 .inputs
-                .disk_aliases
+                .source_aliases
                 .iter()
-                .all(|path| self.inputs.contains_disk_path(path))
-            && self.inputs.sources.keys().all(|path| {
-                if overlays.contains_key(path) {
-                    self.inputs.contains_overlay_path(path)
-                } else {
-                    self.inputs.contains_disk_path(path)
-                }
-            })
+                .all(|(read, edit)| local(read, edit))
+            && self.inputs.sources.keys().all(|path| local(path, path))
     }
 
     fn record_occurrence(&mut self, span: &OverlaySpan, target: DefTargetKey, shorthand: bool) {

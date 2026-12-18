@@ -1164,6 +1164,105 @@ fn pinned_rename_revalidates_a_warm_directory_link_with_identical_bytes() {
     client.shutdown().unwrap();
 }
 
+const ROUTED_HELPER: &str = "pub fn original() {}";
+
+fn routed_rename<'a>(ws: &'a Workspace, destination: &str) -> InspectOverlayRequest<'a> {
+    fs::create_dir(ws.0.join("dir")).unwrap();
+    fs::create_dir_all(ws.0.join("sub/dir")).unwrap();
+    for file in ["helper.rs", "sub/helper.rs"] {
+        fs::write(ws.0.join(file), ROUTED_HELPER).unwrap();
+    }
+    std::os::unix::fs::symlink(destination, ws.0.join("link")).unwrap();
+    let text = r#"#[path="link/../helper.rs"] mod helper; pub fn run() { helper::original() }"#;
+    overlay(
+        ws,
+        text,
+        OverlayQuery::Rename {
+            byte_offset: u32::try_from(text.find("original").unwrap()).unwrap(),
+            new_name: "replacement",
+        },
+    )
+}
+
+fn assert_routed_files_untouched(ws: &Workspace) {
+    for file in ["helper.rs", "sub/helper.rs"] {
+        assert_eq!(fs::read_to_string(ws.0.join(file)).unwrap(), ROUTED_HELPER);
+    }
+    assert!(!ws.0.join("lib.rs").exists());
+}
+
+#[test]
+fn resolve_rename_rejects_a_warm_internal_retarget_even_with_identical_bytes() {
+    let ws = Workspace::new("rename-internal-retarget");
+    let req = routed_rename(&ws, "dir");
+    let mut client = worker("semantic");
+    let reply = client.inspect_overlay(&req).unwrap();
+    let rename = RenamePayload::from_payload_bytes(&reply.payload).unwrap();
+    assert!(
+        reply.complete && rename.refusal_reason.is_none(),
+        "{rename:?}"
+    );
+    assert_eq!(rename.edits.len(), 2);
+    for (file, text) in [("lib.rs", req.document_text), ("helper.rs", ROUTED_HELPER)] {
+        let path = ws.0.join(file);
+        let edit = rename
+            .edits
+            .iter()
+            .find(|edit| Path::new(&edit.file) == path)
+            .unwrap();
+        let start = usize::try_from(edit.byte_start).unwrap();
+        let end = usize::try_from(edit.byte_end).unwrap();
+        assert_eq!(&text[start..end], "original");
+        assert_eq!(edit.new_text, "replacement");
+        assert_eq!(
+            edit.expected_file_hash,
+            Some(SnapshotHash::hash_bytes(text.as_bytes()))
+        );
+    }
+    assert_routed_files_untouched(&ws);
+
+    let link = ws.0.join("link");
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("sub/dir", link).unwrap();
+    let stale = client.inspect_overlay(&req).unwrap();
+    let refused = RenamePayload::from_payload_bytes(&stale.payload).unwrap();
+    assert!(
+        !stale.complete && refused.refusal_reason.is_some() && refused.edits.is_empty(),
+        "{refused:?}"
+    );
+    assert_routed_files_untouched(&ws);
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn resolve_rename_refuses_a_cold_internal_path_mismatch_on_disk_or_under_an_overlay() {
+    let ws = Workspace::new("rename-internal-mismatch");
+    let req = routed_rename(&ws, "sub/dir");
+    let mut client = worker("semantic");
+    for open in [false, true] {
+        if open {
+            client
+                .sync_overlay(&crate::adapter::UnsavedOverlay::new(
+                    req.base,
+                    req.session_id,
+                    req.document_generation,
+                    ws.0.join("helper.rs"),
+                    req.document_version,
+                    ROUTED_HELPER.to_owned(),
+                ))
+                .unwrap();
+        }
+        let reply = client.inspect_overlay(&req).unwrap();
+        let refused = RenamePayload::from_payload_bytes(&reply.payload).unwrap();
+        assert!(
+            refused.refusal_reason.is_some() && refused.edits.is_empty(),
+            "open={open}: {refused:?}"
+        );
+        assert_routed_files_untouched(&ws);
+    }
+    client.shutdown().unwrap();
+}
+
 #[test]
 fn pinned_rename_does_not_treat_a_dangling_link_as_a_new_document() {
     let ws = Workspace::new("rename-dangling");
