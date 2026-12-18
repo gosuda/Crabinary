@@ -1,8 +1,8 @@
 use std::path::{Path, PathBuf};
 
-use crabinary::adapter::{InlayHintItem, OverlaySpan, SemanticTokenSpan};
+use crabinary::adapter::{InlayHintItem, OverlaySpan, SEMANTIC_TOKEN_TYPES, SemanticTokenSpan};
 use rustc_hir as hir;
-use rustc_hir::def::Res;
+use rustc_hir::def::{CtorOf, DefKind, Res};
 use rustc_hir::def_id::DefId;
 use rustc_hir::intravisit::{self as hir_visit, Visitor as HirVisitor};
 use rustc_middle::hir::nested_filter;
@@ -170,6 +170,44 @@ fn span_to_overlay_span(sm: &SourceMap, ws_root: &Path, span: Span) -> Option<Ov
     })
 }
 
+fn type_token_role(res: Res) -> Option<&'static str> {
+    match res {
+        Res::PrimTy(_)
+        | Res::SelfTyAlias { .. }
+        | Res::Def(DefKind::TyAlias | DefKind::AssocTy | DefKind::ForeignTy | DefKind::Union, _) => {
+            Some("type")
+        }
+        Res::SelfCtor(_) | Res::Def(DefKind::Struct | DefKind::Ctor(CtorOf::Struct, _), _) => {
+            Some("struct")
+        }
+        Res::Def(DefKind::Enum, _) => Some("enum"),
+        Res::Def(DefKind::Trait | DefKind::TraitAlias, _) => Some("interface"),
+        Res::SelfTyParam { .. } | Res::Def(DefKind::TyParam, _) => Some("typeParameter"),
+        Res::Def(DefKind::Variant | DefKind::Ctor(CtorOf::Variant, _), _) => Some("enumMember"),
+        _ => None,
+    }
+}
+
+fn semantic_token_type(res: Res) -> Option<u32> {
+    let role = match res {
+        Res::ToolMod | Res::OpenMod(_) | Res::Def(DefKind::Mod | DefKind::ExternCrate, _) => {
+            "namespace"
+        }
+        Res::Def(DefKind::Fn, _) => "function",
+        Res::Def(DefKind::AssocFn, _) => "method",
+        Res::Def(DefKind::Field, _) => "property",
+        Res::Def(DefKind::Macro(_), _) => "macro",
+        Res::Local(_)
+        | Res::Def(
+            DefKind::Static { .. } | DefKind::Const | DefKind::AssocConst | DefKind::ConstParam,
+            _,
+        ) => "variable",
+        _ => type_token_role(res)?,
+    };
+    let index = SEMANTIC_TOKEN_TYPES.iter().position(|&name| name == role)?;
+    u32::try_from(index).ok()
+}
+
 struct HirSemanticVisitor<'a, 'tcx> {
     local_document: Option<&'a Path>,
     tcx: TyCtxt<'tcx>,
@@ -196,11 +234,14 @@ impl HirSemanticVisitor<'_, '_> {
         }
     }
 
-    fn record_token(&mut self, span: &OverlaySpan, token_type: u32, modifiers: u32) {
+    fn record_token(&mut self, span: &OverlaySpan, res: Res) {
         let len = span.byte_end.saturating_sub(span.byte_start);
         if len == 0 {
             return;
         }
+        let Some(token_type) = semantic_token_type(res) else {
+            return;
+        };
         self.index
             .tokens_by_file
             .entry(PathBuf::from(&span.file))
@@ -209,12 +250,12 @@ impl HirSemanticVisitor<'_, '_> {
                 byte_start: span.byte_start,
                 byte_len: len,
                 token_type,
-                token_modifiers: modifiers,
+                token_modifiers: 0,
             });
     }
 
-    fn record_res(&mut self, res: Res, use_span: OverlaySpan, token_type: u32) {
-        self.record_token(&use_span, token_type, 0);
+    fn record_res(&mut self, res: Res, use_span: OverlaySpan) {
+        self.record_token(&use_span, res);
         let Some(key) = self.target(res) else { return };
         self.index.record_occurrence(&use_span, key);
         if let Res::Def(_, def_id) = res
@@ -395,7 +436,7 @@ impl<'tcx> HirVisitor<'tcx> for HirSemanticVisitor<'_, 'tcx> {
                 span: span.clone(),
                 contents: hover,
             });
-            self.record_token(&span, 11, 0);
+            self.record_token(&span, Res::Local(canonical_hir_id));
             self.index.record_occurrence(&span, key);
         }
         hir_visit::walk_pat(self, pat);
@@ -415,16 +456,12 @@ impl<'tcx> HirVisitor<'tcx> for HirSemanticVisitor<'_, 'tcx> {
 
             match expr.kind {
                 hir::ExprKind::Path(ref path @ hir::QPath::TypeRelative(_, segment)) => {
-                    self.record_path(typeck.qpath_res(path, expr.hir_id), segment.ident.span, 11);
+                    self.record_path(typeck.qpath_res(path, expr.hir_id), segment.ident.span);
                 }
                 hir::ExprKind::Field(_, ident) => self.record_field_label(ident),
                 hir::ExprKind::MethodCall(seg, recv, args, call_span) => {
-                    if let Some(def_id) = typeck.type_dependent_def_id(expr.hir_id) {
-                        self.record_path(
-                            Res::Def(hir::def::DefKind::AssocFn, def_id),
-                            seg.ident.span,
-                            8,
-                        );
+                    if let Some((kind, def_id)) = typeck.type_dependent_def(expr.hir_id) {
+                        self.record_path(Res::Def(kind, def_id), seg.ident.span);
                         self.receiver(recv, seg.ident.span, def_id);
                         self.record_call(def_id, call_span, args, 1);
                     }
@@ -476,10 +513,10 @@ impl<'tcx> HirVisitor<'tcx> for HirSemanticVisitor<'_, 'tcx> {
         if let Some((last, prefix)) = path.segments.split_last() {
             for segment in prefix {
                 if let Res::Def(_, _) = segment.res {
-                    self.record_path(segment.res, segment.ident.span, 1);
+                    self.record_path(segment.res, segment.ident.span);
                 }
             }
-            self.record_path(path.res, last.ident.span, 11);
+            self.record_path(path.res, last.ident.span);
         } else if let Some(target) = self.target(path.res) {
             self.index.unmapped.insert(target);
         }

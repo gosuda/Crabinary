@@ -3192,6 +3192,22 @@ impl SignatureHelpPayload {
     }
 }
 
+/// Ordered LSP legend indexed by [`SemanticTokenSpan::token_type`].
+pub const SEMANTIC_TOKEN_TYPES: &[&str] = &[
+    "type",
+    "namespace",
+    "struct",
+    "enum",
+    "interface",
+    "typeParameter",
+    "enumMember",
+    "function",
+    "method",
+    "property",
+    "macro",
+    "variable",
+];
+
 /// Semantic token entry returned by [`OverlayQuery::SemanticTokens`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct SemanticTokenSpan {
@@ -3199,7 +3215,7 @@ pub struct SemanticTokenSpan {
     pub byte_start: u32,
     /// UTF-8 byte length of the token.
     pub byte_len: u32,
-    /// Token type legend index.
+    /// Index into [`SEMANTIC_TOKEN_TYPES`].
     pub token_type: u32,
     /// Bitset of token modifier legend indices.
     pub token_modifiers: u32,

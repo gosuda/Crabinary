@@ -7,9 +7,9 @@ use rustc_span::Span;
 use super::{BodyScope, DefTargetKey, HirSemanticVisitor, def_key, span_to_overlay_span};
 
 impl<'tcx> HirSemanticVisitor<'_, 'tcx> {
-    pub(super) fn record_path(&mut self, res: Res, span: Span, token_type: u32) {
+    pub(super) fn record_path(&mut self, res: Res, span: Span) {
         if let Some(use_span) = span_to_overlay_span(self.sm(), self.ws_root, span) {
-            self.record_res(res, use_span, token_type);
+            self.record_res(res, use_span);
         } else if let Some(target) = self.target(res) {
             self.index.unmapped.insert(target);
         }

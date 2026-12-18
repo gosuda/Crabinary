@@ -1,6 +1,6 @@
 use crabinary::adapter::{
     CompletionPayload, DocumentSymbolsPayload, FoldingRangesPayload, HoverPayload,
-    InlayHintsPayload, LocationsPayload, RenamePayload, SelectionRangesPayload,
+    InlayHintsPayload, LocationsPayload, RenamePayload, SelectionRangesPayload, SemanticTokenSpan,
     SemanticTokensPayload, SignatureHelpPayload, U32SliceView, WorkspaceSymbolsPayload,
 };
 
@@ -328,6 +328,49 @@ fn semantic_worker_symbols_signature_tokens_and_inlay_hints_work_across_overlays
             .0
             .len(),
         0
+    );
+}
+
+#[test]
+fn resolved_tokens_distinguish_a_function_from_its_shadowing_local_across_edits() {
+    let _guard = TEST_COMPILER_LOCK.lock().unwrap();
+    let tmp = TempTestDir::new("overlay-resolved-tokens");
+    let initial = "fn café() {}\npub fn démo() { let café = café(); café }\n";
+    let revised = "fn café() {}\npub fn démo() { café(); let café = café; café() }\n";
+    tmp.write("src/lib.rs", initial);
+    let ws = tmp.path().display().to_string();
+    let mut state = OverlaySessionState::default();
+    let mut args_buf = Vec::new();
+    let args = str_list_view(&["--edition=2024", "--crate-type=lib"], &mut args_buf);
+    let mut check = |version: u8, text: &str, expected: &[SemanticTokenSpan]| {
+        let req = InspectOverlayRequest {
+            document_version: version.into(),
+            ..inspect_req(
+                version.into(),
+                1,
+                &ws,
+                text,
+                true,
+                args,
+                OverlayQuery::SemanticTokens,
+            )
+        };
+        let (complete, payload) = query_payload(&mut state, &req);
+        assert!(complete, "version {version}");
+        let tokens = SemanticTokensPayload::from_payload_bytes(&payload).unwrap();
+        assert_eq!(tokens.0.as_slice(), expected, "version {version}");
+    };
+    let token = |byte_start, token_type| SemanticTokenSpan {
+        byte_start,
+        byte_len: 5,
+        token_type,
+        token_modifiers: 0,
+    };
+    check(1, initial, &[token(35, 11), token(43, 7), token(52, 11)]);
+    check(
+        2,
+        revised,
+        &[token(31, 7), token(44, 11), token(52, 7), token(59, 11)],
     );
 }
 
