@@ -11,9 +11,10 @@ use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LOCAL_CRATE};
 use rustc_metadata::METADATA_HEADER;
 use rustc_middle::mir::Body;
+use rustc_middle::mir::visit::Visitor;
 use rustc_middle::mono::MonoItem;
 use rustc_middle::ty::{self, TyCtxt, TypingEnv};
-use rustc_span::Span;
+use rustc_span::{BytePos, CachingSourceMapView, Span, char_width};
 use rustc_trait_selection::infer::{InferCtxtExt, TyCtxtInferExt};
 
 /// Fixed byte offset of the 16-byte SVH `Fingerprint` after `METADATA_HEADER` + two `u64` positions.
@@ -289,6 +290,8 @@ pub fn compute_i09_summary(tcx: TyCtxt<'_>) -> I09Summary {
     let mut const_hasher = blake3::Hasher::new();
     let mut generic_hasher = blake3::Hasher::new();
     let mut inline_hasher = blake3::Hasher::new();
+    let mut generic_positions = MirPositions::default();
+    let mut inline_positions = MirPositions::default();
     let mut vtable_hasher = blake3::Hasher::new();
 
     let mut local_defs: Vec<_> = tcx.hir_crate_items(()).definitions().collect();
@@ -335,17 +338,25 @@ pub fn compute_i09_summary(tcx: TyCtxt<'_>) -> I09Summary {
             DefKind::Fn | DefKind::AssocFn | DefKind::Closure | DefKind::SyntheticCoroutineBody
         ) && tcx.is_mir_available(def_id)
         {
-            if tcx.generics_of(def_id).requires_monomorphization(tcx) {
-                hash_mir_body(tcx, def_id, &mut generic_hasher);
+            let (hasher, positions) = if tcx.generics_of(def_id).requires_monomorphization(tcx) {
+                (&mut generic_hasher, &mut generic_positions)
             } else if tcx.cross_crate_inlinable(local_def) {
-                hash_mir_body(tcx, def_id, &mut inline_hasher);
-            }
+                (&mut inline_hasher, &mut inline_positions)
+            } else {
+                continue;
+            };
+            hash_mir_body(tcx, def_id, hasher);
+            positions.visit_span(tcx.def_span(def_id));
+            positions.visit_body(tcx.optimized_mir(def_id));
         }
 
         if is_exported && def_kind == DefKind::Trait && tcx.is_dyn_compatible(def_id) {
             hash_trait_vtable(tcx, def_id, &mut vtable_hasher);
         }
     }
+
+    generic_positions.hash(tcx, &mut generic_hasher);
+    inline_positions.hash(tcx, &mut inline_hasher);
 
     I09Summary {
         metadata_hash: finalize_hash(&meta_hasher),
@@ -588,6 +599,78 @@ fn hash_exported_const(tcx: TyCtxt<'_>, def_id: DefId, hasher: &mut blake3::Hash
         let _ = write!(buf, "|val={eval:?}");
     }
     hasher.update(buf.as_bytes());
+}
+
+/// Keep the MIR visit ordinal when sorting positions so each instruction remains
+/// bound to its own location. Source order lets us measure each line prefix once.
+#[derive(Default)]
+struct MirPositions(Vec<(BytePos, usize)>);
+
+impl Visitor<'_> for MirPositions {
+    fn visit_span(&mut self, span: Span) {
+        if span.is_dummy() {
+            return;
+        }
+        self.0.push((span.lo(), self.0.len()));
+        self.0.push((span.hi(), self.0.len()));
+        if span.from_expansion()
+            && let Some(caller) = span.ctxt().outer_expn().expansion_cause()
+        {
+            self.0.push((caller.lo(), self.0.len()));
+        }
+    }
+}
+
+impl MirPositions {
+    fn hash(mut self, tcx: TyCtxt<'_>, hasher: &mut blake3::Hasher) {
+        if self.0.is_empty() {
+            return;
+        }
+        self.0.sort_unstable();
+        let mut map = CachingSourceMapView::new(tcx.sess.source_map());
+        let mut previous_file = None;
+        let mut cursor = 0;
+        let mut char_column = 0_usize;
+        let mut display_column = 0;
+        let mut unresolved = false;
+        for (pos, ordinal) in self.0 {
+            let Some((file, line, column)) = map.byte_pos_to_line_and_col(pos) else {
+                unresolved = true;
+                break;
+            };
+            if previous_file != Some(file.start_pos) {
+                hash_field(hasher, &format!("{:?}", file.stable_id));
+                previous_file = Some(file.start_pos);
+            }
+            let line_start = pos.0 - column.0;
+            if cursor < line_start {
+                cursor = line_start;
+                char_column = 0;
+                display_column = 0;
+            }
+            let start = (cursor - file.start_pos.0) as usize;
+            let end = file.relative_position(pos).0 as usize;
+            if file.cnum == LOCAL_CRATE {
+                let Some(part) = file.src.as_ref().and_then(|src| src.get(start..end)) else {
+                    unresolved = true;
+                    break;
+                };
+                for ch in part.chars() {
+                    char_column += 1;
+                    display_column += char_width(ch);
+                }
+            }
+            cursor = pos.0;
+            hasher.update(&ordinal.to_le_bytes());
+            hasher.update(&line.to_le_bytes());
+            hasher.update(&column.0.to_le_bytes());
+            hasher.update(&char_column.to_le_bytes());
+            hasher.update(&display_column.to_le_bytes());
+        }
+        if unresolved && tcx.needs_metadata() {
+            hasher.update(&tcx.crate_hash(LOCAL_CRATE).as_u128().to_le_bytes());
+        }
+    }
 }
 
 fn hash_mir_body<'tcx>(tcx: TyCtxt<'tcx>, def_id: DefId, hasher: &mut blake3::Hasher) {

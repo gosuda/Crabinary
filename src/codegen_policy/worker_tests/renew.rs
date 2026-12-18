@@ -17,6 +17,115 @@ fn rustc(ws: &Workspace, args: &[&str]) {
     );
 }
 
+fn bounds_location(ws: &Workspace, args: &[&str]) -> (u32, u32) {
+    fs::write(
+        ws.0.join("bounds.rs"),
+        r#"
+#[cfg(local_source)]
+#[path = "lib.rs"]
+mod probe;
+fn main() {
+    std::panic::set_hook(Box::new(|info| {
+        let loc = info.location().unwrap();
+        assert!(loc.file().ends_with("lib.rs"));
+        println!("{}:{}", loc.line(), loc.column());
+    }));
+    probe::get(&[0_u8], 1);
+}
+"#,
+    )
+    .unwrap();
+    rustc(ws, args);
+    let run = Command::new(ws.0.join("bounds")).output().unwrap();
+    assert!(!run.status.success());
+    let stdout = std::str::from_utf8(&run.stdout).unwrap();
+    let (line, column) = stdout.trim().split_once(':').unwrap();
+    (line.parse().unwrap(), column.parse().unwrap())
+}
+
+#[test]
+fn contract_repack_requires_current_generic_and_inline_source_positions() {
+    let ws = Workspace::new("exported-positions");
+    let rebuilt = Workspace::new("exported-positions-rebuilt");
+    let src = ws.0.join("lib.rs");
+    let write_source = |pad: &str| {
+        fs::write(
+            &src,
+            format!(
+                "#[inline(never)] fn pad() -> u32 {{ {pad} }} \
+                 pub fn get<T>(a: &[T], i: usize) -> &T {{ &a[i] }} \
+                 #[inline(always)] pub fn read(a: &[u8], i: usize) -> u8 {{ a[i] }}\n"
+            ),
+        )
+        .unwrap();
+    };
+    let mut args = Vec::new();
+    let mut req = compile(
+        &ws,
+        &src,
+        list(
+            &["--edition=2024", "--crate-type=rlib", "-Cdebuginfo=2"],
+            &mut args,
+        ),
+    );
+    req.emit_kind = "link,metadata";
+    let mut client = AdapterClient::spawn_binary(adapter_binary()).unwrap();
+    write_source("let _ = \"ab\"; 1 + 1");
+    let prior = client.compile_unit(&req).unwrap();
+    assert!(prior.success, "{}", prior.stderr);
+    let downstream = ["--extern", "probe=libprobe.rlib", "bounds.rs"];
+    let local = ["--cfg", "local_source", "bounds.rs"];
+    let (line, column) = bounds_location(&ws, &downstream);
+    assert_eq!(bounds_location(&ws, &local), (line, column));
+    req.out_dir = rebuilt.path();
+    req.repack_svh = Some(prior.repack_evidence(req.config_id, ws.path()).unwrap());
+
+    write_source("let _ = \"ab\"; 1 + 2");
+    let same = client.compile_unit(&req).unwrap();
+    assert!(same.success && same.svh_repacked, "{}", same.stderr);
+
+    for (pad, expected_column, output, args) in [
+        (
+            "let _ = \"ab\";\n1 + 1",
+            None,
+            &rebuilt,
+            downstream.as_slice(),
+        ),
+        (
+            "let _ = \"é\"; 1 + 1",
+            Some(column - 1),
+            &rebuilt,
+            downstream.as_slice(),
+        ),
+        (
+            "let _ = \"ab\";\t1 + 1",
+            Some(column + 3),
+            &ws,
+            local.as_slice(),
+        ),
+    ] {
+        write_source(pad);
+        let changed = client.compile_unit(&req).unwrap();
+        assert!(changed.success, "{}", changed.stderr);
+        let location = bounds_location(output, args);
+        if let Some(expected) = expected_column {
+            assert_eq!(location, (line, expected));
+        } else {
+            assert_eq!(location.0, line + 1);
+        }
+        assert!(
+            !changed.svh_repacked,
+            "old location {line}:{column}, now {location:?}"
+        );
+        assert_ne!(
+            prior.i09.generic_bodies_hash,
+            changed.i09.generic_bodies_hash
+        );
+        assert_ne!(prior.i09.inline_bodies_hash, changed.i09.inline_bodies_hash);
+    }
+    client.shutdown().unwrap();
+}
+
 fn build_observer(ws: &Workspace, external_output: &str) -> PathBuf {
     let log = ws.0.join("invocations");
     fs::write(ws.0.join("observer.rs"), format!(r#"
