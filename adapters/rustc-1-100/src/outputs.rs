@@ -16,6 +16,7 @@ use crate::svh::{CRATE_HASH_LEN, patch_rlib_svh, patch_rmeta_svh, read_rlib_svh,
 
 type Identity = (u64, u64, i64, i64, u64);
 type UnitFiles = HashMap<PathBuf, (ArtifactKind, Identity)>;
+type CompanionDigests = HashMap<String, (ArtifactKind, SnapshotHash, u64)>;
 
 pub(crate) struct Outputs {
     stem: String,
@@ -27,7 +28,7 @@ enum Prior {
     Leased(UnitFiles),
     InPlace {
         saved: Vec<ProducedArtifact>,
-        companions: HashMap<PathBuf, (File, std::time::SystemTime)>,
+        companions: CompanionDigests,
         svh: [u8; CRATE_HASH_LEN],
     },
 }
@@ -54,24 +55,9 @@ impl Prior {
             .collect::<Result<Vec<_>, _>>()
             .ok()?;
         let svh = snapshot_svh(&saved, before)?;
-        let companions = before
-            .iter()
-            .filter(|(_, (kind, _))| {
-                matches!(
-                    kind,
-                    ArtifactKind::Dwo | ArtifactKind::Object | ArtifactKind::Other
-                )
-            })
-            .filter_map(|(path, (_, stamp))| {
-                let file = File::open(path).ok()?;
-                let meta = file.metadata().ok()?;
-                let modified = meta.modified().ok()?;
-                (identity(&meta) == *stamp).then(|| (path.clone(), (file, modified)))
-            })
-            .collect();
         Some(Self::InPlace {
             saved,
-            companions,
+            companions: capture_companions(before),
             svh,
         })
     }
@@ -109,19 +95,13 @@ impl Prior {
                         prior.push(saved.swap_remove(i));
                         continue;
                     }
-                    let path = Path::new(&art.path);
-                    let (file, modified) = companions.remove(path)?;
-                    let old = file.metadata().ok()?;
-                    let fresh = fs::metadata(path).ok()?;
-                    if old.modified().ok()? != modified
-                        || (old.dev(), old.ino()) == (fresh.dev(), fresh.ino())
-                    {
+                    let (path, (kind, digest, byte_len)) = companions.remove_entry(&art.path)?;
+                    if kind != art.kind {
                         return None;
                     }
-                    let (digest, byte_len) = digest_file(file, path).ok()?;
                     prior.push(ProducedArtifact {
-                        kind: art.kind,
-                        path: art.path.clone(),
+                        kind,
+                        path,
                         digest,
                         byte_len,
                         mandatory: true,
@@ -131,6 +111,29 @@ impl Prior {
             }
         }
     }
+}
+
+fn capture_companions(before: &UnitFiles) -> CompanionDigests {
+    before
+        .iter()
+        .filter(|(_, (kind, _))| {
+            matches!(
+                kind,
+                ArtifactKind::Dwo | ArtifactKind::Object | ArtifactKind::Other
+            )
+        })
+        .filter_map(|(path, (kind, stamp))| {
+            let mut file = File::open(path).ok()?;
+            if identity(&file.metadata().ok()?) != *stamp {
+                return None;
+            }
+            let (digest, byte_len) = digest_file(&mut file, path).ok()?;
+            if identity(&file.metadata().ok()?) != *stamp || !unchanged(before, path, *kind) {
+                return None;
+            }
+            Some((path.to_str()?.to_owned(), (*kind, digest, byte_len)))
+        })
+        .collect()
 }
 
 impl Outputs {
@@ -331,13 +334,14 @@ fn unit_files(dir: &Path, stem: &str) -> Result<UnitFiles, CrabinaryError> {
 }
 
 fn digest(path: &Path) -> Result<(SnapshotHash, u64), CrabinaryError> {
-    let file = File::open(path).map_err(|err| CrabinaryError::io_path("open output", path, err))?;
-    digest_file(file, path)
+    let mut file =
+        File::open(path).map_err(|err| CrabinaryError::io_path("open output", path, err))?;
+    digest_file(&mut file, path)
 }
 
-fn digest_file(mut file: File, path: &Path) -> Result<(SnapshotHash, u64), CrabinaryError> {
+fn digest_file(file: &mut File, path: &Path) -> Result<(SnapshotHash, u64), CrabinaryError> {
     let mut hasher = blake3::Hasher::new();
-    let len = io::copy(&mut file, &mut hasher)
+    let len = io::copy(file, &mut hasher)
         .map_err(|err| CrabinaryError::io_path("hash output", path, err))?;
     Ok((SnapshotHash::from_bytes(*hasher.finalize().as_bytes()), len))
 }
@@ -371,6 +375,26 @@ mod tests {
 
     use super::*;
     use crate::tests::{TempTestDir, config_id, saved_disk, unit_id};
+
+    #[test]
+    fn capture_skips_only_the_replaced_companion() -> Result<(), CrabinaryError> {
+        let dir = TempTestDir::new("companion-identity");
+        let debug = dir.write("probe.unit.rcgu.dwo", "debug");
+        let object = dir.write("probe.unit.rcgu.o", "code");
+        let before = unit_files(dir.path(), "probe")?;
+        let replacement = dir.write("replacement", "code");
+        fs::rename(replacement, &object)
+            .map_err(|err| CrabinaryError::io_path("replace object", &object, err))?;
+
+        assert_eq!(
+            capture_companions(&before),
+            HashMap::from([(
+                debug.display().to_string(),
+                (ArtifactKind::Dwo, SnapshotHash::hash_bytes(b"debug"), 5),
+            )])
+        );
+        Ok(())
+    }
 
     #[test]
     fn fresh_cgu_notes_are_not_mandatory_outputs() -> Result<(), CrabinaryError> {
