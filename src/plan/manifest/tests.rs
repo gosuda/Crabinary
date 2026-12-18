@@ -611,6 +611,176 @@ fn host_features_split_only_with_modern_resolvers() -> Result<(), Box<dyn std::e
     Ok(())
 }
 
+fn assert_target_roots(plan: &BuildPlan, expected: &[(&str, UnitMode)]) {
+    assert_eq!(plan.roots.len(), expected.len());
+    for &(name, mode) in expected {
+        assert!(
+            plan.units.iter().any(|unit| {
+                unit.target_name == name && unit.mode == mode && plan.roots.contains(&unit.unit_id)
+            }),
+            "missing {name} ({mode:?}) for {:?}",
+            plan.command
+        );
+    }
+}
+
+#[test]
+fn boundary_all_targets_preserve_the_union_of_enabled_harnesses() -> Result<(), CrabinaryError> {
+    use UnitMode::{CustomHarness, Harness, Normal};
+
+    let mut input = base_input(
+        "[package]\nname='app'\nedition='2024'\n[lib]\ntest=false\ndoctest=false\nbench=true\n\
+         [[bin]]\nname='worker'\nbench=false\n\
+         [[test]]\nname='disabled'\ntest=false\n\
+         [[bench]]\nname='manual'\nbench=false\n\
+         [[bench]]\nname='timer'\nharness=false",
+        "",
+    );
+    input.files = &[
+        "src/lib.rs",
+        "src/bin/worker.rs",
+        "tests/disabled.rs",
+        "benches/manual.rs",
+        "benches/timer.rs",
+        "examples/demo.rs",
+    ];
+    for command in [PlanCommand::Build, PlanCommand::Check, PlanCommand::Test] {
+        input.command = command;
+        input.options.targets = &[TargetSelection::Bench(None)];
+        assert_target_roots(
+            &plan_from_saved_disk(&input)?,
+            &[("app", Harness), ("timer", CustomHarness)],
+        );
+        input.options.targets = &[TargetSelection::Test(None)];
+        assert_target_roots(&plan_from_saved_disk(&input)?, &[("worker", Harness)]);
+        input.options.targets = &[];
+        if command == PlanCommand::Test {
+            assert_target_roots(
+                &plan_from_saved_disk(&input)?,
+                &[("worker", Harness), ("demo", Normal)],
+            );
+            input.options.targets = &[TargetSelection::All];
+            assert_target_roots(
+                &plan_from_saved_disk(&input)?,
+                &[
+                    ("app", Harness),
+                    ("worker", Harness),
+                    ("demo", Harness),
+                    ("timer", CustomHarness),
+                ],
+            );
+        } else {
+            assert_target_roots(
+                &plan_from_saved_disk(&input)?,
+                &[("app", Normal), ("worker", Normal)],
+            );
+            input.options.targets = &[TargetSelection::All];
+            assert_target_roots(
+                &plan_from_saved_disk(&input)?,
+                &[
+                    ("app", Normal),
+                    ("app", Harness),
+                    ("worker", Normal),
+                    ("worker", Harness),
+                    ("demo", Normal),
+                    ("timer", CustomHarness),
+                ],
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn boundary_disabled_harnesses_leave_aggregate_builds_as_no_ops() -> Result<(), CrabinaryError> {
+    let mut input = base_input("[package]\nname='app'\n[lib]\ntest=false\nbench=false", "");
+    for command in [PlanCommand::Build, PlanCommand::Check] {
+        input.command = command;
+        input.options.targets = &[TargetSelection::All];
+        assert_target_roots(&plan_from_saved_disk(&input)?, &[("app", UnitMode::Normal)]);
+        for selector in [TargetSelection::Bench(None), TargetSelection::Test(None)] {
+            let targets = [selector];
+            let mut filtered = input;
+            filtered.options.targets = &targets;
+            let plan = plan_from_saved_disk(&filtered)?;
+            assert_target_roots(&plan, &[]);
+            assert_eq!(plan.units, []);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn boundary_test_requirement_uses_the_renamed_target_dependency_not_the_build_feature()
+-> Result<(), CrabinaryError> {
+    for (features, enabled) in [("[]", false), ("['fast']", true)] {
+        let manifest = format!(
+            "[package]\nname='sample'\nedition='2024'\n\
+             [dependencies]\nrenamed={{package='engine',path='engine',features={features}}}\n\
+             [build-dependencies]\nrenamed={{package='engine',path='engine',features=['fast']}}\n\
+             [[test]]\nname='it'\nrequired-features=['renamed/fast']"
+        );
+        let mut input = base_input(&manifest, "");
+        input.command = PlanCommand::Test;
+        input.files = &["src/lib.rs", "build.rs", "tests/it.rs", "engine/src/lib.rs"];
+        input.member_manifests = &[(
+            "engine/Cargo.toml",
+            "[package]\nname='engine'\n[features]\nfast=[]",
+        )];
+        input.package_filter = &["sample"];
+        let plan = plan_from_saved_disk(&input)?;
+        assert_eq!(
+            plan.units.iter().any(|unit| {
+                unit.kind == TargetKind::IntegrationTest && plan.roots.contains(&unit.unit_id)
+            }),
+            enabled
+        );
+        input.options.targets = &[TargetSelection::Test(Some("it"))];
+        if enabled {
+            assert_target_roots(&plan_from_saved_disk(&input)?, &[("it", UnitMode::Harness)]);
+        } else {
+            assert!(matches!(
+                plan_from_saved_disk(&input),
+                Err(CrabinaryError::InvalidInput { .. })
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn boundary_optional_requirements_follow_activation_and_transitive_features()
+-> Result<(), CrabinaryError> {
+    let mut input = base_input(
+        "[package]\nname='sample'\nedition='2024'\n\
+         [dependencies]\nrenamed={package='engine',path='engine',optional=true}\n\
+         [features]\nuse-engine=['dep:renamed']\nboost=['renamed?/turbo']\n\
+         [[test]]\nname='it'\nrequired-features=['renamed/fast']",
+        "",
+    );
+    input.files = &["src/lib.rs", "tests/it.rs", "engine/src/lib.rs"];
+    input.package_filter = &["sample"];
+    input.member_manifests = &[(
+        "engine/Cargo.toml",
+        "[package]\nname='engine'\n[features]\nturbo=['fast']\nfast=[]",
+    )];
+    input.command = PlanCommand::Check;
+    input.options.targets = &[TargetSelection::Test(None)];
+    for features in [&["boost"][..], &["use-engine"][..]] {
+        input.features = features;
+        assert_target_roots(
+            &plan_from_saved_disk(&input)?,
+            &[("sample", UnitMode::Harness)],
+        );
+    }
+    input.features = &["boost", "use-engine"];
+    assert_target_roots(
+        &plan_from_saved_disk(&input)?,
+        &[("sample", UnitMode::Harness), ("it", UnitMode::Harness)],
+    );
+    Ok(())
+}
+
 #[test]
 fn contract_benches_select_enabled_targets_independently_of_tests() -> Result<(), CrabinaryError> {
     fn harnesses(plan: &BuildPlan) -> BTreeSet<&str> {

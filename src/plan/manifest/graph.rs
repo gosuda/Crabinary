@@ -118,7 +118,14 @@ impl Graph<'_> {
                 for &id in &self.packages.selected {
                     matched |= self.select(id, selector, &mut roots)?;
                 }
-                if !matched && selector != TargetSelection::Bench(None) {
+                if !matched
+                    && !matches!(
+                        selector,
+                        TargetSelection::Bench(None)
+                            | TargetSelection::Test(None)
+                            | TargetSelection::All
+                    )
+                {
                     return Err(invalid(format!("no selected target matches {selector:?}")));
                 }
             }
@@ -136,17 +143,28 @@ impl Graph<'_> {
                 "run requires one runnable binary or example".to_owned(),
             ));
         }
-        if roots.is_empty() && input.command != PlanCommand::Test {
+        if roots.is_empty()
+            && input.options.targets.is_empty()
+            && input.command != PlanCommand::Test
+        {
             return Err(invalid("no enabled targets".to_owned()));
         }
         Ok(roots)
     }
 
     fn enabled(&self, domain: Domain, target: &Target) -> bool {
-        target
-            .requires
-            .iter()
-            .all(|feature| self.active[&domain].features.contains(feature))
+        target.requires.iter().all(|requirement| {
+            let active = &self.active[&domain];
+            let Some((alias, feature)) = requirement.split_once('/') else {
+                return active.features.contains(requirement);
+            };
+            active.edges.iter().any(|&(index, child)| {
+                let dep = &self.packages.entries[domain.package].deps[index];
+                dep.kind != DepKind::Build
+                    && dep.alias == alias
+                    && self.active[&child].features.contains(feature)
+            })
+        })
     }
 
     fn defaults(&self, package: usize, roots: &mut Vec<Key>) {
@@ -235,21 +253,27 @@ impl Graph<'_> {
                 });
                 continue;
             }
-            let test_mode = matches!(
-                selector,
-                TargetSelection::Test(_) | TargetSelection::Bench(_)
-            ) || self.input.command == PlanCommand::Test
-                || matches!(target.kind, TargetKind::IntegrationTest | TargetKind::Bench);
-            if selector == TargetSelection::All
-                && !matches!(target.kind, TargetKind::IntegrationTest | TargetKind::Bench)
+            let harness = Key {
+                mode: target.test_mode,
+                ..normal
+            };
+            let testing = self.input.command == PlanCommand::Test;
+            if selector == TargetSelection::All {
+                let regular =
+                    !matches!(target.kind, TargetKind::IntegrationTest | TargetKind::Bench);
+                if regular && !testing {
+                    roots.push(normal);
+                }
+                if target.test || target.bench || (regular && testing) {
+                    roots.push(harness);
+                }
+            } else if testing
+                || matches!(
+                    selector,
+                    TargetSelection::Test(_) | TargetSelection::Bench(_)
+                )
             {
-                roots.push(normal);
-            }
-            if test_mode || (selector == TargetSelection::All && target.test) {
-                roots.push(Key {
-                    mode: target.test_mode,
-                    ..normal
-                });
+                roots.push(harness);
             } else {
                 roots.push(normal);
             }
