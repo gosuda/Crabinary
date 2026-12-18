@@ -48,7 +48,7 @@ pub fn probe_cargo_layout(
     let selected_home = invocation.join(resolve_cargo_home(cargo_home_override)?);
     let cargo_home = match fs::canonicalize(&selected_home) {
         Ok(home) => home,
-        Err(err) if err.kind() == ErrorKind::NotFound => selected_home,
+        Err(err) if err.kind() == ErrorKind::NotFound => selected_home.clone(),
         Err(err) => {
             return Err(CrabinaryError::io_path(
                 "resolve Cargo home",
@@ -57,14 +57,14 @@ pub fn probe_cargo_layout(
             ));
         }
     };
-    let config = CargoConfig::discover(&invocation, &cargo_home)?;
+    let config = CargoConfig::discover(&invocation, &selected_home)?;
     let registry = cargo_home.join("registry");
     let sources = PackageSources {
         config: &config,
         src: registry.join("src"),
         cache: registry.join("cache"),
     };
-    let manifests = sources.discover(&invocation, &cargo_home, fetch_if_missing)?;
+    let manifests = sources.discover(&invocation, &selected_home, fetch_if_missing)?;
     let target_dir = ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"]
         .into_iter()
         .find_map(|key| env::var_os(key).filter(|value| !value.is_empty()))
@@ -436,6 +436,86 @@ mod tests {
             assert_eq!(manifests.len(), 1);
             assert_eq!(Path::new(&manifests[0].path), dir.join("Cargo.toml"));
             assert_eq!(fs::read(dir.join(".cargo-ok")).unwrap(), br#"{"v":1}"#);
+        }
+    }
+
+    #[test]
+    fn symlinked_cargo_home_uses_logical_config_base_and_canonical_registry() {
+        let tmp = TempTestDir::new("linked-home-config-base");
+        let (home, checksum) = locked_registry(&tmp);
+        let canonical_parent = tmp.path().join("canonical");
+        fs::create_dir_all(&canonical_parent).unwrap();
+        let canonical_home = canonical_parent.join("real-home");
+        fs::rename(&home, &canonical_home).unwrap();
+        let canonical_home = canonical_home.canonicalize().unwrap();
+        fs::write(
+            canonical_home.join("config"),
+            "[build]\ntarget-dir = \"logical-target\"\n[source.crates-io]\nreplace-with = \"local\"\n[source.local]\ndirectory = \"vendor\"\n",
+        )
+        .unwrap();
+        let logical_parent = tmp.path().join("logical");
+        fs::create_dir_all(&logical_parent).unwrap();
+        let logical_parent = logical_parent.canonicalize().unwrap();
+        let logical_home = logical_parent.join("linked-home");
+        std::os::unix::fs::symlink(&canonical_home, &logical_home).unwrap();
+        assert_ne!(
+            canonical_home.parent(),
+            Some(logical_parent.as_path()),
+            "logical and canonical homes must have different parents"
+        );
+        let vendor = logical_parent.join("vendor/demo-dep");
+        fs::create_dir_all(&vendor).unwrap();
+        let manifest = vendor.join("Cargo.toml");
+        fs::write(
+            &manifest,
+            "[package]\nname = \"demo-dep\"\nversion = \"0.1.0\"\n",
+        )
+        .unwrap();
+        fs::write(
+            vendor.join(".cargo-checksum.json"),
+            format!(r#"{{"files":{{}},"package":"{checksum}"}}"#),
+        )
+        .unwrap();
+        let AdapterResponse::CargoLayout {
+            cargo_home,
+            registry_src,
+            registry_cache,
+            vendor_dir,
+            target_dir,
+            manifests,
+            ..
+        } = probe_cargo_layout(
+            tmp.path().to_str().unwrap(),
+            Some("logical/linked-home"),
+            false,
+        )
+        .unwrap()
+        else {
+            panic!("expected layout")
+        };
+        assert_eq!(Path::new(&cargo_home), canonical_home);
+        assert_eq!(
+            Path::new(&registry_src),
+            canonical_home.join("registry/src")
+        );
+        assert_eq!(
+            Path::new(&registry_cache),
+            canonical_home.join("registry/cache")
+        );
+        assert_eq!(
+            vendor_dir,
+            Some(logical_parent.join("vendor").display().to_string())
+        );
+        assert_eq!(manifests.len(), 1);
+        assert_eq!(Path::new(&manifests[0].path), manifest);
+        let target_overridden = ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"]
+            .into_iter()
+            .any(|key| env::var_os(key).is_some_and(|value| !value.is_empty()));
+        if !target_overridden {
+            assert_eq!(
+                Path::new(&target_dir),
+                logical_parent.join("logical-target")
+            );
         }
     }
 
