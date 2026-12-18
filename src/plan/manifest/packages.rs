@@ -671,31 +671,26 @@ impl<'a> Packages<'a> {
         defaults: &[String],
         workspace_root: &str,
     ) -> Result<Vec<bool>, CrabinaryError> {
+        let root = normalized(Path::new(workspace_root));
         let mut dirs = BTreeMap::new();
         for (idx, pkg) in self.entries.iter().enumerate() {
             if pkg.member {
                 dirs.insert(pkg.dir.as_path(), Some(idx));
+                if let Some(relative) = workspace_dir(&root, &pkg.dir)
+                    && relative != pkg.dir
+                {
+                    dirs.insert(relative, Some(idx));
+                }
             }
         }
         let is_glob = |s: &str| s.contains(['*', '?', '[']);
         if defaults.iter().any(|s| is_glob(s)) {
-            let root = normalized(Path::new(workspace_root));
-            let files = self
-                .files
-                .iter()
-                .filter_map(|file| Some((file.parent()?, None)));
-            let manifests = self
-                .entries
-                .iter()
-                .enumerate()
-                .map(|(idx, pkg)| (pkg.dir.as_path(), pkg.member.then_some(idx)));
-            for (dir, member) in files.chain(manifests) {
+            let files = self.files.iter().filter_map(|file| file.parent());
+            let manifests = self.entries.iter().map(|pkg| pkg.dir.as_path());
+            for dir in files.chain(manifests) {
                 let Some(relative) = workspace_dir(&root, dir) else {
                     continue;
                 };
-                if member.is_some() && relative != dir {
-                    dirs.insert(relative, member);
-                }
                 for ancestor in relative.ancestors() {
                     dirs.entry(ancestor).or_default();
                 }
@@ -958,9 +953,6 @@ impl Dependency {
         if let Some(default) = registries.get("crates-io") {
             return source == default;
         }
-        if registries.values().any(|other| other == source) {
-            return false;
-        }
-        source.starts_with("registry+") || source.starts_with("sparse+")
+        source == "registry+https://github.com/rust-lang/crates.io-index"
     }
 }

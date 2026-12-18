@@ -1249,6 +1249,7 @@ fn aliases_bind_distinct_versions_from_the_owners_lock_edges()
         "[package]\nname='app'\nversion='1.0.0'\n[dependencies]\nold={package='api',version='1'}\nnew={package='api',version='2'}",
         "version=4\n[[package]]\nname='app'\nversion='1.0.0'\ndependencies=['api 1.2.1','api 2.0.0']\n[[package]]\nname='api'\nversion='1.2.1'\nsource='registry+https://a'\n[[package]]\nname='api'\nversion='2.0.0'\nsource='registry+https://a'",
     );
+    input.config.registries = &[("crates-io", "registry+https://a")];
     input.files = &["src/lib.rs", "/pkg/v1/older.rs", "/pkg/v2/newer.rs"];
     input.dependency_manifests = &[
         DependencyManifest {

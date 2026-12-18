@@ -344,6 +344,145 @@ fn boundary_default_glob_includes_directories_known_only_from_manifests() {
     }
 }
 
+#[test]
+fn pinned_reentering_member_accepts_exact_defaults_with_or_without_a_glob()
+-> Result<(), CrabinaryError> {
+    for defaults in ["'pkgs/app','pkgs/*'", "'pkgs/app'"] {
+        let root =
+            format!("[workspace]\nmembers=['../project/pkgs/app']\ndefault-members=[{defaults}]");
+        for package_filter in [&[][..], &["app"][..]] {
+            let plan = plan_from_saved_disk(&WorkspacePlanInput {
+                workspace_root: "/home/me/project",
+                member_manifests: &[("../project/pkgs/app/Cargo.toml", "[package]\nname='app'")],
+                files: &[
+                    "../project/pkgs/app/src/lib.rs",
+                    "../project-copy/pkgs/misc/notes.txt",
+                    "/../home/me/project-copy/pkgs/misc/notes.txt",
+                ],
+                package_filter,
+                ..input(&root, "")
+            })?;
+            assert_eq!(plan.roots, [plan.units[0].unit_id]);
+            assert_eq!(plan.units[0].package_name, "app");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn pinned_default_glob_rejects_clamped_nonmember_file_even_with_package_filter() {
+    for filter in [&[][..], &["tool"][..]] {
+        assert_matches!(
+            plan_from_saved_disk(&WorkspacePlanInput {
+                files: &[
+                    "pkgs/app/src/lib.rs",
+                    "tool/src/lib.rs",
+                    "/../home/me/project/pkgs/misc/notes.txt",
+                ],
+                ..glob_request(filter)
+            }),
+            Err(CrabinaryError::Manifest { path, .. }) if path == Path::new("Cargo.toml"),
+            "{filter:?}"
+        );
+    }
+}
+
+#[test]
+fn pinned_default_glob_rejects_clamped_manifest_only_ancestor_even_with_package_filter() {
+    for filter in [&[][..], &["tool"][..]] {
+        assert_matches!(
+            plan_from_saved_disk(&WorkspacePlanInput {
+                dependency_manifests: &[DependencyManifest {
+                    path: "/../home/me/project/pkgs/misc/nested/Cargo.toml",
+                    text: "[package]\nname='other'\n[lib]\npath='/shared/other.rs'",
+                    source: None,
+                }],
+                files: &["pkgs/app/src/lib.rs", "tool/src/lib.rs", "/shared/other.rs"],
+                ..glob_request(filter)
+            }),
+            Err(CrabinaryError::Manifest { path, .. }) if path == Path::new("Cargo.toml"),
+            "{filter:?}"
+        );
+    }
+}
+
+fn registry_plan(
+    source: &str,
+    dependency: &str,
+    registries: &[(&str, &str)],
+) -> Result<BuildPlan, CrabinaryError> {
+    let root =
+        format!("[package]\nname='app'\nversion='1.0.0'\n[dependencies]\ncodec={dependency}");
+    let lock = format!(
+        "version=4\n[[package]]\nname='app'\nversion='1.0.0'\ndependencies=['codec']\n\
+         [[package]]\nname='codec'\nversion='1.0.0'\nsource='{source}'"
+    );
+    plan_from_saved_disk(&WorkspacePlanInput {
+        config: CargoConfigInputs {
+            registries,
+            ..CargoConfigInputs::default()
+        },
+        dependency_manifests: &[DependencyManifest {
+            path: "/codec/Cargo.toml",
+            text: CODEC,
+            source: Some(source),
+        }],
+        files: &["src/lib.rs", "/codec/src/lib.rs"],
+        ..input(&root, &lock)
+    })
+}
+
+#[test]
+fn pinned_unqualified_dependency_cannot_retain_a_removed_registry_edge()
+-> Result<(), Box<dyn std::error::Error>> {
+    let canonical = "registry+https://github.com/rust-lang/crates.io-index";
+    let named = "{version='1',registry='internal'}";
+    for source in [
+        canonical,
+        "registry+https://internal",
+        "sparse+https://internal/",
+    ] {
+        let internal = [("internal", source)];
+        let default = [("crates-io", source)];
+        for (dependency, registries) in [(named, &internal), ("'1'", &default)] {
+            let plan = registry_plan(source, dependency, registries)?;
+            let app = plan
+                .units
+                .iter()
+                .find(|u| u.package_name == "app")
+                .ok_or("missing app")?;
+            let codec = plan
+                .units
+                .iter()
+                .find(|u| u.package_name == "codec")
+                .ok_or("missing codec")?;
+            assert_eq!(app.deps, [codec.unit_id]);
+            assert_eq!(codec.source.as_deref(), Some(source));
+        }
+        assert_matches!(
+            registry_plan(source, named, &[]),
+            Err(CrabinaryError::Lockfile { .. })
+        );
+        if source == canonical {
+            let plan = registry_plan(source, "'1'", &[])?;
+            assert!(
+                plan.units
+                    .iter()
+                    .any(|u| u.source.as_deref() == Some(canonical))
+            );
+        } else {
+            for registries in [&internal[..], &[("crates-io", canonical)], &[]] {
+                assert_matches!(
+                    registry_plan(source, "'1'", registries),
+                    Err(CrabinaryError::Lockfile { .. }),
+                    "{source}, {registries:?}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 fn glob_request<'a>(package_filter: &'a [&'a str]) -> WorkspacePlanInput<'a> {
     WorkspacePlanInput {
         workspace_root: "/home/me/project",
