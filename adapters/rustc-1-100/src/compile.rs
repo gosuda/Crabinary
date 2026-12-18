@@ -357,7 +357,6 @@ pub(super) fn compile_with_stderr(
     let dir = Path::new(req.out_dir);
     fs::create_dir_all(dir)
         .map_err(|err| CrabinaryError::io_path("create output directory", dir, err))?;
-    let outputs = Outputs::begin(&request)?;
     let argv = build_rustc_argv(&request);
     loop {
         let reads = Arc::new(Mutex::new(Vec::new()));
@@ -368,23 +367,23 @@ pub(super) fn compile_with_stderr(
             .transpose()
             .map_err(|err| CrabinaryError::io("capture early compiler diagnostics", err))?;
         let outcome = execute_rustc_compile(&request, &argv, &reads, &diags, early);
-        let (success, mut i09, mut i10, message) = match outcome {
+        let (outputs, i09, mut i10, message) = match outcome {
             Err(CompileFailure::Fallback(reason)) => {
                 request.codegen_path = CodegenPath::Reference(reason);
                 continue;
             }
-            Ok((success, i09, i10)) => (success, i09, i10, String::new()),
+            Err(CompileFailure::Output(error)) => return Err(error),
+            Ok((outputs, i09, i10)) => (Some(outputs), i09, i10, String::new()),
             Err(CompileFailure::Error(msg)) => {
-                (false, I09Summary::default(), I10Summary::default(), msg)
+                (None, I09Summary::default(), I10Summary::default(), msg)
             }
         };
         let stderr = diags.into_text()?;
         let read_log = seal_reads(&reads)?;
-        let (artifacts, svh_repacked) = if success {
+        let success = outputs.is_some();
+        let (artifacts, svh_repacked) = if let Some(outputs) = outputs {
             outputs.finish(&request, &i09, &mut i10)?
         } else {
-            i09 = I09Summary::default();
-            i10 = I10Summary::default();
             (Vec::new(), false)
         };
         return Ok(AdapterResponse::Compiled(Box::new(CompiledResponse {
@@ -505,6 +504,7 @@ fn build_rustc_argv(req: &CompileUnitRequest<'_>) -> Vec<String> {
 
 enum CompileFailure {
     Fallback(FallbackReason),
+    Output(CrabinaryError),
     Error(String),
 }
 
@@ -514,7 +514,7 @@ fn execute_rustc_compile(
     reads: &Arc<Mutex<Vec<RecordedRead>>>,
     diags: &RustcStderr,
     early: Option<impl Send + 'static>,
-) -> Result<(bool, I09Summary, I10Summary), CompileFailure> {
+) -> Result<(Outputs, I09Summary, I10Summary), CompileFailure> {
     let _policy_guard = ActiveMirPolicyGuard::enter(req.codegen_path);
 
     let res = catch_fatal_errors(|| {
@@ -534,6 +534,8 @@ fn execute_rustc_compile(
             apply_dev_policy_session_pins(&mut opts, passes);
         }
 
+        let outputs =
+            Outputs::begin(req, &opts.cg.extra_filename).map_err(CompileFailure::Output)?;
         let capture = diags.capture(&opts);
         let config = interface::Config {
             opts,
@@ -602,7 +604,10 @@ fn execute_rustc_compile(
             if let Some(linker) = linker_opt {
                 linker.link(sess, incr_comp, codegen_backend);
             }
-            Ok((sess.dcx().has_errors().is_none(), i09, i10))
+            if sess.dcx().has_errors().is_some() {
+                return Err(CompileFailure::Error(String::new()));
+            }
+            Ok((outputs, i09, i10))
         })
     });
     res.unwrap_or_else(|_| {

@@ -64,6 +64,7 @@ pub(crate) fn resolve(req: &CompileUnitRequest<'_>) -> Result<CodegenPath, Crabi
                 | "--forbid"
                 | "--error-format"
                 | "--json"
+                | "--color"
         ) {
             (
                 arg,

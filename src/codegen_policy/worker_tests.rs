@@ -308,6 +308,209 @@ fn compiler_diagnostics_preserve_rustc_json_records() {
     assert_rustc_diagnostics("json-errors", "--error-format=json");
 }
 
+fn rustc_reference(request: &CompileUnitRequest<'_>, out: &Workspace) -> std::process::Output {
+    Command::new("rustc")
+        .arg(request.crate_root)
+        .args([
+            "--crate-name",
+            request.crate_name,
+            "--out-dir",
+            out.path(),
+            "--emit",
+            request.emit_kind,
+        ])
+        .args(request.rustc_args.iter())
+        .output()
+        .unwrap()
+}
+
+#[test]
+fn color_spelling_preserves_the_route_and_rustc_diagnostics_before_and_after_parsing() {
+    let ws = Workspace::new("color-spelling");
+    let reference = Workspace::new("color-reference");
+    let src = ws.0.join("main.rs");
+    let mut client = AdapterClient::spawn_binary(adapter_binary()).unwrap();
+    let request = CompileUnitRequest {
+        emit_kind: "metadata",
+        check_only: true,
+        ..compile(&ws, &src, StrListView::EMPTY)
+    };
+    let mut args = Vec::new();
+    for (color, source, success) in [
+        ("invalid", "fn main() {}", false),
+        ("always", "fn main() { let _: i32 = false; }", false),
+        ("never", "fn main() {}", true),
+    ] {
+        fs::write(&src, source).unwrap();
+        let mut compile_color = |flags: &[&str]| {
+            let req = CompileUnitRequest {
+                rustc_args: list(flags, &mut args),
+                ..request
+            };
+            let expected = rustc_reference(&req, &reference);
+            assert_eq!(expected.status.success(), success, "{flags:?}");
+            let result = client.compile_unit(&req).unwrap();
+            assert_eq!(result.success, success, "{flags:?}");
+            assert_eq!(Some(result.exit_code), expected.status.code());
+            assert_eq!(result.stderr.as_bytes(), expected.stderr, "{flags:?}");
+            if success {
+                assert_eq!(result.artifacts.len(), 1);
+                assert_eq!(result.artifacts[0].kind, ArtifactKind::Rmeta);
+            } else {
+                assert!(!result.stderr.is_empty() && result.artifacts.is_empty());
+            }
+            result.codegen_path
+        };
+        assert_eq!(
+            compile_color(&[&format!("--color={color}")]),
+            compile_color(&["--color", color])
+        );
+    }
+    for flags in [&["--color"][..], &["--color", "never", "another.rs"]] {
+        let rejected = client.compile_unit(&CompileUnitRequest {
+            rustc_args: list(flags, &mut args),
+            ..request
+        });
+        assert!(matches!(
+            rejected,
+            Err(crate::error::CrabinaryError::AdapterFailed { .. })
+        ));
+    }
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn extra_filename_uses_rustc_output_names_for_every_spelling_and_the_last_override() {
+    let ws = Workspace::new("extra-filename");
+    let src = ws.0.join("main.rs");
+    fs::write(&src, "pub fn main() {}").unwrap();
+    let mut client = AdapterClient::spawn_binary(adapter_binary()).unwrap();
+    let base = compile(&ws, &src, StrListView::EMPTY);
+    let mut args = Vec::new();
+    for (flags, emit_kind, codegen_path, kind) in [
+        (
+            &["--crate-type=rlib", "-Cextra-filename=_v2"][..],
+            "metadata",
+            base.codegen_path,
+            ArtifactKind::Rmeta,
+        ),
+        (
+            &["--crate-type=rlib", "-C", "extra-filename=Build7"],
+            "link,metadata,dep-info,obj",
+            base.codegen_path,
+            ArtifactKind::Rlib,
+        ),
+        (
+            &[
+                "--crate-type=bin",
+                "--codegen",
+                "extra-filename=+bin.v2.release",
+            ],
+            "link,dep-info",
+            CodegenPath::Reference(FallbackReason::PolicyDisabled),
+            ArtifactKind::Executable,
+        ),
+        (
+            &[
+                "--crate-type=rlib",
+                "-Cextra-filename=_old",
+                "--codegen=extra-filename=_new.v2",
+            ],
+            "link,metadata,dep-info",
+            base.codegen_path,
+            ArtifactKind::Rlib,
+        ),
+    ] {
+        let reference = Workspace::new("extra-reference");
+        let req = CompileUnitRequest {
+            rustc_args: list(flags, &mut args),
+            emit_kind,
+            check_only: emit_kind == "metadata",
+            codegen_path,
+            ..base
+        };
+        let expected = rustc_reference(&req, &reference);
+        assert!(
+            expected.status.success(),
+            "{flags:?}: {}",
+            String::from_utf8_lossy(&expected.stderr)
+        );
+        let result = client.compile_unit(&req).unwrap();
+        assert!(result.success, "{flags:?}: {}", result.stderr);
+        assert_eq!(result.stderr.as_bytes(), expected.stderr, "{flags:?}");
+        assert_eq!(result.codegen_path, codegen_path);
+        assert!(
+            result
+                .artifacts
+                .iter()
+                .any(|a| a.kind == kind && a.mandatory)
+        );
+        let mut paths: Vec<_> = fs::read_dir(&reference.0)
+            .unwrap()
+            .map(|entry| ws.0.join(entry.unwrap().file_name()))
+            .collect();
+        paths.sort_unstable();
+        let returned: Vec<_> = result
+            .artifacts
+            .iter()
+            .map(|a| Path::new(&a.path))
+            .collect();
+        assert_eq!(returned, paths, "{flags:?}");
+    }
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn extra_filename_repack_tracks_its_own_split_debug_files_and_excludes_neighbors() {
+    let ws = Workspace::new("extra-prior");
+    let fresh = Workspace::new("extra-rebuilt");
+    let src = ws.0.join("lib.rs");
+    fs::write(&src, "pub fn compute(x: u32) -> u32 { x.wrapping_add(1) }").unwrap();
+    let mut args = Vec::new();
+    let flags = [
+        "--crate-type=rlib",
+        "-Cextra-filename=_v2",
+        "-Cdebuginfo=2",
+        "-Csplit-debuginfo=unpacked",
+    ];
+    let mut client = AdapterClient::spawn_binary(adapter_binary()).unwrap();
+    let req = CompileUnitRequest {
+        emit_kind: "link,metadata",
+        ..compile(&ws, &src, list(&flags, &mut args))
+    };
+    let prior = client.compile_unit(&req).unwrap();
+    assert!(prior.success, "{}", prior.stderr);
+    let dwo = prior
+        .artifacts
+        .iter()
+        .find(|a| a.kind == ArtifactKind::Dwo && a.mandatory)
+        .unwrap();
+    for neighbor in [
+        "libprobe.rlib",
+        "libprobe_v2_neighbor.rlib",
+        "libprobe_v2-other.rmeta",
+        "libprobe_v2.other.rlib",
+        "probe_v2_more.rcgu.dwo",
+    ] {
+        fs::write(ws.0.join(neighbor), b"unrelated").unwrap();
+    }
+    let rebuild = CompileUnitRequest {
+        out_dir: fresh.path(),
+        repack_svh: Some(prior.repack_evidence(req.config_id, ws.path()).unwrap()),
+        ..req
+    };
+    let same = client.compile_unit(&rebuild).unwrap();
+    assert!(same.success && same.svh_repacked, "{}", same.stderr);
+    fs::remove_file(&dwo.path).unwrap();
+    let missing = client.compile_unit(&rebuild).unwrap();
+    assert!(
+        missing.success && !missing.svh_repacked,
+        "{}",
+        missing.stderr
+    );
+    client.shutdown().unwrap();
+}
+
 #[test]
 fn compiler_option_errors_match_rustc_only_on_the_wire_and_leave_the_worker_usable() {
     use crate::adapter::{AdapterRequest, AdapterResponse};
