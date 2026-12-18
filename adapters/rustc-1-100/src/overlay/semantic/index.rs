@@ -84,9 +84,33 @@ pub(super) fn extract_semantic_index_from_tcx(
     };
     tcx.hir_visit_all_item_likes_in_crate(&mut visitor);
 
-    for tokens in index.tokens_by_file.values_mut() {
-        tokens.sort_by_key(|t| (t.byte_start, t.byte_len));
-        tokens.dedup();
+    let range = |token: &SemanticTokenSpan| (token.byte_start, token.byte_start + token.byte_len);
+    for (file, tokens) in &mut index.tokens_by_file {
+        tokens.sort_unstable_by_key(range);
+        tokens.dedup_by(|next, first| {
+            let site = range(first);
+            if range(next) != site {
+                return false;
+            }
+            if next != first {
+                index
+                    .ambiguous
+                    .entry(file.clone())
+                    .or_default()
+                    .insert(site);
+                if let Some(key) = index
+                    .occurrences
+                    .get(file)
+                    .and_then(|sites| sites.get(&site))
+                {
+                    index.unmapped.insert(*key);
+                }
+            }
+            true
+        });
+        if let Some(conflicts) = index.ambiguous.get(file) {
+            tokens.retain(|token| !conflicts.contains(&range(token)));
+        }
     }
     for hints in index.hints_by_file.values_mut() {
         hints.sort_by_key(|h| h.byte_offset);
@@ -244,7 +268,7 @@ impl HirSemanticVisitor<'_, '_> {
         };
         self.index
             .tokens_by_file
-            .entry(PathBuf::from(&span.file))
+            .entry(span.file.clone())
             .or_default()
             .push(SemanticTokenSpan {
                 byte_start: span.byte_start,
@@ -442,7 +466,23 @@ impl<'tcx> HirVisitor<'tcx> for HirSemanticVisitor<'_, 'tcx> {
         hir_visit::walk_pat(self, pat);
     }
 
+    fn visit_arm(&mut self, arm: &'tcx hir::Arm<'tcx>) {
+        if self.body_scope.is_some() {
+            self.bindings(arm.pat, arm.body.span);
+            if let Some(guard) = arm.guard {
+                self.bindings(arm.pat, guard.span);
+                self.condition_bindings(guard, arm.body.span);
+            }
+        }
+        hir_visit::walk_arm(self, arm);
+    }
+
     fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+        if self.body_scope.is_some()
+            && let hir::ExprKind::If(condition, then, _) = expr.kind
+        {
+            self.condition_bindings(condition, then.span);
+        }
         if let Some(typeck) = self.current_typeck {
             if let Some(expr_span) = span_to_overlay_span(self.sm(), self.ws_root, expr.span)
                 && let Some(ty) = typeck.expr_ty_opt(expr)

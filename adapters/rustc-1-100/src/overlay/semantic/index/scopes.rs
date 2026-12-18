@@ -37,6 +37,22 @@ impl<'tcx> HirSemanticVisitor<'_, 'tcx> {
         });
     }
 
+    pub(super) fn condition_bindings(&mut self, condition: &hir::Expr<'_>, scope: Span) {
+        match condition.kind {
+            hir::ExprKind::Let(binding) => self.bindings(binding.pat, scope),
+            hir::ExprKind::Binary(op, left, right) if op.node == hir::BinOpKind::And => {
+                let rest = if !op.span.from_expansion() && op.span.hi() <= scope.lo() {
+                    scope.with_lo(op.span.hi())
+                } else {
+                    scope
+                };
+                self.condition_bindings(left, rest);
+                self.condition_bindings(right, scope);
+            }
+            _ => {}
+        }
+    }
+
     pub(super) fn body_scope(&mut self, owner: LocalDefId, span: Span) -> Option<usize> {
         self.local_document?;
         let span = span_to_overlay_span(self.sm(), self.ws_root, span)?;

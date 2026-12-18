@@ -20,6 +20,9 @@ use crate::compile::{CapturedDiagnostics, DiagCaptureEmitter};
 mod index;
 mod queries;
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Default)]
 struct Inputs {
     sources: HashMap<PathBuf, SnapshotHash>,
@@ -135,6 +138,7 @@ pub(super) struct SemanticIndex {
     diagnostics: Vec<AdapterDiagnostic>,
     defs: HashMap<DefTargetKey, ResolvedDefInfo>,
     occurrences: BTreeMap<String, BTreeMap<(u32, u32), DefTargetKey>>,
+    ambiguous: HashMap<String, HashSet<(u32, u32)>>,
     hovers: Vec<HoverEntry>,
     call_sites: Vec<CallSite>,
     unmapped: HashSet<DefTargetKey>,
@@ -143,7 +147,7 @@ pub(super) struct SemanticIndex {
     bodies: Vec<BodyScope>,
     modules: HashMap<u128, Vec<(String, DefTargetKey)>>,
     receivers: Vec<(OverlaySpan, Vec<DefTargetKey>)>,
-    tokens_by_file: HashMap<PathBuf, Vec<SemanticTokenSpan>>,
+    tokens_by_file: HashMap<String, Vec<SemanticTokenSpan>>,
     hints_by_file: HashMap<PathBuf, Vec<InlayHintItem>>,
 }
 
@@ -177,9 +181,21 @@ impl SemanticIndex {
             Entry::Occupied(slot) if slot.get() != &target => {
                 self.unmapped.insert(*slot.get());
                 self.unmapped.insert(target);
+                self.ambiguous
+                    .entry(span.file.clone())
+                    .or_default()
+                    .insert((span.byte_start, span.byte_end));
             }
             Entry::Occupied(_) => {}
         }
+    }
+
+    fn ambiguous_at(&self, file: &str, offset: u32) -> bool {
+        self.ambiguous.get(file).is_some_and(|sites| {
+            sites
+                .iter()
+                .any(|&(start, end)| start <= offset && offset <= end)
+        })
     }
 }
 

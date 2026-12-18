@@ -92,7 +92,7 @@ impl SemanticIndex {
             OverlayQuery::SemanticTokens => {
                 let tokens = self
                     .tokens_by_file
-                    .get(norm_doc)
+                    .get(&doc_str)
                     .cloned()
                     .unwrap_or_default();
                 SemanticTokensPayload(tokens).to_payload_bytes()?
@@ -122,6 +122,9 @@ fn build_hover_payload(
     doc_str: &str,
     byte_offset: u32,
 ) -> Result<Vec<u8>, CrabinaryError> {
+    if index.ambiguous_at(doc_str, byte_offset) {
+        return HoverPayload::default().to_payload_bytes();
+    }
     let mut best: Option<&HoverEntry> = None;
     for entry in &index.hovers {
         if entry.span.file == doc_str
@@ -168,6 +171,9 @@ fn find_target_at<'a>(
     file: &str,
     byte_offset: u32,
 ) -> Option<&'a DefTargetKey> {
+    if index.ambiguous_at(file, byte_offset) {
+        return None;
+    }
     index
         .occurrences
         .get(file)?
