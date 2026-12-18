@@ -570,6 +570,105 @@ fn a_shared_predecessor_does_not_prevent_reclaiming_an_independent_obsolete_bran
 }
 
 #[test]
+fn contract_only_observed_differences_can_name_a_changed_input() {
+    for (kind, recorded, observed, changed) in [
+        (DepReadKind::SourceFile, Some(hash(b"old")), None, false),
+        (DepReadKind::AbsentFile, None, None, false),
+        (
+            DepReadKind::SourceFile,
+            Some(hash(b"old")),
+            Some(None),
+            true,
+        ),
+        (
+            DepReadKind::AbsentFile,
+            None,
+            Some(Some(hash(b"new"))),
+            true,
+        ),
+    ] {
+        let store = sandbox();
+        let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+        let mut candidate = sample();
+        candidate.read_log = SealedReadLog::from_entries(&[
+            DepReadEntry {
+                kind: DepReadKind::AbsentFile,
+                key: "prefix",
+                value_hash: None,
+            },
+            DepReadEntry {
+                kind,
+                key: "branch",
+                value_hash: recorded,
+            },
+            DepReadEntry {
+                kind: DepReadKind::SourceFile,
+                key: "tail",
+                value_hash: Some(hash(b"tail")),
+            },
+        ])
+        .unwrap();
+        publish(&store, &candidate).unwrap();
+        let mut visited = Vec::new();
+        let miss = store
+            .lookup_k1(request(), &mut |entry: &DepReadEntry<'_>| {
+                visited.push(entry.key.to_owned());
+                if entry.key == "prefix" {
+                    Some(None)
+                } else {
+                    observed
+                }
+            })
+            .unwrap();
+        assert_eq!(visited, ["prefix", "branch"]);
+        assert!(matches!(
+            miss.outcome,
+            ReadOutcome::Rejected(RejectionReason::UnverifiableInput)
+        ));
+        assert_eq!(
+            miss.comparison.as_ref().map(ComparisonLease::manifest),
+            Some(&candidate)
+        );
+        assert_eq!(
+            miss.first_changed_input.as_deref(),
+            changed.then_some("branch")
+        );
+        assert_eq!(
+            miss.decision,
+            if changed {
+                ReuseDecision::RecomputedInputChanged
+            } else {
+                ReuseDecision::RecomputedCacheMiss
+            }
+        );
+    }
+}
+
+#[test]
+fn contract_retained_comparison_keeps_its_own_unknown_cause() {
+    let store = sandbox();
+    let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+    let first = sample();
+    publish(&store, &first).unwrap();
+    publish(&store, &later_candidate(&first)).unwrap();
+    let miss = store
+        .lookup_k1(request(), &mut |entry: &DepReadEntry<'_>| {
+            (entry.key == "$WORKSPACE/second").then_some(None)
+        })
+        .unwrap();
+    assert!(matches!(
+        miss.outcome,
+        ReadOutcome::Rejected(RejectionReason::UnverifiableInput)
+    ));
+    assert_eq!(
+        miss.comparison.as_ref().map(ComparisonLease::manifest),
+        Some(&first)
+    );
+    assert_eq!(miss.first_changed_input, None);
+    assert_eq!(miss.decision, ReuseDecision::RecomputedCacheMiss);
+}
+
+#[test]
 fn only_an_eligible_divergence_can_supply_a_comparison_and_changed_input() {
     let mut shadowed = Vec::new();
     for fault in ["dispute", "artifact"] {

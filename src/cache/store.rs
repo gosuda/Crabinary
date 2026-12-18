@@ -417,19 +417,23 @@ pub struct LookupResult {
     pub decision: ReuseDecision,
     /// A verified generation, an incomplete candidate, or the reason for rejection.
     pub outcome: ReadOutcome<GenerationLease>,
-    /// An intact but obsolete candidate, for comparison only after ordered validation diverges.
+    /// An intact candidate for proof comparison only when ordered validation stops early.
     pub comparison: Option<ComparisonLease>,
-    /// First changed logical input in recorded order.
+    /// First observed difference in recorded order, or none if the input could not be verified.
     pub first_changed_input: Option<String>,
     /// Quarantine location, if the rejected generation was unleased.
     pub isolated_path: Option<PathBuf>,
 }
 
 impl LookupResult {
-    fn with_comparison(mut self, evidence: ComparisonLease, changed: String) -> Self {
+    fn with_comparison(mut self, evidence: ComparisonLease, changed: Option<String>) -> Self {
         self.comparison = Some(evidence);
-        self.first_changed_input = Some(changed);
-        self.decision = ReuseDecision::RecomputedInputChanged;
+        self.decision = if changed.is_some() {
+            ReuseDecision::RecomputedInputChanged
+        } else {
+            ReuseDecision::RecomputedCacheMiss
+        };
+        self.first_changed_input = changed;
         self.outcome = ReadOutcome::Rejected(RejectionReason::UnverifiableInput);
         self
     }
@@ -811,16 +815,12 @@ impl GenerationStore {
                         continue;
                     }
                 };
-            let changed = match validate_ordered_view(manifest.read_log, resolver) {
-                OrderedValidationOutcome::StoppedAtMismatch { entry, .. } => {
-                    if retained.is_some() {
-                        continue;
-                    }
-                    Some(entry.key)
-                }
-                OrderedValidationOutcome::AllMatched { .. } => None,
-            };
-            let deciding = changed.is_none() || index + 1 == count;
+            let validation = validate_ordered_view(manifest.read_log, resolver);
+            let matched = matches!(validation, OrderedValidationOutcome::AllMatched { .. });
+            if !matched && retained.is_some() {
+                continue;
+            }
+            let deciding = matched || index + 1 == count;
             if deciding {
                 self.quarantine(k1, &rejected, &mut result)?;
                 rejected.clear();
@@ -833,11 +833,15 @@ impl GenerationStore {
                 store: self.clone(),
                 manifest: manifest.into(),
             };
-            if let Some(key) = changed {
+            if let OrderedValidationOutcome::StoppedAtMismatch {
+                entry, observed, ..
+            } = validation
+            {
+                let changed = observed.map(|_| entry.key.to_owned());
                 if deciding {
-                    return Ok(result.with_comparison(evidence, key.to_owned()));
+                    return Ok(result.with_comparison(evidence, changed));
                 }
-                retained = Some((evidence, key.to_owned()));
+                retained = Some((evidence, changed));
                 continue;
             }
             return Ok(LookupResult {
