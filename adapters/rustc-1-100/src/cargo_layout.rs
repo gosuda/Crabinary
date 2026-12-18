@@ -45,7 +45,18 @@ pub fn probe_cargo_layout(
 
     let invocation = fs::canonicalize(&ws_root)
         .map_err(|err| CrabinaryError::io_path("resolve Cargo invocation", &ws_root, err))?;
-    let cargo_home = invocation.join(resolve_cargo_home(cargo_home_override)?);
+    let selected_home = invocation.join(resolve_cargo_home(cargo_home_override)?);
+    let cargo_home = match fs::canonicalize(&selected_home) {
+        Ok(home) => home,
+        Err(err) if err.kind() == ErrorKind::NotFound => selected_home,
+        Err(err) => {
+            return Err(CrabinaryError::io_path(
+                "resolve Cargo home",
+                &selected_home,
+                err,
+            ));
+        }
+    };
     let config = CargoConfig::discover(&invocation, &cargo_home)?;
     let registry = cargo_home.join("registry");
     let sources = PackageSources {
@@ -401,6 +412,31 @@ mod tests {
         tmp.write("src/lib.rs", "");
         tmp.write("Cargo.lock", &format!("version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['demo-dep']\n[[package]]\nname='demo-dep'\nversion='0.1.0'\nsource='registry+https://github.com/rust-lang/crates.io-index'\nchecksum='{checksum}'\n"));
         (home, checksum)
+    }
+
+    #[test]
+    fn source_membership_symlinked_cargo_home_extracts_and_reuses_a_locked_crate_offline() {
+        let tmp = TempTestDir::new("linked-cargo-home");
+        let (home, _) = locked_registry(&tmp);
+        let home = home.canonicalize().unwrap();
+        std::os::unix::fs::symlink(&home, tmp.path().join("linked-home")).unwrap();
+        let dir = home.join("registry/src/index.crates.io-1949cf8c6b5b557f/demo-dep-0.1.0");
+        let workspace = tmp.path().to_str().unwrap();
+        assert!(!dir.try_exists().unwrap());
+        for _ in 0..2 {
+            let AdapterResponse::CargoLayout {
+                cargo_home,
+                manifests,
+                ..
+            } = probe_cargo_layout(workspace, Some("linked-home"), false).unwrap()
+            else {
+                panic!("expected layout")
+            };
+            assert_eq!(Path::new(&cargo_home), home);
+            assert_eq!(manifests.len(), 1);
+            assert_eq!(Path::new(&manifests[0].path), dir.join("Cargo.toml"));
+            assert_eq!(fs::read(dir.join(".cargo-ok")).unwrap(), br#"{"v":1}"#);
+        }
     }
 
     #[test]
