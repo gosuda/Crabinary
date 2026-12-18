@@ -28,19 +28,12 @@ pub(super) struct Target {
     pub edition: Option<String>,
     pub test: bool,
     pub doctest: bool,
-    pub harness: bool,
+    pub bench: bool,
+    pub test_mode: UnitMode,
     pub requires: Vec<String>,
 }
 
 impl Target {
-    pub fn mode(&self) -> UnitMode {
-        if self.harness {
-            UnitMode::Harness
-        } else {
-            UnitMode::CustomHarness
-        }
-    }
-
     fn inferred(kind: TargetKind, name: String, path: PathBuf) -> Self {
         let lib = kind.is_lib();
         Self {
@@ -54,7 +47,8 @@ impl Target {
                 TargetKind::BuildScript | TargetKind::Example | TargetKind::Bench
             ),
             doctest: lib,
-            harness: true,
+            bench: lib || matches!(kind, TargetKind::Bin | TargetKind::Bench),
+            test_mode: UnitMode::Harness,
             requires: Vec::new(),
         }
     }
@@ -75,11 +69,16 @@ impl Target {
         for (key, slot) in [
             ("test", &mut self.test),
             ("doctest", &mut self.doctest),
-            ("harness", &mut self.harness),
+            ("bench", &mut self.bench),
         ] {
             if let Some(node) = table.get(key) {
                 *slot = read_bool(path, node, key)?;
             }
+        }
+        if let Some(node) = table.get("harness")
+            && !read_bool(path, node, "harness")?
+        {
+            self.test_mode = UnitMode::CustomHarness;
         }
         self.edition = table
             .get("edition")

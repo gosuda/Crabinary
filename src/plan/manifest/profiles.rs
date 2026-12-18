@@ -409,7 +409,7 @@ pub(super) struct Profiles {
     layers: Vec<ParsedProfile>,
     name: String,
     pub(super) release: bool,
-    test: bool,
+    pub(super) panic: PanicStrategy,
 }
 
 impl Profiles {
@@ -463,11 +463,20 @@ impl Profiles {
                 layers.extend(layer.remove(name));
             }
         }
+        let panic = if test {
+            PanicStrategy::Unwind
+        } else {
+            layers
+                .iter()
+                .rev()
+                .find_map(|layer| layer.panic)
+                .unwrap_or_default()
+        };
         Ok(Self {
             layers,
             name: name.to_owned(),
             release,
-            test,
+            panic,
         })
     }
 
@@ -479,7 +488,11 @@ impl Profiles {
             debug_assertions: !self.release,
             overflow_checks: !self.release,
             lto: LtoMode::Unset,
-            panic: PanicStrategy::Unwind,
+            panic: if host {
+                PanicStrategy::Unwind
+            } else {
+                self.panic
+            },
             profile_name: self.name.clone(),
             codegen: BTreeMap::new(),
             incremental: None,
@@ -488,9 +501,6 @@ impl Profiles {
             apply_options(&mut settings, &layer.options);
             if let Some(lto) = layer.lto {
                 settings.lto = lto;
-            }
-            if let Some(panic) = layer.panic {
-                settings.panic = panic;
             }
         }
         if host {
@@ -519,9 +529,6 @@ impl Profiles {
                     apply_options(&mut settings, ov);
                 }
             }
-        }
-        if host || self.test {
-            settings.panic = PanicStrategy::Unwind;
         }
         settings
     }

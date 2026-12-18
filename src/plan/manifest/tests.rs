@@ -612,6 +612,256 @@ fn host_features_split_only_with_modern_resolvers() -> Result<(), Box<dyn std::e
 }
 
 #[test]
+fn contract_benches_select_enabled_targets_independently_of_tests() -> Result<(), CrabinaryError> {
+    fn harnesses(plan: &BuildPlan) -> BTreeSet<&str> {
+        plan.units
+            .iter()
+            .filter(|u| plan.roots.contains(&u.unit_id))
+            .map(|u| {
+                assert_eq!(u.mode, UnitMode::Harness);
+                u.target_name.as_str()
+            })
+            .collect()
+    }
+    for (setting, include_lib) in [("", true), ("bench=true", true), ("bench=false", false)] {
+        let manifest = format!(
+            "[package]\nname='app'\nedition='2024'\n[lib]\n{setting}\n\
+             [[bin]]\nname='worker'\ntest=false\n\
+             [[bin]]\nname='other'\nbench=false\n\
+             [[example]]\nname='sample'\nbench=true\n\
+             [[test]]\nname='timed'\nbench=true\n\
+             [[bench]]\nname='manual'\nbench=false\nharness=false"
+        );
+        let mut input = base_input(&manifest, "");
+        input.files = &[
+            "src/lib.rs",
+            "src/bin/worker.rs",
+            "src/bin/other.rs",
+            "tests/timed.rs",
+            "tests/ordinary.rs",
+            "examples/sample.rs",
+            "examples/demo.rs",
+            "benches/speed.rs",
+            "benches/manual.rs",
+        ];
+        input.command = PlanCommand::Test;
+        input.options.targets = &[TargetSelection::Bench(None)];
+        let benches = plan_from_saved_disk(&input)?;
+        let mut expected = BTreeSet::from(["worker", "speed", "sample", "timed"]);
+        if include_lib {
+            expected.insert("app");
+        }
+        assert_eq!(harnesses(&benches), expected);
+        input.options.targets = &[TargetSelection::Test(None)];
+        assert_eq!(
+            harnesses(&plan_from_saved_disk(&input)?),
+            BTreeSet::from(["app", "other", "ordinary", "timed"])
+        );
+        input.options.targets = &[TargetSelection::Bench(Some("manual"))];
+        let named = plan_from_saved_disk(&input)?;
+        let manual = named
+            .units
+            .iter()
+            .find(|u| u.target_name == "manual")
+            .unwrap();
+        assert_eq!(manual.mode, UnitMode::CustomHarness);
+        assert_eq!(named.roots, [manual.unit_id]);
+        input.options.targets = &[TargetSelection::Bench(Some("worker"))];
+        assert!(plan_from_saved_disk(&input).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+fn contract_benches_skip_disabled_libraries_even_without_other_targets()
+-> Result<(), CrabinaryError> {
+    let mut input = base_input("[package]\nname='app'\n[lib]\nbench=false", "");
+    input.command = PlanCommand::Test;
+    input.options.targets = &[TargetSelection::Bench(None)];
+    let plan = plan_from_saved_disk(&input)?;
+    assert_eq!(plan.roots, []);
+    assert_eq!(plan.units, []);
+    Ok(())
+}
+
+#[test]
+fn contract_harness_builds_unwind_through_dependencies_before_user_flags()
+-> Result<(), CrabinaryError> {
+    let mut input = base_input(
+        "[package]\nname='app'\nedition='2024'\n[dependencies]\nmid={path='mid'}\n\
+         [dev-dependencies]\nhelper={path='helper'}\n[profile.dev]\npanic='abort'\n\
+         [profile.release]\npanic='abort'",
+        "",
+    );
+    input.files = &[
+        "src/lib.rs",
+        "tests/it.rs",
+        "benches/speed.rs",
+        "mid/src/lib.rs",
+        "leaf/src/lib.rs",
+        "helper/src/lib.rs",
+    ];
+    input.package_filter = &["app"];
+    input.member_manifests = &[
+        (
+            "mid/Cargo.toml",
+            "[package]\nname='mid'\n[dependencies]\nleaf={path='../leaf'}",
+        ),
+        ("leaf/Cargo.toml", "[package]\nname='leaf'"),
+        ("helper/Cargo.toml", "[package]\nname='helper'"),
+    ];
+    for (command, release) in [
+        (PlanCommand::Build, false),
+        (PlanCommand::Build, true),
+        (PlanCommand::Check, false),
+        (PlanCommand::Check, true),
+    ] {
+        input.command = command;
+        input.release = release;
+        input.options.targets = &[TargetSelection::Lib];
+        let ordinary = plan_from_saved_disk(&input)?;
+        assert!(
+            ordinary
+                .units
+                .iter()
+                .all(|u| u.profile.panic == PanicStrategy::Abort)
+        );
+        for selector in [
+            TargetSelection::Test(Some("it")),
+            TargetSelection::Bench(Some("speed")),
+        ] {
+            let targets = [selector];
+            let mut harness = input;
+            harness.options.targets = &targets;
+            let plan = plan_from_saved_disk(&harness)?;
+            assert_eq!(
+                plan.units
+                    .iter()
+                    .map(|u| u.package_name.as_str())
+                    .collect::<BTreeSet<_>>(),
+                BTreeSet::from(["app", "mid", "leaf", "helper"])
+            );
+            for unit in &plan.units {
+                assert_eq!(
+                    unit.profile.panic,
+                    PanicStrategy::Unwind,
+                    "{}",
+                    unit.target_name
+                );
+                assert_eq!(
+                    unit.profile.profile_name,
+                    if release { "release" } else { "dev" }
+                );
+            }
+            harness.config.env_rustflags = Some("-Cpanic=abort");
+            let explicit = plan_from_saved_disk(&harness)?;
+            assert_ne!(explicit.roots, plan.roots);
+            for unit in &explicit.units {
+                assert_eq!(unit.profile.panic, PanicStrategy::Abort);
+                assert!(unit.rustflags.iter().any(|arg| arg == "-Cpanic=abort"));
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn contract_mixed_roots_do_not_share_incompatible_panic_strategies() -> Result<(), CrabinaryError> {
+    let mut input = base_input("[package]\nname='app'\n[profile.dev]\npanic='abort'", "");
+    input.files = &["src/lib.rs", "tests/it.rs"];
+    let lib = TargetSelection::Lib;
+    let it = TargetSelection::Test(Some("it"));
+    for targets in [[lib, it], [it, lib]] {
+        let mut mixed = input;
+        mixed.options.targets = &targets;
+        let plan = plan_from_saved_disk(&mixed)?;
+        let ordinary = plan
+            .units
+            .iter()
+            .find(|u| u.kind == TargetKind::Lib && plan.roots.contains(&u.unit_id))
+            .unwrap();
+        let test = plan
+            .units
+            .iter()
+            .find(|u| u.kind == TargetKind::IntegrationTest)
+            .unwrap();
+        let linked = plan
+            .units
+            .iter()
+            .find(|u| u.unit_id == test.externs[0].unit_id)
+            .unwrap();
+        assert_eq!(ordinary.profile.panic, PanicStrategy::Abort);
+        assert_eq!(linked.profile.panic, PanicStrategy::Unwind);
+        assert_eq!(linked.mode, UnitMode::Normal);
+        assert_ne!(ordinary.unit_id, linked.unit_id);
+        assert_ne!(ordinary.config_id, linked.config_id);
+    }
+    Ok(())
+}
+
+#[test]
+fn contract_shared_generators_have_one_owner_per_effective_output() -> Result<(), CrabinaryError> {
+    for (explicit_target, features, count) in [
+        (false, "", 1),
+        (true, "", 2),
+        (false, ",features=['runtime']", 2),
+    ] {
+        let manifest = format!(
+            "[package]\nname='app'\nedition='2024'\n[profile.dev]\ndebug=0\n\
+             [dependencies]\nshared={{path='shared'{features}}}\n\
+             [build-dependencies]\nshared={{path='shared'}}"
+        );
+        let mut input = base_input(&manifest, "");
+        input.package_filter = &["app"];
+        input.files = &[
+            "src/lib.rs",
+            "build.rs",
+            "shared/build.rs",
+            "shared/src/lib.rs",
+        ];
+        input.member_manifests = &[(
+            "shared/Cargo.toml",
+            "[package]\nname='shared'\n[features]\nruntime=[]",
+        )];
+        input.options.explicit_target = explicit_target;
+        let plan = plan_from_saved_disk(&input)?;
+        let mut ids = HashSet::new();
+        let mut outputs = HashSet::new();
+        let mut shared_scripts = Vec::new();
+        let mut roles = HashSet::new();
+        for unit in &plan.units {
+            assert!(unit.deps.iter().all(|id| ids.contains(id)));
+            assert!(
+                ids.insert(unit.unit_id),
+                "duplicate producer for {}",
+                unit.target_name
+            );
+            if unit.kind == TargetKind::BuildScript {
+                assert_ne!(unit.out_dir_rel, "");
+                assert!(outputs.insert(&unit.out_dir_rel));
+            }
+            if unit.package_name != "shared" {
+                continue;
+            }
+            if unit.kind == TargetKind::BuildScript {
+                shared_scripts.push(unit);
+            } else {
+                roles.insert(unit.is_host);
+                let owner = shared_scripts
+                    .iter()
+                    .find(|script| script.out_dir_rel == unit.out_dir_rel)
+                    .unwrap();
+                assert_eq!(unit.deps, [owner.unit_id]);
+                assert_eq!(owner.features, unit.features);
+            }
+        }
+        assert_eq!(roles, HashSet::from([true, false]));
+        assert_eq!(shared_scripts.len(), count);
+    }
+    Ok(())
+}
+
+#[test]
 fn target_filter_does_not_make_a_test_harness_out_of_a_build()
 -> Result<(), Box<dyn std::error::Error>> {
     let mut input = base_input(

@@ -6,9 +6,9 @@ use super::packages::{DepKind, Package, Packages};
 use super::profiles::Profiles;
 use super::targets::Target;
 use super::{
-    BuildScriptEnv, CodegenPath, ConfigId, CrabinaryError, DevPolicyVersion, PlanCommand,
-    PlannedExtern, PlannedUnit, ProfileSettings, SnapshotHash, TargetKind, TargetSelection, UnitId,
-    UnitMode, WorkspacePlanInput, hash_str,
+    BuildScriptEnv, CodegenPath, ConfigId, CrabinaryError, DevPolicyVersion, PanicStrategy,
+    PlanCommand, PlannedExtern, PlannedUnit, ProfileSettings, SnapshotHash, TargetKind,
+    TargetSelection, UnitId, UnitMode, WorkspacePlanInput, hash_str,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -16,6 +16,7 @@ struct Key {
     domain: Domain,
     target: usize,
     mode: UnitMode,
+    test_dependency: bool,
 }
 
 impl Key {
@@ -24,13 +25,49 @@ impl Key {
             domain,
             target,
             mode: UnitMode::Normal,
+            test_dependency: false,
         }
+    }
+
+    fn requires_unwind(self) -> bool {
+        self.mode != UnitMode::Normal || self.test_dependency
     }
 }
 
 struct Edge {
     key: Key,
     name: Option<String>,
+}
+
+#[derive(Default)]
+struct Producers {
+    units: Vec<PlannedUnit>,
+    by_id: HashMap<UnitId, usize>,
+    outputs: HashSet<String>,
+}
+
+impl Producers {
+    fn intern(&mut self, unit: PlannedUnit) -> Result<usize, CrabinaryError> {
+        if let Some(&index) = self.by_id.get(&unit.unit_id) {
+            if self.units[index] != unit {
+                return Err(invalid(format!(
+                    "conflicting producers for {:?}",
+                    unit.unit_id
+                )));
+            }
+            return Ok(index);
+        }
+        if unit.kind == TargetKind::BuildScript && !self.outputs.insert(unit.out_dir_rel.clone()) {
+            return Err(invalid(format!(
+                "conflicting generators for {}",
+                unit.out_dir_rel
+            )));
+        }
+        let index = self.units.len();
+        self.by_id.insert(unit.unit_id, index);
+        self.units.push(unit);
+        Ok(index)
+    }
 }
 
 struct Graph<'a> {
@@ -81,7 +118,7 @@ impl Graph<'_> {
                 for &id in &self.packages.selected {
                     matched |= self.select(id, selector, &mut roots)?;
                 }
-                if !matched {
+                if !matched && selector != TargetSelection::Bench(None) {
                     return Err(invalid(format!("no selected target matches {selector:?}")));
                 }
             }
@@ -138,7 +175,7 @@ impl Graph<'_> {
                 PlanCommand::Test => {
                     if target.test {
                         roots.push(Key {
-                            mode: target.mode(),
+                            mode: target.test_mode,
                             ..normal
                         });
                     } else if target.kind == TargetKind::Example {
@@ -210,7 +247,7 @@ impl Graph<'_> {
             }
             if test_mode || (selector == TargetSelection::All && target.test) {
                 roots.push(Key {
-                    mode: target.mode(),
+                    mode: target.test_mode,
                     ..normal
                 });
             } else {
@@ -225,7 +262,7 @@ impl Graph<'_> {
     }
 
     fn schedule(&self, roots: &[Key]) -> Result<(Vec<PlannedUnit>, Vec<UnitId>), CrabinaryError> {
-        let mut units = Vec::new();
+        let mut producers = Producers::default();
         let mut built = HashMap::new();
         let mut visiting = HashSet::new();
         let mut stack: Vec<(Key, Option<Vec<Edge>>)> = Vec::new();
@@ -236,10 +273,9 @@ impl Graph<'_> {
                     continue;
                 }
                 if let Some(edges) = ready {
-                    let unit = self.compile(key, edges, &built, &units)?;
+                    let unit = self.compile(key, edges, &built, &producers.units)?;
                     visiting.remove(&key);
-                    built.insert(key, units.len());
-                    units.push(unit);
+                    built.insert(key, producers.intern(unit)?);
                     continue;
                 }
                 if !visiting.insert(key) {
@@ -254,6 +290,7 @@ impl Graph<'_> {
                 stack.insert(start, (key, Some(edges)));
             }
         }
+        let units = producers.units;
         let ids = roots.iter().map(|key| units[built[key]].unit_id).collect();
         Ok((units, ids))
     }
@@ -268,6 +305,12 @@ impl Graph<'_> {
             )));
         }
         let mut edges = Vec::new();
+        let test_dependency =
+            key.requires_unwind() && self.profiles.panic.is_abort() && self.flags.panic.is_none();
+        let dependency = |domain: Domain, target| Key {
+            test_dependency: test_dependency && !domain.host,
+            ..Key::normal(domain, target)
+        };
         let script = target.kind == TargetKind::BuildScript;
         let dev = key.mode != UnitMode::Normal
             || matches!(target.kind, TargetKind::Example | TargetKind::Bench);
@@ -282,7 +325,7 @@ impl Graph<'_> {
                 && let Some(idx) = pkg.lib()
             {
                 edges.push(Edge {
-                    key: Key::normal(Domain::root(key.domain.package, pkg.targets[idx].kind), idx),
+                    key: dependency(Domain::root(key.domain.package, pkg.targets[idx].kind), idx),
                     name: Some(pkg.targets[idx].name.clone()),
                 });
             }
@@ -293,7 +336,7 @@ impl Graph<'_> {
                     })
                 {
                     edges.push(Edge {
-                        key: Key::normal(key.domain, idx),
+                        key: dependency(key.domain, idx),
                         name: None,
                     });
                 }
@@ -323,7 +366,7 @@ impl Graph<'_> {
             } else {
                 dep.alias.replace('-', "_")
             };
-            let child_key = Key::normal(child, lib);
+            let child_key = dependency(child, lib);
             if let Some(edge) = edges
                 .iter()
                 .find(|edge| edge.name.as_deref() == Some(&name))
@@ -354,6 +397,9 @@ impl Graph<'_> {
         let host = key.domain.host || script;
         let rustflags = self.flags.for_host(self.input, host);
         let mut profile = self.profiles.for_package(pkg, host);
+        if key.requires_unwind() {
+            profile.panic = PanicStrategy::Unwind;
+        }
         if !rustflags.is_empty()
             && let Some(panic) = self.flags.panic
         {
@@ -595,9 +641,8 @@ fn selects(selector: TargetSelection<'_>, target: &Target) -> bool {
         TargetSelection::Example(name) => {
             kind == TargetKind::Example && name.is_none_or(|name| name == target.name)
         }
-        TargetSelection::Bench(name) => {
-            kind == TargetKind::Bench && name.is_none_or(|name| name == target.name)
-        }
+        TargetSelection::Bench(Some(name)) => kind == TargetKind::Bench && name == target.name,
+        TargetSelection::Bench(None) => target.bench,
         TargetSelection::All => kind != TargetKind::BuildScript,
     }
 }
