@@ -5,8 +5,8 @@ use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 use crate::adapter::{
-    ArtifactKind, CodegenPath, ConfigId, I09Summary, I10Summary, SealedReadLog, SnapshotHash,
-    UnitId,
+    ArtifactKind, CodegenPath, ConfigId, I09Summary, I10Summary, ReadLogView, SealedReadLog,
+    SnapshotHash, UnitId,
 };
 use crate::cache::policy::RejectionReason;
 use crate::error::CrabinaryError;
@@ -323,20 +323,55 @@ impl StoredArtifactEntry {
     ///
     /// Returns a wire error on truncation, invalid tags, or invalid UTF-8.
     pub fn decode(reader: &mut WireReader<'_>) -> Result<Self, CrabinaryError> {
-        let kind = artifact_kind_from_tag(reader.read_u8()?)?;
-        let logical_path = reader.read_str()?.to_owned();
-        let blob_digest = SnapshotHash::decode(reader)?;
-        let byte_len = reader.read_u64()?;
-        let mandatory = reader.read_bool()?;
-        let optional_omitted = reader.read_bool()?;
+        Ok(ArtifactView::decode(reader)?.into())
+    }
+}
+
+pub(super) struct ArtifactView<'a> {
+    pub kind: ArtifactKind,
+    pub logical_path: &'a str,
+    pub blob_digest: SnapshotHash,
+    pub byte_len: u64,
+    pub mandatory: bool,
+    pub optional_omitted: bool,
+}
+
+impl<'a> ArtifactView<'a> {
+    fn decode(reader: &mut WireReader<'a>) -> Result<Self, CrabinaryError> {
         Ok(Self {
-            kind,
-            logical_path,
-            blob_digest,
-            byte_len,
-            mandatory,
-            optional_omitted,
+            kind: artifact_kind_from_tag(reader.read_u8()?)?,
+            logical_path: reader.read_str()?,
+            blob_digest: SnapshotHash::decode(reader)?,
+            byte_len: reader.read_u64()?,
+            mandatory: reader.read_bool()?,
+            optional_omitted: reader.read_bool()?,
         })
+    }
+}
+
+impl<'a> From<&'a StoredArtifactEntry> for ArtifactView<'a> {
+    fn from(entry: &'a StoredArtifactEntry) -> Self {
+        Self {
+            kind: entry.kind,
+            logical_path: &entry.logical_path,
+            blob_digest: entry.blob_digest,
+            byte_len: entry.byte_len,
+            mandatory: entry.mandatory,
+            optional_omitted: entry.optional_omitted,
+        }
+    }
+}
+
+impl From<ArtifactView<'_>> for StoredArtifactEntry {
+    fn from(entry: ArtifactView<'_>) -> Self {
+        Self {
+            kind: entry.kind,
+            logical_path: entry.logical_path.to_owned(),
+            blob_digest: entry.blob_digest,
+            byte_len: entry.byte_len,
+            mandatory: entry.mandatory,
+            optional_omitted: entry.optional_omitted,
+        }
     }
 }
 
@@ -369,7 +404,7 @@ pub struct GenerationManifest {
     pub completion_ok: bool,
 }
 
-pub(super) struct ManifestView<'a> {
+pub(super) struct ManifestHeader<'a> {
     pub k1: SnapshotHash,
     pub tool_version: &'a str,
     pub unit_id: UnitId,
@@ -379,20 +414,77 @@ pub(super) struct ManifestView<'a> {
     body: WireReader<'a>,
 }
 
+pub(super) struct ManifestView<'a> {
+    pub k1: SnapshotHash,
+    pub tool_version: &'a str,
+    unit_id: UnitId,
+    config_id: ConfigId,
+    codegen_path: CodegenPath,
+    pub read_log: ReadLogView<'a>,
+    i09: I09Summary,
+    i10: I10Summary,
+    pub predecessors: &'a [[u8; 32]],
+    artifacts: WireReader<'a>,
+    artifact_count: usize,
+    pub completion_ok: bool,
+}
+
+pub(super) trait ManifestRecord {
+    fn predecessors(&self) -> impl ExactSizeIterator<Item = &[u8; 32]>;
+    fn artifacts(&self) -> impl Iterator<Item = ArtifactView<'_>> + Clone;
+}
+
+impl ManifestRecord for GenerationManifest {
+    fn predecessors(&self) -> impl ExactSizeIterator<Item = &[u8; 32]> {
+        self.predecessor_generations
+            .iter()
+            .map(SnapshotHash::as_bytes)
+    }
+
+    fn artifacts(&self) -> impl Iterator<Item = ArtifactView<'_>> + Clone {
+        self.artifacts.iter().map(ArtifactView::from)
+    }
+}
+
+impl ManifestRecord for ManifestView<'_> {
+    fn predecessors(&self) -> impl ExactSizeIterator<Item = &[u8; 32]> {
+        self.predecessors.iter()
+    }
+
+    fn artifacts(&self) -> impl Iterator<Item = ArtifactView<'_>> + Clone {
+        let mut reader = self.artifacts.clone();
+        (0..self.artifact_count).map_while(move |_| ArtifactView::decode(&mut reader).ok())
+    }
+}
+
+fn generation_key<'a>(
+    k1: SnapshotHash,
+    read_log: SnapshotHash,
+    predecessors: impl ExactSizeIterator<Item = &'a [u8; 32]>,
+) -> SnapshotHash {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(b"crabinary-generation-v2\0");
+    hasher.update(k1.as_bytes());
+    hasher.update(read_log.as_bytes());
+    hash_usize(&mut hasher, predecessors.len());
+    for predecessor in predecessors {
+        hasher.update(predecessor);
+    }
+    SnapshotHash::from_bytes(*hasher.finalize().as_bytes())
+}
+
+impl ManifestView<'_> {
+    pub(super) fn generation_key(&self) -> SnapshotHash {
+        generation_key(self.k1, self.read_log.digest, self.predecessors())
+    }
+}
+
 impl GenerationManifest {
     /// Names a publication by its plan, ordered reads and exact predecessor lineage.
     /// Equal upstream bytes can share a plan without sharing the generation pinned by GC.
     #[must_use]
     pub fn generation_key(&self) -> SnapshotHash {
-        let mut hasher = blake3::Hasher::new();
-        hasher.update(b"crabinary-generation-v2\0");
-        hasher.update(self.k1.as_bytes());
-        hasher.update(self.read_log.digest().as_bytes());
-        hash_usize(&mut hasher, self.predecessor_generations.len());
-        for predecessor in &self.predecessor_generations {
-            hasher.update(predecessor.as_bytes());
-        }
-        SnapshotHash::from_bytes(*hasher.finalize().as_bytes())
+        generation_key(self.k1, self.read_log.digest(), self.predecessors())
     }
 
     /// Computes a deterministic digest over mandatory emitted outputs and completion status.
@@ -469,7 +561,7 @@ impl GenerationManifest {
     ///
     /// Returns `(RejectionReason, CrabinaryError)` on header, checksum, or wire failures.
     pub fn decode_classified(bytes: &[u8]) -> Result<Self, (RejectionReason, CrabinaryError)> {
-        ManifestView::parse(bytes)?.into_manifest()
+        Ok(ManifestHeader::parse(bytes)?.decode()?.into())
     }
 
     /// Decodes a checksummed manifest from `bytes`.
@@ -482,7 +574,7 @@ impl GenerationManifest {
     }
 }
 
-impl<'a> ManifestView<'a> {
+impl<'a> ManifestHeader<'a> {
     pub(super) fn parse(bytes: &'a [u8]) -> Result<Self, (RejectionReason, CrabinaryError)> {
         if bytes.len() < MANIFEST_MIN_BYTES {
             let digest = SnapshotHash::hash_bytes(bytes).to_string();
@@ -549,53 +641,64 @@ impl<'a> ManifestView<'a> {
         })
     }
 
-    pub(super) fn into_manifest(
-        self,
-    ) -> Result<GenerationManifest, (RejectionReason, CrabinaryError)> {
-        let Self {
-            k1,
-            tool_version,
-            unit_id,
-            config_id,
-            codegen_path,
-            read_log,
-            body: mut reader,
-        } = self;
+    pub(super) fn decode(self) -> Result<ManifestView<'a>, (RejectionReason, CrabinaryError)> {
         let map_wire = |err: CrabinaryError| (RejectionReason::CorruptDigest, err);
-        let read_log = SealedReadLog::seal(read_log.to_vec()).map_err(map_wire)?;
+        let read_log = ReadLogView::parse(self.read_log).map_err(map_wire)?;
+        let mut reader = self.body;
         let i09 = I09Summary::decode(&mut reader).map_err(map_wire)?;
         let i10 = I10Summary::decode(&mut reader).map_err(map_wire)?;
-
-        let pred_count = reader.read_count().map_err(map_wire)?;
-        let mut predecessor_generations =
-            Vec::with_capacity(pred_count.min(reader.remaining_len() / 32));
-        for _ in 0..pred_count {
-            predecessor_generations.push(SnapshotHash::decode(&mut reader).map_err(map_wire)?);
+        let count = reader.read_count().map_err(map_wire)?;
+        let (predecessors, _) = reader
+            .read_exact_slice(count.saturating_mul(32))
+            .map_err(map_wire)?
+            .as_chunks::<32>();
+        let artifact_count = reader.read_count().map_err(map_wire)?;
+        let artifacts = reader.clone();
+        for _ in 0..artifact_count {
+            ArtifactView::decode(&mut reader).map_err(map_wire)?;
         }
-
-        let art_count = reader.read_count().map_err(map_wire)?;
-        let mut artifacts = Vec::with_capacity(art_count.min(reader.remaining_len() / 47));
-        for _ in 0..art_count {
-            artifacts.push(StoredArtifactEntry::decode(&mut reader).map_err(map_wire)?);
-        }
-
         let completion_ok = reader.read_bool().map_err(map_wire)?;
         reader.finish().map_err(map_wire)?;
-
-        Ok(GenerationManifest {
-            format_version: MANIFEST_FORMAT_VERSION,
-            tool_version: tool_version.to_owned(),
-            k1,
-            unit_id,
-            config_id,
-            codegen_path,
+        Ok(ManifestView {
+            k1: self.k1,
+            tool_version: self.tool_version,
+            unit_id: self.unit_id,
+            config_id: self.config_id,
+            codegen_path: self.codegen_path,
             read_log,
             i09,
             i10,
-            predecessor_generations,
+            predecessors,
             artifacts,
+            artifact_count,
             completion_ok,
         })
+    }
+}
+
+impl From<ManifestView<'_>> for GenerationManifest {
+    fn from(view: ManifestView<'_>) -> Self {
+        let mut artifacts = Vec::with_capacity(view.artifact_count);
+        artifacts.extend(view.artifacts().map(StoredArtifactEntry::from));
+        Self {
+            format_version: MANIFEST_FORMAT_VERSION,
+            tool_version: view.tool_version.to_owned(),
+            k1: view.k1,
+            unit_id: view.unit_id,
+            config_id: view.config_id,
+            codegen_path: view.codegen_path,
+            read_log: view.read_log.into_owned(),
+            i09: view.i09,
+            i10: view.i10,
+            predecessor_generations: view
+                .predecessors
+                .iter()
+                .copied()
+                .map(SnapshotHash::from_bytes)
+                .collect(),
+            artifacts,
+            completion_ok: view.completion_ok,
+        }
     }
 }
 
@@ -760,6 +863,24 @@ mod tests {
         };
 
         let bytes = manifest.to_bytes().unwrap();
+        let view = ManifestHeader::parse(&bytes).unwrap().decode().unwrap();
+        let read = view.read_log.iter().next().unwrap();
+        let artifact = view.artifacts().next().unwrap();
+        assert_eq!(read, manifest.read_log.iter().next().unwrap());
+        assert_eq!(artifact.logical_path, manifest.artifacts[0].logical_path);
+        assert_eq!(
+            view.predecessors,
+            &[*manifest.predecessor_generations[0].as_bytes()]
+        );
+        for field in [
+            view.tool_version.as_bytes(),
+            view.read_log.as_bytes(),
+            read.key.as_bytes(),
+            view.predecessors.as_flattened(),
+            artifact.logical_path.as_bytes(),
+        ] {
+            assert!(bytes.subslice_range(field).is_some());
+        }
         let decoded = GenerationManifest::decode(&bytes).unwrap();
         assert_eq!(decoded, manifest);
 

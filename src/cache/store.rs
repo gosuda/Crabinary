@@ -21,13 +21,16 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 
-use crate::adapter::{ArtifactKind, CodegenPath, ConfigId, ReuseDecision, SnapshotHash, UnitId};
+use crate::adapter::{
+    ArtifactKind, CodegenPath, ConfigId, ReadLogView, ReuseDecision, SnapshotHash, UnitId,
+};
 use crate::cache::manifest::{
-    GenerationManifest, MANIFEST_FORMAT_VERSION, StoredArtifactEntry, is_safe_relative_subpath,
+    ArtifactView, GenerationManifest, MANIFEST_FORMAT_VERSION, ManifestHeader, ManifestRecord,
+    ManifestView, StoredArtifactEntry, is_safe_relative_subpath,
 };
 use crate::cache::policy::{PolicySampleLedger, ReadOutcome, RejectionReason};
 use crate::cache::read_log::{
-    DepReadResolver, OrderedValidationOutcome, is_negative_lookup_kind, validate_ordered,
+    DepReadResolver, OrderedValidationOutcome, is_negative_lookup_kind, validate_ordered_view,
 };
 use crate::error::CrabinaryError;
 
@@ -135,7 +138,10 @@ impl GenerationRequest<'_> {
 
     fn verify_predecessors(self, disputes: &mut Disputes) -> Result<(), CrabinaryError> {
         for parent in self.predecessors {
-            parent.verify(disputes)?;
+            let evidence = &parent.evidence;
+            evidence
+                .pins
+                .verify(&evidence.store, &evidence.manifest, disputes)?;
         }
         Ok(())
     }
@@ -161,25 +167,40 @@ impl GenerationRequest<'_> {
             && m.codegen_path == self.codegen_path
             && self.matches_outputs(m)
     }
-    fn matches_outputs(self, m: &GenerationManifest) -> bool {
-        m.predecessor_generations
+    fn matches_outputs(self, m: &impl ManifestRecord) -> bool {
+        m.predecessors().eq(self
+            .predecessors
             .iter()
-            .copied()
-            .eq(self.predecessors.iter().map(|lease| lease.gen_key()))
+            .map(|lease| lease.evidence.pins.gen_key.as_bytes()))
             && self.required_outputs.iter().all(|(kind, path)| {
-                m.artifacts
-                    .iter()
+                m.artifacts()
                     .any(|a| a.kind == *kind && a.logical_path == *path && a.mandatory)
             })
     }
 }
 
 fn validate_manifest(m: &GenerationManifest) -> Result<(), RejectionReason> {
-    if !m.completion_ok
-        || m.format_version != MANIFEST_FORMAT_VERSION
-        || m.tool_version.is_empty()
-        || m.read_log.is_empty()
-        || m.read_log.iter().any(|r| {
+    if m.format_version != MANIFEST_FORMAT_VERSION {
+        return Err(RejectionReason::FormatMismatch);
+    }
+    validate_contents(
+        m.completion_ok,
+        &m.tool_version,
+        m.read_log.view(),
+        m.artifacts(),
+    )
+}
+
+fn validate_contents<'a>(
+    completion_ok: bool,
+    tool_version: &str,
+    log: ReadLogView<'_>,
+    artifacts: impl Iterator<Item = ArtifactView<'a>> + Clone,
+) -> Result<(), RejectionReason> {
+    if !completion_ok
+        || tool_version.is_empty()
+        || log.count == 0
+        || log.iter().any(|r| {
             r.key.is_empty()
                 || r.key.contains('\0')
                 || is_negative_lookup_kind(r.kind) != r.value_hash.is_none()
@@ -187,13 +208,13 @@ fn validate_manifest(m: &GenerationManifest) -> Result<(), RejectionReason> {
     {
         return Err(RejectionReason::FormatMismatch);
     }
-    if !m.artifacts.iter().any(|a| a.mandatory) {
+    if !artifacts.clone().any(|a| a.mandatory) {
         return Err(RejectionReason::MissingMandatoryFile);
     }
-    let mut names = HashSet::with_capacity(m.artifacts.len());
-    for a in &m.artifacts {
-        if !valid_output(&a.logical_path)
-            || !names.insert(&a.logical_path)
+    let mut names = HashSet::with_capacity(artifacts.size_hint().1.unwrap_or_default());
+    for a in artifacts {
+        if !valid_output(a.logical_path)
+            || !names.insert(a.logical_path)
             || a.kind == ArtifactKind::Executable
         {
             return Err(RejectionReason::FormatMismatch);
@@ -263,14 +284,48 @@ impl ManifestPin {
     }
 }
 
+enum Eligibility<T> {
+    Unrelated,
+    Rejected(RejectionReason),
+    ParentsUnavailable,
+    Pinned(T),
+}
+
+#[derive(Debug)]
+struct LeasePins {
+    lock: File,
+    _reader: File,
+    pin: ManifestPin,
+    k1: SnapshotHash,
+    gen_key: SnapshotHash,
+}
+
+impl LeasePins {
+    fn verify(
+        &self,
+        store: &GenerationStore,
+        manifest: &impl ManifestRecord,
+        disputes: &mut Disputes,
+    ) -> Result<(), CrabinaryError> {
+        let k1 = self.k1;
+        if !lock_current(&self.lock, &store.lock_path(k1, self.gen_key))?
+            || !self.pin.current(&store.manifest_path(k1, self.gen_key))?
+            || disputes.disputed(store, k1, self.gen_key)?
+        {
+            return Err(invalid(
+                "generation no longer matches the pinned publication",
+            ));
+        }
+        store.verify_artifacts(manifest)
+    }
+}
+
 /// A pinned artifact set for compiler proof comparison, not evidence of current inputs.
 /// This lease cannot materialize outputs or serve as a successful predecessor.
 #[must_use]
 #[derive(Debug)]
 pub struct ComparisonLease {
-    lock: File,
-    _reader: File,
-    pin: ManifestPin,
+    pins: LeasePins,
     store: GenerationStore,
     manifest: GenerationManifest,
 }
@@ -303,27 +358,9 @@ impl ComparisonLease {
 #[derive(Debug)]
 pub struct GenerationLease {
     evidence: ComparisonLease,
-    gen_key: SnapshotHash,
 }
 
 impl GenerationLease {
-    fn verify(&self, disputes: &mut Disputes) -> Result<(), CrabinaryError> {
-        let evidence = &self.evidence;
-        let store = &evidence.store;
-        let k1 = evidence.manifest.k1;
-        if !lock_current(&evidence.lock, &store.lock_path(k1, self.gen_key))?
-            || !evidence
-                .pin
-                .current(&store.manifest_path(k1, self.gen_key))?
-            || disputes.disputed(store, k1, self.gen_key)?
-        {
-            return Err(invalid(
-                "generation no longer matches the pinned publication",
-            ));
-        }
-        store.verify_artifacts(&evidence.manifest)
-    }
-
     /// The immutable manifest pinned by this lease.
     #[must_use]
     pub const fn manifest(&self) -> &GenerationManifest {
@@ -333,7 +370,7 @@ impl GenerationLease {
     /// Generation identity for a dependent's predecessor list.
     #[must_use]
     pub const fn gen_key(&self) -> SnapshotHash {
-        self.gen_key
+        self.evidence.pins.gen_key
     }
 
     /// Reads and authenticates the very bytes returned, without reopening after verification.
@@ -386,6 +423,16 @@ pub struct LookupResult {
     pub first_changed_input: Option<String>,
     /// Quarantine location, if the rejected generation was unleased.
     pub isolated_path: Option<PathBuf>,
+}
+
+impl LookupResult {
+    fn with_comparison(mut self, evidence: ComparisonLease, changed: String) -> Self {
+        self.comparison = Some(evidence);
+        self.first_changed_input = Some(changed);
+        self.decision = ReuseDecision::RecomputedInputChanged;
+        self.outcome = ReadOutcome::Rejected(RejectionReason::UnverifiableInput);
+        self
+    }
 }
 
 /// Outcome of committing a [`StagedGeneration`] (`I11`, 4.2.6).
@@ -642,7 +689,11 @@ impl GenerationStore {
         Ok(path)
     }
 
-    fn verify_artifact(&self, entry: &StoredArtifactEntry) -> Result<File, CrabinaryError> {
+    fn verify_artifact<'a>(
+        &self,
+        entry: impl Into<ArtifactView<'a>>,
+    ) -> Result<File, CrabinaryError> {
+        let entry = entry.into();
         verify_blob(
             &self.checked_blob_path(entry.blob_digest)?,
             entry.blob_digest,
@@ -650,8 +701,8 @@ impl GenerationStore {
         )
     }
 
-    fn verify_artifacts(&self, m: &GenerationManifest) -> Result<(), CrabinaryError> {
-        for entry in m.artifacts.iter().filter(|a| a.mandatory) {
+    fn verify_artifacts(&self, m: &impl ManifestRecord) -> Result<(), CrabinaryError> {
+        for entry in m.artifacts().filter(|a| a.mandatory) {
             self.verify_artifact(entry)?;
         }
         Ok(())
@@ -673,6 +724,51 @@ impl GenerationStore {
             staging_dir: unique_dir(&self.root.join("staging"), request.k1)?,
             staged_blobs: Vec::new(),
         })
+    }
+
+    fn pin_candidate<'a>(
+        &self,
+        request: GenerationRequest<'_>,
+        (gen_key, path): (SnapshotHash, &Path),
+        scratch: &'a mut Vec<u8>,
+    ) -> Result<Eligibility<(ManifestView<'a>, LeasePins)>, CrabinaryError> {
+        let _guard = self.transaction(FlockOperation::LockShared)?;
+        let k1 = request.k1;
+        let lock_path = self.lock_path(k1, gen_key);
+        if manifest_metadata(&lock_path)?.is_none() {
+            return Ok(Eligibility::Unrelated);
+        }
+        let file = lock(&lock_path, FlockOperation::LockShared)?;
+        let (manifest, pin) =
+            match load_record::<ManifestView<'_>>(path, (k1, gen_key), Some(request), scratch)? {
+                ReadOutcome::Stored(record) => record,
+                ReadOutcome::Rejected(reason) => return Ok(Eligibility::Rejected(reason)),
+                ReadOutcome::Incomplete | ReadOutcome::IntentionallyOmitted => {
+                    return Ok(Eligibility::Unrelated);
+                }
+            };
+        let mut disputes = Disputes::default();
+        if !request.matches_outputs(&manifest) || disputes.disputed(self, k1, gen_key)? {
+            return Ok(Eligibility::Unrelated);
+        }
+        if !request.parents_available(&mut disputes)? {
+            return Ok(Eligibility::ParentsUnavailable);
+        }
+        if let Err(error) = self.verify_artifacts(&manifest) {
+            return Ok(Eligibility::Rejected(artifact_failure(error)?));
+        }
+        let reader = lock(
+            &path.with_file_name(format!("{gen_key}.{}.lease", pin.digest)),
+            FlockOperation::LockShared,
+        )?;
+        let pins = LeasePins {
+            lock: file,
+            _reader: reader,
+            pin,
+            k1,
+            gen_key,
+        };
+        Ok(Eligibility::Pinned((manifest, pins)))
     }
 
     /// Checks eligibility and mandatory outputs before resolving each candidate's reads in order.
@@ -702,84 +798,63 @@ impl GenerationStore {
             let _guard = self.transaction(FlockOperation::LockShared)?;
             list_sorted_manifests(&dir)?
         };
+        let mut scratch = Vec::new();
         let count = candidates.len();
         for (index, (gen_key, path)) in candidates.into_iter().enumerate() {
-            let guard = self.transaction(FlockOperation::LockShared)?;
-            let lock_path = self.lock_path(k1, gen_key);
-            if manifest_metadata(&lock_path)?.is_none() {
-                continue;
-            }
-            let file = lock(&lock_path, FlockOperation::LockShared)?;
-            let (manifest, pin) = match load_manifest(&path, k1, gen_key, Some(request))? {
-                ReadOutcome::Stored(record) => record,
-                ReadOutcome::Rejected(reason) => {
-                    rejected.push((gen_key, reason));
-                    continue;
+            let (manifest, pins) =
+                match self.pin_candidate(request, (gen_key, &path), &mut scratch)? {
+                    Eligibility::Pinned(candidate) => candidate,
+                    Eligibility::Unrelated => continue,
+                    Eligibility::ParentsUnavailable => break,
+                    Eligibility::Rejected(reason) => {
+                        rejected.push((gen_key, reason));
+                        continue;
+                    }
+                };
+            let changed = match validate_ordered_view(manifest.read_log, resolver) {
+                OrderedValidationOutcome::StoppedAtMismatch { entry, .. } => {
+                    if retained.is_some() {
+                        continue;
+                    }
+                    Some(entry.key)
                 }
-                ReadOutcome::Incomplete | ReadOutcome::IntentionallyOmitted => continue,
+                OrderedValidationOutcome::AllMatched { .. } => None,
             };
-            let mut disputes = Disputes::default();
-            if !request.matches_outputs(&manifest) || disputes.disputed(self, k1, gen_key)? {
+            let deciding = changed.is_none() || index + 1 == count;
+            if deciding {
+                self.quarantine(k1, &rejected, &mut result)?;
+                rejected.clear();
+            }
+            let Some(pins) = self.admit(request, (pins, &manifest), &mut result)? else {
                 continue;
-            }
-            if !request.parents_available(&mut disputes)? {
-                break;
-            }
-            if let Err(error) = self.verify_artifacts(&manifest) {
-                rejected.push((gen_key, artifact_failure(error)?));
-                continue;
-            }
-            let reader = lock(
-                &dir.join(format!("{gen_key}.{}.lease", pin.digest)),
-                FlockOperation::LockShared,
-            )?;
-            drop(guard);
-            let candidate = GenerationLease {
-                gen_key,
-                evidence: ComparisonLease {
-                    lock: file,
-                    _reader: reader,
-                    pin,
-                    store: self.clone(),
-                    manifest,
-                },
             };
-            if let OrderedValidationOutcome::StoppedAtMismatch { entry, .. } =
-                validate_ordered(&candidate.manifest().read_log, resolver)
-            {
-                if retained.is_some() {
-                    continue;
+            let evidence = ComparisonLease {
+                pins,
+                store: self.clone(),
+                manifest: manifest.into(),
+            };
+            if let Some(key) = changed {
+                if deciding {
+                    return Ok(result.with_comparison(evidence, key.to_owned()));
                 }
-                let changed = entry.key.to_owned();
-                if index + 1 == count {
-                    retained = Some((candidate, changed));
-                    break;
-                }
-                retained = self
-                    .admit(request, candidate, &mut result)?
-                    .map(|lease| (lease, changed));
+                retained = Some((evidence, key.to_owned()));
                 continue;
             }
-            self.quarantine(k1, &rejected, &mut result)?;
-            rejected.clear();
-            if let Some(lease) = self.admit(request, candidate, &mut result)? {
-                return Ok(LookupResult {
-                    decision: ReuseDecision::CacheHit,
-                    outcome: ReadOutcome::Stored(lease),
-                    comparison: None,
-                    first_changed_input: None,
-                    isolated_path: None,
-                });
-            }
+            return Ok(LookupResult {
+                decision: ReuseDecision::CacheHit,
+                outcome: ReadOutcome::Stored(GenerationLease { evidence }),
+                comparison: None,
+                first_changed_input: None,
+                isolated_path: None,
+            });
         }
         self.quarantine(k1, &rejected, &mut result)?;
-        if let Some((candidate, changed)) = retained
-            && let Some(lease) = self.admit(request, candidate, &mut result)?
+        if let Some((mut evidence, changed)) = retained
+            && let Some(pins) =
+                self.admit(request, (evidence.pins, &evidence.manifest), &mut result)?
         {
-            result.comparison = Some(lease.evidence);
-            result.first_changed_input = Some(changed);
-            result.decision = ReuseDecision::RecomputedInputChanged;
-            result.outcome = ReadOutcome::Rejected(RejectionReason::UnverifiableInput);
+            evidence.pins = pins;
+            return Ok(result.with_comparison(evidence, changed));
         }
         Ok(result)
     }
@@ -787,21 +862,21 @@ impl GenerationStore {
     fn admit(
         &self,
         request: GenerationRequest<'_>,
-        candidate: GenerationLease,
+        (pins, manifest): (LeasePins, &impl ManifestRecord),
         result: &mut LookupResult,
-    ) -> Result<Option<GenerationLease>, CrabinaryError> {
+    ) -> Result<Option<LeasePins>, CrabinaryError> {
         let guard = self.transaction(FlockOperation::LockShared)?;
         let mut disputes = Disputes::default();
         if !request.parents_available(&mut disputes)? {
             return Ok(None);
         }
-        match candidate.verify(&mut disputes) {
-            Ok(()) => Ok(Some(candidate)),
+        match pins.verify(self, manifest, &mut disputes) {
+            Ok(()) => Ok(Some(pins)),
             Err(CrabinaryError::InvalidInput { .. }) => Ok(None),
             Err(error) => {
                 let reason = artifact_failure(error)?;
-                let key = candidate.gen_key;
-                drop(candidate);
+                let key = pins.gen_key;
+                drop(pins);
                 drop(guard);
                 self.quarantine(request.k1, &[(key, reason)], result)?;
                 Ok(None)
@@ -820,6 +895,7 @@ impl GenerationStore {
         }
         let _transaction = self.transaction(FlockOperation::LockExclusive)?;
         let mut disputes = Disputes::default();
+        let mut scratch = Vec::new();
         for &(key, reason) in rejected {
             result.outcome = ReadOutcome::Rejected(reason);
             let path = self.manifest_path(k1, key);
@@ -838,7 +914,7 @@ impl GenerationStore {
                     ));
                 }
             }
-            match load_manifest(&path, k1, key, None)? {
+            match load_record::<ManifestView<'_>>(&path, (k1, key), None, &mut scratch)? {
                 ReadOutcome::Stored((m, _)) => match self.verify_artifacts(&m) {
                     Ok(()) => continue,
                     Err(err) => {
@@ -899,6 +975,15 @@ fn load_manifest(
     key: SnapshotHash,
     expected: Option<GenerationRequest<'_>>,
 ) -> Result<ReadOutcome<(GenerationManifest, ManifestPin)>, CrabinaryError> {
+    load_record(path, (k1, key), expected, &mut Vec::new())
+}
+
+fn load_record<'a, M: From<ManifestView<'a>>>(
+    path: &Path,
+    (k1, key): (SnapshotHash, SnapshotHash),
+    expected: Option<GenerationRequest<'_>>,
+    bytes: &'a mut Vec<u8>,
+) -> Result<ReadOutcome<(M, ManifestPin)>, CrabinaryError> {
     let mut file = match open_immutable(path, key) {
         Ok(file) => file,
         Err(CrabinaryError::Io { source, .. }) if source.kind() == io::ErrorKind::NotFound => {
@@ -909,35 +994,40 @@ fn load_manifest(
         }
         Err(err) => return Err(err),
     };
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
+    bytes.clear();
+    file.read_to_end(bytes)
         .map_err(|err| CrabinaryError::io_path("read generation", path, err))?;
-    let view = match crate::cache::manifest::ManifestView::parse(&bytes) {
-        Ok(view) => view,
+    let header = match ManifestHeader::parse(bytes) {
+        Ok(header) => header,
         Err((reason, _)) => return Ok(ReadOutcome::Rejected(reason)),
     };
-    if view.k1 != k1 {
+    if header.k1 != k1 {
         return Ok(ReadOutcome::Rejected(RejectionReason::FormatMismatch));
     }
     if expected.is_some_and(|r| {
-        r.unit_id != view.unit_id
-            || r.config_id != view.config_id
-            || r.tool_version != view.tool_version
-            || r.codegen_path != view.codegen_path
+        r.unit_id != header.unit_id
+            || r.config_id != header.config_id
+            || r.tool_version != header.tool_version
+            || r.codegen_path != header.codegen_path
     }) {
         return Ok(ReadOutcome::Incomplete);
     }
-    let m = match view.into_manifest() {
+    let m = match header.decode() {
         Ok(m) => m,
         Err((reason, _)) => return Ok(ReadOutcome::Rejected(reason)),
     };
     if m.generation_key() != key {
         return Ok(ReadOutcome::Rejected(RejectionReason::FormatMismatch));
     }
-    if let Err(reason) = validate_manifest(&m) {
+    if let Err(reason) =
+        validate_contents(m.completion_ok, m.tool_version, m.read_log, m.artifacts())
+    {
         return Ok(ReadOutcome::Rejected(reason));
     }
-    Ok(ReadOutcome::Stored((m, ManifestPin::new(file, &bytes))))
+    Ok(ReadOutcome::Stored((
+        m.into(),
+        ManifestPin::new(file, bytes),
+    )))
 }
 
 fn list_sorted_manifests(dir: &Path) -> Result<Vec<(SnapshotHash, PathBuf)>, CrabinaryError> {

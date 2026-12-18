@@ -589,6 +589,56 @@ pub struct SealedReadLog {
     digest: SnapshotHash,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ReadLogView<'a> {
+    bytes: &'a [u8],
+    pub(crate) count: usize,
+    pub(crate) digest: SnapshotHash,
+}
+
+impl<'a> ReadLogView<'a> {
+    pub(crate) fn parse(bytes: &'a [u8]) -> Result<Self, CrabinaryError> {
+        let mut reader = WireReader::new(bytes);
+        let mut count = 0;
+        while !reader.is_empty() {
+            decode_dep_entry(&mut reader)?;
+            count += 1;
+        }
+        Ok(Self {
+            bytes,
+            count,
+            digest: SnapshotHash::hash_bytes(bytes),
+        })
+    }
+
+    pub(crate) fn as_bytes(&self) -> &'a [u8] {
+        self.bytes
+    }
+
+    pub(crate) fn iter(&self) -> DepReadIter<'a> {
+        DepReadIter {
+            reader: WireReader::new(self.bytes),
+        }
+    }
+
+    pub(crate) fn first_changed<F>(&self, mut current_value: F) -> Option<(usize, DepReadEntry<'a>)>
+    where
+        F: FnMut(&DepReadEntry<'a>) -> Option<Option<SnapshotHash>>,
+    {
+        self.iter().enumerate().find(|(_, entry)| {
+            entry.kind == DepReadKind::Unordered || current_value(entry) != Some(entry.value_hash)
+        })
+    }
+
+    pub(crate) fn into_owned(self) -> SealedReadLog {
+        SealedReadLog {
+            bytes: self.as_bytes().to_vec(),
+            count: self.count,
+            digest: self.digest,
+        }
+    }
+}
+
 impl SealedReadLog {
     /// Creates an empty sealed read log.
     #[must_use]
@@ -625,13 +675,7 @@ impl SealedReadLog {
     ///
     /// Returns a wire error if any entry has an unknown kind tag, bad UTF-8, or truncation.
     pub fn seal(bytes: Vec<u8>) -> Result<Self, CrabinaryError> {
-        let mut reader = WireReader::new(&bytes);
-        let mut count = 0_usize;
-        while !reader.is_empty() {
-            let _ = decode_dep_entry(&mut reader)?;
-            count += 1;
-        }
-        let digest = SnapshotHash::hash_bytes(&bytes);
+        let ReadLogView { count, digest, .. } = ReadLogView::parse(&bytes)?;
         Ok(Self {
             bytes,
             count,
@@ -681,12 +725,18 @@ impl SealedReadLog {
         self.count == 0
     }
 
+    pub(crate) fn view(&self) -> ReadLogView<'_> {
+        ReadLogView {
+            bytes: &self.bytes,
+            count: self.count,
+            digest: self.digest,
+        }
+    }
+
     /// Iterates over entries in original read order without heap allocations.
     #[must_use]
     pub fn iter(&self) -> DepReadIter<'_> {
-        DepReadIter {
-            reader: WireReader::new(&self.bytes),
-        }
+        self.view().iter()
     }
 
     /// Whether all recorded observations are available for ordered validation.
@@ -700,18 +750,11 @@ impl SealedReadLog {
     /// Evaluates `current_value` strictly in read order and stops at the first changed entry (`I05`).
     ///
     /// Returning `None` from `current_value` marks an entry unverifiable and triggers stop-on-mismatch.
-    pub fn first_changed<'a, F>(&'a self, mut current_value: F) -> Option<(usize, DepReadEntry<'a>)>
+    pub fn first_changed<'a, F>(&'a self, current_value: F) -> Option<(usize, DepReadEntry<'a>)>
     where
         F: FnMut(&DepReadEntry<'a>) -> Option<Option<SnapshotHash>>,
     {
-        for (index, entry) in self.iter().enumerate() {
-            if entry.kind == DepReadKind::Unordered
-                || current_value(&entry) != Some(entry.value_hash)
-            {
-                return Some((index, entry));
-            }
-        }
-        None
+        self.view().first_changed(current_value)
     }
 
     /// Encodes the sealed log payload into `writer`.
@@ -729,8 +772,7 @@ impl SealedReadLog {
     ///
     /// Returns a wire error if the frame is truncated or contains malformed entries.
     pub fn decode(reader: &mut WireReader<'_>) -> Result<Self, CrabinaryError> {
-        let bytes = reader.read_bytes()?.to_vec();
-        Self::seal(bytes)
+        Ok(ReadLogView::parse(reader.read_bytes()?)?.into_owned())
     }
 }
 

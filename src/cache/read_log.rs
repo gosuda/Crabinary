@@ -1,6 +1,6 @@
 //! Ordered `I05` dependency log validation with `4.2.4` early cutoff and `I04` negative lookup tracking.
 
-use crate::adapter::{DepReadEntry, DepReadKind, SealedReadLog, SnapshotHash};
+use crate::adapter::{DepReadEntry, DepReadKind, ReadLogView, SealedReadLog, SnapshotHash};
 use crate::error::CrabinaryError;
 
 /// Callback resolving current dependency values strictly on demand during ordered `I05` validation.
@@ -44,6 +44,13 @@ pub fn validate_ordered<'a, R: DepReadResolver + ?Sized>(
     log: &'a SealedReadLog,
     resolver: &mut R,
 ) -> OrderedValidationOutcome<'a> {
+    validate_ordered_view(log.view(), resolver)
+}
+
+pub(super) fn validate_ordered_view<'a, R: DepReadResolver + ?Sized>(
+    log: ReadLogView<'a>,
+    resolver: &mut R,
+) -> OrderedValidationOutcome<'a> {
     let mut observed = None;
     let first = log.first_changed(|entry| {
         observed = resolver.resolve(entry);
@@ -51,7 +58,7 @@ pub fn validate_ordered<'a, R: DepReadResolver + ?Sized>(
     });
     match first {
         None => OrderedValidationOutcome::AllMatched {
-            checked_count: log.len(),
+            checked_count: log.count,
         },
         Some((index, entry)) => OrderedValidationOutcome::StoppedAtMismatch {
             index,

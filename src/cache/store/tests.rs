@@ -79,6 +79,73 @@ fn build_sample_manifest(
     }
 }
 
+#[test]
+fn divergent_candidates_reuse_read_storage_without_overwriting_comparison_evidence() {
+    let store = GenerationStore::open(unique_test_dir("borrow-reads")).unwrap();
+    let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+    let k1 = SnapshotHash::hash_bytes(b"two logs");
+    let unit = UnitId(SnapshotHash::hash_bytes(b"unit"));
+    let plan = request(k1, unit, &[(ArtifactKind::Rmeta, "$TARGET/lib.rmeta")]);
+    let mut records = ["a", "b"].map(|name| {
+        let mut stage = store.begin_stage(plan).unwrap();
+        let blob = stage.stage_blob_bytes(name.as_bytes()).unwrap();
+        let log = SealedReadLog::from_entries(&[
+            DepReadEntry {
+                kind: DepReadKind::SourceFile,
+                key: name,
+                value_hash: Some(blob),
+            },
+            DepReadEntry {
+                kind: DepReadKind::AbsentFile,
+                key: &name.repeat(64 * 1024),
+                value_hash: None,
+            },
+        ])
+        .unwrap();
+        let record = build_sample_manifest(
+            k1,
+            unit,
+            log,
+            vec![StoredArtifactEntry {
+                kind: ArtifactKind::Rmeta,
+                logical_path: "$TARGET/lib.rmeta".to_owned(),
+                blob_digest: blob,
+                byte_len: 1,
+                mandatory: true,
+                optional_omitted: false,
+            }],
+            vec![],
+        );
+        stage.commit(&record, || Ok(true)).unwrap();
+        record
+    });
+    records.sort_by_key(GenerationManifest::generation_key);
+    let mut seen = Vec::new();
+    let miss = store
+        .lookup_k1(plan, &mut |entry: &DepReadEntry<'_>| {
+            assert_eq!(entry.kind, DepReadKind::SourceFile);
+            assert_eq!(
+                entry.value_hash,
+                Some(SnapshotHash::hash_bytes(entry.key.as_bytes()))
+            );
+            seen.push((entry.key.to_owned(), entry.key.as_ptr().addr()));
+            Some(None)
+        })
+        .unwrap();
+    assert_eq!(miss.decision, ReuseDecision::RecomputedInputChanged);
+    assert_eq!(seen.len(), 2);
+    assert_ne!(seen[0].0, seen[1].0);
+    assert_eq!(
+        seen[0].1, seen[1].1,
+        "equal-size logs must reuse the same scratch span"
+    );
+    assert_eq!(
+        miss.first_changed_input.as_deref(),
+        Some(seen[0].0.as_str())
+    );
+    assert_eq!(miss.comparison.unwrap().manifest(), &records[0]);
+}
+
 /// `GenerationStore::open` enforces `0700`, publishes `0444` blobs atomically, and `hard_link`s into `target/`.
 
 #[test]
