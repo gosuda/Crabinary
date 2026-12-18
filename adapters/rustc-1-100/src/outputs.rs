@@ -5,16 +5,17 @@ extern crate rustc_target;
 
 use std::any::Any;
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 use std::path::{Path, PathBuf};
 
 use crabinary::adapter::{
     ArtifactKind, CompileUnitRequest, I09Summary, I10Summary, ProducedArtifact, RepackEvidence,
     SnapshotHash,
 };
+use crabinary::codegen_policy::SUPPORTED_DEV_POLICY_TARGET;
 use crabinary::error::CrabinaryError;
 use rustc_hir::def_id::LOCAL_CRATE;
 use rustc_interface::{Linker, interface::Compiler};
@@ -36,12 +37,16 @@ type Identity = (u64, u64, i64, i64, u64);
 type UnitFiles = HashMap<PathBuf, (ArtifactKind, Identity)>;
 type CompanionDigests = HashMap<String, (ArtifactKind, SnapshotHash, u64)>;
 
+struct RequiredOutput {
+    path: PathBuf,
+    kind: ArtifactKind,
+    native_link: Option<CrateType>,
+}
+
 pub(crate) struct Outputs {
-    stem: String,
-    required: Vec<(PathBuf, ArtifactKind)>,
+    required: Vec<RequiredOutput>,
     before: UnitFiles,
     observed: UnitFiles,
-    scan_dwo: bool,
     prior: Option<Prior>,
 }
 
@@ -139,7 +144,12 @@ fn generated_files(
     let mut record = |path: PathBuf, kind| -> Result<(), CrabinaryError> {
         let meta = fs::symlink_metadata(&path)
             .map_err(|err| CrabinaryError::io_path("stat generated output", &path, err))?;
-        files.insert(path, (kind, identity(&meta)));
+        if files.insert(path, (kind, identity(&meta))).is_some() {
+            return Err(CrabinaryError::InvalidInput {
+                context: "native outputs",
+                detail: "conflicting code generation output paths".to_owned(),
+            });
+        }
         Ok(())
     };
     for &ty in outputs.outputs.keys() {
@@ -164,18 +174,50 @@ fn generated_files(
             record(output_path(outputs, ty)?, kind)?;
         }
     }
-    if split_debug_link(sess) {
-        let retained = modules.modules.iter().chain(
-            modules
-                .allocator_module
-                .iter()
-                .filter(|_| sess.opts.cg.save_temps),
-        );
-        for path in retained.filter_map(|module| module.dwarf_object.as_ref()) {
+    retained_module_files(sess, modules, record)?;
+    Ok(files)
+}
+
+fn retained_module_files(
+    sess: &Session,
+    modules: &CompiledModules,
+    mut record: impl FnMut(PathBuf, ArtifactKind) -> Result<(), CrabinaryError>,
+) -> Result<(), CrabinaryError> {
+    let save = sess.opts.cg.save_temps;
+    let numbered = sess.codegen_units().as_usize() > 1;
+    let types = &sess.opts.output_types;
+    let unlinked_objects =
+        !types.should_link() && numbered && types.contains_key(&OutputType::Object);
+    let keep_bitcode = save || (numbered && types.contains_key(&OutputType::Bitcode));
+    let split = split_debug_link(sess);
+    for module in modules
+        .modules
+        .iter()
+        .chain(modules.allocator_module.iter().filter(|_| save))
+    {
+        if (save || unlinked_objects || split)
+            && let Some(path) = &module.dwarf_object
+        {
             record(path.clone(), ArtifactKind::Dwo)?;
         }
+        let keep_object = save || unlinked_objects || (split && module.dwarf_object.is_none());
+        let per_cgu = modules.modules.len() > 1
+            && module.kind == self::rustc_codegen_ssa::ModuleKind::Regular;
+        for (ty, path, keep) in [
+            (OutputType::Object, &module.object, keep_object),
+            (OutputType::Bitcode, &module.bytecode, keep_bitcode),
+            (OutputType::Assembly, &module.assembly, save),
+            (OutputType::LlvmAssembly, &module.llvm_ir, save),
+        ] {
+            if keep
+                && !(per_cgu && types.contains_key(&ty))
+                && let Some(path) = path
+            {
+                record(path.clone(), emission_kind(ty))?;
+            }
+        }
     }
-    Ok(files)
+    Ok(())
 }
 
 enum Prior {
@@ -191,7 +233,7 @@ impl Prior {
     fn capture(
         req: &CompileUnitRequest<'_>,
         stem: &str,
-        links: &[(PathBuf, ArtifactKind)],
+        links: &[RequiredOutput],
         before: &UnitFiles,
     ) -> Option<Self> {
         let dir = Path::new(req.repack_svh?.prior_dir);
@@ -210,7 +252,7 @@ impl Prior {
             .filter(|(_, (kind, _))| {
                 *kind == ArtifactKind::Rlib || (metadata && *kind == ArtifactKind::Rmeta)
             })
-            .map(|(path, (kind, _))| artifact(path, *kind))
+            .map(|(path, (kind, _))| artifact(path, *kind, None))
             .collect::<Result<Vec<_>, _>>()
             .ok()?;
         let svh = snapshot_svh(&saved, before)?;
@@ -235,7 +277,7 @@ impl Prior {
                     if !unchanged(&before, &path, art.kind) {
                         return None;
                     }
-                    prior.push(artifact(&path, art.kind).ok()?);
+                    prior.push(artifact(&path, art.kind, None).ok()?);
                 }
                 let svh = snapshot_svh(&prior, &before)?;
                 Some((prior, svh))
@@ -306,9 +348,11 @@ impl Outputs {
             if !sess.opts.output_types.should_codegen() {
                 let outputs = tcx.output_filenames(());
                 for &ty in outputs.outputs.keys() {
-                    capture
-                        .required
-                        .push((output_path(outputs, ty)?, emission_kind(ty)));
+                    capture.required.push(RequiredOutput {
+                        path: output_path(outputs, ty)?,
+                        kind: emission_kind(ty),
+                        native_link: None,
+                    });
                 }
             }
             return Ok(capture);
@@ -328,7 +372,24 @@ impl Outputs {
                 CrateType::Rlib => ArtifactKind::Rlib,
                 _ => ArtifactKind::Other,
             };
-            links.push((path, kind));
+            if !matches!(ty, CrateType::Rlib | CrateType::StaticLib)
+                && sess.opts.debuginfo != DebugInfo::None
+                && sess.split_debuginfo() == SplitDebuginfo::Packed
+                && !sess.target.is_like_darwin
+                && !sess.target.is_like_windows
+            {
+                links.push(RequiredOutput {
+                    path: path.with_added_extension("dwp"),
+                    kind: ArtifactKind::Other,
+                    native_link: None,
+                });
+            }
+            links.push(RequiredOutput {
+                path,
+                kind,
+                native_link: (sess.opts.target_triple.tuple() == SUPPORTED_DEV_POLICY_TARGET)
+                    .then_some(ty),
+            });
         }
         if links.is_empty() {
             return Err(CrabinaryError::InvalidInput {
@@ -342,17 +403,15 @@ impl Outputs {
     fn begin(
         req: &CompileUnitRequest<'_>,
         extra_filename: &str,
-        links: Vec<(PathBuf, ArtifactKind)>,
+        links: Vec<RequiredOutput>,
     ) -> Result<Self, CrabinaryError> {
         let stem = format!("{}{extra_filename}", req.crate_name);
         let before = unit_files(Path::new(req.out_dir), &stem, &links)?;
         let prior = Prior::capture(req, &stem, &links, &before);
         Ok(Self {
-            stem,
             required: links,
             before,
             observed: UnitFiles::new(),
-            scan_dwo: true,
             prior,
         })
     }
@@ -365,9 +424,9 @@ impl Outputs {
     ) -> Result<(), CrabinaryError> {
         let sess = &compiler.sess;
         let backend = &*compiler.codegen_backend;
-        self.scan_dwo = !split_debug_link(sess);
         if !sess.opts.output_types.should_codegen()
-            || (self.scan_dwo
+            || (!split_debug_link(sess)
+                && !sess.opts.cg.save_temps
                 && sess
                     .opts
                     .output_types
@@ -394,48 +453,45 @@ impl Outputs {
         Ok(())
     }
 
-    fn fresh_artifacts(&mut self, dir: &Path) -> Result<Vec<ProducedArtifact>, CrabinaryError> {
-        let mut files = unit_files(dir, &self.stem, &self.required)?;
-        let observed = std::mem::take(&mut self.observed);
-        for (path, file) in &observed {
-            let intact = files.remove(path).map_or_else(
-                || unchanged(&observed, path, file.0),
-                |current| current == *file,
-            );
-            if !intact || self.before.get(path) == Some(file) {
-                return Err(CrabinaryError::InvalidInput {
-                    context: "native outputs",
-                    detail: format!("missing or changed fresh output {}", path.display()),
-                });
-            }
-        }
-        for (path, kind) in &self.required {
-            if files
-                .get(path)
-                .is_none_or(|file| file.0 != *kind || self.before.get(path) == Some(file))
+    fn fresh_artifacts(&self) -> Result<Vec<ProducedArtifact>, CrabinaryError> {
+        let required = self
+            .required
+            .iter()
+            .map(|output| (&output.path, output.kind, output.native_link, None));
+        let observed = self
+            .observed
+            .iter()
+            .map(|(path, &(kind, stamp))| (path, kind, None, Some(stamp)));
+        let count = self.required.len() + self.observed.len();
+        let mut seen = HashSet::new();
+        let mut emitted = Vec::with_capacity(count);
+        for (path, kind, native_link, expected) in required.chain(observed) {
+            let meta = fs::symlink_metadata(path)
+                .map_err(|err| CrabinaryError::io_path("stat native output", path, err))?;
+            let stamp = identity(&meta);
+            if !meta.is_file()
+                || self.before.get(path).is_some_and(|&(_, old)| old == stamp)
+                || expected.is_some_and(|observed| observed != stamp)
+                || (count > 1 && !seen.insert((meta.dev(), meta.ino())))
             {
                 return Err(CrabinaryError::InvalidInput {
                     context: "native outputs",
-                    detail: format!("missing fresh output {}", path.display()),
+                    detail: format!("stale, changed or conflicting output {}", path.display()),
                 });
             }
+            emitted.push(artifact(path, kind, native_link)?);
         }
-        let fresh = files.into_iter().filter_map(|(path, file)| {
-            (self.before.get(&path) != Some(&file)
-                && (file.0 != ArtifactKind::Dwo || self.scan_dwo))
-                .then_some((path, file.0))
-        });
-        let companions = observed.into_iter().map(|(path, (kind, _))| (path, kind));
-        artifacts(fresh.chain(companions))
+        emitted.sort_unstable_by(|a, b| a.path.cmp(&b.path));
+        Ok(emitted)
     }
 
     pub(crate) fn finish(
-        mut self,
+        self,
         req: &CompileUnitRequest<'_>,
         i09: &I09Summary,
         i10: &mut I10Summary,
     ) -> Result<(Vec<ProducedArtifact>, bool), CrabinaryError> {
-        let mut emitted = self.fresh_artifacts(Path::new(req.out_dir))?;
+        let mut emitted = self.fresh_artifacts()?;
         i10.companions_hash = companion_contract(&emitted);
         let (Some(proof), Some(snapshot)) = (req.repack_svh, self.prior) else {
             return Ok((emitted, false));
@@ -460,7 +516,7 @@ impl Outputs {
                 ArtifactKind::Rmeta => patch_rmeta_svh(path, svh)?,
                 _ => continue,
             }
-            (art.digest, art.byte_len) = digest(path)?;
+            (art.digest, art.byte_len) = digest(path, None)?;
         }
         if library_svh(&emitted) != Some(svh) {
             return Err(CrabinaryError::InvalidInput {
@@ -550,7 +606,7 @@ fn identity(meta: &fs::Metadata) -> Identity {
 fn unit_files(
     dir: &Path,
     stem: &str,
-    links: &[(PathBuf, ArtifactKind)],
+    links: &[RequiredOutput],
 ) -> Result<UnitFiles, CrabinaryError> {
     let base = stem.rsplit_once('.').map_or(stem, |(base, _)| base);
     let mut files = HashMap::new();
@@ -564,8 +620,8 @@ fn unit_files(
         };
         let Some(kind) = links
             .iter()
-            .find_map(|(required, kind)| {
-                (required.file_name() == Some(file.as_ref())).then_some(*kind)
+            .find_map(|required| {
+                (required.path.file_name() == Some(file.as_ref())).then_some(required.kind)
             })
             .or_else(|| output_kind(file, stem, base))
         else {
@@ -581,9 +637,111 @@ fn unit_files(
     Ok(files)
 }
 
-fn digest(path: &Path) -> Result<(SnapshotHash, u64), CrabinaryError> {
+fn valid_native_link(file: &File, ty: CrateType) -> io::Result<bool> {
+    if matches!(ty, CrateType::Rlib | CrateType::StaticLib) {
+        let mut magic = [0; 8];
+        file.read_exact_at(&mut magic, 0)?;
+        return Ok(&magic == b"!<arch>\n");
+    }
+
+    let meta = file.metadata()?;
+    if meta.len() < 64 || (ty == CrateType::Executable && meta.mode() & 0o111 == 0) {
+        return Ok(false);
+    }
+    let mut header = [0; 64];
+    file.read_exact_at(&mut header, 0)?;
+    let file_type = u16::from_le_bytes([header[16], header[17]]);
+    let correct_type = match ty {
+        CrateType::Executable => matches!(file_type, 2 | 3),
+        _ => file_type == 3,
+    };
+    if !correct_type
+        || !header.starts_with(b"\x7fELF\x02\x01\x01")
+        || header[18..20] != 62_u16.to_le_bytes()
+        || header[20..24] != 1_u32.to_le_bytes()
+        || header[52..54] != 64_u16.to_le_bytes()
+    {
+        return Ok(false);
+    }
+    if !elf_sections_fit(file, &header, meta.len())? {
+        return Ok(false);
+    }
+    elf_loadable(file, &header, meta.len(), ty)
+}
+
+fn elf_word(bytes: &[u8], at: usize) -> u64 {
+    u64::from_le_bytes(std::array::from_fn(|i| bytes[at + i]))
+}
+
+fn elf_sections_fit(file: &File, header: &[u8; 64], len: u64) -> io::Result<bool> {
+    let sections = elf_word(header, 40);
+    let mut count = u64::from(u16::from_le_bytes([header[60], header[61]]));
+    if sections == 0 {
+        return Ok(count == 0);
+    }
+    if header[58..60] != 64_u16.to_le_bytes() || sections < 64 || sections > len - 64 {
+        return Ok(false);
+    }
+    if count == 0 {
+        let mut extended = [0; 8];
+        file.read_exact_at(&mut extended, sections + 32)?;
+        count = u64::from_le_bytes(extended);
+    }
+    Ok(count <= (len - sections) / 64)
+}
+
+/// A native executable needs an entry point in file-backed executable bytes, not just an ELF header.
+fn elf_loadable(file: &File, header: &[u8; 64], len: u64, ty: CrateType) -> io::Result<bool> {
+    let programs = elf_word(header, 32);
+    let count = u64::from(u16::from_le_bytes([header[56], header[57]]));
+    if header[54..56] != 56_u16.to_le_bytes()
+        || programs < 64
+        || programs.checked_add(count * 56).is_none_or(|end| end > len)
+    {
+        return Ok(false);
+    }
+    let entry = elf_word(header, 24);
+    let mut loadable = false;
+    let mut program = [0; 56];
+    for index in 0..count {
+        file.read_exact_at(&mut program, programs + index * 56)?;
+        let offset = elf_word(&program, 8);
+        let size = elf_word(&program, 32);
+        if size != 0 && offset.checked_add(size).is_none_or(|end| end > len) {
+            return Ok(false);
+        }
+        if program[..4] != 1_u32.to_le_bytes() {
+            continue;
+        }
+        if size > elf_word(&program, 40) {
+            return Ok(false);
+        }
+        let address = elf_word(&program, 16);
+        loadable |= match ty {
+            CrateType::Executable => {
+                program[4] & 1 != 0 && entry.checked_sub(address).is_some_and(|delta| delta < size)
+            }
+            _ => size != 0,
+        };
+    }
+    Ok(loadable)
+}
+
+fn digest(
+    path: &Path,
+    native_link: Option<CrateType>,
+) -> Result<(SnapshotHash, u64), CrabinaryError> {
     let mut file =
         File::open(path).map_err(|err| CrabinaryError::io_path("open output", path, err))?;
+    if let Some(ty) = native_link
+        && !valid_native_link(&file, ty)
+            .map_err(|err| CrabinaryError::io_path("read native output", path, err))?
+    {
+        return Err(CrabinaryError::InvalidInput {
+            context: "native outputs",
+            detail: format!("invalid {ty:?} output {}", path.display()),
+        });
+    }
     digest_file(&mut file, path)
 }
 
@@ -594,8 +752,12 @@ fn digest_file(file: &mut File, path: &Path) -> Result<(SnapshotHash, u64), Crab
     Ok((SnapshotHash::from_bytes(*hasher.finalize().as_bytes()), len))
 }
 
-fn artifact(path: &Path, kind: ArtifactKind) -> Result<ProducedArtifact, CrabinaryError> {
-    let (digest, byte_len) = digest(path)?;
+fn artifact(
+    path: &Path,
+    kind: ArtifactKind,
+    native_link: Option<CrateType>,
+) -> Result<ProducedArtifact, CrabinaryError> {
+    let (digest, byte_len) = digest(path, native_link)?;
     Ok(ProducedArtifact {
         kind,
         path: path.display().to_string(),
@@ -603,17 +765,6 @@ fn artifact(path: &Path, kind: ArtifactKind) -> Result<ProducedArtifact, Crabina
         byte_len,
         mandatory: kind != ArtifactKind::DepInfo,
     })
-}
-
-fn artifacts(
-    paths: impl Iterator<Item = (PathBuf, ArtifactKind)>,
-) -> Result<Vec<ProducedArtifact>, CrabinaryError> {
-    let mut outputs = Vec::new();
-    for (path, kind) in paths {
-        outputs.push(artifact(&path, kind)?);
-    }
-    outputs.sort_unstable_by(|a, b| a.path.cmp(&b.path));
-    Ok(outputs)
 }
 
 #[cfg(test)]
@@ -666,10 +817,18 @@ mod tests {
             check_only: false,
         };
         dir.write("probe_v2.old.rcgu.dwo", "stale");
-        let capture = Outputs::begin(&req, "_v2", Vec::new())?;
+        let mut capture = Outputs::begin(&req, "_v2", Vec::new())?;
         dir.write("probe_v2.notes.rcgu.txt", "not a compiler output");
+        dir.write("probe_v2.notes.rcgu.o", "linker notes");
         let object = dir.write("probe_v2.unit.rcgu.o", "code");
         let debug = dir.write("probe_v2.unit.rcgu.dwo", "debug");
+        for (path, kind) in [(&object, ArtifactKind::Object), (&debug, ArtifactKind::Dwo)] {
+            let meta = fs::symlink_metadata(path)
+                .map_err(|err| CrabinaryError::io_path("stat test companion", path, err))?;
+            capture
+                .observed
+                .insert(path.clone(), (kind, identity(&meta)));
+        }
         let (files, _) =
             capture.finish(&req, &I09Summary::default(), &mut I10Summary::default())?;
         let actual: Vec<_> = files

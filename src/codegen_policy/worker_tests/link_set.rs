@@ -1,5 +1,5 @@
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::Path;
 
 use super::{Workspace, adapter_binary, compile, list};
@@ -7,13 +7,18 @@ use crate::adapter::{AdapterRequest, AdapterResponse, ArtifactKind, CompileUnitR
 use crate::codegen_policy::AdapterClient;
 
 fn linker_flag(ws: &Workspace) -> String {
+    linker_after(ws, "")
+}
+
+fn linker_after(ws: &Workspace, action: &str) -> String {
     let linker = ws.0.join("cc");
     fs::write(
         &linker,
-        r#"#!/bin/sh
+        format!(
+            r#"#!/bin/sh
 set -eu
 /usr/bin/cc "$@"
-cd "${0%/*}"
+cd "${{0%/*}}"
 if [ -f victim ]; then
     IFS= read -r name < victim
     mv "out/$name" lost
@@ -26,11 +31,145 @@ if [ -f victim ]; then
         ln lost out/libprobe_v2.a
     fi
 fi
-"#,
+{action}
+"#
+        ),
     )
     .unwrap();
     fs::set_permissions(&linker, fs::Permissions::from_mode(0o700)).unwrap();
     format!("-Clinker={}", linker.display())
+}
+
+fn assert_rejected_link(
+    client: &mut AdapterClient,
+    request: &CompileUnitRequest<'_>,
+    reply: &AdapterResponse,
+) {
+    assert!(
+        matches!(reply, AdapterResponse::Error { code: 1, .. }),
+        "{reply:?}"
+    );
+    assert_eq!(client.ping(45).unwrap(), 45);
+    let checked = client
+        .compile_unit(&CompileUnitRequest {
+            emit_kind: "metadata",
+            check_only: true,
+            ..*request
+        })
+        .unwrap();
+    assert!(checked.success, "{}", checked.stderr);
+    assert_eq!(checked.artifacts.len(), 1);
+    assert_eq!(checked.artifacts[0].kind, ArtifactKind::Rmeta);
+}
+
+#[test]
+fn pinned_link_rejects_an_rlib_hardlinked_over_the_cdylib() {
+    let ws = Workspace::new("pinned-link-alias");
+    let src = ws.0.join("lib.rs");
+    fs::write(&src, "pub fn answer() -> u32 { 42 }").unwrap();
+    let flag = linker_after(
+        &ws,
+        "mv out/libprobe.so linked.so\nln out/libprobe.rlib out/libprobe.so",
+    );
+    let out = ws.0.join("out");
+    let mut args = Vec::new();
+    let request = CompileUnitRequest {
+        out_dir: out.to_str().unwrap(),
+        ..compile(
+            &ws,
+            &src,
+            list(&["--crate-type=rlib,cdylib", &flag], &mut args),
+        )
+    };
+    let mut client = AdapterClient::spawn_binary(adapter_binary()).unwrap();
+    let reply = client
+        .request(&AdapterRequest::CompileUnit(request))
+        .unwrap();
+    assert!(
+        fs::read(ws.0.join("linked.so"))
+            .unwrap()
+            .starts_with(b"\x7fELF")
+    );
+    let rlib = out.join("libprobe.rlib");
+    assert!(fs::read(&rlib).unwrap().starts_with(b"!<arch>\n"));
+    let archive = fs::symlink_metadata(rlib).unwrap();
+    let shared = fs::symlink_metadata(out.join("libprobe.so")).unwrap();
+    assert_eq!((shared.dev(), shared.ino()), (archive.dev(), archive.ino()));
+    assert_rejected_link(&mut client, &request, &reply);
+    client.shutdown().unwrap();
+}
+
+fn reject_damaged_binary(name: &str, action: &str, length: Option<u64>) {
+    let ws = Workspace::new(name);
+    let src = ws.0.join("main.rs");
+    fs::write(&src, "fn main() {}").unwrap();
+    let out = ws.0.join("out");
+    let flag = linker_after(
+        &ws,
+        &format!("test -x out/probe && test -s out/probe || exit 1\n{action}"),
+    );
+    let mut args = Vec::new();
+    let request = CompileUnitRequest {
+        out_dir: out.to_str().unwrap(),
+        ..compile(&ws, &src, list(&["--crate-type=bin", &flag], &mut args))
+    };
+    let mut client = AdapterClient::spawn_binary(adapter_binary()).unwrap();
+    let reply = client
+        .request(&AdapterRequest::CompileUnit(request))
+        .unwrap();
+    let binary = out.join("probe");
+    let meta = fs::symlink_metadata(&binary).unwrap();
+    assert!(meta.is_file());
+    if let Some(length) = length {
+        assert_eq!(meta.len(), length);
+        assert_ne!(meta.mode() & 0o111, 0);
+    } else {
+        assert_eq!(meta.mode() & 0o111, 0);
+    }
+    if length != Some(0) {
+        assert!(fs::read(binary).unwrap().starts_with(b"\x7fELF"));
+    }
+    assert_rejected_link(&mut client, &request, &reply);
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn pinned_link_rejects_an_empty_executable() {
+    reject_damaged_binary("pinned-empty", ": > out/probe", Some(0));
+}
+
+#[test]
+fn pinned_link_rejects_a_truncated_executable_with_intact_elf_headers() {
+    reject_damaged_binary("pinned-truncated", "truncate -s 4096 out/probe", Some(4096));
+}
+
+#[test]
+fn pinned_link_rejects_a_binary_without_execute_permission() {
+    reject_damaged_binary("pinned-mode", "chmod a-x out/probe", None);
+}
+
+#[test]
+fn pinned_link_does_not_claim_a_linker_created_cgu_neighbor() {
+    let ws = Workspace::new("pinned-neighbor");
+    let src = ws.0.join("main.rs");
+    fs::write(&src, "fn main() {}").unwrap();
+    let out = ws.0.join("out");
+    let flag = linker_after(&ws, "printf notes > out/probe.notes.rcgu.o");
+    let mut args = Vec::new();
+    let request = CompileUnitRequest {
+        out_dir: out.to_str().unwrap(),
+        ..compile(&ws, &src, list(&["--crate-type=bin", &flag], &mut args))
+    };
+    let mut client = AdapterClient::spawn_binary(adapter_binary()).unwrap();
+    let built = client.compile_unit(&request).unwrap();
+    assert!(built.success, "{}", built.stderr);
+    assert_eq!(fs::read(out.join("probe.notes.rcgu.o")).unwrap(), b"notes");
+    assert_eq!(built.artifacts.len(), 1, "{:?}", built.artifacts);
+    let executable = &built.artifacts[0];
+    assert_eq!(Path::new(&executable.path), out.join("probe"));
+    assert_eq!(executable.kind, ArtifactKind::Executable);
+    assert!(executable.mandatory);
+    client.shutdown().unwrap();
 }
 
 #[test]
