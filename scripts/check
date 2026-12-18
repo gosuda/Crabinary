@@ -179,9 +179,30 @@ def tokenize_rust(source: str, rel_path: str, errors: list[str]) -> list[tuple[s
                 advance(offset + 2)
                 tokens.append(("'" + source[start:i], start_line, start_col))
                 continue
-            if ch == "'":
+            if ch == "'" and i + 1 < n and is_ident_start(source[i + 1]):
                 advance()
+                if source.startswith("r#", i) and i + 2 < n and is_ident_start(source[i + 2]):
+                    advance(2)
+                while i < n and is_ident_cont(source[i]):
+                    advance()
+                tokens.append((source[start:i], start_line, start_col))
                 continue
+
+        if ch.isdigit():
+            while i < n and (source[i].isdigit() or source[i] == "_"):
+                advance()
+            if i < n and source[i] == "." and (
+                i + 1 == n or (source[i + 1] != "." and not is_ident_start(source[i + 1]))
+            ):
+                advance()
+                while i < n and (source[i].isdigit() or source[i] == "_"):
+                    advance()
+            if i + 1 < n and source[i] in "eE" and source[i + 1] in "+-":
+                advance(2)
+            while i < n and is_ident_cont(source[i]):
+                advance()
+            tokens.append((source[start:i], start_line, start_col))
+            continue
 
         if is_ident_start(ch):
             if ch == "r" and i + 2 < n and source[i + 1] == "#" and is_ident_start(source[i + 2]):
@@ -191,8 +212,8 @@ def tokenize_rust(source: str, rel_path: str, errors: list[str]) -> list[tuple[s
             tokens.append((source[start:i], start_line, start_col))
             continue
 
-        if ch == ":" and i + 1 < n and source[i + 1] == ":":
-            tokens.append(("::", line, col))
+        if source.startswith(("::", "=>"), i):
+            tokens.append((source[i:i + 2], line, col))
             advance(2)
             continue
 
@@ -239,7 +260,32 @@ def item_stream(tokens: list[tuple[str, int, int]]) -> tuple[Tree, ...]:
 
 Stream = tuple[Tree, ...]
 Capture = Stream | list["Capture"]
-Bindings = dict[str, Capture]
+
+
+class Bindings(dict[str, Capture]):
+    uncertain: bool = False
+
+
+NON_PATH_KEYWORDS = frozenset(
+    "_ as break const continue else enum extern false fn for if impl in let loop match mod move mut "
+    "pub ref return static struct trait true type unsafe use where while abstract become box do final "
+    "macro override priv typeof unsized virtual yield async await dyn gen try".split()
+)
+
+
+def path_name(token: Tree | None) -> bool:
+    return isinstance(token, str) and is_ident_start(token[0]) and token not in NON_PATH_KEYWORDS
+
+
+def literal(token: Tree) -> bool:
+    return isinstance(token, str) and (
+        token[0] == '"' or token[0].isdigit() or token in ("true", "false")
+        or token.startswith("'") and token.endswith("'") and len(token) > 1
+    )
+
+
+def lifetime(token: Tree) -> bool:
+    return isinstance(token, str) and token.startswith("'") and not token.endswith("'")
 
 
 def variables(parts: Stream) -> Iterator[str]:
@@ -258,9 +304,126 @@ def repetition(parts: Stream, i: int) -> tuple[Tree | None, Tree, int]:
     raise SystemExit("error: incomplete module boundary macro repetition")
 
 
-def bind(pattern: Stream, args: Stream, pos: int, bindings: Bindings) -> int | None:
+def spend(budget: Iterator[int]) -> None:
+    if next(budget, None) is None:
+        raise SystemExit("error: module boundary macro expansion limit exceeded")
+
+
+def admissible(kind: Tree, parts: Stream, budget: Iterator[int]) -> bool | None:
+    first, last = parts[0], parts[-1]
+    if isinstance(first, tuple) and first[0] not in ("(", "[", "{"):
+        return None
+    if kind in ("expr", "expr_2021"):
+        if kind == "expr_2021" and first in ("_", "const"):
+            return False
+        if not (
+            isinstance(first, tuple) or path_name(first) or literal(first) or parts[:2] == (".", ".")
+            or first in ("!", "-", "*", "|", "&", "<", "::", "#", "_", "async", "do", "box", "break",
+                         "const", "continue", "for", "gen", "if", "loop", "match", "move", "return", "try",
+                         "unsafe", "while", "yield", "static")
+            or (lifetime(first) and len(parts) > 1 and parts[1] == ":")
+        ):
+            return False
+        turbofish = False
+        if not (
+            isinstance(last, tuple) or path_name(last) or literal(last) or lifetime(last)
+            or last in ("_", "?", "await", "break", "continue", "return", "yield", ">")
+            or parts[-2:] == (".", ".")
+        ):
+            return False
+        for i in range(1, len(parts)):
+            spend(budget)
+            previous, token = parts[i - 1], parts[i]
+            if token == "@" or previous == "::" and not (path_name(token) or token == "<"):
+                return False
+            if token == ":" and not lifetime(previous):
+                return None if "|" in parts else False
+            if previous == "::" and token == "<":
+                turbofish = True
+            if (path_name(previous) or literal(previous) or isinstance(previous, tuple)) and (
+                path_name(token) or literal(token)
+            ):
+                return False
+        return last != ">" or turbofish
+    if kind not in ("path", "ty"):
+        return None
+    ty = kind == "ty"
+    if not (path_name(first) or first == "::" or ty and (
+        first in ("_", "&", "*", "!", "?", "<", "for", "impl", "fn", "unsafe", "extern", "typeof", "dyn")
+        or lifetime(first) or isinstance(first, tuple) and first[0] in ("(", "[")
+    )):
+        return False
+    if not (path_name(last) or last == ">" or isinstance(last, tuple)
+            or ty and (last in ("_", "!") or lifetime(last) and len(parts) > 1)):
+        return False
+    angles = 0
+    for i, token in enumerate(parts):
+        spend(budget)
+        previous = parts[i - 1] if i else None
+        if token == "<":
+            angles += 1
+        elif angles:
+            if token == ">" and previous != "-":
+                angles -= 1
+        elif token == "::":
+            continue
+        elif (path_name(previous) or isinstance(previous, tuple) or previous == ">" and parts[i - 2] != "-") and (
+            token in ("&", "*", "?", "mut", "const", "_", "impl", "dyn") or lifetime(token)
+            or isinstance(token, tuple) and token[0] == "["
+        ):
+            return False
+        elif path_name(token):
+            if i and previous != "::" and not (
+                previous == ">" and (parts[i - 2] == "-" or first == "for")
+                or ty and (previous in ("&", "mut", "const", "+", "?", "impl", "dyn") or lifetime(previous))
+            ):
+                return False
+        elif isinstance(token, tuple):
+            if token[0] != "(" and not (ty and (token[0] == "[" or previous == "!")):
+                return False
+        elif token == "-" and i + 1 < len(parts) and parts[i + 1] == ">":
+            continue
+        elif token == ">" and previous == "-":
+            continue
+        elif not ty or not (
+            token in ("_", "&", "*", "!", "?", "+", "mut", "const", "for", "impl", "fn", "unsafe",
+                      "extern", "typeof", "dyn") or lifetime(token) or previous == "extern" and literal(token)
+        ):
+            return False
+    return not angles
+
+
+def fragment_end(kind: Tree, args: Stream, pos: int, stops: Stream, budget: Iterator[int]) -> int | None:
+    angles = 0
+    needs_semi = False
+    for j in range(pos, len(args)):
+        spend(budget)
+        token = args[j]
+        if kind == "item":
+            if token == ";":
+                return j + 1 if j > pos else None
+            if needs_semi:
+                continue
+            if not angles:
+                needs_semi = token in ("use", "=")
+                if isinstance(token, tuple) and token[0] == "{":
+                    return j + 1
+        elif not angles and (token in stops or token in (",", ";", "=>")):
+            return j if j > pos else None
+        if token == "<" and (angles or kind in ("ty", "path", "item") or args[j - 1] == "::"):
+            angles += 1
+        elif token == ">" and angles and args[j - 1] != "-":
+            angles -= 1
+    return None if kind == "item" else len(args)
+
+
+def bind(
+    pattern: Stream, args: Stream, pos: int, bindings: Bindings, budget: Iterator[int],
+    stops: Stream = (),
+) -> int | None:
     i = 0
     while i < len(pattern):
+        spend(budget)
         token = pattern[i]
         i += 1
         if token != "$":
@@ -268,7 +431,7 @@ def bind(pattern: Stream, args: Stream, pos: int, bindings: Bindings) -> int | N
                 return None
             arg = args[pos]
             if isinstance(token, tuple):
-                if not isinstance(arg, tuple) or bind(token, arg, 0, bindings) != len(arg):
+                if not isinstance(arg, tuple) or bind(token, arg, 0, bindings, budget) != len(arg):
                     return None
             elif token != arg:
                 return None
@@ -280,6 +443,9 @@ def bind(pattern: Stream, args: Stream, pos: int, bindings: Bindings) -> int | N
         if isinstance(name, tuple):
             sep, op, i = repetition(pattern, i + 1)
             body = name[1:]
+            ends = pattern[i:i + 1] or stops
+            if sep is not None:
+                ends = (sep,) + ends
             rows: list[Bindings] = []
             while pos < len(args):
                 start = pos
@@ -287,10 +453,11 @@ def bind(pattern: Stream, args: Stream, pos: int, bindings: Bindings) -> int | N
                     if args[pos] != sep:
                         break
                     start += 1
-                row: Bindings = {}
-                end = bind(body, args, start, row)
+                row = Bindings()
+                end = bind(body, args, start, row, budget, ends)
                 if end is None or end == start:
                     break
+                bindings.uncertain |= row.uncertain
                 rows.append(row)
                 pos = end
                 if op == "?":
@@ -312,32 +479,42 @@ def bind(pattern: Stream, args: Stream, pos: int, bindings: Bindings) -> int | N
                     pos += 1
         elif pos == len(args):
             return None
-        elif kind == "item":
-            while pos < len(args):
-                arg = args[pos]
+        elif kind in ("ident", "literal", "tt", "block", "lifetime"):
+            if kind == "literal" and args[pos] == "-":
                 pos += 1
-                if arg == ";" or (isinstance(arg, tuple) and arg[0] == "{"):
-                    break
-            else:
-                return None
-        else:
+                if pos == len(args):
+                    return None
             arg = args[pos]
-            if kind == "ident" and not (isinstance(arg, str) and is_ident_start(arg[0])):
+            if kind == "ident" and not (isinstance(arg, str) and arg != "_" and is_ident_start(arg[0])):
                 return None
-            if kind == "literal" and not (
-                isinstance(arg, str) and (arg[0] in "\"'" or arg[0].isdigit() or arg in ("true", "false"))
-            ):
+            if kind == "literal" and not literal(arg):
+                return None
+            if kind == "lifetime" and not lifetime(arg):
+                return None
+            if kind == "block" and not (isinstance(arg, tuple) and arg[0] == "{"):
                 return None
             pos += 1
+        else:
+            end = fragment_end(kind, args, pos, pattern[i:i + 1] or stops, budget)
+            if end is None:
+                return None
+            pos = end
+            if kind != "item":
+                parts = args[start:pos]
+                valid = admissible(kind, parts, budget)
+                if valid is False:
+                    return None
+                bindings.uncertain |= valid is None
+                bindings[name] = (parts,)
+                continue
         bindings[name] = args[start:pos]
     return pos
 
 
-def transcribe(parts: Stream, bindings: Bindings | None, budget: Iterator[int]) -> Iterator[Tree]:
+def transcribe(parts: Stream, bindings: dict[str, Capture] | None, budget: Iterator[int]) -> Iterator[Tree]:
     i = 0
     while i < len(parts):
-        if next(budget, None) is None:
-            raise SystemExit("error: module boundary macro expansion limit exceeded")
+        spend(budget)
         token = parts[i]
         i += 1
         if isinstance(token, tuple):
@@ -365,14 +542,33 @@ def transcribe(parts: Stream, bindings: Bindings | None, budget: Iterator[int]) 
 
 
 def macro_items(rules: Stream, args: Stream, budget: Iterator[int]) -> Iterator[Stream]:
-    for i in range(1, len(rules) - 3):
-        matcher, eq, arrow, output = rules[i:i + 4]
-        if (eq, arrow) != ("=", ">") or not isinstance(matcher, tuple) or not isinstance(output, tuple):
+    candidates: list[Stream] = []
+    matched = False
+    for i in range(1, len(rules) - 2):
+        spend(budget)
+        matcher, arrow, output = rules[i:i + 3]
+        if arrow != "=>" or not isinstance(matcher, tuple) or not isinstance(output, tuple):
             continue
-        bindings: Bindings = {}
-        if bind(matcher[1:], args, 1, bindings) == len(args):
+        bindings = Bindings()
+        if bind(matcher[1:], args, 1, bindings, budget) == len(args):
             yield tuple(transcribe(output[1:], bindings, budget))
-            return
+            if not bindings.uncertain:
+                return
+            matched = True
+            continue
+        for j in range(1, len(matcher)):
+            spend(budget)
+            if matcher[j] == "$" or isinstance(matcher[j], tuple):
+                candidates.append(output)
+                break
+            if j >= len(args) or matcher[j] != args[j]:
+                break
+    if matched:
+        return
+    if len(candidates) == 1:
+        yield tuple(transcribe(candidates[0][1:], None, budget))
+    elif candidates:
+        raise SystemExit("error: ambiguous module boundary macro invocation")
 
 
 def declaration_streams(root: Stream, limit: int) -> Iterator[Stream]:
@@ -661,6 +857,75 @@ def contract_macro_child_imports(errors: list[str]) -> None:
         arms = f"({api}) => {{ {function} }}; ({internal}) => {{ {child} }}"
         cases.append((True, f"macro_rules! m {{ {arms} }} m!({internal});"))
         cases.append((False, f"macro_rules! m {{ {arms} }} m!({api});"))
+    forward = "macro_rules! m { ($a:item $b:item) => { pub mod api { $a } $b } }"
+    for first in ("use std::{fmt};", "pub const N: u8 = { 42 };"):
+        cases.append((True, f"{forward} m! {{ {first} {child} }}"))
+        cases.append((False, f"{forward} m! {{ {first} {function} }}"))
+    for matcher, argument in (
+        ("$n:literal", "42"),
+        ("$n:literal", "-12_345i64"),
+        ("$n:tt", "3.14e-2f64"),
+        ("$t:ty", "Vec<u8>"),
+        ("$p:path", "std::mem"),
+        ("$meta:meta $i:item", 'doc = "example" mod ignored {}'),
+    ):
+        cases.append((True, f"macro_rules! m {{ ({matcher}) => {{ {child} }} }} m!({argument});"))
+        cases.append((False, f"macro_rules! m {{ ({matcher}) => {{ pub mod api {{ {child} }} }} }} "
+                             f"m!({argument}); {function}"))
+    for kind, value in (("ty", "Result<u8, Vec<u8>>"), ("path", "std::mem"), ("expr", "1 + f(2, 3)")):
+        arms = f"($x:{kind}, $n:ident) => {{ mod $n {{ pub fn median() {{}} }} }}"
+        cases.append((True, f"macro_rules! m {{ {arms} }} m!({value}, r#stats);"))
+        cases.append((False, f"macro_rules! m {{ {arms} }} m!({value}, other); {function}"))
+    for kind, value in (("literal", "-0x2a_i32"), ("tt", "3.14e-2f64")):
+        emit = f"macro_rules! m {{ ($x:{kind}, $n:ident) => {{ mod $n {{ pub fn median() {{}} }} }} }}"
+        cases.append((True, f"{emit} m!({value}, stats);"))
+        cases.append((False, f"{emit} m!({value}, other); {function}"))
+    cases.append((False, 'macro_rules! m { ($m:meta $i:item) => { pub fn stats() {} } } '
+                         'm!(doc = "example" mod stats {});'))
+    routed = f"macro_rules! m {{ ($x:expr) => {{ {function} }}; ($x:expr, internal) => {{ {child} }} }}"
+    cases.append((True, f"{routed} m!(1 + 2, internal);"))
+    cases.append((False, f"{routed} m!(1 + 2);"))
+    compare = "macro_rules! m { ($x:expr => $n:ident) => { mod $n { pub fn median() {} } } }"
+    cases.append((True, f"{compare} m!(a == b => stats);"))
+    cases.append((False, f"{compare} m!(a == b => other); {function}"))
+    cases.append((True, f"{forward} m! {{ const B: bool = 1 < 2; {child} }}"))
+    cases.append((False, f"{forward} m! {{ const B: bool = 1 < 2; {function} }}"))
+    numeric = f"macro_rules! m {{ (42) => {{ {function} }}; ($n:literal) => {{ {child} }} }}"
+    cases.append((False, f"{numeric} m!(42);"))
+    cases.append((True, f"{numeric} m!(42u32);"))
+    repeated = "macro_rules! m { ($($t:ty => $n:ident);*) => { $(mod $n { pub fn median() {} })* } }"
+    cases.append((True, f"{repeated} m!(Vec<u8> => first; Result<u8, u8> => stats);"))
+    cases.append((False, f"{repeated} m!(); {function}"))
+    for kind, accepted, rejected in (
+        ("path", "std::mem", "42"),
+        ("path", "::std::r#mem", 'r#"raw"#'),
+        ("path", "Vec<u8>", "foo + 1"),
+        ("path", "crate::api", "foo.bar"),
+        ("ty", "Vec<u8>", "1 + 2"),
+        ("ty", "&'a mut [u8]", "false"),
+        ("ty", "Result<u8, Vec<u8>>", "Vec<u8> + 2"),
+        ("ty", "(u8, u16)", "value.field"),
+        ("ident", "r#type", "_"),
+        ("ident", "true", "'label"),
+        ("literal", 'r#"raw"#', "r#raw"),
+        ("literal", "false", "false + 1"),
+        ("literal", "'x'", "'x"),
+        ("lifetime", "'static", "name"),
+        ("lifetime", "'a", "'a'"),
+        ("expr", "1 + f(2, 3)", "let x"),
+        ("expr", "a == b", "a b"),
+        ("expr", "const { 42 }", "Vec<u8>"),
+        ("expr_2021", "true", "const { 42 }"),
+        ("expr_2021", 'r#"raw"#', "_"),
+    ):
+        emission = f"macro_rules! m {{ ($x:{kind}) => {{ {function} }}; ({rejected}) => {{ {child} }} }}"
+        cases.append((True, f"{emission} m!({rejected});"))
+        cases.append((False, f"{emission} m!({accepted});"))
+        competing = f"macro_rules! m {{ ($x:{kind}) => {{ {function} }}; ({accepted}) => {{ {child} }} }}"
+        cases.append((False, f"{competing} m!({accepted});"))
+    cases.append((True, f"macro_rules! m {{ ($p:pat) => {{ {function} }}; (x + 1) => {{ {child} }} }} m!(x + 1);"))
+    cases.append((True, "macro_rules! m { (($x:ty), $n:ident) => { pub fn $n() {} }; "
+                        "((1 + 2), $n:ident) => { #[cfg(any())] pub(super) mod $n {} } } m!((1 + 2), r#stats);"))
     for deny, source in cases:
         children: set[str] = set()
         collect_private_children(tokenize_rust(source, "src/measurement/mod.rs", errors), children)
@@ -671,6 +936,7 @@ def contract_macro_child_imports(errors: list[str]) -> None:
             "pub fn call(){crate::measurement::stats::median();}",
         ) if deny else (
             "use measurement::stats; pub fn call(){stats();}",
+            "use measurement::stats as public_fn; pub fn call(){public_fn();}",
             "pub fn call(){crate::measurement::stats();}",
         )
         for consumer in consumers:
