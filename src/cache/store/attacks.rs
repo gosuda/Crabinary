@@ -1551,22 +1551,32 @@ fn pinned_republication_can_omit_a_damaged_optional_value_but_not_evict_a_reader
 
 #[test]
 fn pinned_optional_io_error_does_not_retire_a_valid_generation() {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::net::UnixDatagram;
     let store = sandbox();
     let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
     let record = publish_names(&store);
     let blob = store.blob_path(hash(NAMES));
-    fs::set_permissions(&blob, fs::Permissions::from_mode(0o000)).unwrap();
+    let saved = store.root().join("saved-names");
+    let root = File::open(store.root()).unwrap();
+    let socket = format!("/proc/self/fd/{}/socket", root.as_raw_fd());
+    let _socket = UnixDatagram::bind(&socket).unwrap();
+    fs::rename(&blob, &saved).unwrap();
+    fs::rename(socket, &blob).unwrap();
+
     let result = store.lookup_k1(request(), &mut |_: &DepReadEntry<'_>| {
         Some(Some(hash(b"mod a;")))
     });
     let retry = publish(&store, &sample());
-    fs::set_permissions(&blob, fs::Permissions::from_mode(0o444)).unwrap();
-    assert!(
-        matches!(result, Err(CrabinaryError::Io { source, .. }) if source.kind() == io::ErrorKind::PermissionDenied)
-    );
-    assert!(
-        matches!(retry, Err(CrabinaryError::Io { source, .. }) if source.kind() == io::ErrorKind::PermissionDenied)
-    );
+    fs::rename(saved, &blob).unwrap();
+
+    for error in [result.err(), retry.err()] {
+        assert!(
+            matches!(&error, Some(CrabinaryError::Io { source, path: Some(path), .. })
+                if path == &blob && source.raw_os_error() == Some(Errno::NXIO.raw_os_error())),
+            "{error:?}"
+        );
+    }
     let current = lookup(&store).outcome.into_stored().unwrap();
     assert_eq!(current.manifest(), &record);
     assert_eq!(
