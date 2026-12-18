@@ -1,5 +1,6 @@
 //! Reconcile the planner's route with the actual version-specific compiler arguments.
 
+use std::ops::ControlFlow;
 use std::path::Path;
 
 use crabinary::adapter::{CodegenPath, CompileUnitRequest, DevPolicyVersion, FallbackReason};
@@ -7,7 +8,9 @@ use crabinary::codegen_policy::SUPPORTED_DEV_POLICY_TARGET;
 use crabinary::error::CrabinaryError;
 use rustc_abi::ExternAbi;
 use rustc_hir::def::DefKind;
-use rustc_middle::ty::TyCtxt;
+use rustc_hir::intravisit::{self, Visitor};
+use rustc_hir::{Expr, ExprKind};
+use rustc_middle::ty::{self, TyCtxt};
 
 pub(crate) fn invalid(detail: &str) -> CrabinaryError {
     CrabinaryError::InvalidInput {
@@ -245,4 +248,46 @@ pub(crate) fn external_abi(tcx: TyCtxt<'_>) -> bool {
             }
             _ => false,
         })
+        || tcx.hir_body_owners().any(|id| {
+            if tcx.def_kind(id) == DefKind::AnonConst
+                && tcx.anon_const_kind(id) != ty::AnonConstKind::NonTypeSystemInline
+            {
+                return false;
+            }
+            ExternalCalls {
+                tcx,
+                types: tcx.typeck(id),
+            }
+            .visit_body(tcx.hir_body_owned_by(id))
+            .is_break()
+        })
+}
+
+struct ExternalCalls<'tcx> {
+    tcx: TyCtxt<'tcx>,
+    types: &'tcx ty::TypeckResults<'tcx>,
+}
+
+impl<'tcx> Visitor<'tcx> for ExternalCalls<'tcx> {
+    type Result = ControlFlow<()>;
+
+    fn visit_expr(&mut self, expr: &'tcx Expr<'tcx>) -> Self::Result {
+        let signature_abi = |id| self.tcx.fn_sig(id).skip_binder().skip_binder().abi();
+        let abi = match expr.kind {
+            ExprKind::Call(callee, _) => match *self.types.expr_ty_adjusted(callee).kind() {
+                ty::FnPtr(_, header) => Some(header.abi()),
+                ty::FnDef(id, _) => Some(signature_abi(id)),
+                _ => None,
+            },
+            ExprKind::MethodCall(..) => self
+                .types
+                .type_dependent_def_id(expr.hir_id)
+                .map(signature_abi),
+            _ => None,
+        };
+        if abi.is_some_and(|abi| !abi.is_rustic_abi()) {
+            return ControlFlow::Break(());
+        }
+        intravisit::walk_expr(self, expr)
+    }
 }

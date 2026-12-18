@@ -1234,6 +1234,109 @@ fn syntax_recovers_completed_items_and_semantic_rename_never_replaces_path_prefi
     semantic.shutdown().unwrap();
 }
 
+fn assert_callback_route(name: &str, source: &str, expected: CodegenPath) {
+    let ws = Workspace::new(name);
+    let src = ws.0.join("lib.rs");
+    fs::write(&src, source).unwrap();
+    let mut args = Vec::new();
+    let req = compile(
+        &ws,
+        &src,
+        list(&["--edition=2024", "--crate-type=rlib"], &mut args),
+    );
+    let mut client = AdapterClient::spawn_binary(adapter_binary()).unwrap();
+    let result = client.compile_unit(&req).unwrap();
+    client.shutdown().unwrap();
+    assert!(result.success, "{name}: {}", result.stderr);
+    assert_eq!(result.codegen_path, expected, "{name}");
+}
+
+#[test]
+fn pinned_external_pointer_call_requires_reference() {
+    assert_callback_route(
+        "external-pointer",
+        r#"pub fn invoke(f: extern "C" fn() -> u32) -> u32 { f() }"#,
+        CodegenPath::Reference(FallbackReason::ExternalAbiBoundary),
+    );
+}
+
+#[test]
+fn pinned_nested_aliased_pointer_call_uses_adjusted_abi() {
+    assert_callback_route(
+        "external-alias",
+        r#"pub type Callback = extern "C-unwind" fn() -> u32;
+           pub fn invoke(f: &Callback) -> u32 {
+               let nested = || f();
+               nested()
+           }"#,
+        CodegenPath::Reference(FallbackReason::ExternalAbiBoundary),
+    );
+}
+
+#[test]
+fn pinned_rust_callbacks_keep_dev_policy_even_with_unused_external_pointer() {
+    let dev = CodegenPath::DevPolicy {
+        version: DevPolicyVersion::V1,
+        passes: PassMask::ALL,
+    };
+    assert_callback_route(
+        "rust-pointer",
+        "pub fn invoke(f: fn() -> u32) -> u32 { f() }",
+        dev,
+    );
+    assert_callback_route(
+        "rust-alias",
+        r#"pub type Callback = fn() -> u32;
+           pub fn invoke(f: &Callback, _: extern "C" fn() -> u32) -> u32 {
+               let nested = || f();
+               nested()
+           }"#,
+        dev,
+    );
+}
+
+#[test]
+fn pinned_imported_external_method_requires_reference_for_both_call_forms() {
+    let ws = Workspace::new("imported-abi");
+    let api = ws.0.join("api.rs");
+    fs::write(
+        &api,
+        r#"#[repr(transparent)] pub struct Api(pub u32);
+           impl Api { pub extern "C" fn call(self) -> u32 { self.0 } }"#,
+    )
+    .unwrap();
+    let mut args = Vec::new();
+    let flags = list(&["--edition=2024", "--crate-type=rlib"], &mut args);
+    let mut client = AdapterClient::spawn_binary(adapter_binary()).unwrap();
+    let library = client
+        .compile_unit(&CompileUnitRequest {
+            crate_name: "api",
+            ..compile(&ws, &api, flags)
+        })
+        .unwrap();
+    assert!(library.success, "{}", library.stderr);
+    let src = ws.0.join("lib.rs");
+    let mut externs = Vec::new();
+    let req = CompileUnitRequest {
+        extern_rlibs: list(
+            &["api", ws.0.join("libapi.rlib").to_str().unwrap()],
+            &mut externs,
+        ),
+        ..compile(&ws, &src, flags)
+    };
+    for call in ["api::Api::call(api::Api(7))", "api::Api(7).call()"] {
+        fs::write(&src, format!("pub fn invoke() -> u32 {{ {call} }}")).unwrap();
+        let result = client.compile_unit(&req).unwrap();
+        assert!(result.success, "{call}: {}", result.stderr);
+        assert_eq!(
+            result.codegen_path,
+            CodegenPath::Reference(FallbackReason::ExternalAbiBoundary),
+            "{call}"
+        );
+    }
+    client.shutdown().unwrap();
+}
+
 #[test]
 fn native_routes_preserve_external_abi_and_distinguish_test_from_check() {
     let ws = Workspace::new("abi");
