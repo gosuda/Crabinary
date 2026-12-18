@@ -544,6 +544,118 @@ fn extra_filename_repack_tracks_its_own_split_debug_files_and_excludes_neighbors
     client.shutdown().unwrap();
 }
 
+fn reject_damaged_rlib(name: &str, action: &str, witness: impl FnOnce(&Path, &[u8])) {
+    use std::os::unix::fs::PermissionsExt;
+
+    use crate::adapter::{AdapterRequest, AdapterResponse};
+
+    let ws = Workspace::new(name);
+    let src = ws.0.join("lib.rs");
+    fs::write(&src, "pub fn answer() -> u32 { 42 }").unwrap();
+    let linker = ws.0.join("cc");
+    fs::write(
+        &linker,
+        format!(
+            r#"#!/bin/sh
+set -eu
+/usr/bin/cc "$@"
+cd "${{0%/*}}"
+if [ -d control ]; then
+    test -s out/libprobe.rlib
+    {action}
+fi
+"#
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&linker, fs::Permissions::from_mode(0o700)).unwrap();
+    let flag = format!("-Clinker={}", linker.display());
+    let out = ws.0.join("out");
+    let mut args = Vec::new();
+    let request = CompileUnitRequest {
+        out_dir: out.to_str().unwrap(),
+        ..compile(
+            &ws,
+            &src,
+            list(&["--crate-type=rlib,cdylib", &flag], &mut args),
+        )
+    };
+    let mut client = AdapterClient::spawn_binary(adapter_binary()).unwrap();
+    let built = client.compile_unit(&request).unwrap();
+    assert!(built.success, "{}", built.stderr);
+    let rlib = out.join("libprobe.rlib");
+    let shared = out.join("libprobe.so");
+    for (path, kind) in [(&rlib, ArtifactKind::Rlib), (&shared, ArtifactKind::Other)] {
+        let bytes = fs::read(path).unwrap();
+        let artifact = built
+            .artifacts
+            .iter()
+            .find(|a| a.mandatory && a.kind == kind && Path::new(&a.path) == path)
+            .unwrap();
+        assert_eq!(artifact.byte_len, u64::try_from(bytes.len()).unwrap());
+        assert_eq!(artifact.digest, SnapshotHash::hash_bytes(&bytes));
+    }
+    fs::rename(&out, ws.0.join("control")).unwrap();
+    let reply = client
+        .request(&AdapterRequest::CompileUnit(request))
+        .unwrap();
+    assert!(fs::read(shared).unwrap().starts_with(b"\x7fELF"));
+    let damaged = fs::read(rlib).unwrap();
+    assert!(damaged.starts_with(b"!<arch>\n"));
+    witness(&ws.0, &damaged);
+    assert!(
+        matches!(reply, AdapterResponse::Error { code: 1, .. }),
+        "{reply:?}"
+    );
+    assert_eq!(client.ping(73).unwrap(), 73);
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn resolve_mixed_link_rejects_magic_only_rlib_over_ipc() {
+    reject_damaged_rlib(
+        "resolve-archive-magic",
+        "truncate -s 8 out/libprobe.rlib",
+        |_, damaged| assert_eq!(damaged, b"!<arch>\n"),
+    );
+}
+
+#[test]
+fn resolve_mixed_link_requires_the_last_rlib_member_over_ipc() {
+    reject_damaged_rlib(
+        "resolve-archive-tail",
+        "wc -c < out/libprobe.rlib > size\ntruncate -s -1 out/libprobe.rlib",
+        |root, damaged| {
+            let size = fs::read_to_string(root.join("size")).unwrap();
+            assert_eq!(damaged.len() + 1, size.trim().parse::<usize>().unwrap());
+            assert!(damaged.windows(10).any(|name| name == b"lib.rmeta/"));
+        },
+    );
+}
+
+#[test]
+fn resolve_mixed_link_requires_complete_embedded_metadata_over_ipc() {
+    reject_damaged_rlib(
+        "resolve-archive-metadata",
+        r"/usr/bin/ar p out/libprobe.rlib lib.rmeta > lib.rmeta
+    /usr/bin/objcopy --dump-section .rmeta=section lib.rmeta
+    wc -c < section > size
+    truncate -s -1 section
+    /usr/bin/objcopy --update-section .rmeta=section lib.rmeta
+    /usr/bin/ar r out/libprobe.rlib lib.rmeta",
+        |root, damaged| {
+            let member = fs::read(root.join("lib.rmeta")).unwrap();
+            assert!(member.starts_with(b"\x7fELF"));
+            assert!(damaged.windows(member.len()).any(|bytes| bytes == member));
+            let section = fs::read(root.join("section")).unwrap();
+            let size = fs::read_to_string(root.join("size")).unwrap();
+            assert_eq!(section.len() + 1, size.trim().parse::<usize>().unwrap());
+            assert!(section.len() > 40);
+            assert!(member.windows(section.len()).any(|bytes| bytes == section));
+        },
+    );
+}
+
 fn split_debug_linker(ws: &Workspace) -> PathBuf {
     use std::os::unix::fs::PermissionsExt;
 

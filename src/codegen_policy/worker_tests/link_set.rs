@@ -148,6 +148,148 @@ fn pinned_link_rejects_a_binary_without_execute_permission() {
     reject_damaged_binary("pinned-mode", "chmod a-x out/probe", None);
 }
 
+fn check_effective_execute_access(mode: u32) {
+    let ws = Workspace::new(&format!("resolve-mode-{mode:o}"));
+    let src = ws.0.join("main.rs");
+    fs::write(&src, "fn main() {}").unwrap();
+    let out = ws.0.join("out");
+    let flag = linker_after(&ws, &format!("test -x out/probe\nchmod {mode:o} out/probe"));
+    let mut args = Vec::new();
+    let request = CompileUnitRequest {
+        out_dir: out.to_str().unwrap(),
+        ..compile(&ws, &src, list(&["--crate-type=bin", &flag], &mut args))
+    };
+    let mut client = AdapterClient::spawn_binary(adapter_binary()).unwrap();
+    let reply = client
+        .request(&AdapterRequest::CompileUnit(request))
+        .unwrap();
+    let binary = out.join("probe");
+    let meta = fs::symlink_metadata(&binary).unwrap();
+    assert!(meta.is_file());
+    assert_eq!(meta.uid(), rustix::process::geteuid().as_raw());
+    assert_eq!(meta.mode() & 0o777, mode);
+    let access = std::process::Command::new("/usr/bin/test")
+        .arg("-x")
+        .arg(&binary)
+        .status()
+        .unwrap();
+    if access.success() {
+        assert!(
+            matches!(&reply, AdapterResponse::Compiled(built) if built.success
+                && built.artifacts.iter().any(|a| a.mandatory
+                    && a.kind == ArtifactKind::Executable
+                    && Path::new(&a.path) == binary)),
+            "{reply:?}"
+        );
+    } else {
+        assert_eq!(access.code(), Some(1));
+        assert_rejected_link(&mut client, &request, &reply);
+    }
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn resolve_link_checks_effective_execute_access_for_0641_over_ipc() {
+    check_effective_execute_access(0o641);
+}
+
+#[test]
+fn resolve_link_checks_effective_execute_access_for_0655_over_ipc() {
+    check_effective_execute_access(0o655);
+}
+
+#[test]
+fn resolve_link_preserves_complete_pie_and_non_pie_executables_over_ipc() {
+    let mut client = AdapterClient::spawn_binary(adapter_binary()).unwrap();
+    for (option, elf_type) in [("-pie", 3_u16), ("-no-pie", 2_u16)] {
+        let ws = Workspace::new(&format!("resolve-elf{option}"));
+        let src = ws.0.join("main.rs");
+        fs::write(&src, "fn main() {}").unwrap();
+        let out = ws.0.join("out");
+        let flag = linker_flag(&ws);
+        let link_arg = format!("-Clink-arg={option}");
+        let mut args = Vec::new();
+        let request = CompileUnitRequest {
+            out_dir: out.to_str().unwrap(),
+            ..compile(
+                &ws,
+                &src,
+                list(&["--crate-type=bin", &flag, &link_arg], &mut args),
+            )
+        };
+        let built = client.compile_unit(&request).unwrap();
+        assert!(built.success, "{}", built.stderr);
+        let path = out.join("probe");
+        let bytes = fs::read(&path).unwrap();
+        assert_eq!(&bytes[16..18], &elf_type.to_le_bytes());
+        assert_eq!(built.artifacts.len(), 1);
+        let binary = &built.artifacts[0];
+        assert!(binary.mandatory && binary.kind == ArtifactKind::Executable);
+        assert_eq!(Path::new(&binary.path), path);
+        assert_eq!(binary.byte_len, bytes.len() as u64);
+        assert_eq!(
+            binary.digest,
+            crate::adapter::SnapshotHash::hash_bytes(&bytes)
+        );
+    }
+    client.shutdown().unwrap();
+}
+
+fn reject_pie_as_cdylib(name: &str, flags: &[&str]) {
+    let ws = Workspace::new(name);
+    let src = ws.0.join("lib.rs");
+    fs::write(&src, "pub fn answer() -> u32 { 42 }").unwrap();
+    fs::write(ws.0.join("main.c"), "int main(void) { return 0; }").unwrap();
+    let status = std::process::Command::new("/usr/bin/cc")
+        .current_dir(&ws.0)
+        .args(["-fPIE", "-pie", "main.c", "-o", "replacement"])
+        .args(flags)
+        .status()
+        .unwrap();
+    assert!(status.success());
+    let pie = ws.0.join("replacement");
+    let before = fs::symlink_metadata(&pie).unwrap();
+    let bytes = fs::read(&pie).unwrap();
+    assert!(bytes.starts_with(b"\x7fELF"));
+    assert_eq!(&bytes[16..18], &3_u16.to_le_bytes());
+    let out = ws.0.join("out");
+    let flag = linker_after(
+        &ws,
+        "mv out/libprobe.so linked.so\nmv replacement out/libprobe.so",
+    );
+    let mut args = Vec::new();
+    let request = CompileUnitRequest {
+        out_dir: out.to_str().unwrap(),
+        ..compile(&ws, &src, list(&["--crate-type=cdylib", &flag], &mut args))
+    };
+    let mut client = AdapterClient::spawn_binary(adapter_binary()).unwrap();
+    let reply = client
+        .request(&AdapterRequest::CompileUnit(request))
+        .unwrap();
+    assert!(
+        fs::read(ws.0.join("linked.so"))
+            .unwrap()
+            .starts_with(b"\x7fELF")
+    );
+    let after = fs::symlink_metadata(out.join("libprobe.so")).unwrap();
+    assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+    assert_rejected_link(&mut client, &request, &reply);
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn resolve_link_rejects_a_real_pie_substituted_for_a_cdylib_over_ipc() {
+    reject_pie_as_cdylib("resolve-pie-cdylib", &[]);
+}
+
+#[test]
+fn resolve_link_rejects_pie_flags_even_without_interpreter_or_entry_over_ipc() {
+    reject_pie_as_cdylib(
+        "resolve-pie-flags",
+        &["-nostdlib", "-Wl,--no-dynamic-linker,-e,0"],
+    );
+}
+
 #[test]
 fn pinned_link_does_not_claim_a_linker_created_cgu_neighbor() {
     let ws = Workspace::new("pinned-neighbor");

@@ -2,6 +2,8 @@
 
 use std::fmt::Write as _;
 use std::fs;
+use std::io;
+use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -15,6 +17,7 @@ use rustc_middle::mir::visit::Visitor;
 use rustc_middle::mono::MonoItem;
 use rustc_middle::ty::{self, TyCtxt, TypingEnv};
 use rustc_span::{BytePos, CachingSourceMapView, Span, char_width};
+use rustc_structures::CrateType;
 use rustc_trait_selection::infer::{InferCtxtExt, TyCtxtInferExt};
 
 /// Fixed byte offset of the 16-byte SVH `Fingerprint` after `METADATA_HEADER` + two `u64` positions.
@@ -28,6 +31,210 @@ const ELF_CLASS_64: u8 = 2;
 const ELF_DATA_LE: u8 = 1;
 const ELF64_HEADER_LEN: usize = 64;
 const ELF64_SHDR_MIN_LEN: usize = 64;
+
+fn ar_decimal(field: &[u8]) -> Option<u64> {
+    let digits = std::str::from_utf8(field).ok()?.trim_end_matches(' ');
+    if !digits.as_bytes().iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+fn ar_member_size(
+    file: &fs::File,
+    header: &[u8; 60],
+    at: u64,
+    len: u64,
+) -> io::Result<Option<u64>> {
+    let Some(size) = ar_decimal(&header[48..58]) else {
+        return Ok(None);
+    };
+    if &header[58..] != b"`\n" || size > len - at {
+        return Ok(None);
+    }
+    if !size.is_multiple_of(2) {
+        if size == len - at {
+            return Ok(None);
+        }
+        let mut padding = [0];
+        file.read_exact_at(&mut padding, at + size)?;
+        if padding != *b"\n" {
+            return Ok(None);
+        }
+    }
+    Ok(Some(size))
+}
+
+/// GNU archives use `/offset` for names in the `//` member. Only the two
+/// metadata names need to be distinguished from ordinary object names.
+fn archive_name<'a>(
+    file: &fs::File,
+    field: &'a [u8],
+    names: (u64, u64),
+    scratch: &'a mut [u8; 18],
+) -> io::Result<Option<&'a [u8]>> {
+    let Some(reference) = field.strip_prefix(b"/") else {
+        return Ok(field.strip_suffix(b"/").filter(|name| !name.is_empty()));
+    };
+    let Some(index) = ar_decimal(reference) else {
+        return Ok(None);
+    };
+    let (start, size) = names;
+    if index >= size {
+        return Ok(None);
+    }
+    let before = u64::from(index != 0);
+    let count =
+        usize::try_from((size - index + before).min(18)).map_err(|_| io::ErrorKind::InvalidData)?;
+    file.read_exact_at(&mut scratch[..count], start + index - before)?;
+    if index != 0 && scratch[0] != b'\n' {
+        return Ok(None);
+    }
+    let tail = &scratch[usize::from(index != 0)..count];
+    let name = match tail.windows(2).position(|end| end == b"/\n") {
+        Some(end) => &tail[..end],
+        None if size - index > 17 => tail,
+        None => return Ok(None),
+    };
+    Ok((!name.is_empty() && name[0] != b'\n').then_some(name))
+}
+
+/// Walk every member, including those after metadata, without advancing the
+/// file cursor used to hash the complete output.
+pub(crate) fn valid_native_archive(file: &fs::File, ty: CrateType) -> io::Result<bool> {
+    let len = file.metadata()?.len();
+    let mut magic = [0; 8];
+    if len < 8 {
+        return Ok(false);
+    }
+    file.read_exact_at(&mut magic, 0)?;
+    if &magic != b"!<arch>\n" {
+        return Ok(false);
+    }
+
+    let mut at = 8;
+    let mut names = (0, 0);
+    let mut metadata = false;
+    let mut payload = false;
+    let mut header = [0; 60];
+    while at < len {
+        if len - at < 60 {
+            return Ok(false);
+        }
+        file.read_exact_at(&mut header, at)?;
+        at += 60;
+        let Some(size) = ar_member_size(file, &header, at, len)? else {
+            return Ok(false);
+        };
+        let start = at;
+        at += size + size % 2;
+        let Some(last) = header[..16].iter().rposition(|&byte| byte != b' ') else {
+            return Ok(false);
+        };
+        let field = &header[..=last];
+        match field {
+            b"/" | b"/SYM64/" => continue,
+            b"//" => {
+                names = (start, size);
+                continue;
+            }
+            _ => {}
+        }
+        let mut scratch = [0; 18];
+        let Some(name) = archive_name(file, field, names, &mut scratch)? else {
+            return Ok(false);
+        };
+        match (ty, name) {
+            (CrateType::Rlib, b"lib.rmeta") => {
+                if metadata || !valid_archive_metadata(file, start, size)? {
+                    return Ok(false);
+                }
+                metadata = true;
+            }
+            (CrateType::StaticLib, _)
+                if !payload && !matches!(name, b"lib.rmeta" | b"lib.rmeta-link") =>
+            {
+                payload = native_object(file, start, size)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(match ty {
+        CrateType::Rlib => metadata,
+        CrateType::StaticLib => payload,
+        _ => false,
+    })
+}
+
+fn native_object(file: &fs::File, start: u64, size: u64) -> io::Result<bool> {
+    if size < 64 {
+        return Ok(false);
+    }
+    let mut header = [0; ELF64_HEADER_LEN];
+    file.read_exact_at(&mut header, start)?;
+    if header.starts_with(b"BC\xc0\xde") || header.starts_with(b"\xde\xc0\x17\x0b") {
+        return Ok(true);
+    }
+    let table = le_word(&header, 40);
+    let count = u64::from(u16::from_le_bytes([header[60], header[61]]));
+    Ok(header.starts_with(b"\x7fELF\x02\x01\x01")
+        && header[16..18] == 1_u16.to_le_bytes()
+        && header[18..20] == 62_u16.to_le_bytes()
+        && header[58..60] == 64_u16.to_le_bytes()
+        && (64..=size).contains(&table)
+        && count.max(1) <= (size - table) / 64)
+}
+
+fn valid_archive_metadata(file: &fs::File, base: u64, size: u64) -> io::Result<bool> {
+    const END: &[u8] = b"rust-end-file";
+    const VERSION: usize = CRATE_HASH_OFFSET + CRATE_HASH_LEN;
+    let mut header = [0; ELF64_HEADER_LEN];
+    if size < 64 {
+        return Ok(false);
+    }
+    file.read_exact_at(&mut header, base)?;
+    let (offset, len) = if header.starts_with(&ELF_MAGIC) {
+        let Some(region) = elf_rmeta(&header, size, |at, bytes| {
+            file.read_exact_at(bytes, base + at)
+        })?
+        else {
+            return Ok(false);
+        };
+        region
+    } else {
+        (0, size)
+    };
+    if len < 64 {
+        return Ok(false);
+    }
+    let start = base + offset;
+    if offset != 0 {
+        file.read_exact_at(&mut header, start)?;
+    }
+    if validate_metadata_slice(&header).is_err() {
+        return Ok(false);
+    }
+    let root = le_word(&header, METADATA_HEADER.len());
+    let unhashed = le_word(&header, METADATA_HEADER.len() + 8);
+    let end = len - u64::try_from(END.len()).map_err(|_| io::ErrorKind::InvalidData)?;
+    let version_len = header[VERSION];
+    let sentinel = u64::try_from(VERSION + 1).map_err(|_| io::ErrorKind::InvalidData)?
+        + u64::from(version_len);
+    if !(6..128).contains(&version_len)
+        || !header[VERSION + 1..].starts_with(b"rustc ")
+        || root <= sentinel
+        || root >= end
+        || (unhashed == 0 && root != sentinel + 1)
+        || (unhashed != 0 && (unhashed <= root || unhashed >= end))
+    {
+        return Ok(false);
+    }
+    let mut marker = [0];
+    file.read_exact_at(&mut marker, start + sentinel)?;
+    let mut footer = [0; END.len()];
+    file.read_exact_at(&mut footer, start + end)?;
+    Ok(marker == [0xc1] && footer == END)
+}
 
 /// Reads the 16-byte SVH from an `.rmeta` file (ELF `.rmeta` section or raw `METADATA_HEADER`).
 ///
@@ -166,7 +373,20 @@ fn run_ar(
 /// `METADATA_HEADER` is found.
 pub fn locate_rmeta_crate_hash_offset(bytes: &[u8]) -> Result<usize, CrabinaryError> {
     if bytes.starts_with(&ELF_MAGIC) {
-        let (sec_off, sec_size) = find_elf64_section(bytes, b".rmeta")?;
+        let header = bytes
+            .first_chunk::<ELF64_HEADER_LEN>()
+            .ok_or_else(|| invalid_elf("ELF header truncated"))?;
+        let len = u64::try_from(bytes.len()).map_err(|_| invalid_elf("ELF length overflow"))?;
+        let (offset, size) = elf_rmeta(header, len, |at, dest| {
+            let at = usize::try_from(at).map_err(|_| io::ErrorKind::InvalidData)?;
+            dest.copy_from_slice(&bytes[at..at + dest.len()]);
+            Ok(())
+        })
+        .map_err(|_| invalid_elf("ELF offset overflow"))?
+        .ok_or_else(|| invalid_elf("invalid or missing `.rmeta` section in ELF object"))?;
+        let sec_off =
+            usize::try_from(offset).map_err(|_| invalid_elf("section offset overflow"))?;
+        let sec_size = usize::try_from(size).map_err(|_| invalid_elf("section size overflow"))?;
         let section = bytes
             .get(sec_off..sec_off.saturating_add(sec_size))
             .ok_or_else(|| CrabinaryError::InvalidInput {
@@ -196,87 +416,60 @@ fn validate_metadata_slice(section: &[u8]) -> Result<(), CrabinaryError> {
     Ok(())
 }
 
-fn find_elf64_section(bytes: &[u8], target_name: &[u8]) -> Result<(usize, usize), CrabinaryError> {
-    if bytes.len() < ELF64_HEADER_LEN {
-        return Err(invalid_elf("ELF header truncated"));
-    }
-    if bytes[4] != ELF_CLASS_64 || bytes[5] != ELF_DATA_LE {
-        return Err(invalid_elf("expected 64-bit little-endian ELF"));
-    }
-    let e_shoff = usize::try_from(read_le_u64(bytes, 40)?)
-        .map_err(|_| invalid_elf("e_shoff overflows usize"))?;
-    let e_shentsize = usize::from(read_le_u16(bytes, 58)?);
-    let e_shnum = usize::from(read_le_u16(bytes, 60)?);
-    let e_shstrndx = usize::from(read_le_u16(bytes, 62)?);
+fn le_word(bytes: &[u8; ELF64_HEADER_LEN], at: usize) -> u64 {
+    u64::from_le_bytes(std::array::from_fn(|i| bytes[at + i]))
+}
 
-    if e_shentsize < ELF64_SHDR_MIN_LEN
-        || e_shstrndx >= e_shnum
-        || e_shoff.saturating_add(e_shentsize.saturating_mul(e_shnum)) > bytes.len()
+fn elf_region(section: &[u8; ELF64_SHDR_MIN_LEN], len: u64) -> Option<(u64, u64)> {
+    let start = le_word(section, 24);
+    let size = le_word(section, 32);
+    (start <= len && size <= len - start).then_some((start, size))
+}
+
+/// The same bounded section lookup works on standalone bytes and on a
+/// subrange of an archive. The reader sees only member-relative offsets.
+fn elf_rmeta(
+    header: &[u8; ELF64_HEADER_LEN],
+    len: u64,
+    read: impl Fn(u64, &mut [u8]) -> io::Result<()>,
+) -> io::Result<Option<(u64, u64)>> {
+    let table = le_word(header, 40);
+    let half = |i: usize| u64::from(u16::from_le_bytes([header[i], header[i + 1]]));
+    let stride = half(58);
+    let count = half(60);
+    let strings = half(62);
+    if header[4] != ELF_CLASS_64
+        || header[5] != ELF_DATA_LE
+        || stride < 64
+        || strings >= count
+        || table > len
+        || count > (len - table) / stride
     {
-        return Err(invalid_elf("invalid ELF section header table parameters"));
+        return Ok(None);
     }
-
-    let str_shdr_off = e_shoff
-        .checked_add(e_shstrndx.saturating_mul(e_shentsize))
-        .ok_or_else(|| invalid_elf("shstrndx offset overflow"))?;
-    let shstr_off = usize::try_from(read_le_u64(bytes, str_shdr_off + 24)?)
-        .map_err(|_| invalid_elf("shstrtab offset overflow"))?;
-    let shstr_size = usize::try_from(read_le_u64(bytes, str_shdr_off + 32)?)
-        .map_err(|_| invalid_elf("shstrtab size overflow"))?;
-    let shstrtab = bytes
-        .get(shstr_off..shstr_off.saturating_add(shstr_size))
-        .ok_or_else(|| invalid_elf("shstrtab out of bounds"))?;
-
-    for idx in 0..e_shnum {
-        let shdr = e_shoff
-            .checked_add(idx.saturating_mul(e_shentsize))
-            .ok_or_else(|| invalid_elf("section header offset overflow"))?;
-        let name_idx = usize::try_from(read_le_u32(bytes, shdr)?)
-            .map_err(|_| invalid_elf("sh_name overflow"))?;
-        if read_c_name(shstrtab, name_idx) == Some(target_name) {
-            let sec_off = usize::try_from(read_le_u64(bytes, shdr + 24)?)
-                .map_err(|_| invalid_elf("section offset overflow"))?;
-            let sec_size = usize::try_from(read_le_u64(bytes, shdr + 32)?)
-                .map_err(|_| invalid_elf("section size overflow"))?;
-            return Ok((sec_off, sec_size));
+    let mut section = [0; ELF64_SHDR_MIN_LEN];
+    read(table + strings * stride, &mut section)?;
+    let Some((names, size)) = elf_region(&section, len) else {
+        return Ok(None);
+    };
+    for index in 0..count {
+        read(table + index * stride, &mut section)?;
+        let name = u64::from(u32::from_le_bytes(std::array::from_fn(|i| section[i])));
+        if name > size || size - name < 7 {
+            continue;
+        }
+        let mut text = [0; 7];
+        read(names + name, &mut text)?;
+        if &text == b".rmeta\0" {
+            return Ok(elf_region(&section, len));
         }
     }
-
-    Err(invalid_elf("no `.rmeta` section in ELF object"))
-}
-
-fn read_c_name(table: &[u8], offset: usize) -> Option<&[u8]> {
-    let tail = table.get(offset..)?;
-    let end = tail.iter().position(|&b| b == 0)?;
-    Some(&tail[..end])
-}
-
-fn read_le_u16(bytes: &[u8], offset: usize) -> Result<u16, CrabinaryError> {
-    let slice = bytes
-        .get(offset..offset + 2)
-        .ok_or_else(|| invalid_elf("truncated u16"))?;
-    Ok(u16::from_le_bytes([slice[0], slice[1]]))
-}
-
-fn read_le_u32(bytes: &[u8], offset: usize) -> Result<u32, CrabinaryError> {
-    let slice = bytes
-        .get(offset..offset + 4)
-        .ok_or_else(|| invalid_elf("truncated u32"))?;
-    Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
-}
-
-fn read_le_u64(bytes: &[u8], offset: usize) -> Result<u64, CrabinaryError> {
-    let slice = bytes
-        .get(offset..offset + 8)
-        .ok_or_else(|| invalid_elf("truncated u64"))?;
-    Ok(u64::from_le_bytes([
-        slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
-    ]))
+    Ok(None)
 }
 
 fn invalid_elf(detail: &str) -> CrabinaryError {
     CrabinaryError::InvalidInput {
-        context: "svh::find_elf64_section",
+        context: "svh::elf_rmeta",
         detail: detail.to_owned(),
     }
 }
