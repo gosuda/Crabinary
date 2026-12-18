@@ -499,29 +499,100 @@ def macro_items(rules: Stream, args: Arguments, budget: Iterator[int]) -> Stream
     raise SystemExit("error: no matching module boundary macro arm")
 
 
+def local_macro_imports(items: Stream, start: int) -> Iterator[tuple[str, str, bool]]:
+    pending = [(items, start, False)]
+    while pending:
+        group, i, qualified = pending.pop()
+        if group[i:i + 2] == ("self", "::"):
+            qualified = True
+            i += 2
+        if i == len(group):
+            continue
+        source = group[i]
+        if isinstance(source, tuple):
+            if source[0] == "{":
+                pending.extend(
+                    (source, j, qualified) for j in range(1, len(source))
+                    if j == 1 or source[j - 1] == ","
+                )
+            continue
+        if not is_ident_start(source[0]):
+            continue
+        i += 1
+        alias = source
+        if i + 1 < len(group) and group[i] == "as":
+            alias = group[i + 1]
+            i += 2
+        if i < len(group) and group[i] not in (",", ";"):
+            continue
+        if isinstance(alias, str) and alias != "_":
+            yield source.removeprefix("r#"), alias.removeprefix("r#"), qualified
+
+
+def macro_actions(
+    items: Stream, macros: dict[str, Stream], aliases: dict[str, Tree],
+) -> list[tuple[str, str, Tree]]:
+    definitions: dict[str, Stream] = {}
+    actions: list[tuple[str, str, Tree]] = []
+    for i, token in enumerate(items):
+        if token == "use":
+            for source, alias, qualified in local_macro_imports(items, i + 1):
+                if qualified:
+                    aliases[alias] = source
+                else:
+                    aliases[alias] = definitions.get(source, macros.get(source, source))
+                    actions.append(("use", alias, source))
+        if token != "!" or i == 0 or i + 1 == len(items):
+            continue
+        name, target = items[i - 1], items[i + 1]
+        qualified = i >= 2 and items[i - 2] == "::"
+        if qualified and (i < 3 or items[i - 3] != "self" or (i >= 4 and items[i - 4] == "::")):
+            continue
+        if name == "macro_rules" and not qualified and isinstance(target, str) and i + 2 < len(items):
+            body = items[i + 2]
+            if isinstance(body, tuple):
+                key = target.removeprefix("r#")
+                definitions[key] = body
+                actions.append(("define", key, body))
+        elif isinstance(name, str) and isinstance(target, tuple):
+            actions.append(("self" if qualified else "call", name.removeprefix("r#"), target))
+    return actions
+
+
 def declaration_streams(root: Stream, limit: int, parser: subprocess.Popen[bytes]) -> Iterator[Stream]:
     budget = iter(range(limit))
     macros: dict[str, Stream] = {}
-    pending = [root]
-    seen: set[Stream] = set()
-    while pending:
-        items = pending.pop()
-        if items in seen:
-            continue
-        seen.add(items)
+    aliases: dict[str, Tree] = {}
+    pending: list[tuple[str, str, Tree]] = []
+    items = root
+    while True:
         yield items
-        for i, token in enumerate(items):
-            if token != "!" or i == 0 or i + 1 == len(items):
+        pending.extend(reversed(macro_actions(items, macros, aliases)))
+        while pending:
+            kind, name, target = pending.pop()
+            if isinstance(target, str):
+                aliases[name] = macros.get(target, target)
                 continue
-            name, target = items[i - 1], items[i + 1]
-            if name == "macro_rules" and isinstance(target, str) and i + 2 < len(items):
-                body = items[i + 2]
-                if isinstance(body, tuple):
-                    macros[target.removeprefix("r#")] = body
-            elif isinstance(name, str) and isinstance(target, tuple):
-                rules = macros.get(name.removeprefix("r#"))
-                if rules:
-                    pending.append(macro_items(rules, Arguments(target[1:], parser), budget))
+            if kind == "define":
+                macros[name] = target
+                continue
+            rules = macros.get(name) if kind == "call" else None
+            if rules is None:
+                rules = aliases.get(name)
+                if isinstance(rules, str):
+                    chain = {name}
+                    while isinstance(rules, str) and rules not in chain:
+                        spend(budget)
+                        chain.add(rules)
+                        rules = aliases.get(rules)
+                    if isinstance(rules, tuple):
+                        for alias in chain:
+                            aliases[alias] = rules
+            if isinstance(rules, tuple):
+                items = macro_items(rules, Arguments(target[1:], parser), budget)
+                break
+        else:
+            return
 
 
 def collect_private_children(
@@ -793,6 +864,41 @@ def pinned_fragment_child_imports() -> Iterator[tuple[bool, str]]:
         yield deny, forward + f"m!(u8, {name}); {extra}"
 
 
+def resolve_local_macro_aliases() -> Iterator[tuple[bool, str]]:
+    direct = "pub(crate) mod stats { pub fn median() {} }"
+    nested = "pub mod api { mod stats {} } pub fn stats() {}"
+    for deny, selected, other in ((True, direct, nested), (False, nested, direct)):
+        define = f"macro_rules! define {{ () => {{ {selected} }} }}"
+        shadow = f"macro_rules! define {{ () => {{ {other} }} }}"
+        for invocation in (
+            "pub(crate) use define as emit; emit!();",
+            "pub(crate) use define as first; use first as emit; emit!();",
+            "pub(crate) use {define as emit}; emit!();",
+            "use define as r#emit; emit!();",
+            "use {std::fmt, {r#define as first, first as emit,}}; r#emit!();",
+            "emit!(); use first as emit; use define as first;",
+            "use define as emit; self::emit!();",
+            f"use define as emit; {shadow} emit!();",
+            f"macro_rules! forward {{ () => {{ define!(); }} }} forward!(); {shadow}",
+        ):
+            yield deny, f"{define} {invocation}"
+        yield deny, (
+            f"macro_rules! define {{ ($t:ty) => {{ {selected} }}; ($($rest:tt)*) => {{ {other} }} }} "
+            "use define as emit; emit!(Vec<u8>);"
+        )
+    unused = f"macro_rules! define {{ () => {{ {direct} }} }}"
+    for source in (
+        "use define as emit; mod api { super::emit!(); }",
+        "use define as emit; fn f() { emit!(); }",
+        "use define as emit; const S: &str = stringify!(emit!());",
+        "pub fn capture<T>() -> impl Copy + use<T> { 0u8 }",
+        "mod api { macro_rules! define { () => {} } pub(crate) use define; } "
+        "use api::{define as emit}; emit!();",
+        "mod api { macro_rules! define { () => {} } pub(crate) use define; } api::define!();",
+    ):
+        yield False, f"{unused} {source} pub fn stats() {{}}"
+
+
 def contract_macro_child_imports(errors: list[str], parser: subprocess.Popen[bytes]) -> None:
     child = "pub(crate) mod stats { pub fn median() {} }"
     function = "pub fn stats() {}"
@@ -892,6 +998,7 @@ def contract_macro_child_imports(errors: list[str], parser: subprocess.Popen[byt
     cases.append((True, "macro_rules! m { (($x:ty), $n:ident) => { pub fn $n() {} }; "
                         "((1 + 2), $n:ident) => { #[cfg(any())] pub(super) mod $n {} } } m!((1 + 2), r#stats);"))
     cases.extend(pinned_fragment_child_imports())
+    cases.extend(resolve_local_macro_aliases())
     for deny, source in cases:
         children: set[str] = set()
         collect_private_children(tokenize_rust(source, "src/measurement/mod.rs", errors), children, parser)
