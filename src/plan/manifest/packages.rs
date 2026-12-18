@@ -603,33 +603,11 @@ impl<'a> Packages<'a> {
                 _ => 1,
             },
         };
-        let defaults = workspace
-            .and_then(|w| w.get("default-members"))
-            .map(|n| {
-                let patterns = read_string_array(path, n, "default-members", &mut scratch)?;
-                self.default_members(path, &patterns, input.workspace_root)
-            })
-            .transpose()?;
-        if let Some(members) = workspace.and_then(|w| w.get("members")) {
-            let excluded = workspace
-                .and_then(|w| w.get("exclude"))
-                .map(|n| read_string_array(path, n, "exclude", &mut scratch))
-                .transpose()?
-                .unwrap_or_default();
-            for member in read_string_array(path, members, "members", &mut scratch)? {
-                if member.contains(['*', '?', '[']) || excluded.contains(&member) {
-                    continue;
-                }
-                let dir = normalized(Path::new(&member));
-                if !self.entries.iter().any(|p| p.member && p.dir == dir) {
-                    return Err(manifest_err(
-                        path,
-                        1,
-                        format!("missing workspace member {member}"),
-                    ));
-                }
-            }
-        }
+        let defaults = if let Some(workspace) = workspace {
+            self.workspace_selection(workspace, input.workspace_root, &mut scratch)?
+        } else {
+            None
+        };
         let requested = input.package_filter;
         if requested.is_empty() {
             for (idx, pkg) in self.entries.iter().enumerate() {
@@ -665,87 +643,73 @@ impl<'a> Packages<'a> {
         Ok(())
     }
 
-    fn default_members(
+    fn workspace_selection(
         &self,
-        path: &Path,
-        defaults: &[String],
+        workspace: TomlNode<'_>,
         workspace_root: &str,
-    ) -> Result<Vec<bool>, CrabinaryError> {
+        scratch: &mut String,
+    ) -> Result<Option<Vec<bool>>, CrabinaryError> {
+        let members = workspace.get("members");
+        let defaults = workspace.get("default-members");
+        if members.is_none() && defaults.is_none() {
+            return Ok(None);
+        }
+        let path = Path::new("Cargo.toml");
         let root = normalized(Path::new(workspace_root));
         let mut dirs = BTreeMap::new();
-        for (idx, pkg) in self.entries.iter().enumerate() {
-            if pkg.member {
-                dirs.insert(pkg.dir.as_path(), Some(idx));
-                if let Some(relative) = workspace_dir(&root, &pkg.dir)
-                    && relative != pkg.dir
-                {
-                    dirs.insert(relative, Some(idx));
-                }
-            }
+        for (idx, pkg) in self
+            .entries
+            .iter()
+            .enumerate()
+            .filter(|(_, pkg)| pkg.member)
+        {
+            dirs.insert(member_key(&root, &pkg.dir), Some(idx));
         }
-        let is_glob = |s: &str| s.contains(['*', '?', '[']);
-        if defaults.iter().any(|s| is_glob(s)) {
-            let files = self.files.iter().filter_map(|file| file.parent());
-            let manifests = self.entries.iter().map(|pkg| pkg.dir.as_path());
-            for dir in files.chain(manifests) {
-                let Some(relative) = workspace_dir(&root, dir) else {
+        if let Some(members) = members {
+            let excluded: Vec<_> = workspace
+                .get("exclude")
+                .map(|n| read_string_array(path, n, "exclude", scratch))
+                .transpose()?
+                .unwrap_or_default()
+                .iter()
+                .map(|s| normalized(Path::new(s)))
+                .collect();
+            for member in read_string_array(path, members, "members", scratch)? {
+                if is_glob(&member) {
                     continue;
-                };
-                for ancestor in relative.ancestors() {
-                    dirs.entry(ancestor).or_default();
                 }
-            }
-        }
-        let mut selected = vec![false; self.entries.len()];
-        for default in defaults {
-            let pattern = Path::new(default);
-            let glob = is_glob(default);
-            if default.is_empty()
-                || default.contains("**")
-                || pattern.is_absolute()
-                || (glob && pattern.iter().any(|part| part == ".."))
-            {
+                let dir = normalized(Path::new(&member));
+                let key = member_key(&root, &dir);
+                if dirs.contains_key(key) || excluded.iter().any(|p| member_key(&root, p) == key) {
+                    continue;
+                }
                 return Err(manifest_err(
                     path,
                     1,
-                    format!("unsupported default member {default}"),
+                    format!("missing workspace member {member}"),
                 ));
             }
-            let pattern = normalized(pattern);
-            let missing =
-                || manifest_err(path, 1, format!("no workspace member matches {default}"));
-            if !glob {
-                let idx = dirs
-                    .get(pattern.as_path())
-                    .copied()
-                    .flatten()
-                    .ok_or_else(missing)?;
-                selected[idx] = true;
-                continue;
-            }
-            let mut found = false;
-            for (&dir, &member) in &dirs {
-                if !member_matches(&pattern, dir) {
-                    continue;
-                }
-                let Some(idx) = member else {
-                    return Err(manifest_err(
-                        path,
-                        1,
-                        format!(
-                            "default member {} via {default} is not a workspace member",
-                            dir.display()
-                        ),
-                    ));
-                };
-                selected[idx] = true;
-                found = true;
-            }
-            if !found {
-                return Err(missing());
+        }
+        let Some(defaults) = defaults else {
+            return Ok(None);
+        };
+        let defaults = read_string_array(path, defaults, "default-members", scratch)?;
+        if defaults.iter().any(|s| is_glob(s)) {
+            let files = self.files.iter().filter_map(|file| file.parent());
+            let manifests = self.entries.iter().map(|pkg| pkg.dir.as_path());
+            for ancestor in files
+                .chain(manifests)
+                .filter_map(|dir| workspace_dir(&root, dir))
+                .flat_map(Path::ancestors)
+            {
+                dirs.entry(ancestor).or_default();
             }
         }
-        Ok(selected)
+        let mut selected = vec![false; self.entries.len()];
+        for default in &defaults {
+            select_default(&root, default, &dirs, &mut selected)?;
+        }
+        Ok(Some(selected))
     }
 
     pub fn dependency(&self, owner: &Package, dep: &Dependency) -> Result<usize, CrabinaryError> {
@@ -784,6 +748,69 @@ impl<'a> Packages<'a> {
             ))
         })
     }
+}
+
+fn is_glob(pattern: &str) -> bool {
+    pattern.contains(['*', '?', '['])
+}
+
+fn select_default(
+    root: &Path,
+    default: &str,
+    dirs: &BTreeMap<&Path, Option<usize>>,
+    selected: &mut [bool],
+) -> Result<(), CrabinaryError> {
+    let path = Path::new("Cargo.toml");
+    let pattern = Path::new(default);
+    let glob = is_glob(default);
+    if default.is_empty()
+        || default.contains("**")
+        || pattern.is_absolute()
+        || (glob && pattern.iter().any(|part| part == ".."))
+    {
+        return Err(manifest_err(
+            path,
+            1,
+            format!("unsupported default member {default}"),
+        ));
+    }
+    let pattern = normalized(pattern);
+    let missing = || manifest_err(path, 1, format!("no workspace member matches {default}"));
+    if !glob {
+        let idx = dirs
+            .get(member_key(root, &pattern))
+            .copied()
+            .flatten()
+            .ok_or_else(missing)?;
+        selected[idx] = true;
+        return Ok(());
+    }
+    let mut found = false;
+    for (&dir, &member) in dirs {
+        if dir.is_absolute() || !member_matches(&pattern, dir) {
+            continue;
+        }
+        let Some(idx) = member else {
+            return Err(manifest_err(
+                path,
+                1,
+                format!(
+                    "default member {} via {default} is not a workspace member",
+                    dir.display()
+                ),
+            ));
+        };
+        selected[idx] = true;
+        found = true;
+    }
+    if !found {
+        return Err(missing());
+    }
+    Ok(())
+}
+
+fn member_key<'a>(root: &Path, dir: &'a Path) -> &'a Path {
+    workspace_dir(root, dir).unwrap_or(dir)
 }
 
 fn workspace_dir<'a>(root: &Path, mut dir: &'a Path) -> Option<&'a Path> {

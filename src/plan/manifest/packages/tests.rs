@@ -345,6 +345,98 @@ fn boundary_default_glob_includes_directories_known_only_from_manifests() {
 }
 
 #[test]
+fn resolve_literal_default_reenters_a_saved_relative_member() -> Result<(), CrabinaryError> {
+    let root = "[workspace]\nmembers=['pkgs/app']\ndefault-members=['../project/pkgs/app']";
+    for package_filter in [&[][..], &["app"][..]] {
+        let request = WorkspacePlanInput {
+            workspace_root: "/home/me/project",
+            member_manifests: &[("pkgs/app/Cargo.toml", "[package]\nname='app'")],
+            files: &["pkgs/app/src/lib.rs"],
+            package_filter,
+            ..input(root, "")
+        };
+        let plan = plan_from_saved_disk(&request)?;
+        assert_eq!(plan.roots, [plan.units[0].unit_id]);
+        assert_eq!(plan.units[0].package_name, "app");
+        let sibling = root.replace("../project/", "../project-copy/");
+        assert_matches!(
+            plan_from_saved_disk(&WorkspacePlanInput {
+                root_manifest_toml: &sibling,
+                ..request
+            }),
+            Err(CrabinaryError::Manifest { path, .. }) if path == Path::new("Cargo.toml")
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn resolve_declared_members_match_saved_aliases_in_both_directions() -> Result<(), CrabinaryError> {
+    for (declared, saved) in [
+        ("../project/pkgs/app", "pkgs/app"),
+        ("pkgs/app", "../project/pkgs/app"),
+    ] {
+        let root =
+            format!("[workspace]\nmembers=['{declared}','tool']\ndefault-members=['pkgs/app']");
+        let manifest = format!("{saved}/Cargo.toml");
+        let source = format!("{saved}/src/lib.rs");
+        for (filter, expected) in [(&[][..], "app"), (&["tool"][..], "tool")] {
+            let plan = plan_from_saved_disk(&WorkspacePlanInput {
+                workspace_root: "/home/me/project",
+                member_manifests: &[
+                    (&manifest, "[package]\nname='app'"),
+                    ("tool/Cargo.toml", "[package]\nname='tool'"),
+                ],
+                files: &[&source, "tool/src/lib.rs"],
+                package_filter: filter,
+                ..input(&root, "")
+            })?;
+            assert_eq!(plan.roots, [plan.units[0].unit_id]);
+            assert_eq!(plan.units[0].package_name, expected);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn resolve_member_exclusions_distinguish_reentry_from_an_external_exact_key()
+-> Result<(), CrabinaryError> {
+    for (declared, excluded) in [
+        ("../project/pkgs/app", "pkgs/app"),
+        ("pkgs/app", "../project/pkgs/app"),
+    ] {
+        let root = format!(
+            "[workspace]\nmembers=['{declared}','../project-copy/pkgs/app']\n\
+             exclude=['{excluded}']\ndefault-members=['../project-copy/pkgs/app']"
+        );
+        let request = WorkspacePlanInput {
+            workspace_root: "/home/me/project",
+            member_manifests: &[(
+                "../project-copy/pkgs/app/Cargo.toml",
+                "[package]\nname='other'",
+            )],
+            files: &["../project-copy/pkgs/app/src/lib.rs"],
+            ..input(&root, "")
+        };
+        let plan = plan_from_saved_disk(&request)?;
+        assert_eq!(plan.roots, [plan.units[0].unit_id]);
+        assert_eq!(plan.units[0].package_name, "other");
+        let sibling = root.replace(
+            &format!("exclude=['{excluded}']"),
+            "exclude=['../else/pkgs/app']",
+        );
+        assert_matches!(
+            plan_from_saved_disk(&WorkspacePlanInput {
+                root_manifest_toml: &sibling,
+                ..request
+            }),
+            Err(CrabinaryError::Manifest { path, .. }) if path == Path::new("Cargo.toml")
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn pinned_reentering_member_accepts_exact_defaults_with_or_without_a_glob()
 -> Result<(), CrabinaryError> {
     for defaults in ["'pkgs/app','pkgs/*'", "'pkgs/app'"] {
