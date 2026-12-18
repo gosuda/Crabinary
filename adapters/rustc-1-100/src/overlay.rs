@@ -1,7 +1,7 @@
 //! Syntax (`rustc_parse`/`rustc_ast`) and semantic (`rustc_interface`) overlay workers.
 
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -59,10 +59,83 @@ struct WarmSemanticEntry {
     index: SemanticIndex,
 }
 
+#[derive(Default)]
+struct SessionOverlays {
+    workspace: Option<PathBuf>,
+    documents: HashMap<PathBuf, SyncedOverlay>,
+}
+
+impl SessionOverlays {
+    fn document_key(
+        &self,
+        mut path: PathBuf,
+        workspace: Option<&Path>,
+    ) -> Result<PathBuf, CrabinaryError> {
+        if let (None, Some(root)) = (&self.workspace, workspace) {
+            let mut expanded = HashSet::new();
+            for known in self.documents.keys().filter(|key| key.starts_with("..")) {
+                let resolved = normalize_lexically(&root.join(known));
+                if resolved
+                    .strip_prefix(root)
+                    .is_ok_and(|relative| self.documents.contains_key(relative))
+                    || !expanded.insert(resolved)
+                {
+                    return Err(invalid_overlay("ambiguous document path"));
+                }
+            }
+        }
+        if self.documents.contains_key(&path) {
+            return Ok(path);
+        }
+        let Some(root) = self.workspace.as_deref().or(workspace) else {
+            if self
+                .documents
+                .keys()
+                .any(|known| unresolved_alias(known, &path))
+            {
+                return Err(invalid_overlay("document alias requires a workspace root"));
+            }
+            return Ok(path);
+        };
+        if path.is_relative() {
+            path = normalize_lexically(&root.join(path));
+            if self.documents.contains_key(&path) {
+                return Ok(path);
+            }
+        }
+        if let Ok(relative) = path.strip_prefix(root)
+            && self.documents.contains_key(relative)
+        {
+            return Ok(relative.to_path_buf());
+        }
+        if let Some(relative) = self
+            .documents
+            .keys()
+            .find(|known| known.starts_with("..") && normalize_lexically(&root.join(known)) == path)
+        {
+            return Ok(relative.clone());
+        }
+        Ok(path)
+    }
+}
+
+fn unresolved_alias(left: &Path, right: &Path) -> bool {
+    let (absolute, mut relative) = match (left.is_absolute(), right.is_absolute()) {
+        (true, false) => (left, right),
+        (false, true) => (right, left),
+        _ => return false,
+    };
+    while let Ok(tail) = relative.strip_prefix("..") {
+        relative = tail;
+    }
+    absolute.ends_with(relative)
+}
+
 /// Long-lived overlay state and warm semantic index held by `--ipc` and `--worker` sessions.
+/// The first admitted inspection fixes the root for that session's workspace-relative paths.
 #[derive(Default)]
 pub struct OverlaySessionState {
-    overlays: HashMap<(u64, PathBuf), SyncedOverlay>,
+    overlays: HashMap<u64, SessionOverlays>,
     warm_cache: Vec<WarmSemanticEntry>,
 }
 
@@ -70,7 +143,7 @@ impl OverlaySessionState {
     /// Accepts only well-formed, monotonically ordered edits or exact retransmissions.
     ///
     /// # Errors
-    /// Rejects corrupt digests, stale versions, closed generations and oversized buffers.
+    /// Rejects corrupt digests, stale versions, unresolved aliases, closed generations and oversized buffers.
     /// A valid over-limit revision still supersedes previous text without retaining the buffer.
     pub fn sync_overlay(
         &mut self,
@@ -80,8 +153,13 @@ impl OverlaySessionState {
         path: &str,
         text: &str,
     ) -> Result<AdapterResponse, CrabinaryError> {
-        let content =
-            self.record_overlay((session_id, path), (generation, version), digest, text)?;
+        let content = self.record_overlay(
+            (session_id, path),
+            (generation, version),
+            digest,
+            text,
+            None,
+        )?;
         if matches!(content, OverlayContent::ByteLimit) {
             return Err(invalid_overlay("document exceeds byte limit"));
         }
@@ -97,14 +175,24 @@ impl OverlaySessionState {
         (generation, version): (u64, i32),
         digest: SnapshotHash,
         text: &str,
+        workspace: Option<&Path>,
     ) -> Result<&OverlayContent, CrabinaryError> {
-        let key = (session_id, normalize_overlay_path(None, path));
-        if key.1.as_os_str().is_empty()
+        let path = normalize_lexically(Path::new(path));
+        if path.as_os_str().is_empty()
             || generation == 0
             || SnapshotHash::hash_bytes(text.as_bytes()) != digest
         {
             return Err(invalid_overlay("invalid document identity or digest"));
         }
+        let session = self.overlays.entry(session_id).or_default();
+        if let (Some(bound), Some(root)) = (&session.workspace, workspace)
+            && bound != root
+        {
+            return Err(invalid_overlay(
+                "overlay session belongs to a different workspace",
+            ));
+        }
+        let key = session.document_key(path, workspace)?;
         let revision = || SyncedOverlay {
             generation,
             version,
@@ -117,7 +205,7 @@ impl OverlaySessionState {
                 OverlayContent::Available(Arc::from(text))
             },
         };
-        let current = match self.overlays.entry(key) {
+        let current = match session.documents.entry(key) {
             Entry::Vacant(entry) => entry.insert(revision()),
             Entry::Occupied(entry) => {
                 let previous = entry.into_mut();
@@ -129,13 +217,15 @@ impl OverlaySessionState {
                 {
                     return Err(invalid_overlay("stale or conflicting overlay revision"));
                 }
-                if (generation, version) == prior {
-                    return Ok(&previous.content);
+                if (generation, version) != prior {
+                    *previous = revision();
                 }
-                *previous = revision();
                 previous
             }
         };
+        if session.workspace.is_none() {
+            session.workspace = workspace.map(Path::to_path_buf);
+        }
         if !matches!(current.content, OverlayContent::Available(_)) {
             self.warm_cache
                 .retain(|entry| entry.key.session_id != session_id);
@@ -147,21 +237,21 @@ impl OverlaySessionState {
     ///
     /// # Errors
     ///
-    /// Returns [`CrabinaryError::InvalidInput`] if `document_path` is empty.
+    /// Returns [`CrabinaryError::InvalidInput`] for an empty path or an unresolved alias.
     pub fn close_overlay(
         &mut self,
         session_id: u64,
         document_path: &str,
     ) -> Result<AdapterResponse, CrabinaryError> {
-        if document_path.is_empty() {
-            return Err(CrabinaryError::InvalidInput {
-                context: "overlay::close_overlay",
-                detail: "document_path cannot be empty".to_owned(),
-            });
+        let path = normalize_lexically(Path::new(document_path));
+        if path.as_os_str().is_empty() {
+            return Err(invalid_overlay("document_path cannot be empty"));
         }
-        let norm = normalize_overlay_path(None, document_path);
-        if let Some(previous) = self.overlays.get_mut(&(session_id, norm)) {
-            previous.content = OverlayContent::Closed;
+        if let Some(session) = self.overlays.get_mut(&session_id) {
+            let key = session.document_key(path, None)?;
+            if let Some(previous) = session.documents.get_mut(&key) {
+                previous.content = OverlayContent::Closed;
+            }
         }
         self.warm_cache
             .retain(|entry| entry.key.session_id != session_id);
@@ -181,40 +271,44 @@ impl OverlaySessionState {
         req: &InspectOverlayRequest<'_>,
     ) -> Result<AdapterResponse, CrabinaryError> {
         let edition = validate_query(req)?;
+        let root = if req.workspace_root.is_empty() {
+            "."
+        } else {
+            req.workspace_root
+        };
+        let workspace = normalize_lexically(
+            &std::path::absolute(root)
+                .map_err(|_| invalid_overlay("cannot resolve workspace root"))?,
+        );
         let content = self.record_overlay(
             (req.session_id, req.document_path),
             (req.document_generation, req.document_version),
             req.overlay_hash,
             req.document_text,
+            Some(&workspace),
         )?;
         if !matches!(content, OverlayContent::Available(_)) {
             return unavailable_result(req);
         }
-        let norm_doc =
-            normalize_overlay_path(Some(Path::new(req.workspace_root)), req.document_path);
+        let norm_doc = normalize_overlay_path(Some(&workspace), req.document_path);
         if is_syntax_only_query(&req.query) {
             syntax::inspect_syntax_query(req, &norm_doc, edition)
         } else {
-            self.inspect_semantic_query(req, &norm_doc, edition)
+            self.inspect_semantic_query(req, &workspace, &norm_doc, edition)
         }
     }
 
     fn inspect_semantic_query(
         &mut self,
         req: &InspectOverlayRequest<'_>,
+        ws_root: &Path,
         norm_doc: &Path,
         edition: Edition,
     ) -> Result<AdapterResponse, CrabinaryError> {
-        let ws_root = PathBuf::from(if req.workspace_root.is_empty() {
-            "."
-        } else {
-            req.workspace_root
-        });
-        let Some(session_overlays) = self.collect_session_overlays(req.session_id, &ws_root)?
-        else {
+        let Some(session_overlays) = self.collect_session_overlays(req.session_id, ws_root)? else {
             return unavailable_result(req);
         };
-        let crate_root = resolve_crate_root(&ws_root, norm_doc, req.rustc_args);
+        let crate_root = resolve_crate_root(ws_root, norm_doc, req.rustc_args);
         let config_id = hash_rustc_args(req.rustc_args);
         let composite_hash = hash_session_overlays(&session_overlays);
 
@@ -237,7 +331,7 @@ impl OverlaySessionState {
         let query = SemanticQuery {
             request: req,
             key: &cache_key,
-            workspace: &ws_root,
+            workspace: ws_root,
             document: norm_doc,
             edition,
         };
@@ -290,16 +384,22 @@ impl OverlaySessionState {
         ws_root: &Path,
     ) -> Result<Option<HashMap<PathBuf, Arc<str>>>, CrabinaryError> {
         let mut out = HashMap::new();
-        for ((sid, path), doc) in &self.overlays {
-            if *sid != session_id {
-                continue;
-            }
+        for (path, doc) in self
+            .overlays
+            .get(&session_id)
+            .into_iter()
+            .flat_map(|session| &session.documents)
+        {
             let text = match &doc.content {
                 OverlayContent::Closed => continue,
                 OverlayContent::ByteLimit | OverlayContent::DepthLimit => return Ok(None),
                 OverlayContent::Available(text) => text,
             };
-            let norm = normalize_lexically(&ws_root.join(path));
+            let norm = if path.is_absolute() {
+                path.clone()
+            } else {
+                normalize_lexically(&ws_root.join(path))
+            };
             if out.insert(norm, Arc::clone(text)).is_some() {
                 return Err(invalid_overlay("ambiguous document path"));
             }
@@ -438,15 +538,13 @@ pub const fn is_syntax_only_query(query: &OverlayQuery<'_>) -> bool {
 }
 
 fn normalize_overlay_path(ws_root: Option<&Path>, raw: &str) -> PathBuf {
-    let candidate = PathBuf::from(raw);
-    let joined = if candidate.is_absolute() {
-        candidate
-    } else if let Some(root) = ws_root {
-        root.join(candidate)
-    } else {
-        candidate
-    };
-    normalize_lexically(&joined)
+    let path = Path::new(raw);
+    if let Some(root) = ws_root
+        && path.is_relative()
+    {
+        return normalize_lexically(&root.join(path));
+    }
+    normalize_lexically(path)
 }
 
 fn normalize_lexically(path: &Path) -> PathBuf {
@@ -525,6 +623,44 @@ fn has_extension_ci(value: &str, ext: &str) -> bool {
         .extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| e.eq_ignore_ascii_case(ext))
+}
+
+#[test]
+fn pinned_workspace_binding_rejects_aliases_of_closed_documents() -> Result<(), CrabinaryError> {
+    let text = "struct Live;";
+    let digest = SnapshotHash::hash_bytes(text.as_bytes());
+    let request = InspectOverlayRequest {
+        request_id: 1,
+        session_id: 9,
+        document_generation: 1,
+        base: crate::tests::saved_disk(10),
+        overlay_hash: digest,
+        workspace_root: "/project",
+        document_path: "../project/lib.rs",
+        document_version: 1,
+        document_text: text,
+        trusted: false,
+        rustc_args: crate::tests::empty_str_list(),
+        query: OverlayQuery::SyntaxDiagnostics,
+    };
+    for closed in ["lib.rs", "../../project/lib.rs"] {
+        let mut state = OverlaySessionState::default();
+        state.sync_overlay(9, (1, 1), digest, request.document_path, text)?;
+        state.sync_overlay(9, (2, 1), digest, closed, text)?;
+        state.close_overlay(9, closed)?;
+        assert!(matches!(
+            state.inspect_overlay(&request),
+            Err(CrabinaryError::InvalidInput { .. })
+        ));
+        assert!(matches!(
+            state.inspect_overlay(&InspectOverlayRequest {
+                workspace_root: "/elsewhere/nested",
+                ..request
+            })?,
+            AdapterResponse::OverlayResult { complete: true, .. }
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]

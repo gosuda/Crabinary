@@ -133,6 +133,250 @@ fn sync_revision(
     )
 }
 
+fn alias_fixture(tmp: &TempTestDir) -> (InspectOverlayRequest<'_>, InspectOverlayRequest<'_>) {
+    let ws = tmp.path().to_str().unwrap();
+    let lib = "mod helper;\npub fn caller() -> i32 { helper::value() }\n";
+    tmp.write("src/lib.rs", lib);
+    tmp.write("src/helper.rs", "pub fn value() -> i32 { 42 }\n");
+    let caller = inspect_req(
+        1,
+        1,
+        ws,
+        lib,
+        true,
+        empty_str_list(),
+        OverlayQuery::SemanticDiagnostics,
+    );
+    let helper = InspectOverlayRequest {
+        document_path: "src/./helper.rs",
+        ..inspect_req(
+            2,
+            4,
+            ws,
+            "pub fn value() -> bool { true }\n",
+            true,
+            empty_str_list(),
+            OverlayQuery::SyntaxDiagnostics,
+        )
+    };
+    (caller, helper)
+}
+
+fn assert_caller_type(
+    state: &mut OverlaySessionState,
+    caller: &InspectOverlayRequest<'_>,
+    expects_i32: bool,
+) {
+    let AdapterResponse::OverlayResult {
+        complete,
+        diagnostics,
+        ..
+    } = state.inspect_overlay(caller).unwrap()
+    else {
+        panic!("expected caller diagnostics");
+    };
+    assert_eq!(complete, expects_i32, "{diagnostics:?}");
+    if expects_i32 {
+        assert_eq!(diagnostics, []);
+    } else {
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.code.as_deref() == Some("E0308")
+                    && d.severity == 1
+                    && Path::new(&d.file).ends_with("src/lib.rs")),
+            "the unsaved bool must conflict with the caller's i32: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn pinned_unbound_close_rejects_both_alias_directions_without_losing_text() {
+    let _guard = TEST_COMPILER_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tmp = TempTestDir::new("unbound-alias");
+    let (caller, helper) = alias_fixture(&tmp);
+    let absolute = tmp.path().join("src/helper.rs");
+    let absolute = absolute.to_str().unwrap();
+    for (opened, other) in [
+        (absolute, helper.document_path),
+        (helper.document_path, absolute),
+    ] {
+        let mut state = OverlaySessionState::default();
+        sync_revision(
+            &mut state,
+            &InspectOverlayRequest {
+                document_path: opened,
+                ..helper
+            },
+        )
+        .unwrap();
+        assert!(matches!(
+            state.close_overlay(9, other),
+            Err(CrabinaryError::InvalidInput { .. })
+        ));
+        assert_caller_type(&mut state, &caller, false);
+        state.close_overlay(9, other).unwrap();
+        state.close_overlay(9, opened).unwrap();
+        assert_caller_type(&mut state, &caller, true);
+    }
+}
+
+#[test]
+fn pinned_closed_generation_cannot_reenter_through_sync_or_inspect_alias() {
+    let _guard = TEST_COMPILER_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tmp = TempTestDir::new("closed-alias");
+    let (caller, helper) = alias_fixture(&tmp);
+    let absolute = tmp.path().join("src/nested/../helper.rs");
+    let alias = InspectOverlayRequest {
+        document_path: absolute.to_str().unwrap(),
+        document_version: 8,
+        ..helper
+    };
+    let mut state = OverlaySessionState::default();
+    sync_revision(&mut state, &helper).unwrap();
+    state.close_overlay(9, helper.document_path).unwrap();
+    assert!(sync_revision(&mut state, &alias).is_err());
+    assert!(state.inspect_overlay(&alias).is_err());
+    assert_caller_type(&mut state, &caller, true);
+    assert!(sync_revision(&mut state, &alias).is_err());
+    assert!(state.inspect_overlay(&alias).is_err());
+    let reopened = InspectOverlayRequest {
+        document_generation: 5,
+        document_version: 1,
+        ..alias
+    };
+    assert!(query_payload(&mut state, &reopened).0);
+    assert_caller_type(&mut state, &caller, false);
+    state.close_overlay(9, helper.document_path).unwrap();
+    assert_caller_type(&mut state, &caller, true);
+}
+
+#[test]
+fn pinned_bound_alias_close_restores_disk_without_closing_another_session() {
+    let _guard = TEST_COMPILER_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tmp = TempTestDir::new("bound-alias");
+    let (caller, helper) = alias_fixture(&tmp);
+    let absolute = tmp.path().join("src/helper.rs");
+    let mut state = OverlaySessionState::default();
+    let other = InspectOverlayRequest {
+        session_id: 10,
+        ..caller
+    };
+    sync_revision(
+        &mut state,
+        &InspectOverlayRequest {
+            session_id: 10,
+            ..helper
+        },
+    )
+    .unwrap();
+    sync_revision(
+        &mut state,
+        &InspectOverlayRequest {
+            document_path: absolute.to_str().unwrap(),
+            ..helper
+        },
+    )
+    .unwrap();
+    assert_caller_type(&mut state, &caller, false);
+    state.close_overlay(9, "src/sub/../helper.rs").unwrap();
+    assert_caller_type(&mut state, &caller, true);
+    assert_caller_type(&mut state, &other, false);
+    state.close_overlay(10, absolute.to_str().unwrap()).unwrap();
+    assert_caller_type(&mut state, &other, true);
+}
+
+#[test]
+fn pinned_relative_overlays_cannot_follow_an_inspect_to_a_different_workspace() {
+    let _guard = TEST_COMPILER_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let first = TempTestDir::new("first-workspace");
+    let second = TempTestDir::new("second-workspace");
+    let (caller, helper) = alias_fixture(&first);
+    let (foreign, _) = alias_fixture(&second);
+    let mut state = OverlaySessionState::default();
+    sync_revision(&mut state, &helper).unwrap();
+    assert_caller_type(&mut state, &caller, false);
+    assert!(matches!(
+        state.inspect_overlay(&foreign),
+        Err(CrabinaryError::InvalidInput { .. })
+    ));
+    state
+        .close_overlay(9, second.path().join("src/helper.rs").to_str().unwrap())
+        .unwrap();
+    assert_caller_type(&mut state, &caller, false);
+    assert_caller_type(
+        &mut state,
+        &InspectOverlayRequest {
+            session_id: 10,
+            ..foreign
+        },
+        true,
+    );
+}
+
+#[test]
+fn pinned_unbound_close_never_selects_one_of_two_workspace_suffixes() {
+    let _guard = TEST_COMPILER_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let first = TempTestDir::new("first-suffix");
+    let second = TempTestDir::new("second-suffix");
+    let (caller, helper) = alias_fixture(&first);
+    let mut state = OverlaySessionState::default();
+    for tmp in [&first, &second] {
+        let absolute = tmp.path().join("src/helper.rs");
+        sync_revision(
+            &mut state,
+            &InspectOverlayRequest {
+                document_path: absolute.to_str().unwrap(),
+                ..helper
+            },
+        )
+        .unwrap();
+    }
+    assert!(state.close_overlay(9, helper.document_path).is_err());
+    state.close_overlay(9, "src/other.rs").unwrap();
+    assert_caller_type(&mut state, &caller, false);
+    state.close_overlay(9, helper.document_path).unwrap();
+    assert_caller_type(&mut state, &caller, true);
+}
+
+#[test]
+fn pinned_bound_alias_limit_supersedes_text_until_either_spelling_closes() {
+    let _guard = TEST_COMPILER_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tmp = TempTestDir::new("limit-alias");
+    let (caller, helper) = alias_fixture(&tmp);
+    let mut state = OverlaySessionState::default();
+    sync_revision(&mut state, &helper).unwrap();
+    assert_caller_type(&mut state, &caller, false);
+    let deep = deep_helper();
+    let absolute = tmp.path().join("src/helper.rs");
+    let limited = InspectOverlayRequest {
+        document_path: absolute.to_str().unwrap(),
+        document_version: 5,
+        document_text: &deep,
+        overlay_hash: SnapshotHash::hash_bytes(deep.as_bytes()),
+        ..helper
+    };
+    sync_revision(&mut state, &limited).unwrap();
+    assert!(matches!(
+        state.inspect_overlay(&caller).unwrap(),
+        AdapterResponse::OverlayResult { complete: false, diagnostics, .. } if diagnostics.is_empty()
+    ));
+    state.close_overlay(9, helper.document_path).unwrap();
+    assert_caller_type(&mut state, &caller, true);
+}
+
 fn deep_helper() -> String {
     format!(
         "pub fn value() -> i32 {{ {}42{} }}",
