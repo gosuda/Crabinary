@@ -233,6 +233,26 @@ def check_floor_tokens(tokens: list[tuple[str, int, int]], rel_path: str, errors
                 errors.append(f"{rel_path}:{line}:{col}: forbidden lint suppression `{tokens[pos + 1][0]}`")
 
 
+def collect_private_children(tokens: list[tuple[str, int, int]], children: set[str]) -> None:
+    public_mods: set[str] = set()
+    depth = 0
+    for idx, (tok, _, _) in enumerate(tokens):
+        if tok in ("(", "[", "{"):
+            depth += 1
+        elif tok in (")", "]", "}"):
+            depth -= 1
+        elif depth == 0 and tok == "mod" and idx + 1 < len(tokens):
+            name = tokens[idx + 1][0]
+            if not is_ident_start(name[0]):
+                continue
+            sub = name.removeprefix("r#")
+            if idx > 0 and tokens[idx - 1][0] == "pub":
+                public_mods.add(sub)
+            else:
+                children.add(sub)
+    children.difference_update(public_mods)
+
+
 def collect_private_submodules() -> dict[str, set[str]]:
     src = ROOT / "src"
     private: dict[str, set[str]] = {}
@@ -242,25 +262,16 @@ def collect_private_submodules() -> dict[str, set[str]]:
         mod_rs = entry / "mod.rs"
         if not mod_rs.is_file():
             continue
-        public_mods: set[str] = set()
-        declared_mods: set[str] = set()
-        dummy_errors: list[str] = []
-        toks = tokenize_rust(mod_rs.read_text(encoding="utf-8"), str(mod_rs.relative_to(ROOT)), dummy_errors)
-        for idx, (tok, _, _) in enumerate(toks):
-            if tok == "mod" and idx + 1 < len(toks) and is_ident_start(toks[idx + 1][0][0]):
-                sub = toks[idx + 1][0].removeprefix("r#")
-                declared_mods.add(sub)
-                if idx > 0 and toks[idx - 1][0] == "pub":
-                    public_mods.add(sub)
-        candidates = set(declared_mods)
+        candidates: set[str] = set()
         for child in entry.iterdir():
             if child.is_file() and child.suffix == ".rs" and child.name != "mod.rs":
                 candidates.add(child.stem)
             elif child.is_dir() and (child / "mod.rs").is_file():
                 candidates.add(child.name)
-        priv = candidates - public_mods
-        if priv:
-            private[entry.name] = priv
+        tokens = tokenize_rust(mod_rs.read_text(encoding="utf-8"), str(mod_rs.relative_to(ROOT)), [])
+        collect_private_children(tokens, candidates)
+        if candidates:
+            private[entry.name] = candidates
     return private
 
 
@@ -405,8 +416,35 @@ def check_module_boundaries(
         i += 1
 
 
+def check_direct_module_visibility(errors: list[str]) -> None:
+    declarations = tokenize_rust(
+        "pub(crate) mod stats { pub fn median() {} } "
+        "pub mod api { pub mod r#stats {} } "
+        "const _: &str = stringify!(pub mod stats {}); "
+        "const _: &str = stringify![pub mod stats {}]; "
+        "pub mod r#visible;",
+        "src/measurement/mod.rs",
+        errors,
+    )
+    children = {"visible"}
+    collect_private_children(declarations, children)
+    imports = tokenize_rust(
+        "pub mod measurement; use measurement::stats::median; "
+        "pub fn run() { median(); crate::measurement::visible::run(); }",
+        "src/lib.rs",
+        errors,
+    )
+    findings: list[str] = []
+    check_module_boundaries(imports, "src/lib.rs", {"measurement": children}, findings)
+    if len(findings) != 1 or not findings[0].endswith(
+        "deep import into private submodule `crate::measurement::stats`"
+    ):
+        errors.append(f"expected only a deep import into measurement::stats, got {findings}")
+
+
 def main() -> int:
     errors: list[str] = []
+    check_direct_module_visibility(errors)
     private_subs = collect_private_submodules()
     for scan_dir in SCAN_DIRS:
         if not scan_dir.is_dir():
