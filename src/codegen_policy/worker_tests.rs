@@ -826,6 +826,107 @@ fn offline_layout_matches_vendor_identity_and_rejects_wrong_versions() {
 }
 
 #[test]
+fn offline_inventory_skips_missing_directory_packages_but_rejects_tampering_and_recovers() {
+    use crate::adapter::DependencyManifestPath;
+    use crate::error::CrabinaryError;
+
+    let ws = Workspace::new("inventory");
+    let home = Workspace::new("inventory-home");
+    fs::create_dir(ws.0.join("src")).unwrap();
+    fs::write(ws.0.join("src/lib.rs"), "").unwrap();
+    fs::write(
+        ws.0.join("Cargo.toml"),
+        "[workspace]\n[package]\nname = \"app\"\nversion = \"0.1.0\"\n\
+         [dependencies]\ncodec = \"=1.0.0\"\nfixture = \"=2.1.0\"\n",
+    )
+    .unwrap();
+    fs::create_dir(ws.0.join(".cargo")).unwrap();
+    fs::write(
+        ws.0.join(".cargo/config.toml"),
+        "[net]\noffline = true\n[source.crates-io]\nreplace-with = \"local\"\n\
+         [source.local]\ndirectory = \"vendor\"\n",
+    )
+    .unwrap();
+    let source = "registry+https://github.com/rust-lang/crates.io-index";
+    let codec_hash = "a".repeat(64);
+    let fixture_hash = "1".repeat(64);
+    fs::write(
+        ws.0.join("Cargo.lock"),
+        format!(
+            "version = 4\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n\
+             dependencies = [\"codec\", \"fixture\"]\n\
+             [[package]]\nname = \"fixture\"\nversion = \"2.1.0\"\n\
+             source = \"{source}\"\nchecksum = \"{fixture_hash}\"\n\
+             [[package]]\nname = \"codec\"\nversion = \"1.0.0\"\n\
+             source = \"{source}\"\nchecksum = \"{codec_hash}\"\n"
+        ),
+    )
+    .unwrap();
+
+    let install = |name: &str, manifest: &str, digest: &str, package: &str| {
+        let dir = ws.0.join("vendor").join(name);
+        fs::create_dir_all(dir.join("src")).unwrap();
+        fs::write(dir.join("src/lib.rs"), "").unwrap();
+        fs::write(dir.join("Cargo.toml"), manifest).unwrap();
+        let empty = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        fs::write(
+            dir.join(".cargo-checksum.json"),
+            format!(r#"{{"files":{{"Cargo.toml":"{digest}","src/lib.rs":"{empty}"}},"package":"{package}"}}"#),
+        )
+        .unwrap();
+    };
+    install(
+        "codec",
+        "[package]\nname = \"codec\"\nversion = \"1.0.0\"\n",
+        "d84e601b7d164e1ec26be14248341b0fff97c6dd79cfca97c655db361e379cb6",
+        &codec_hash,
+    );
+    let codec = DependencyManifestPath {
+        name: "codec".to_owned(),
+        version: "1.0.0".to_owned(),
+        source: source.to_owned(),
+        path: ws.0.join("vendor/codec/Cargo.toml").display().to_string(),
+    };
+    let mut worker =
+        AdapterClient::spawn_with_env(adapter_binary(), &[("PATH", home.path())]).unwrap();
+    let mut probe = |fetch| worker.probe_cargo_layout(ws.path(), Some(home.path()), fetch);
+    let assert_source_rejection = |error| {
+        std::assert_matches!(
+            error,
+            CrabinaryError::AdapterFailed { status: Some(1), detail }
+                if detail.contains("Cargo source")
+        );
+    };
+    assert_eq!(
+        probe(false).unwrap().manifests.as_slice(),
+        std::slice::from_ref(&codec)
+    );
+    assert_source_rejection(probe(true).unwrap_err());
+
+    let manifest = "[package]\nname = \"fixture\"\nversion = \"2.1.0\"\n";
+    install(
+        "fixture",
+        &format!("{manifest}edition = \"2024\"\n"),
+        "50c21c0cd126fa722c94c110947812070c046ddf25b415c1cb34f7af13e33db3",
+        &fixture_hash,
+    );
+    assert_source_rejection(probe(false).unwrap_err());
+
+    let path = ws.0.join("vendor/fixture/Cargo.toml");
+    fs::write(&path, manifest).unwrap();
+    let mut restored = probe(false).unwrap().manifests;
+    restored.sort_unstable_by(|a, b| a.name.cmp(&b.name));
+    let fixture = DependencyManifestPath {
+        name: "fixture".to_owned(),
+        version: "2.1.0".to_owned(),
+        source: source.to_owned(),
+        path: path.display().to_string(),
+    };
+    assert_eq!(restored, [codec, fixture]);
+    worker.shutdown().unwrap();
+}
+
+#[test]
 fn syntax_recovers_completed_items_and_semantic_rename_never_replaces_path_prefixes() {
     let ws = Workspace::new("recovery");
     let mut syntax = worker("syntax");

@@ -25,16 +25,16 @@ fn verify_digest(file: File, path: &Path, expected: &str) -> Result<(), Crabinar
     Ok(())
 }
 
-pub(super) fn verify_vendor(dir: &Path, locked: &str) -> Result<(), CrabinaryError> {
+pub(super) fn verify_directory(dir: &Path, locked: &str) -> Result<usize, CrabinaryError> {
     let root = open(
         dir,
         OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
         Mode::empty(),
     )
-    .map_err(|err| CrabinaryError::io_path("open vendored package", dir, err.into()))?;
+    .map_err(|err| CrabinaryError::io_path("open Cargo source directory", dir, err.into()))?;
     let member = |name: &str| -> Result<File, CrabinaryError> {
         if name.split('/').any(|part| matches!(part, "" | "." | "..")) {
-            return Err(invalid("invalid vendor file path"));
+            return Err(invalid("invalid Cargo source file path"));
         }
         let file = File::from(
             openat2(
@@ -44,10 +44,13 @@ pub(super) fn verify_vendor(dir: &Path, locked: &str) -> Result<(), CrabinaryErr
                 Mode::empty(),
                 ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
             )
-            .map_err(|_| invalid("missing or unsafe vendored file"))?,
+            .map_err(|_| CrabinaryError::InvalidInput {
+                context: "Cargo source",
+                detail: format!("missing or unsafe Cargo source file: {name}"),
+            })?,
         );
         if !file.metadata().is_ok_and(|meta| meta.is_file()) {
-            return Err(invalid("vendored input is not a regular file"));
+            return Err(invalid("Cargo source input is not a regular file"));
         }
         Ok(file)
     };
@@ -55,17 +58,18 @@ pub(super) fn verify_vendor(dir: &Path, locked: &str) -> Result<(), CrabinaryErr
     let mut metadata = String::new();
     member(".cargo-checksum.json")?
         .read_to_string(&mut metadata)
-        .map_err(|err| CrabinaryError::io_path("read vendor checksums", dir, err))?;
+        .map_err(|err| CrabinaryError::io_path("read Cargo source checksums", dir, err))?;
     let (package, files) = Checksums(&metadata)
         .parse()
-        .ok_or_else(|| invalid("invalid Cargo vendor checksum record"))?;
+        .ok_or_else(|| invalid("invalid Cargo source checksum record"))?;
     if SnapshotHash::from_hex(package)? != SnapshotHash::from_hex(locked)? {
-        return Err(invalid("vendor package does not match Cargo.lock"));
+        return Err(invalid("Cargo source package does not match Cargo.lock"));
     }
+    let file_count = files.len();
     for (name, digest) in files {
         verify_digest(member(name)?, Path::new(name), digest)?;
     }
-    Ok(())
+    Ok(file_count)
 }
 
 /// Accept Cargo's package digest, file map and optional comment. Unsupported encodings
