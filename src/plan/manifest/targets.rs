@@ -11,7 +11,7 @@ pub(super) fn normalized(path: &Path) -> PathBuf {
     for component in path.components() {
         match component {
             Component::CurDir => {}
-            Component::ParentDir if out.file_name().is_some() => {
+            Component::ParentDir if out.has_root() || out.file_name().is_some() => {
                 out.pop();
             }
             _ => out.push(component.as_os_str()),
@@ -85,7 +85,10 @@ impl Target {
             .map(|n| read_string(path, n, scratch))
             .transpose()?;
         if let Some(node) = table.get("required-features") {
-            self.requires = read_string_array(path, node, "required-features", scratch)?;
+            let requires = read_string_array(path, node, "required-features", scratch)?;
+            if !self.kind.is_lib() {
+                self.requires = requires;
+            }
         }
         if let Some(node) = table.get("crate-type") {
             self.crate_types = read_string_array(path, node, "crate-type", scratch)?;
@@ -424,3 +427,6 @@ impl CfgParser<'_> {
         }))
     }
 }
+
+#[cfg(test)]
+mod tests;
