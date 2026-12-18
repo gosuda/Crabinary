@@ -534,8 +534,6 @@ fn execute_rustc_compile(
             apply_dev_policy_session_pins(&mut opts, passes);
         }
 
-        let mut outputs =
-            Outputs::begin(req, &opts.cg.extra_filename).map_err(CompileFailure::Output)?;
         let capture = diags.capture(&opts);
         let config = interface::Config {
             opts,
@@ -588,19 +586,21 @@ fn execute_rustc_compile(
                         FallbackReason::ExternalAbiBoundary,
                     ));
                 }
+                let outputs = Outputs::from_compiler(req, tcx).map_err(CompileFailure::Output)?;
                 passes::write_dep_info(tcx);
                 collect_session_dep_reads(tcx, reads, macro_dependency);
                 if has_errs {
-                    return Ok((I09Summary::default(), I10Summary::default(), None));
+                    return Ok((outputs, I09Summary::default(), I10Summary::default(), None));
                 }
+                emit_requested_mir(tcx)?;
                 let include_mono = !req.check_only && sess.opts.output_types.should_codegen();
                 let i10 = compute_i10_summary(tcx, include_mono);
                 let linker = Linker::codegen_and_build_linker(tcx, codegen_backend);
                 let i09 = compute_i09_summary(tcx);
-                Ok((i09, i10, Some(linker)))
+                Ok((outputs, i09, i10, Some(linker)))
             });
 
-            let (i09, i10, linker_opt) = tcx_out?;
+            let (mut outputs, i09, i10, linker_opt) = tcx_out?;
             if let Some(linker) = linker_opt {
                 outputs
                     .link(linker, compiler, incr_comp)
@@ -617,6 +617,15 @@ fn execute_rustc_compile(
             "rustc fatal compilation error".to_owned(),
         ))
     })
+}
+
+fn emit_requested_mir(tcx: rustc_middle::ty::TyCtxt<'_>) -> Result<(), CompileFailure> {
+    let output_types = &tcx.sess.opts.output_types;
+    if output_types.contains_key(&config::OutputType::Mir) {
+        rustc_driver::pretty::emit_mir(tcx)
+            .map_err(|e| CompileFailure::Output(CrabinaryError::io("emit MIR", e)))?;
+    }
+    Ok(())
 }
 
 fn dep_file(log: &mut Vec<RecordedRead>, kind: DepReadKind, path: &Path) {

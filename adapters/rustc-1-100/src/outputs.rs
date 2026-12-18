@@ -16,12 +16,15 @@ use crabinary::adapter::{
     SnapshotHash,
 };
 use crabinary::error::CrabinaryError;
+use rustc_hir::def_id::LOCAL_CRATE;
 use rustc_interface::{Linker, interface::Compiler};
 use rustc_metadata::EncodedMetadata;
 use rustc_middle::dep_graph::WorkProductMap;
 use rustc_middle::ty::TyCtxt;
-use rustc_session::config::{DebugInfo, OutputFilenames};
+use rustc_session::config::{DebugInfo, OutFileName, OutputFilenames, OutputType};
+use rustc_session::output::filename_for_input;
 use rustc_session::{IncrCompSession, Session};
+use rustc_structures::CrateType;
 
 use self::rustc_codegen_ssa::traits::CodegenBackend;
 use self::rustc_codegen_ssa::{CompiledModules, CrateInfo};
@@ -35,19 +38,21 @@ type CompanionDigests = HashMap<String, (ArtifactKind, SnapshotHash, u64)>;
 
 pub(crate) struct Outputs {
     stem: String,
+    required: Vec<(PathBuf, ArtifactKind)>,
     before: UnitFiles,
-    required_dwo: Option<UnitFiles>,
+    observed: UnitFiles,
+    scan_dwo: bool,
     prior: Option<Prior>,
 }
 
 /// Rustc's `Linker` owns the final, post-LTO modules. Observe their identities at
 /// the handoff to the real linker, before it can move or replace a companion.
-struct SplitDebugLink<'a> {
+struct OutputObserver<'a> {
     backend: &'a dyn CodegenBackend,
     required: Cell<Option<Result<UnitFiles, CrabinaryError>>>,
 }
 
-impl CodegenBackend for SplitDebugLink<'_> {
+impl CodegenBackend for OutputObserver<'_> {
     fn name(&self) -> &'static str {
         self.backend.name()
     }
@@ -68,8 +73,12 @@ impl CodegenBackend for SplitDebugLink<'_> {
         outputs: &OutputFilenames,
         info: &CrateInfo,
     ) -> (CompiledModules, WorkProductMap) {
-        self.backend
-            .join_codegen(ongoing, sess, incremental, outputs, info)
+        let result = self
+            .backend
+            .join_codegen(ongoing, sess, incremental, outputs, info);
+        self.required
+            .set(Some(generated_files(sess, &result.0, outputs)));
+        result
     }
 
     fn print_pass_timings(&self) {
@@ -92,23 +101,81 @@ impl CodegenBackend for SplitDebugLink<'_> {
         metadata: EncodedMetadata,
         outputs: &OutputFilenames,
     ) {
+        self.backend.link(sess, modules, info, metadata, outputs);
+    }
+}
+
+fn output_path(outputs: &OutputFilenames, ty: OutputType) -> Result<PathBuf, CrabinaryError> {
+    match outputs.path(ty) {
+        OutFileName::Real(path) => Ok(path),
+        OutFileName::Stdout => Err(CrabinaryError::InvalidInput {
+            context: "native outputs",
+            detail: format!("--emit={} output must be a file", ty.shorthand()),
+        }),
+    }
+}
+
+fn emission_kind(ty: OutputType) -> ArtifactKind {
+    match ty {
+        OutputType::Metadata => ArtifactKind::Rmeta,
+        OutputType::DepInfo => ArtifactKind::DepInfo,
+        OutputType::Object => ArtifactKind::Object,
+        _ => ArtifactKind::Other,
+    }
+}
+
+fn split_debug_link(sess: &Session) -> bool {
+    sess.opts.output_types.should_link()
+        && sess.opts.debuginfo != DebugInfo::None
+        && sess.split_debuginfo() == SplitDebuginfo::Unpacked
+}
+
+fn generated_files(
+    sess: &Session,
+    modules: &CompiledModules,
+    outputs: &OutputFilenames,
+) -> Result<UnitFiles, CrabinaryError> {
+    let mut files = UnitFiles::new();
+    let mut record = |path: PathBuf, kind| -> Result<(), CrabinaryError> {
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|err| CrabinaryError::io_path("stat generated output", &path, err))?;
+        files.insert(path, (kind, identity(&meta)));
+        Ok(())
+    };
+    for &ty in outputs.outputs.keys() {
+        if ty == OutputType::Exe {
+            continue;
+        }
+        let kind = emission_kind(ty);
+        if modules.modules.len() > 1
+            && matches!(
+                ty,
+                OutputType::Assembly
+                    | OutputType::Bitcode
+                    | OutputType::LlvmAssembly
+                    | OutputType::Object
+                    | OutputType::ThinLinkBitcode
+            )
+        {
+            for module in &modules.modules {
+                record(outputs.temp_path_for_cgu(ty, &module.name), kind)?;
+            }
+        } else {
+            record(output_path(outputs, ty)?, kind)?;
+        }
+    }
+    if split_debug_link(sess) {
         let retained = modules.modules.iter().chain(
             modules
                 .allocator_module
                 .iter()
                 .filter(|_| sess.opts.cg.save_temps),
         );
-        let required = retained
-            .filter_map(|m| m.dwarf_object.as_ref())
-            .map(|path| {
-                let meta = fs::symlink_metadata(path)
-                    .map_err(|err| CrabinaryError::io_path("stat split debug output", path, err))?;
-                Ok((path.clone(), (ArtifactKind::Dwo, identity(&meta))))
-            })
-            .collect();
-        self.required.set(Some(required));
-        self.backend.link(sess, modules, info, metadata, outputs);
+        for path in retained.filter_map(|module| module.dwarf_object.as_ref()) {
+            record(path.clone(), ArtifactKind::Dwo)?;
+        }
     }
+    Ok(files)
 }
 
 enum Prior {
@@ -121,15 +188,20 @@ enum Prior {
 }
 
 impl Prior {
-    fn capture(req: &CompileUnitRequest<'_>, stem: &str, before: &UnitFiles) -> Option<Self> {
+    fn capture(
+        req: &CompileUnitRequest<'_>,
+        stem: &str,
+        links: &[(PathBuf, ArtifactKind)],
+        before: &UnitFiles,
+    ) -> Option<Self> {
         let dir = Path::new(req.repack_svh?.prior_dir);
-        if !req.emit_kind.split(',').any(|kind| kind == "link") {
+        if links.is_empty() {
             return None;
         }
         let old = fs::metadata(dir).ok()?;
         let out = fs::metadata(req.out_dir).ok()?;
         if (old.dev(), old.ino()) != (out.dev(), out.ino()) {
-            return Some(Self::Leased(unit_files(dir, stem).ok()?));
+            return Some(Self::Leased(unit_files(dir, stem, links).ok()?));
         }
 
         let metadata = req.emit_kind.split(',').any(|kind| kind == "metadata");
@@ -224,17 +296,63 @@ fn capture_companions(before: &UnitFiles) -> CompanionDigests {
 }
 
 impl Outputs {
-    pub(crate) fn begin(
+    pub(crate) fn from_compiler(
+        req: &CompileUnitRequest<'_>,
+        tcx: TyCtxt<'_>,
+    ) -> Result<Self, CrabinaryError> {
+        let sess = tcx.sess;
+        if !sess.opts.output_types.should_link() {
+            let mut capture = Self::begin(req, &sess.opts.cg.extra_filename, Vec::new())?;
+            if !sess.opts.output_types.should_codegen() {
+                let outputs = tcx.output_filenames(());
+                for &ty in outputs.outputs.keys() {
+                    capture
+                        .required
+                        .push((output_path(outputs, ty)?, emission_kind(ty)));
+                }
+            }
+            return Ok(capture);
+        }
+        let mut links = Vec::with_capacity(tcx.crate_types().len());
+        let outputs = tcx.output_filenames(());
+        let name = tcx.crate_name(LOCAL_CRATE);
+        for &ty in tcx.crate_types() {
+            let OutFileName::Real(path) = filename_for_input(sess, ty, name, outputs) else {
+                return Err(CrabinaryError::InvalidInput {
+                    context: "native outputs",
+                    detail: "link output must be a file".to_owned(),
+                });
+            };
+            let kind = match ty {
+                CrateType::Executable => ArtifactKind::Executable,
+                CrateType::Rlib => ArtifactKind::Rlib,
+                _ => ArtifactKind::Other,
+            };
+            links.push((path, kind));
+        }
+        if links.is_empty() {
+            return Err(CrabinaryError::InvalidInput {
+                context: "native outputs",
+                detail: "missing link output name".to_owned(),
+            });
+        }
+        Self::begin(req, &sess.opts.cg.extra_filename, links)
+    }
+
+    fn begin(
         req: &CompileUnitRequest<'_>,
         extra_filename: &str,
+        links: Vec<(PathBuf, ArtifactKind)>,
     ) -> Result<Self, CrabinaryError> {
         let stem = format!("{}{extra_filename}", req.crate_name);
-        let before = unit_files(Path::new(req.out_dir), &stem)?;
-        let prior = Prior::capture(req, &stem, &before);
+        let before = unit_files(Path::new(req.out_dir), &stem, &links)?;
+        let prior = Prior::capture(req, &stem, &links, &before);
         Ok(Self {
             stem,
+            required: links,
             before,
-            required_dwo: None,
+            observed: UnitFiles::new(),
+            scan_dwo: true,
             prior,
         })
     }
@@ -247,14 +365,19 @@ impl Outputs {
     ) -> Result<(), CrabinaryError> {
         let sess = &compiler.sess;
         let backend = &*compiler.codegen_backend;
-        if !sess.opts.output_types.should_link()
-            || sess.opts.debuginfo == DebugInfo::None
-            || sess.split_debuginfo() != SplitDebuginfo::Unpacked
+        self.scan_dwo = !split_debug_link(sess);
+        if !sess.opts.output_types.should_codegen()
+            || (self.scan_dwo
+                && sess
+                    .opts
+                    .output_types
+                    .keys()
+                    .all(|&ty| ty == OutputType::Exe))
         {
             linker.link(sess, incremental, backend);
             return Ok(());
         }
-        let observer = SplitDebugLink {
+        let observer = OutputObserver {
             backend,
             required: Cell::new(None),
         };
@@ -265,41 +388,44 @@ impl Outputs {
                 .into_inner()
                 .ok_or_else(|| CrabinaryError::InvalidInput {
                     context: "native outputs",
-                    detail: "missing split debug link evidence".to_owned(),
+                    detail: "missing code generation evidence".to_owned(),
                 })?;
-        self.required_dwo = Some(required?);
+        self.observed = required?;
         Ok(())
     }
 
     fn fresh_artifacts(&mut self, dir: &Path) -> Result<Vec<ProducedArtifact>, CrabinaryError> {
-        let files = unit_files(dir, &self.stem)?;
-        if let Some(required) = &self.required_dwo {
-            for (path, file) in required {
-                let intact = files.get(path).map_or_else(
-                    || unchanged(required, path, ArtifactKind::Dwo),
-                    |current| current == file,
-                );
-                if !intact || self.before.get(path) == Some(file) {
-                    return Err(CrabinaryError::InvalidInput {
-                        context: "native outputs",
-                        detail: format!(
-                            "missing or changed fresh split debug output {}",
-                            path.display()
-                        ),
-                    });
-                }
+        let mut files = unit_files(dir, &self.stem, &self.required)?;
+        let observed = std::mem::take(&mut self.observed);
+        for (path, file) in &observed {
+            let intact = files.remove(path).map_or_else(
+                || unchanged(&observed, path, file.0),
+                |current| current == *file,
+            );
+            if !intact || self.before.get(path) == Some(file) {
+                return Err(CrabinaryError::InvalidInput {
+                    context: "native outputs",
+                    detail: format!("missing or changed fresh output {}", path.display()),
+                });
             }
         }
-        let required = self.required_dwo.take();
-        let scan_dwo = required.is_none();
+        for (path, kind) in &self.required {
+            if files
+                .get(path)
+                .is_none_or(|file| file.0 != *kind || self.before.get(path) == Some(file))
+            {
+                return Err(CrabinaryError::InvalidInput {
+                    context: "native outputs",
+                    detail: format!("missing fresh output {}", path.display()),
+                });
+            }
+        }
         let fresh = files.into_iter().filter_map(|(path, file)| {
-            (self.before.get(&path) != Some(&file) && (file.0 != ArtifactKind::Dwo || scan_dwo))
+            (self.before.get(&path) != Some(&file)
+                && (file.0 != ArtifactKind::Dwo || self.scan_dwo))
                 .then_some((path, file.0))
         });
-        let companions = required
-            .into_iter()
-            .flat_map(HashMap::into_keys)
-            .map(|path| (path, ArtifactKind::Dwo));
+        let companions = observed.into_iter().map(|(path, (kind, _))| (path, kind));
         artifacts(fresh.chain(companions))
     }
 
@@ -310,7 +436,6 @@ impl Outputs {
         i10: &mut I10Summary,
     ) -> Result<(Vec<ProducedArtifact>, bool), CrabinaryError> {
         let mut emitted = self.fresh_artifacts(Path::new(req.out_dir))?;
-        verify_requested(req.emit_kind, &emitted)?;
         i10.companions_hash = companion_contract(&emitted);
         let (Some(proof), Some(snapshot)) = (req.repack_svh, self.prior) else {
             return Ok((emitted, false));
@@ -393,50 +518,15 @@ fn library_svh(outputs: &[ProducedArtifact]) -> Option<[u8; CRATE_HASH_LEN]> {
     Some(hash)
 }
 
-fn verify_requested(emit: &str, files: &[ProducedArtifact]) -> Result<(), CrabinaryError> {
-    for kind in emit.split(',') {
-        let found = files.iter().any(|art| {
-            let ext = Path::new(&art.path).extension().and_then(|e| e.to_str());
-            match kind {
-                "metadata" => art.kind == ArtifactKind::Rmeta,
-                "link" => {
-                    matches!(art.kind, ArtifactKind::Executable | ArtifactKind::Rlib)
-                        || matches!(ext, Some("so" | "a"))
-                }
-                "obj" => art.kind == ArtifactKind::Object,
-                "dep-info" => art.kind == ArtifactKind::DepInfo,
-                "mir" => ext == Some("mir"),
-                "llvm-ir" => ext == Some("ll"),
-                "llvm-bc" => ext == Some("bc"),
-                "asm" => ext == Some("s"),
-                _ => false,
-            }
-        });
-        if !found {
-            return Err(CrabinaryError::InvalidInput {
-                context: "native outputs",
-                detail: format!("missing fresh --emit={kind} output"),
-            });
-        }
-    }
-    Ok(())
-}
-
 fn output_kind(file: &str, stem: &str, base: &str) -> Option<ArtifactKind> {
-    match file
+    if file
         .strip_prefix("lib")
         .and_then(|name| name.strip_prefix(stem))
+        == Some(".rmeta")
     {
-        Some(".rmeta") => return Some(ArtifactKind::Rmeta),
-        Some(".rlib") => return Some(ArtifactKind::Rlib),
-        Some(".so" | ".a") => return Some(ArtifactKind::Other),
-        _ => {}
+        return Some(ArtifactKind::Rmeta);
     }
-    let suffix = file.strip_prefix(base)?;
-    if suffix.is_empty() {
-        return Some(ArtifactKind::Executable);
-    }
-    let extension = suffix.strip_prefix('.')?;
+    let extension = file.strip_prefix(base)?.strip_prefix('.')?;
     let cgu = extension.rsplit_once(".rcgu.");
     match cgu.map_or(extension, |(_, ext)| ext) {
         "o" => Some(ArtifactKind::Object),
@@ -457,7 +547,11 @@ fn identity(meta: &fs::Metadata) -> Identity {
     )
 }
 
-fn unit_files(dir: &Path, stem: &str) -> Result<UnitFiles, CrabinaryError> {
+fn unit_files(
+    dir: &Path,
+    stem: &str,
+    links: &[(PathBuf, ArtifactKind)],
+) -> Result<UnitFiles, CrabinaryError> {
     let base = stem.rsplit_once('.').map_or(stem, |(base, _)| base);
     let mut files = HashMap::new();
     let entries = fs::read_dir(dir)
@@ -468,7 +562,13 @@ fn unit_files(dir: &Path, stem: &str) -> Result<UnitFiles, CrabinaryError> {
         let Some(file) = path.file_name().and_then(|s| s.to_str()) else {
             continue;
         };
-        let Some(kind) = output_kind(file, stem, base) else {
+        let Some(kind) = links
+            .iter()
+            .find_map(|(required, kind)| {
+                (required.file_name() == Some(file.as_ref())).then_some(*kind)
+            })
+            .or_else(|| output_kind(file, stem, base))
+        else {
             continue;
         };
         let meta = item
@@ -529,7 +629,7 @@ mod tests {
         let dir = TempTestDir::new("companion-identity");
         let debug = dir.write("probe.unit.rcgu.dwo", "debug");
         let object = dir.write("probe.unit.rcgu.o", "code");
-        let before = unit_files(dir.path(), "probe")?;
+        let before = unit_files(dir.path(), "probe", &[])?;
         let replacement = dir.write("replacement", "code");
         fs::rename(replacement, &object)
             .map_err(|err| CrabinaryError::io_path("replace object", &object, err))?;
@@ -566,7 +666,7 @@ mod tests {
             check_only: false,
         };
         dir.write("probe_v2.old.rcgu.dwo", "stale");
-        let capture = Outputs::begin(&req, "_v2")?;
+        let capture = Outputs::begin(&req, "_v2", Vec::new())?;
         dir.write("probe_v2.notes.rcgu.txt", "not a compiler output");
         let object = dir.write("probe_v2.unit.rcgu.o", "code");
         let debug = dir.write("probe_v2.unit.rcgu.dwo", "debug");

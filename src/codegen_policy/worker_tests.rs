@@ -11,6 +11,7 @@ use crate::adapter::{
 };
 use crate::wire::{StrListView, WireWriter};
 
+mod link_set;
 mod renew;
 
 struct Workspace(PathBuf);
