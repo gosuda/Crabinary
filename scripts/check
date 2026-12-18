@@ -196,6 +196,8 @@ def tokenize_rust(source: str, rel_path: str, errors: list[str]) -> list[tuple[s
         if is_ident_start(ch):
             start_line, start_col = line, col
             start = i
+            if ch == "r" and i + 2 < n and source[i + 1] == "#" and is_ident_start(source[i + 2]):
+                advance(2)
             while i < n and is_ident_cont(source[i]):
                 advance()
             tokens.append((source[start:i], start_line, start_col))
@@ -215,6 +217,7 @@ def tokenize_rust(source: str, rel_path: str, errors: list[str]) -> list[tuple[s
 def check_floor_tokens(tokens: list[tuple[str, int, int]], rel_path: str, errors: list[str]) -> None:
     count = len(tokens)
     for idx, (tok, line, col) in enumerate(tokens):
+        tok = tok.removeprefix("r#")
         if tok in ("todo", "unimplemented") and idx + 1 < count and tokens[idx + 1][0] == "!":
             errors.append(f"{rel_path}:{line}:{col}: forbidden macro `{tok}!`")
         if tok == "#" and idx + 1 < count:
@@ -224,7 +227,7 @@ def check_floor_tokens(tokens: list[tuple[str, int, int]], rel_path: str, errors
             if (
                 pos + 2 < count
                 and tokens[pos][0] == "["
-                and tokens[pos + 1][0] in ("allow", "expect")
+                and tokens[pos + 1][0].removeprefix("r#") in ("allow", "expect")
                 and tokens[pos + 2][0] == "("
             ):
                 errors.append(f"{rel_path}:{line}:{col}: forbidden lint suppression `{tokens[pos + 1][0]}`")
@@ -245,7 +248,7 @@ def collect_private_submodules() -> dict[str, set[str]]:
         toks = tokenize_rust(mod_rs.read_text(encoding="utf-8"), str(mod_rs.relative_to(ROOT)), dummy_errors)
         for idx, (tok, _, _) in enumerate(toks):
             if tok == "mod" and idx + 1 < len(toks) and is_ident_start(toks[idx + 1][0][0]):
-                sub = toks[idx + 1][0]
+                sub = toks[idx + 1][0].removeprefix("r#")
                 declared_mods.add(sub)
                 if idx > 0 and toks[idx - 1][0] == "pub":
                     public_mods.add(sub)
@@ -337,7 +340,7 @@ def parse_use_tree(
             idx += 1
             continue
         if is_ident_start(tok[0]):
-            cur.append(tok)
+            cur.append(tok.removeprefix("r#"))
             idx += 1
             continue
         idx += 1
@@ -389,11 +392,12 @@ def check_module_boundaries(
             if i < n and tokens[i][0] == ";":
                 i += 1
             continue
+        tok = tok.removeprefix("r#")
         if tok in ("crate", "crabinary", "self", "super", "serde", "sonic_rs") and i + 2 < n and tokens[i + 1][0] == "::":
             segs = [tok]
             j = i + 1
             while j + 1 < n and tokens[j][0] == "::" and is_ident_start(tokens[j + 1][0][0]):
-                segs.append(tokens[j + 1][0])
+                segs.append(tokens[j + 1][0].removeprefix("r#"))
                 j += 2
             inspect(segs, line, col, False)
             i = j
