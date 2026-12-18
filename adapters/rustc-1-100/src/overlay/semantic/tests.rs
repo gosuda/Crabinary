@@ -346,6 +346,92 @@ fn emission_shorthand_and_independent_uses_cannot_share_a_source_answer() {
 }
 
 #[test]
+fn pinned_completion_prefers_visible_block_items_to_closure_captures() {
+    let text = "fn xray() {}
+        fn f() {
+            if let Some(x) = Some(1u8) {
+                let _ = || { fn x() {} x() };
+                let _hoisted = || { x(); fn x() {} };
+                let _nested = || { fn x() {} move || x() };
+                let _prefix = || { fn x() {} xray() };
+                let _constant = || { const x: u16 = 2; x };
+                let _type = || { type x = bool; x };
+                let _local = || { let x = true; fn x() {} x };
+                let _sibling = || { { fn x() {} x(); } x };
+                let _item = || { fn inner() { let _ = || xray(); } x };
+            }
+        }";
+    let mut ask = session(text);
+    for (prefix, kind, ty) in [
+        ("let _ = || { fn x() {} x", Some(3), None),
+        ("_hoisted = || { x", Some(3), None),
+        ("_nested = || { fn x() {} move || x", Some(3), None),
+        ("_prefix = || { fn x() {} x", Some(3), None),
+        (
+            "_constant = || { const x: u16 = 2; x",
+            Some(21),
+            Some("u16"),
+        ),
+        ("_type = || { type x = bool; x", Some(6), Some("u8")),
+        (
+            "_local = || { let x = true; fn x() {} x",
+            Some(6),
+            Some("bool"),
+        ),
+        ("_sibling = || { { fn x() {} x(); } x", Some(6), Some("u8")),
+        ("_item = || { fn inner() { let _ = || x", None, None),
+    ] {
+        let byte_offset = offset(text, prefix);
+        let payload = ask(OverlayQuery::Completion { byte_offset }).unwrap();
+        let completion = CompletionPayload::from_payload_bytes(&payload).unwrap();
+        let mut matches = completion.items.iter().filter(|item| item.label == "x");
+        let Some(kind) = kind else {
+            assert!(matches.next().is_none(), "{prefix}");
+            assert!(
+                completion.items.iter().any(|item| item.label == "xray"),
+                "{prefix}"
+            );
+            continue;
+        };
+        let item = matches.next().unwrap();
+        assert_eq!(item.kind, kind, "{prefix}");
+        if let Some(ty) = ty {
+            assert_eq!(
+                item.detail.as_deref().unwrap().split_whitespace().last(),
+                Some(ty),
+                "{prefix}"
+            );
+        }
+        assert!(matches.next().is_none(), "{prefix}");
+    }
+}
+
+#[test]
+fn pinned_completion_uses_the_resolved_path_spelling_for_reexports() {
+    let text = "mod a { pub fn original() {} }
+        mod b { pub use crate::a::original as alias; }
+        use crate::a::original as local;
+        fn f() { b::alias(); a::original(); local(); }";
+    let mut ask = session(text);
+    for (prefix, name) in [
+        ("b::", "alias"),
+        ("b::al", "alias"),
+        ("b::alias(); a::", "original"),
+        ("a::original(); loc", "local"),
+    ] {
+        let byte_offset = offset(text, prefix);
+        let payload = ask(OverlayQuery::Completion { byte_offset }).unwrap();
+        let completion = CompletionPayload::from_payload_bytes(&payload).unwrap();
+        let labels = completion
+            .items
+            .iter()
+            .map(|item| (item.label.as_str(), item.kind))
+            .collect::<Vec<_>>();
+        assert_eq!(labels, [(name, 3)], "{prefix}");
+    }
+}
+
+#[test]
 fn boundary_closure_completion_follows_visible_bindings_only_until_an_item() {
     let text = "fn x() {}
         fn xray() {}

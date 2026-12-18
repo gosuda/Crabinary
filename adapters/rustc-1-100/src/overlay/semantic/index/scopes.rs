@@ -1,5 +1,5 @@
 use rustc_hir as hir;
-use rustc_hir::def::Res;
+use rustc_hir::def::{Namespace, Res};
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_middle::ty;
 use rustc_span::Span;
@@ -20,6 +20,21 @@ impl<'tcx> HirSemanticVisitor<'_, 'tcx> {
             Res::Def(_, id) => Some(def_key(self.tcx, id)),
             Res::Local(id) => Some(DefTargetKey::Local(id)),
             _ => None,
+        }
+    }
+
+    pub(super) fn block_items(&mut self, block: &hir::Block<'_>) {
+        let Some(scope) = self.body_scope else { return };
+        for stmt in block.stmts {
+            if let hir::StmtKind::Item(item) = stmt.kind
+                && !stmt.span.from_expansion()
+                && block.span.contains(stmt.span)
+                && self.tcx.def_kind(item.owner_id.def_id).ns() == Some(Namespace::ValueNS)
+                && let Some(range) = span_to_overlay_span(self.sm(), self.ws_root, block.span)
+            {
+                let target = def_key(self.tcx, item.owner_id.def_id.to_def_id());
+                self.index.bodies[scope].bindings.push((range, target));
+            }
         }
     }
 

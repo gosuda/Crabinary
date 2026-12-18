@@ -238,8 +238,15 @@ fn build_completions(
             }
         }
     } else if before.ends_with("::") {
-        if let Some(target) = find_target_at(source, file, byte_offset) {
-            add(target, None, 0);
+        if !source.ambiguous_at(file, byte_offset)
+            && let Ok(segment_start) = u32::try_from(start)
+            && let Some(sites) = source.occurrences.get(file)
+            && let Some((&(_, end), occurrence)) = sites
+                .range((segment_start, byte_offset)..=(segment_start, u32::MAX))
+                .next()
+            && let Some(name) = text.get(start..end as usize)
+        {
+            add(&occurrence.target, Some(name), 0);
         }
     } else if let Some(body) = source
         .bodies

@@ -442,6 +442,7 @@ impl<'tcx> HirVisitor<'tcx> for HirSemanticVisitor<'_, 'tcx> {
     }
 
     fn visit_block(&mut self, block: &'tcx hir::Block<'tcx>) {
+        self.block_items(block);
         for stmt in block.stmts {
             if let hir::StmtKind::Let(binding) = stmt.kind
                 && block.span.contains(stmt.span)
