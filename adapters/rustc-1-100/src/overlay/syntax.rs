@@ -81,10 +81,8 @@ fn inspect_syntax_query_inner(
             FoldingRangesPayload(items).to_payload_bytes()?
         }
         OverlayQuery::SelectionRanges { byte_offsets } => {
-            let mut spans = vec![(
-                0_u32,
-                u32::try_from(req.document_text.len()).unwrap_or(u32::MAX),
-            )];
+            let document_end = u32::try_from(req.document_text.len()).unwrap_or(u32::MAX);
+            let mut spans = vec![(0, document_end)];
             if let Some(ref krate) = krate_opt {
                 let mut collector = SpanCollector {
                     sm: &sm,
@@ -95,7 +93,7 @@ fn inspect_syntax_query_inner(
                 collector.visit_crate(krate);
                 limit_hit |= collector.limit_hit;
             }
-            let items = build_selection_ranges(byte_offsets.iter(), &spans);
+            let items = build_selection_ranges(byte_offsets.iter(), &spans, document_end);
             SelectionRangesPayload(items).to_payload_bytes()?
         }
         OverlayQuery::SyntaxDiagnostics
@@ -698,16 +696,26 @@ impl<'ast> AstVisitor<'ast> for SpanCollector<'_> {
 fn build_selection_ranges(
     offsets: impl Iterator<Item = u32>,
     spans: &[(u32, u32)],
+    document_end: u32,
 ) -> Vec<SelectionRangeItem> {
     let mut nodes = Vec::new();
+    let mut enclosing = Vec::new();
     for offset in offsets {
-        let mut enclosing: Vec<(u32, u32)> = spans
-            .iter()
-            .copied()
-            .filter(|&(lo, hi)| lo <= offset && offset <= hi)
-            .collect();
-        enclosing.sort_by_key(|&(lo, hi)| (hi.saturating_sub(lo), std::cmp::Reverse(lo)));
-        enclosing.dedup();
+        enclosing.clear();
+        enclosing.extend(spans.iter().copied().filter(|&(lo, hi)| {
+            lo <= offset && (offset < hi || (offset == document_end && offset == hi))
+        }));
+        enclosing.sort_unstable_by_key(|&(lo, hi)| (hi.saturating_sub(lo), std::cmp::Reverse(lo)));
+        let mut child = None;
+        enclosing.retain(|&(lo, hi)| {
+            if let Some((start, end)) = child
+                && (lo > start || hi < end || (lo, hi) == (start, end))
+            {
+                return false;
+            }
+            child = Some((lo, hi));
+            true
+        });
         if enclosing.is_empty() {
             enclosing.push((offset, offset));
         }
@@ -728,3 +736,6 @@ fn build_selection_ranges(
     }
     nodes
 }
+
+#[cfg(test)]
+mod tests;
