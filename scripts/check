@@ -129,6 +129,7 @@ def tokenize_rust(source: str, rel_path: str, errors: list[str]) -> list[tuple[s
                     advance()
             continue
 
+        start, start_line, start_col = i, line, col
         prev_ident = i > 0 and is_ident_cont(source[i - 1])
         raw_prefix = 0
         if not prev_ident:
@@ -149,11 +150,11 @@ def tokenize_rust(source: str, rel_path: str, errors: list[str]) -> list[tuple[s
                     advance(n - i)
                 else:
                     advance((end - i) + len(closing))
-                tokens.append(("\"\"", line, col))
+                tokens.append(('"' + source[start:i], start_line, start_col))
                 continue
 
-        if not prev_ident and source.startswith(('b"', 'c"'), i):
-            advance(2)
+        if ch == '"' or (not prev_ident and source.startswith(('b"', 'c"'), i)):
+            advance(1 if ch == '"' else 2)
             while i < n and source[i] != '"':
                 if source[i] == "\\" and i + 1 < n:
                     advance(2)
@@ -161,19 +162,7 @@ def tokenize_rust(source: str, rel_path: str, errors: list[str]) -> list[tuple[s
                     advance()
             if i < n:
                 advance()
-            tokens.append(("\"\"", line, col))
-            continue
-
-        if ch == '"':
-            advance()
-            while i < n and source[i] != '"':
-                if source[i] == "\\" and i + 1 < n:
-                    advance(2)
-                else:
-                    advance()
-            if i < n:
-                advance()
-            tokens.append(("\"\"", line, col))
+            tokens.append(('"' + source[start:i], start_line, start_col))
             continue
 
         if ch == "'" or (not prev_ident and source.startswith("b'", i)):
@@ -184,19 +173,17 @@ def tokenize_rust(source: str, rel_path: str, errors: list[str]) -> list[tuple[s
                     advance()
                 if i < n and source[i] == "'":
                     advance()
-                tokens.append(("''", line, col))
+                tokens.append(("'" + source[start:i], start_line, start_col))
                 continue
             if i + offset + 1 < n and source[i + offset + 1] == "'":
                 advance(offset + 2)
-                tokens.append(("''", line, col))
+                tokens.append(("'" + source[start:i], start_line, start_col))
                 continue
             if ch == "'":
                 advance()
                 continue
 
         if is_ident_start(ch):
-            start_line, start_col = line, col
-            start = i
             if ch == "r" and i + 2 < n and source[i + 1] == "#" and is_ident_start(source[i + 2]):
                 advance(2)
             while i < n and is_ident_cont(source[i]):
@@ -250,25 +237,149 @@ def item_stream(tokens: list[tuple[str, int, int]]) -> tuple[Tree, ...]:
     return tuple(stack[0])
 
 
-def macro_items(rules: tuple[Tree, ...], args: tuple[Tree, ...]) -> Iterator[tuple[Tree, ...]]:
+Stream = tuple[Tree, ...]
+Capture = Stream | list["Capture"]
+Bindings = dict[str, Capture]
+
+
+def variables(parts: Stream) -> Iterator[str]:
+    for i, token in enumerate(parts):
+        if isinstance(token, tuple):
+            yield from variables(token)
+        elif i and parts[i - 1] == "$":
+            yield token
+
+
+def repetition(parts: Stream, i: int) -> tuple[Tree | None, Tree, int]:
+    if i < len(parts) and parts[i] in ("*", "+", "?"):
+        return None, parts[i], i + 1
+    if i + 1 < len(parts) and parts[i + 1] in ("*", "+"):
+        return parts[i], parts[i + 1], i + 2
+    raise SystemExit("error: incomplete module boundary macro repetition")
+
+
+def bind(pattern: Stream, args: Stream, pos: int, bindings: Bindings) -> int | None:
+    i = 0
+    while i < len(pattern):
+        token = pattern[i]
+        i += 1
+        if token != "$":
+            if pos == len(args):
+                return None
+            arg = args[pos]
+            if isinstance(token, tuple):
+                if not isinstance(arg, tuple) or bind(token, arg, 0, bindings) != len(arg):
+                    return None
+            elif token != arg:
+                return None
+            pos += 1
+            continue
+        if i == len(pattern):
+            return None
+        name = pattern[i]
+        if isinstance(name, tuple):
+            sep, op, i = repetition(pattern, i + 1)
+            body = name[1:]
+            rows: list[Bindings] = []
+            while pos < len(args):
+                start = pos
+                if rows and sep is not None:
+                    if args[pos] != sep:
+                        break
+                    start += 1
+                row: Bindings = {}
+                end = bind(body, args, start, row)
+                if end is None or end == start:
+                    break
+                rows.append(row)
+                pos = end
+                if op == "?":
+                    break
+            if not rows and op == "+":
+                return None
+            for key in variables(body):
+                bindings[key] = [row[key] for row in rows]
+            continue
+        if i + 2 >= len(pattern) or pattern[i + 1] != ":":
+            return None
+        kind = pattern[i + 2]
+        i += 3
+        start = pos
+        if kind == "vis":
+            if pos < len(args) and args[pos] == "pub":
+                pos += 1
+                if pos < len(args) and isinstance(args[pos], tuple) and args[pos][0] == "(":
+                    pos += 1
+        elif pos == len(args):
+            return None
+        elif kind == "item":
+            while pos < len(args):
+                arg = args[pos]
+                pos += 1
+                if arg == ";" or (isinstance(arg, tuple) and arg[0] == "{"):
+                    break
+            else:
+                return None
+        else:
+            arg = args[pos]
+            if kind == "ident" and not (isinstance(arg, str) and is_ident_start(arg[0])):
+                return None
+            if kind == "literal" and not (
+                isinstance(arg, str) and (arg[0] in "\"'" or arg[0].isdigit() or arg in ("true", "false"))
+            ):
+                return None
+            pos += 1
+        bindings[name] = args[start:pos]
+    return pos
+
+
+def transcribe(parts: Stream, bindings: Bindings | None, budget: Iterator[int]) -> Iterator[Tree]:
+    i = 0
+    while i < len(parts):
+        if next(budget, None) is None:
+            raise SystemExit("error: module boundary macro expansion limit exceeded")
+        token = parts[i]
+        i += 1
+        if isinstance(token, tuple):
+            yield tuple(transcribe(token, bindings, budget))
+        elif token != "$" or bindings is None or i == len(parts):
+            yield token
+        elif isinstance(parts[i], tuple):
+            body = parts[i][1:]
+            sep, _, i = repetition(parts, i + 1)
+            repeated = {
+                key: value for key in variables(body)
+                if isinstance(value := bindings.get(key), list)
+            }
+            for index, row in enumerate(zip(*repeated.values(), strict=True)):
+                if index and sep is not None:
+                    yield sep
+                yield from transcribe(body, bindings | dict(zip(repeated, row)), budget)
+        else:
+            value = bindings.get(parts[i])
+            if isinstance(value, tuple):
+                yield from transcribe(value, None, budget)
+                i += 1
+            else:
+                yield token
+
+
+def macro_items(rules: Stream, args: Stream, budget: Iterator[int]) -> Iterator[Stream]:
     for i in range(1, len(rules) - 3):
         matcher, eq, arrow, output = rules[i:i + 4]
         if (eq, arrow) != ("=", ">") or not isinstance(matcher, tuple) or not isinstance(output, tuple):
             continue
-        if "$" not in matcher:
-            if matcher[1:] == args[1:]:
-                yield output[1:]
-                return
-            continue
-        yield output[1:]
-        if "$" in output:
-            yield args[1:]
+        bindings: Bindings = {}
+        if bind(matcher[1:], args, 1, bindings) == len(args):
+            yield tuple(transcribe(output[1:], bindings, budget))
+            return
 
 
-def declaration_streams(root: tuple[Tree, ...]) -> Iterator[tuple[Tree, ...]]:
-    macros: dict[str, tuple[Tree, ...]] = {}
+def declaration_streams(root: Stream, limit: int) -> Iterator[Stream]:
+    budget = iter(range(limit))
+    macros: dict[str, Stream] = {}
     pending = [root]
-    seen: set[tuple[Tree, ...]] = set()
+    seen: set[Stream] = set()
     while pending:
         items = pending.pop()
         if items in seen:
@@ -276,10 +387,6 @@ def declaration_streams(root: tuple[Tree, ...]) -> Iterator[tuple[Tree, ...]]:
         seen.add(items)
         yield items
         for i, token in enumerate(items):
-            if token == "$" and i + 1 < len(items):
-                group = items[i + 1]
-                if isinstance(group, tuple) and group[0] == "(":
-                    pending.append(group[1:])
             if token != "!" or i == 0 or i + 1 == len(items):
                 continue
             name, target = items[i - 1], items[i + 1]
@@ -290,13 +397,13 @@ def declaration_streams(root: tuple[Tree, ...]) -> Iterator[tuple[Tree, ...]]:
             elif isinstance(name, str) and isinstance(target, tuple):
                 rules = macros.get(name.removeprefix("r#"))
                 if rules:
-                    pending.extend(macro_items(rules, target))
+                    pending.extend(macro_items(rules, target, budget))
 
 
 def collect_private_children(tokens: list[tuple[str, int, int]], children: set[str]) -> None:
     root = item_stream(tokens)
     public: set[str] = set()
-    for items in declaration_streams(root):
+    for items in declaration_streams(root, 128 * len(tokens)):
         for i, token in enumerate(items):
             if token != "mod" or i + 1 == len(items):
                 continue
@@ -525,9 +632,64 @@ def check_direct_module_visibility(errors: list[str]) -> None:
                 errors.append(f"{source}: {consumer} must name the function, got {findings}")
 
 
+def contract_macro_child_imports(errors: list[str]) -> None:
+    child = "pub(crate) mod stats { pub fn median() {} }"
+    function = "pub fn stats() {}"
+    repeat = "macro_rules! m { ($($n:ident),*) => { $( pub(crate) mod stats { pub fn $n() {} } )* } }"
+    cases = [
+        (True, f"macro_rules! m {{ (($x:ident)) => {{ {child} }} }} m!((x));"),
+        (True, "macro_rules! m { ($n:ident) => { pub(crate) mod $n { pub fn median() {} } } } m!(stats);"),
+        (True, "macro_rules! m { ([$i:item]) => { $i } } m!([pub(crate) mod r#stats {}]);"),
+        (True, "macro_rules! m { ($($n:ident),+) => { $(mod $n {})+ } } m!(first, stats);"),
+        (True, f"{repeat} m!(median);"),
+        (False, f"{repeat} m!(); {function}"),
+        (False, "macro_rules! m { ($($n:ident),* ; $($stats:ident),*) => { "
+                "$(pub(crate) mod stats { pub fn $n() {} })* $(pub fn $stats() {})* } } m!(; stats);"),
+        (True, "macro_rules! emit { ($i:item) => { $i } } "
+               "macro_rules! m { ($n:ident) => { emit! { pub(crate) mod $n {} } } } m!(stats);"),
+        (False, "macro_rules! m { ($a:item $b:item) => { pub mod api { $a } $b } } "
+                "m! { mod stats {} pub fn stats() {} }"),
+        (False, "macro_rules! m { ($n:ident, $i:item) => { pub fn $n() {} pub mod api { $i } } } "
+                "m!(stats, mod stats {});"),
+        (False, "macro_rules! m { ($a:item $b:item) => { $a } } m! { pub fn stats() {} mod stats {} }"),
+        (False, 'const S: &str = r#"pub(crate) mod stats {}"#; pub fn stats() {}'),
+    ]
+    for api, internal in (
+        ('"api"', '"internal"'), ('r#"api"#', 'r#"internal"#'), ('b"a"', 'b"b"'),
+        ('c"a"', 'c"b"'), ("'a'", "'b'"), ("b'a'", "b'b'"),
+    ):
+        arms = f"({api}) => {{ {function} }}; ({internal}) => {{ {child} }}"
+        cases.append((True, f"macro_rules! m {{ {arms} }} m!({internal});"))
+        cases.append((False, f"macro_rules! m {{ {arms} }} m!({api});"))
+    for deny, source in cases:
+        children: set[str] = set()
+        collect_private_children(tokenize_rust(source, "src/measurement/mod.rs", errors), children)
+        consumers = (
+            "use measurement::stats;",
+            "use measurement::stats as internal;",
+            "use measurement::stats::median; pub fn call(){median();}",
+            "pub fn call(){crate::measurement::stats::median();}",
+        ) if deny else (
+            "use measurement::stats; pub fn call(){stats();}",
+            "pub fn call(){crate::measurement::stats();}",
+        )
+        for consumer in consumers:
+            findings: list[str] = []
+            check_module_boundaries(
+                tokenize_rust(consumer, "src/lib.rs", errors), "src/lib.rs",
+                {"measurement": children}, findings,
+            )
+            if len(findings) != int(deny) or any(
+                not finding.endswith("deep import into private submodule `crate::measurement::stats`")
+                for finding in findings
+            ):
+                errors.append(f"{source}: {consumer} expected deny={deny}, got {findings}")
+
+
 def main() -> int:
     errors: list[str] = []
     check_direct_module_visibility(errors)
+    contract_macro_child_imports(errors)
     private_subs = collect_private_submodules()
     for scan_dir in SCAN_DIRS:
         if not scan_dir.is_dir():
