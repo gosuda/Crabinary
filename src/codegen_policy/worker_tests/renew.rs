@@ -30,7 +30,10 @@ fn main() {
         assert!(loc.file().ends_with("lib.rs"));
         println!("{}:{}", loc.line(), loc.column());
     }));
+    #[cfg(not(inline_probe))]
     probe::get(&[0_u8], 1);
+    #[cfg(inline_probe)]
+    probe::read(&[0_u8], 1);
 }
 "#,
     )
@@ -123,6 +126,64 @@ fn contract_repack_requires_current_generic_and_inline_source_positions() {
         );
         assert_ne!(prior.i09.inline_bodies_hash, changed.i09.inline_bodies_hash);
     }
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn contract_repack_rejects_moved_inline_panic_with_fixed_generic_body() {
+    let ws = Workspace::new("inline-position");
+    let rebuilt = Workspace::new("inline-position-rebuilt");
+    let src = ws.0.join("lib.rs");
+    let write_source = |gap: char| {
+        fs::write(
+            &src,
+            format!(
+                "pub fn get<T>(a: &[T], i: usize) -> &T {{ &a[i] }}\n\
+                 #[inline(never)] fn pad() -> u32 {{{gap}1 }}\n\
+                 #[inline(always)] pub fn read(a: &[u8], i: usize) -> u8 {{ a[i] }}\n"
+            ),
+        )
+        .unwrap();
+    };
+    let mut args = Vec::new();
+    let mut req = compile(
+        &ws,
+        &src,
+        list(
+            &["--edition=2024", "--crate-type=rlib", "-Cdebuginfo=2"],
+            &mut args,
+        ),
+    );
+    req.emit_kind = "link,metadata";
+    let mut client = AdapterClient::spawn_binary(adapter_binary()).unwrap();
+    let generic = ["--extern", "probe=libprobe.rlib", "bounds.rs"];
+    let inline = [
+        "--extern",
+        "probe=libprobe.rlib",
+        "--cfg",
+        "inline_probe",
+        "bounds.rs",
+    ];
+    write_source(' ');
+    let prior = client.compile_unit(&req).unwrap();
+    assert!(prior.success, "{}", prior.stderr);
+    let fixed = bounds_location(&ws, &generic);
+    let (line, column) = bounds_location(&ws, &inline);
+    assert_eq!((fixed.0, line), (1, 3));
+
+    req.out_dir = rebuilt.path();
+    req.repack_svh = Some(prior.repack_evidence(req.config_id, ws.path()).unwrap());
+    write_source('\n');
+    let changed = client.compile_unit(&req).unwrap();
+    assert!(changed.success, "{}", changed.stderr);
+    assert_eq!(bounds_location(&rebuilt, &generic), fixed);
+    assert_eq!(bounds_location(&rebuilt, &inline), (line + 1, column));
+    assert_eq!(
+        prior.i09.generic_bodies_hash,
+        changed.i09.generic_bodies_hash
+    );
+    assert_ne!(prior.i09.inline_bodies_hash, changed.i09.inline_bodies_hash);
+    assert!(!changed.svh_repacked);
     client.shutdown().unwrap();
 }
 
