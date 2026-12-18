@@ -330,7 +330,10 @@ fn descendant(
     let (mut plan, mut record) = child(parents);
     record.k1 = hash(name);
     plan.k1 = record.k1;
-    publish_child(store, plan, &record);
+    let mut stage = store.begin_stage(plan).unwrap();
+    record.artifacts[0].blob_digest = stage.stage_blob_bytes(name).unwrap();
+    record.artifacts[0].byte_len = name.len().try_into().unwrap();
+    stage.commit(&record, || Ok(true)).unwrap();
     store
         .lookup_k1(plan, &mut |entry: &DepReadEntry<'_>| Some(entry.value_hash))
         .unwrap()
@@ -341,11 +344,43 @@ fn descendant(
 
 #[test]
 fn an_untraceable_ancestor_blocks_sweeping_only_until_the_last_reference_is_released() {
+    for fault in ["missing", "damaged"] {
+        check_ancestor_release(fault, 0);
+    }
+}
+
+#[test]
+fn contract_same_key_substitution_cannot_release_a_referenced_publication() {
+    for prior_collections in 0..=1 {
+        check_ancestor_release("same-key", prior_collections);
+    }
+}
+
+#[test]
+fn contract_ambiguous_output_identity_does_not_hide_unrelated_obsolete_manifests() {
+    let store = sandbox();
+    let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+    let original = sample();
+    publish(&store, &original).unwrap();
+    let base = lookup(&store).outcome.into_stored().unwrap();
+    let leaf = descendant(&store, b"retained", &[&base]);
+    let obsolete = descendant(&store, b"obsolete", &[&base]);
+    let path = store.manifest_path(obsolete.manifest().k1, obsolete.gen_key());
+    drop((base, obsolete));
+    substitute(&store, &original, "same-key");
+    for removed in [1, 0] {
+        let report = store.gc_unreferenced(|_| true).unwrap();
+        assert_eq!(report.removed_generations, removed);
+        assert!(!path.try_exists().unwrap());
+        assert_eq!(fs::read(store.blob_path(hash(PAYLOAD))).unwrap(), PAYLOAD);
+    }
+    drop(leaf);
+    assert_eq!(store.gc_unreferenced(|_| true).unwrap().retained_blobs, 0);
+}
+
+fn check_ancestor_release(fault: &str, prior_collections: usize) {
     let mut lost = Vec::new();
-    for (fault, middle, leased) in ["missing", "damaged"].into_iter().flat_map(|fault| {
-        [(false, false), (false, true), (true, false), (true, true)]
-            .map(|(middle, leased)| (fault, middle, leased))
-    }) {
+    for (middle, leased) in [(false, false), (false, true), (true, false), (true, true)] {
         let store = sandbox();
         let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
         publish(&store, &sample()).unwrap();
@@ -360,21 +395,34 @@ fn an_untraceable_ancestor_blocks_sweeping_only_until_the_last_reference_is_rele
         .clone();
         drop((base, parent));
         let held = leased.then_some(leaf);
+        let collector = GenerationStore::open(store.root().to_owned()).unwrap();
+        let obsolete = |m: &GenerationManifest| leased || m.k1 != hash(b"leaf");
+        for _ in 0..prior_collections {
+            assert_eq!(
+                collector.gc_unreferenced(obsolete).unwrap().removed_blobs,
+                0
+            );
+        }
         substitute(&store, &broken, fault);
         for step in 1..=2 {
-            let report = store
-                .gc_unreferenced(|m| leased || m.k1 != hash(b"leaf"))
-                .unwrap();
+            let report = collector.gc_unreferenced(obsolete).unwrap();
             if report.removed_generations != 0
                 || report.removed_blobs != 0
                 || fs::read(store.blob_path(hash(PAYLOAD))).as_deref().ok() != Some(PAYLOAD)
+                || fs::read(store.blob_path(hash(b"middle"))).as_deref().ok()
+                    != Some(b"middle".as_slice())
             {
                 lost.push((fault, middle, leased, step));
             }
         }
         drop(held);
-        assert_eq!(store.gc_unreferenced(|_| true).unwrap().retained_blobs, 0);
-        assert!(!store.blob_path(hash(PAYLOAD)).exists());
+        assert_eq!(
+            collector.gc_unreferenced(|_| true).unwrap().retained_blobs,
+            0
+        );
+        for bytes in [PAYLOAD, b"middle", b"leaf", b"alternate"] {
+            assert!(!store.blob_path(hash(bytes)).exists());
+        }
     }
     assert!(
         lost.is_empty(),

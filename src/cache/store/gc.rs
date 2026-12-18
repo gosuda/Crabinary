@@ -15,17 +15,54 @@ use super::{
 
 type Candidate = (PathBuf, Vec<SnapshotHash>, Vec<StoredArtifactEntry>);
 
+struct Reader {
+    digest: SnapshotHash,
+    active: bool,
+}
+
 #[derive(Default)]
 struct Collection {
     archived: HashSet<SnapshotHash>,
     archive_predecessors: Vec<SnapshotHash>,
     records: HashMap<SnapshotHash, Candidate>,
+    witnessed: HashSet<SnapshotHash>,
+    outputs_verified: bool,
+    expired: Vec<(SnapshotHash, PathBuf)>,
     blobs: HashSet<SnapshotHash>,
+}
+
+impl Collection {
+    /// A predecessor key authenticates the lineage but not the output bytes. Keep its
+    /// digest lease after the reader closes until no retained edge needs that identity.
+    fn trace(&mut self, mut pending: Vec<SnapshotHash>) -> bool {
+        let mut referenced = HashSet::new();
+        for key in self.archive_predecessors.drain(..) {
+            if !self.archived.contains(&key) || self.records.contains_key(&key) {
+                referenced.insert(key);
+                pending.push(key);
+            }
+        }
+        let mut traced = HashSet::new();
+        while let Some(key) = pending.pop() {
+            if !traced.insert(key) {
+                continue;
+            }
+            let Some((_, predecessors, artifacts)) = self.records.remove(&key) else {
+                return false;
+            };
+            referenced.extend(&predecessors);
+            pending.extend(predecessors);
+            mark_artifacts(&mut self.blobs, &artifacts);
+        }
+        self.expired.retain(|(key, _)| !referenced.contains(key));
+        self.outputs_verified = referenced.is_subset(&self.witnessed);
+        true
+    }
 }
 
 impl GenerationStore {
     /// Collects obsolete unleased generations after tracing retained predecessor references.
-    /// An unreadable retained generation or predecessor defers reclamation until it can be traced.
+    /// A missing lineage defers collection. An unverified predecessor digest defers only blob removal.
     ///
     /// # Errors
     /// Reports I/O failures and refuses to sweep with incomplete conflict evidence.
@@ -49,10 +86,15 @@ impl GenerationStore {
                 continue;
             };
             check_private_dir(&dir)?;
-            for (key, readers) in generation_keys(self, k1, &dir)? {
+            for (key, readers) in generation_keys(self, k1, &dir, &mut live.expired)? {
                 let path = self.manifest_path(k1, key);
                 let slot = self.lock_path(k1, key);
-                let active = !readers.is_empty()
+                let mut active_digests = readers
+                    .iter()
+                    .filter(|r| r.active)
+                    .map(|r| r.digest)
+                    .peekable();
+                let active = active_digests.peek().is_some()
                     || (manifest_metadata(&slot)?.is_some() && lease_active(&slot)?);
                 if active {
                     report.skipped_active_generations += 1;
@@ -68,9 +110,12 @@ impl GenerationStore {
                     }
                     continue;
                 };
-                if active && readers.as_slice() != [pin.digest] {
+                if active && !active_digests.eq([pin.digest]) {
                     defer_sweep = true;
                     continue;
+                }
+                if matches!(readers.as_slice(), [reader] if reader.digest == pin.digest) {
+                    live.witnessed.insert(key);
                 }
                 if active || !is_obsolete(&manifest) {
                     pending.push(key);
@@ -82,23 +127,7 @@ impl GenerationStore {
             }
         }
         self.mark_conflicts(&mut live)?;
-        for key in live.archive_predecessors {
-            if !live.archived.contains(&key) || live.records.contains_key(&key) {
-                pending.push(key);
-            }
-        }
-        let mut traced = HashSet::new();
-        while let Some(key) = pending.pop() {
-            if let Some((_, predecessors, artifacts)) = live.records.remove(&key) {
-                traced.insert(key);
-                pending.extend(predecessors);
-                mark_artifacts(&mut live.blobs, &artifacts);
-            } else if !traced.contains(&key) {
-                defer_sweep = true;
-                break;
-            }
-        }
-        if defer_sweep {
+        if defer_sweep || !live.trace(pending) {
             self.sweep_blobs(None, &mut report)?;
             return Ok(report);
         }
@@ -111,7 +140,12 @@ impl GenerationStore {
             sync_parent(&path)?;
             report.removed_generations += 1;
         }
-        self.sweep_blobs(Some(&live.blobs), &mut report)?;
+        for (_, path) in live.expired {
+            fs::remove_file(&path).map_err(|err| {
+                CrabinaryError::io_path("remove expired generation reader", &path, err)
+            })?;
+        }
+        self.sweep_blobs(live.outputs_verified.then_some(&live.blobs), &mut report)?;
         Ok(report)
     }
 
@@ -240,7 +274,8 @@ fn generation_keys(
     store: &GenerationStore,
     k1: SnapshotHash,
     dir: &Path,
-) -> Result<HashMap<SnapshotHash, Vec<SnapshotHash>>, CrabinaryError> {
+    expired: &mut Vec<(SnapshotHash, PathBuf)>,
+) -> Result<HashMap<SnapshotHash, Vec<Reader>>, CrabinaryError> {
     let mut keys = HashMap::<_, Vec<_>>::new();
     let mut pairs = Vec::new();
     for entry in entries(dir)? {
@@ -251,13 +286,11 @@ fn generation_keys(
             continue;
         }
         if path.extension().is_some_and(|ext| ext == "lease") {
-            if lease_active(&path)? {
-                let (key, digest) = reader_identity(&path)?;
-                keys.entry(key).or_default().push(digest);
-            } else {
-                fs::remove_file(&path).map_err(|err| {
-                    CrabinaryError::io_path("remove expired generation reader", &path, err)
-                })?;
+            let (key, digest) = reader_identity(&path)?;
+            let active = lease_active(&path)?;
+            keys.entry(key).or_default().push(Reader { digest, active });
+            if !active {
+                expired.push((key, path));
             }
             continue;
         }
