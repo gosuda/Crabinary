@@ -1,6 +1,7 @@
 //! Syntax (`rustc_parse`/`rustc_ast`) and semantic (`rustc_interface`) overlay workers.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -20,12 +21,18 @@ const MAX_OVERLAY_BYTES: usize = 16 * 1024 * 1024;
 const MAX_AST_DEPTH: usize = 256;
 const MAX_WARM_CACHE_ENTRIES: usize = 16;
 
-#[derive(Clone, Debug)]
+enum OverlayContent {
+    Available(Arc<str>),
+    ByteLimit,
+    DepthLimit,
+    Closed,
+}
+
 struct SyncedOverlay {
     generation: u64,
     version: i32,
     digest: SnapshotHash,
-    text: Option<Arc<str>>,
+    content: OverlayContent,
 }
 
 #[derive(Clone, PartialEq, Eq, Hash)]
@@ -63,7 +70,8 @@ impl OverlaySessionState {
     /// Accepts only well-formed, monotonically ordered edits or exact retransmissions.
     ///
     /// # Errors
-    /// Rejects corrupt digests, stale versions and closed generations.
+    /// Rejects corrupt digests, stale versions, closed generations and oversized buffers.
+    /// A valid over-limit revision still supersedes previous text without retaining the buffer.
     pub fn sync_overlay(
         &mut self,
         session_id: u64,
@@ -72,43 +80,67 @@ impl OverlaySessionState {
         path: &str,
         text: &str,
     ) -> Result<AdapterResponse, CrabinaryError> {
-        let key = (session_id, normalize_overlay_path(None, path));
-        if key.1.as_os_str().is_empty()
-            || generation == 0
-            || text.len() > MAX_OVERLAY_BYTES
-            || SnapshotHash::hash_bytes(text.as_bytes()) != digest
-        {
-            return Err(invalid_overlay("invalid document identity, size or digest"));
+        let content =
+            self.record_overlay((session_id, path), (generation, version), digest, text)?;
+        if matches!(content, OverlayContent::ByteLimit) {
+            return Err(invalid_overlay("document exceeds byte limit"));
         }
-        if let Some(prev) = self.overlays.get(&key) {
-            if generation < prev.generation
-                || generation == prev.generation
-                    && (prev.text.is_none()
-                        || version < prev.version
-                        || version == prev.version && digest != prev.digest)
-            {
-                return Err(invalid_overlay("stale or conflicting overlay revision"));
-            }
-            if generation == prev.generation && version == prev.version {
-                return Ok(AdapterResponse::OverlaySynced {
-                    session_id,
-                    document_generation: generation,
-                });
-            }
-        }
-        self.overlays.insert(
-            key,
-            SyncedOverlay {
-                generation,
-                version,
-                digest,
-                text: Some(Arc::from(text)),
-            },
-        );
         Ok(AdapterResponse::OverlaySynced {
             session_id,
             document_generation: generation,
         })
+    }
+
+    fn record_overlay(
+        &mut self,
+        (session_id, path): (u64, &str),
+        (generation, version): (u64, i32),
+        digest: SnapshotHash,
+        text: &str,
+    ) -> Result<&OverlayContent, CrabinaryError> {
+        let key = (session_id, normalize_overlay_path(None, path));
+        if key.1.as_os_str().is_empty()
+            || generation == 0
+            || SnapshotHash::hash_bytes(text.as_bytes()) != digest
+        {
+            return Err(invalid_overlay("invalid document identity or digest"));
+        }
+        let revision = || SyncedOverlay {
+            generation,
+            version,
+            digest,
+            content: if text.len() > MAX_OVERLAY_BYTES {
+                OverlayContent::ByteLimit
+            } else if exceeds_depth(text) {
+                OverlayContent::DepthLimit
+            } else {
+                OverlayContent::Available(Arc::from(text))
+            },
+        };
+        let current = match self.overlays.entry(key) {
+            Entry::Vacant(entry) => entry.insert(revision()),
+            Entry::Occupied(entry) => {
+                let previous = entry.into_mut();
+                let prior = (previous.generation, previous.version);
+                if (generation, version) < prior
+                    || generation == previous.generation
+                        && matches!(previous.content, OverlayContent::Closed)
+                    || (generation, version) == prior && digest != previous.digest
+                {
+                    return Err(invalid_overlay("stale or conflicting overlay revision"));
+                }
+                if (generation, version) == prior {
+                    return Ok(&previous.content);
+                }
+                *previous = revision();
+                previous
+            }
+        };
+        if !matches!(current.content, OverlayContent::Available(_)) {
+            self.warm_cache
+                .retain(|entry| entry.key.session_id != session_id);
+        }
+        Ok(&current.content)
     }
 
     /// Evicts a closed document overlay and restores saved-disk visibility.
@@ -129,7 +161,7 @@ impl OverlaySessionState {
         }
         let norm = normalize_overlay_path(None, document_path);
         if let Some(previous) = self.overlays.get_mut(&(session_id, norm)) {
-            previous.text = None;
+            previous.content = OverlayContent::Closed;
         }
         self.warm_cache
             .retain(|entry| entry.key.session_id != session_id);
@@ -149,22 +181,15 @@ impl OverlaySessionState {
         req: &InspectOverlayRequest<'_>,
     ) -> Result<AdapterResponse, CrabinaryError> {
         let edition = validate_query(req)?;
-        if req.document_text.len() > MAX_OVERLAY_BYTES || exceeds_depth(req.document_text) {
-            return Ok(AdapterResponse::OverlayResult {
-                request_id: req.request_id,
-                document_generation: req.document_generation,
-                complete: false,
-                diagnostics: Vec::new(),
-                payload: Vec::new(),
-            });
-        }
-        self.sync_overlay(
-            req.session_id,
+        let content = self.record_overlay(
+            (req.session_id, req.document_path),
             (req.document_generation, req.document_version),
             req.overlay_hash,
-            req.document_path,
             req.document_text,
         )?;
+        if !matches!(content, OverlayContent::Available(_)) {
+            return unavailable_result(req);
+        }
         let norm_doc =
             normalize_overlay_path(Some(Path::new(req.workspace_root)), req.document_path);
         if is_syntax_only_query(&req.query) {
@@ -185,9 +210,12 @@ impl OverlaySessionState {
         } else {
             req.workspace_root
         });
+        let Some(session_overlays) = self.collect_session_overlays(req.session_id, &ws_root)?
+        else {
+            return unavailable_result(req);
+        };
         let crate_root = resolve_crate_root(&ws_root, norm_doc, req.rustc_args);
         let config_id = hash_rustc_args(req.rustc_args);
-        let session_overlays = self.collect_session_overlays(req.session_id, &ws_root)?;
         let composite_hash = hash_session_overlays(&session_overlays);
 
         let local_document = match req.query {
@@ -260,22 +288,47 @@ impl OverlaySessionState {
         &self,
         session_id: u64,
         ws_root: &Path,
-    ) -> Result<HashMap<PathBuf, Arc<str>>, CrabinaryError> {
+    ) -> Result<Option<HashMap<PathBuf, Arc<str>>>, CrabinaryError> {
         let mut out = HashMap::new();
         for ((sid, path), doc) in &self.overlays {
             if *sid != session_id {
                 continue;
             }
-            let Some(text) = &doc.text else {
-                continue;
+            let text = match &doc.content {
+                OverlayContent::Closed => continue,
+                OverlayContent::ByteLimit | OverlayContent::DepthLimit => return Ok(None),
+                OverlayContent::Available(text) => text,
             };
             let norm = normalize_lexically(&ws_root.join(path));
             if out.insert(norm, Arc::clone(text)).is_some() {
                 return Err(invalid_overlay("ambiguous document path"));
             }
         }
-        Ok(out)
+        Ok(Some(out))
     }
+}
+
+fn unavailable_result(req: &InspectOverlayRequest<'_>) -> Result<AdapterResponse, CrabinaryError> {
+    let payload = match req.query {
+        OverlayQuery::References { .. } => {
+            return Err(invalid_overlay(
+                "reference search is incomplete; retry after refreshing analysis",
+            ));
+        }
+        OverlayQuery::Rename { .. } => crabinary::adapter::RenamePayload {
+            refusal_reason: Some("an open document exceeds the analysis limits".to_owned()),
+            edits: Vec::new(),
+        }
+        .to_payload_bytes()?,
+        _ => Vec::new(),
+    };
+    Ok(AdapterResponse::OverlayResult {
+        request_id: req.request_id,
+        document_generation: req.document_generation,
+        complete: false,
+        diagnostics: Vec::new(),
+        payload,
+    })
 }
 
 fn invalid_overlay(detail: &str) -> CrabinaryError {

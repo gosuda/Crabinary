@@ -120,6 +120,315 @@ fn syntax_worker_handles_symbols_folds_selections_and_incomplete_recovery() {
     assert_ne!(diagnostics.len(), 0);
 }
 
+fn sync_revision(
+    state: &mut OverlaySessionState,
+    req: &InspectOverlayRequest<'_>,
+) -> Result<AdapterResponse, CrabinaryError> {
+    state.sync_overlay(
+        req.session_id,
+        (req.document_generation, req.document_version),
+        req.overlay_hash,
+        req.document_path,
+        req.document_text,
+    )
+}
+
+fn deep_helper() -> String {
+    format!(
+        "pub fn value() -> i32 {{ {}42{} }}",
+        "(".repeat(257),
+        ")".repeat(257)
+    )
+}
+
+fn assert_unavailable_query_scope(
+    state: &mut OverlaySessionState,
+    caller: InspectOverlayRequest<'_>,
+) {
+    assert!(
+        query_payload(
+            state,
+            &InspectOverlayRequest {
+                session_id: 10,
+                ..caller
+            }
+        )
+        .0
+    );
+    assert!(
+        query_payload(
+            state,
+            &InspectOverlayRequest {
+                query: OverlayQuery::SyntaxDiagnostics,
+                ..caller
+            }
+        )
+        .0
+    );
+
+    let byte_offset = u32::try_from(caller.document_text.find("value").unwrap()).unwrap();
+    let (complete, bytes) = query_payload(
+        state,
+        &InspectOverlayRequest {
+            query: OverlayQuery::Rename {
+                byte_offset,
+                new_name: "renamed",
+            },
+            ..caller
+        },
+    );
+    let refusal = RenamePayload::from_payload_bytes(&bytes).unwrap();
+    assert!(!complete && refusal.edits.is_empty() && refusal.refusal_reason.is_some());
+    assert!(
+        state
+            .inspect_overlay(&InspectOverlayRequest {
+                query: OverlayQuery::References { byte_offset },
+                ..caller
+            })
+            .is_err()
+    );
+}
+
+fn exercise_unavailable_helper(
+    submit: impl FnOnce(&mut OverlaySessionState, &InspectOverlayRequest<'_>),
+) {
+    let _guard = TEST_COMPILER_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tmp = TempTestDir::new("overlay-revision");
+    let ws = tmp.path().to_str().unwrap();
+    let lib = "mod helper;\npub fn caller() -> bool { helper::value() }\n";
+    tmp.write("src/lib.rs", lib);
+    tmp.write("src/helper.rs", "pub fn value() -> bool { false }");
+    let args = empty_str_list();
+    let caller = inspect_req(
+        10,
+        1,
+        ws,
+        lib,
+        true,
+        args,
+        OverlayQuery::SemanticDiagnostics,
+    );
+    let first = InspectOverlayRequest {
+        document_path: "src/helper.rs",
+        ..inspect_req(
+            1,
+            1,
+            ws,
+            "pub fn value() -> bool { true }",
+            true,
+            args,
+            OverlayQuery::SyntaxDiagnostics,
+        )
+    };
+    let deep = deep_helper();
+    let second = InspectOverlayRequest {
+        document_version: 2,
+        document_path: "src/./helper.rs",
+        ..inspect_req(2, 1, ws, &deep, true, args, OverlayQuery::SyntaxDiagnostics)
+    };
+    let mut state = OverlaySessionState::default();
+    sync_revision(&mut state, &first).unwrap();
+    assert!(query_payload(&mut state, &caller).0);
+
+    submit(&mut state, &second);
+    assert!(
+        matches!(
+            state.inspect_overlay(&caller).unwrap(),
+            AdapterResponse::OverlayResult { complete: false, diagnostics, .. } if diagnostics.is_empty()
+        ),
+        "neither the previous bool nor the saved bool is current; a work limit is not a Rust error"
+    );
+    assert_unavailable_query_scope(&mut state, caller);
+
+    assert!(!query_payload(&mut state, &second).0);
+    for stale in [
+        first,
+        InspectOverlayRequest {
+            document_version: 2,
+            ..first
+        },
+    ] {
+        assert!(sync_revision(&mut state, &stale).is_err());
+        assert!(state.inspect_overlay(&stale).is_err());
+    }
+    assert!(!query_payload(&mut state, &caller).0);
+    let corrected = InspectOverlayRequest {
+        document_version: 3,
+        ..first
+    };
+    sync_revision(&mut state, &corrected).unwrap();
+    assert!(query_payload(&mut state, &caller).0);
+    assert!(state.inspect_overlay(&second).is_err());
+    assert!(query_payload(&mut state, &caller).0);
+}
+
+#[test]
+fn contract_inspect_limit_invalidates_warm_dependents_until_newer_text() {
+    exercise_unavailable_helper(|state, second| {
+        assert!(matches!(
+            state.inspect_overlay(second).unwrap(),
+            AdapterResponse::OverlayResult { request_id: 2, document_generation: 1, complete: false, diagnostics, .. }
+                if diagnostics.is_empty()
+        ));
+    });
+}
+
+#[test]
+fn contract_sync_limit_blocks_dependent_analysis_before_inspection() {
+    exercise_unavailable_helper(|state, second| {
+        assert!(matches!(
+            sync_revision(state, second).unwrap(),
+            AdapterResponse::OverlaySynced {
+                session_id: 9,
+                document_generation: 1
+            }
+        ));
+    });
+}
+
+#[test]
+fn contract_over_limit_identity_is_validated_before_superseding_open_text() {
+    let mut state = OverlaySessionState::default();
+    let live = inspect_req(
+        1,
+        4,
+        "",
+        "pub struct Live;",
+        true,
+        empty_str_list(),
+        OverlayQuery::DocumentSymbols,
+    );
+    sync_revision(&mut state, &live).unwrap();
+    let deep = deep_helper();
+    let next = InspectOverlayRequest {
+        document_version: 5,
+        ..inspect_req(
+            2,
+            4,
+            "",
+            &deep,
+            true,
+            empty_str_list(),
+            OverlayQuery::SyntaxDiagnostics,
+        )
+    };
+    for invalid in [
+        InspectOverlayRequest {
+            overlay_hash: live.overlay_hash,
+            ..next
+        },
+        InspectOverlayRequest {
+            document_generation: 0,
+            ..next
+        },
+        InspectOverlayRequest {
+            document_generation: 3,
+            ..next
+        },
+        InspectOverlayRequest {
+            document_version: 3,
+            ..next
+        },
+        InspectOverlayRequest {
+            document_version: 4,
+            ..next
+        },
+    ] {
+        assert!(state.inspect_overlay(&invalid).is_err());
+        assert!(sync_revision(&mut state, &invalid).is_err());
+        sync_revision(&mut state, &live).unwrap();
+    }
+}
+
+fn assert_byte_limit_blocks_disk_until_close(
+    submit: impl FnOnce(&mut OverlaySessionState, &InspectOverlayRequest<'_>),
+) {
+    let _guard = TEST_COMPILER_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tmp = TempTestDir::new("overlay-byte-limit");
+    let ws = tmp.path().to_str().unwrap();
+    let lib = "mod helper;\npub fn caller() -> bool { helper::value() }\n";
+    tmp.write("src/lib.rs", lib);
+    tmp.write("src/helper.rs", "pub fn value() -> bool { true }");
+    let oversized = " ".repeat(16 * 1024 * 1024 + 1);
+    let caller = inspect_req(
+        1,
+        1,
+        ws,
+        lib,
+        true,
+        empty_str_list(),
+        OverlayQuery::SemanticDiagnostics,
+    );
+    let large = InspectOverlayRequest {
+        document_path: "src/helper.rs",
+        document_version: 2,
+        ..inspect_req(
+            2,
+            1,
+            ws,
+            &oversized,
+            true,
+            empty_str_list(),
+            OverlayQuery::SyntaxDiagnostics,
+        )
+    };
+    let first = InspectOverlayRequest {
+        document_path: large.document_path,
+        ..inspect_req(
+            3,
+            1,
+            ws,
+            "pub fn value() -> bool { false }",
+            true,
+            empty_str_list(),
+            OverlayQuery::SyntaxDiagnostics,
+        )
+    };
+
+    let mut state = OverlaySessionState::default();
+    sync_revision(&mut state, &first).unwrap();
+    submit(&mut state, &large);
+    assert!(!query_payload(&mut state, &caller).0);
+    assert!(sync_revision(&mut state, &first).is_err());
+    state.close_overlay(9, large.document_path).unwrap();
+    assert!(query_payload(&mut state, &caller).0);
+    assert!(state.inspect_overlay(&large).is_err());
+    assert!(
+        sync_revision(
+            &mut state,
+            &InspectOverlayRequest {
+                document_version: 3,
+                ..first
+            }
+        )
+        .is_err()
+    );
+    let reopened = InspectOverlayRequest {
+        document_generation: 2,
+        ..first
+    };
+    sync_revision(&mut state, &reopened).unwrap();
+    assert!(query_payload(&mut state, &caller).0);
+}
+
+#[test]
+fn contract_sync_byte_limit_blocks_disk_until_close_and_requires_fresh_generation() {
+    assert_byte_limit_blocks_disk_until_close(|state, large| {
+        assert!(sync_revision(state, large).is_err());
+    });
+}
+
+#[test]
+fn contract_inspect_byte_limit_blocks_disk_until_close_and_requires_fresh_generation() {
+    assert_byte_limit_blocks_disk_until_close(|state, large| {
+        assert!(!query_payload(state, large).0);
+    });
+}
+
 fn setup_semantic_fixture(tmp: &TempTestDir) -> (OverlaySessionState, String, String, u32, u32) {
     let ws = tmp.path();
     tmp.write(
