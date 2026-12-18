@@ -224,6 +224,62 @@ fn pinned_unbound_close_rejects_both_alias_directions_without_losing_text() {
 }
 
 #[test]
+fn resolve_relative_alias_close_requires_binding_in_both_directions() {
+    let _guard = TEST_COMPILER_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tmp = TempTestDir::new("relative-alias");
+    let (caller, helper) = alias_fixture(&tmp);
+    let name = tmp.path().file_name().unwrap().to_str().unwrap();
+    let via_parent = format!("../{name}/src/helper.rs");
+    for (opened, closing) in [
+        (via_parent.as_str(), "src/helper.rs"),
+        ("src/helper.rs", via_parent.as_str()),
+    ] {
+        let mut state = OverlaySessionState::default();
+        let revision = InspectOverlayRequest {
+            document_path: opened,
+            ..helper
+        };
+        sync_revision(&mut state, &revision).unwrap();
+        assert!(matches!(
+            state.close_overlay(9, closing),
+            Err(CrabinaryError::InvalidInput { .. })
+        ));
+        assert_caller_type(&mut state, &caller, false);
+        state.close_overlay(9, closing).unwrap();
+        assert_caller_type(&mut state, &caller, true);
+        assert!(matches!(
+            sync_revision(&mut state, &revision),
+            Err(CrabinaryError::InvalidInput { .. })
+        ));
+    }
+}
+
+#[test]
+fn resolve_unbound_close_keeps_distinct_parent_keys() -> Result<(), CrabinaryError> {
+    let mut state = OverlaySessionState::default();
+    let text = "struct Live;";
+    let digest = SnapshotHash::hash_bytes(text.as_bytes());
+    state.sync_overlay(9, (1, 1), digest, "../../lib.rs", text)?;
+    state.close_overlay(9, "../nested/lib.rs")?;
+    state.close_overlay(9, "../../../a/b/lib.rs")?;
+    assert!(matches!(
+        state.close_overlay(9, "../../../project/lib.rs"),
+        Err(CrabinaryError::InvalidInput { .. })
+    ));
+    state.sync_overlay(9, (2, 1), digest, "lib.rs", text)?;
+    state.close_overlay(9, "lib.rs")?;
+    state.close_overlay(9, "./lib.rs")?;
+    state.sync_overlay(9, (1, 2), digest, "../../lib.rs", text)?;
+    assert!(matches!(
+        state.sync_overlay(9, (2, 2), digest, "lib.rs", text),
+        Err(CrabinaryError::InvalidInput { .. })
+    ));
+    Ok(())
+}
+
+#[test]
 fn pinned_closed_generation_cannot_reenter_through_sync_or_inspect_alias() {
     let _guard = TEST_COMPILER_LOCK
         .lock()

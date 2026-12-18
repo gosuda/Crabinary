@@ -65,12 +65,23 @@ struct SessionOverlays {
     documents: HashMap<PathBuf, SyncedOverlay>,
 }
 
+#[derive(Clone, Copy)]
+enum DocumentLookup<'a> {
+    Sync,
+    Close,
+    Inspect(&'a Path),
+}
+
 impl SessionOverlays {
     fn document_key(
         &self,
         mut path: PathBuf,
-        workspace: Option<&Path>,
+        lookup: DocumentLookup<'_>,
     ) -> Result<PathBuf, CrabinaryError> {
+        let workspace = match lookup {
+            DocumentLookup::Inspect(root) => Some(root),
+            DocumentLookup::Sync | DocumentLookup::Close => self.workspace.as_deref(),
+        };
         if let (None, Some(root)) = (&self.workspace, workspace) {
             let mut expanded = HashSet::new();
             for known in self.documents.keys().filter(|key| key.starts_with("..")) {
@@ -87,11 +98,11 @@ impl SessionOverlays {
         if self.documents.contains_key(&path) {
             return Ok(path);
         }
-        let Some(root) = self.workspace.as_deref().or(workspace) else {
+        let Some(root) = workspace else {
             if self
                 .documents
                 .keys()
-                .any(|known| unresolved_alias(known, &path))
+                .any(|known| unresolved_alias(known, &path, &lookup))
             {
                 return Err(invalid_overlay("document alias requires a workspace root"));
             }
@@ -119,16 +130,33 @@ impl SessionOverlays {
     }
 }
 
-fn unresolved_alias(left: &Path, right: &Path) -> bool {
-    let (absolute, mut relative) = match (left.is_absolute(), right.is_absolute()) {
-        (true, false) => (left, right),
-        (false, true) => (right, left),
-        _ => return false,
-    };
-    while let Ok(tail) = relative.strip_prefix("..") {
-        relative = tail;
+fn split_parents(mut path: &Path) -> (usize, &Path) {
+    let mut parents = 0;
+    while let Ok(tail) = path.strip_prefix("..") {
+        parents += 1;
+        path = tail;
     }
-    absolute.ends_with(relative)
+    (parents, path)
+}
+
+fn unresolved_alias(left: &Path, right: &Path, lookup: &DocumentLookup<'_>) -> bool {
+    match (left.is_absolute(), right.is_absolute()) {
+        (true, false) => left.ends_with(split_parents(right).1),
+        (false, true) => right.ends_with(split_parents(left).1),
+        (false, false) if matches!(lookup, DocumentLookup::Close) => {
+            let (left_up, left_tail) = split_parents(left);
+            let (right_up, right_tail) = split_parents(right);
+            let (higher, lower) = if left_up > right_up {
+                (left_tail, right_tail)
+            } else {
+                (right_tail, left_tail)
+            };
+            higher.ends_with(lower)
+                && higher.components().count() - lower.components().count()
+                    <= left_up.abs_diff(right_up)
+        }
+        _ => false,
+    }
 }
 
 /// Long-lived overlay state and warm semantic index held by `--ipc` and `--worker` sessions.
@@ -192,7 +220,8 @@ impl OverlaySessionState {
                 "overlay session belongs to a different workspace",
             ));
         }
-        let key = session.document_key(path, workspace)?;
+        let lookup = workspace.map_or(DocumentLookup::Sync, DocumentLookup::Inspect);
+        let key = session.document_key(path, lookup)?;
         let revision = || SyncedOverlay {
             generation,
             version,
@@ -248,7 +277,7 @@ impl OverlaySessionState {
             return Err(invalid_overlay("document_path cannot be empty"));
         }
         if let Some(session) = self.overlays.get_mut(&session_id) {
-            let key = session.document_key(path, None)?;
+            let key = session.document_key(path, DocumentLookup::Close)?;
             if let Some(previous) = session.documents.get_mut(&key) {
                 previous.content = OverlayContent::Closed;
             }
