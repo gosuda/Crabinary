@@ -7,6 +7,15 @@ use crate::plan::lock::is_valid_semver;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 
+#[cfg(test)]
+mod tests;
+
+#[derive(Clone)]
+struct GitSource {
+    url: String,
+    reference: Option<(&'static str, String)>,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub(super) enum DepKind {
     #[default]
@@ -26,7 +35,7 @@ pub(super) struct Dependency {
     pub kind: DepKind,
     path: Option<PathBuf>,
     requirement: Option<String>,
-    git: Option<String>,
+    git: Option<GitSource>,
     registry: Option<String>,
 }
 
@@ -182,6 +191,53 @@ fn parse_features_table(
     Ok(out)
 }
 
+fn git_source(
+    path: &Path,
+    entry: TomlNode<'_>,
+    scratch: &mut String,
+) -> Result<Option<GitSource>, CrabinaryError> {
+    let invalid = || {
+        manifest_err(
+            path,
+            entry.line(),
+            format!("invalid or conflicting git source for {}", entry.key()),
+        )
+    };
+    let mut selectors = ["rev", "branch", "tag"]
+        .into_iter()
+        .filter_map(|key| entry.get(key).map(|node| (key, node)));
+    let selector = selectors.next();
+    let Some(url) = string(path, entry, "git", scratch)? else {
+        return if selector.is_none() {
+            Ok(None)
+        } else {
+            Err(invalid())
+        };
+    };
+    if url.is_empty()
+        || url.contains(['?', '#'])
+        || selectors.next().is_some()
+        || ["workspace", "path", "registry"]
+            .into_iter()
+            .any(|key| entry.get(key).is_some())
+    {
+        return Err(invalid());
+    }
+    let reference = if let Some((key, node)) = selector {
+        let value = read_string(path, node, scratch)?;
+        if value.is_empty()
+            || value.contains(char::is_whitespace)
+            || value.contains(char::is_control)
+        {
+            return Err(invalid());
+        }
+        Some((key, value))
+    } else {
+        None
+    };
+    Ok(Some(GitSource { url, reference }))
+}
+
 fn parse_dep_entry(
     path: &Path,
     entry: TomlNode<'_>,
@@ -189,6 +245,7 @@ fn parse_dep_entry(
     scratch: &mut String,
 ) -> Result<Dependency, CrabinaryError> {
     let alias = entry.key();
+    let git = git_source(path, entry, scratch)?;
     let (mut dep, additive_defaults) = if let Some(inherited) = entry.get("workspace") {
         if inherited.as_bool() != Some(true) {
             return Err(manifest_err(
@@ -231,7 +288,7 @@ fn parse_dep_entry(
         let dir = path.parent().unwrap_or(Path::new(""));
         dep.path = string(path, entry, "path", scratch)?.map(|p| normalized(&dir.join(p)));
         dep.requirement = string(path, entry, "version", scratch)?;
-        dep.git = string(path, entry, "git", scratch)?;
+        dep.git = git;
         dep.registry = string(path, entry, "registry", scratch)?;
         if dep.path.is_none() && dep.requirement.is_none() && dep.git.is_none() {
             return Err(manifest_err(
@@ -571,12 +628,13 @@ impl<'a> Packages<'a> {
             }
         }
         let requested = input.package_filter;
-        if requested.is_empty() {
-            for (idx, pkg) in self.entries.iter().enumerate().filter(|(_, p)| p.member) {
-                if defaults.as_ref().map_or(
-                    edition.is_none() || pkg.dir.as_os_str().is_empty(),
-                    |dirs| dirs.iter().any(|dir| member_matches(dir, &pkg.dir)),
-                ) {
+        if requested.is_empty()
+            && let Some(defaults) = defaults
+        {
+            self.select_defaults(path, &defaults)?;
+        } else if requested.is_empty() {
+            for (idx, pkg) in self.entries.iter().enumerate() {
+                if pkg.member && (edition.is_none() || pkg.dir.as_os_str().is_empty()) {
                     self.selected.push(idx);
                 }
             }
@@ -604,6 +662,55 @@ impl<'a> Packages<'a> {
         Ok(())
     }
 
+    fn select_defaults(&mut self, path: &Path, defaults: &[String]) -> Result<(), CrabinaryError> {
+        let mut selected = vec![false; self.entries.len()];
+        for default in defaults {
+            let pattern = Path::new(default);
+            let glob = default.contains(['*', '?', '[']);
+            if default.is_empty()
+                || default.contains("**")
+                || pattern.is_absolute()
+                || (glob && pattern.iter().any(|part| part == ".."))
+            {
+                return Err(manifest_err(
+                    path,
+                    1,
+                    format!("unsupported default member {default}"),
+                ));
+            }
+            let pattern = normalized(pattern);
+            let mut found = false;
+            for (idx, pkg) in self
+                .entries
+                .iter()
+                .enumerate()
+                .filter(|(_, pkg)| pkg.member)
+            {
+                let matched = if glob {
+                    member_matches(&pattern, &pkg.dir)
+                } else {
+                    pattern == pkg.dir
+                };
+                selected[idx] |= matched;
+                found |= matched;
+            }
+            if !found {
+                return Err(manifest_err(
+                    path,
+                    1,
+                    format!("no workspace member matches {default}"),
+                ));
+            }
+        }
+        self.selected.extend(
+            selected
+                .into_iter()
+                .enumerate()
+                .filter_map(|(idx, yes)| yes.then_some(idx)),
+        );
+        Ok(())
+    }
+
     pub fn dependency(&self, owner: &Package, dep: &Dependency) -> Result<usize, CrabinaryError> {
         let mut matched = None;
         let locked = owner
@@ -618,7 +725,7 @@ impl<'a> Packages<'a> {
             {
                 continue;
             }
-            if !dep.matches_source(pkg, &self.registries) {
+            if !dep.matches_source(pkg, &self.registries, self.lock.format_version) {
                 continue;
             }
             if let Some(requirement) = &dep.requirement
@@ -642,14 +749,78 @@ impl<'a> Packages<'a> {
     }
 }
 
-fn member_matches(pattern: &str, path: &Path) -> bool {
-    if let Some((prefix, suffix)) = pattern.split_once('*') {
-        return path.to_str().is_some_and(|p| {
-            p.strip_circumfix(prefix, suffix)
-                .is_some_and(|s| !s.contains('/'))
-        });
+fn member_matches(pattern: &Path, path: &Path) -> bool {
+    let mut parts = path.iter();
+    for component in pattern {
+        let Some(part) = parts.next() else {
+            return false;
+        };
+        let (Some(glob), Some(name)) = (component.to_str(), part.to_str()) else {
+            return false;
+        };
+        if name == ".." || !component_matches(glob, name) {
+            return false;
+        }
     }
-    normalized(Path::new(pattern)) == path
+    parts.next().is_none()
+}
+
+fn component_matches(glob: &str, name: &str) -> bool {
+    let mut pattern = glob.chars();
+    let mut text = name.chars();
+    let mut star = None;
+    while !text.as_str().is_empty() {
+        let token = pattern.next();
+        if token == Some('*') {
+            star = Some((pattern.clone(), text.clone()));
+            continue;
+        }
+        let c = text.next();
+        let matched = match token {
+            Some('?') => true,
+            Some('[') => {
+                let Some((class, rest)) = pattern.as_str().split_once(']') else {
+                    return false;
+                };
+                pattern = rest.chars();
+                c.is_some_and(|c| class_matches(class, c))
+            }
+            literal => literal == c,
+        };
+        if !matched {
+            let Some((suffix, retry)) = &mut star else {
+                return false;
+            };
+            let _ = retry.next();
+            pattern = suffix.clone();
+            text = retry.clone();
+        }
+    }
+    matches!(pattern.as_str(), "" | "*")
+}
+
+fn class_matches(class: &str, c: char) -> bool {
+    let negated = class.starts_with('!');
+    let mut items = class.strip_prefix('!').unwrap_or(class).chars();
+    if items.as_str().is_empty() {
+        return false;
+    }
+    let mut matched = false;
+    while let Some(first) = items.next() {
+        let mut range = items.clone();
+        if range.next() == Some('-')
+            && let Some(last) = range.next()
+        {
+            if last < first {
+                return false;
+            }
+            matched |= (first..=last).contains(&c);
+            items = range;
+        } else {
+            matched |= c == first;
+        }
+    }
+    matched != negated
 }
 
 fn lock_error(message: String) -> CrabinaryError {
@@ -659,19 +830,62 @@ fn lock_error(message: String) -> CrabinaryError {
     }
 }
 
+impl GitSource {
+    fn matches(&self, source: &str, lock_format: u32) -> bool {
+        let Some((suffix, commit)) = source
+            .strip_prefix("git+")
+            .and_then(|s| s.strip_prefix(&self.url))
+            .and_then(|s| s.split_once('#'))
+        else {
+            return false;
+        };
+        let Some((kind, reference)) = &self.reference else {
+            return suffix.is_empty();
+        };
+        let Some((key, value)) = suffix.strip_prefix('?').and_then(|q| q.split_once('=')) else {
+            return false;
+        };
+        if key != *kind || value.contains('&') {
+            return false;
+        }
+        if key == "rev"
+            && matches!(reference.len(), 40 | 64)
+            && reference.bytes().all(|b| b.is_ascii_hexdigit())
+            && !commit.eq_ignore_ascii_case(reference)
+        {
+            return false;
+        }
+        if lock_format < 4 {
+            return !value.contains(['%', '+']) && value == reference;
+        }
+        let mut encoded = value.bytes();
+        let hex = |b: u8| char::from(b).to_digit(16);
+        reference.bytes().all(|byte| match encoded.next() {
+            Some(b'%') => {
+                encoded.next().and_then(hex) == Some(u32::from(byte >> 4))
+                    && encoded.next().and_then(hex) == Some(u32::from(byte & 15))
+            }
+            Some(b'+') | None => false,
+            Some(raw) => raw == byte,
+        }) && encoded.next().is_none()
+    }
+}
+
 impl Dependency {
-    fn matches_source(&self, pkg: &Package, registries: &HashMap<String, String>) -> bool {
+    fn matches_source(
+        &self,
+        pkg: &Package,
+        registries: &HashMap<String, String>,
+        lock_format: u32,
+    ) -> bool {
         if let Some(path) = &self.path {
             return pkg.dir == *path && pkg.source.is_none();
         }
         let Some(source) = &pkg.source else {
             return false;
         };
-        if let Some(url) = &self.git {
-            return source
-                .strip_prefix("git+")
-                .and_then(|s| s.split(['?', '#']).next())
-                == Some(url);
+        if let Some(git) = &self.git {
+            return pkg.lock_index.is_some() && git.matches(source, lock_format);
         }
         if let Some(registry) = &self.registry {
             return registries.get(registry) == Some(source);
