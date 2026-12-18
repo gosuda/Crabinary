@@ -532,6 +532,8 @@ pub enum DepReadKind {
     AbsentFile = 13,
     /// Probed environment variable that was unset.
     AbsentEnvVar = 14,
+    /// Barrier before observations whose interleaving rustc did not expose. Never validate past it.
+    Unordered = 15,
 }
 
 impl DepReadKind {
@@ -560,6 +562,7 @@ impl DepReadKind {
             12 => Some(Self::SourcePosition),
             13 => Some(Self::AbsentFile),
             14 => Some(Self::AbsentEnvVar),
+            15 => Some(Self::Unordered),
             _ => None,
         }
     }
@@ -686,6 +689,14 @@ impl SealedReadLog {
         }
     }
 
+    /// Whether all recorded observations are available for ordered validation.
+    /// If false, execute again; the raw log remains available for diagnostics only.
+    #[must_use]
+    pub fn is_ordered(&self) -> bool {
+        self.iter()
+            .all(|entry| entry.kind != DepReadKind::Unordered)
+    }
+
     /// Evaluates `current_value` strictly in read order and stops at the first changed entry (`I05`).
     ///
     /// Returning `None` from `current_value` marks an entry unverifiable and triggers stop-on-mismatch.
@@ -694,7 +705,9 @@ impl SealedReadLog {
         F: FnMut(&DepReadEntry<'a>) -> Option<Option<SnapshotHash>>,
     {
         for (index, entry) in self.iter().enumerate() {
-            if current_value(&entry) != Some(entry.value_hash) {
+            if entry.kind == DepReadKind::Unordered
+                || current_value(&entry) != Some(entry.value_hash)
+            {
                 return Some((index, entry));
             }
         }
@@ -1072,6 +1085,74 @@ fn read_duration(reader: &mut WireReader<'_>) -> Result<Duration, CrabinaryError
     Ok(Duration::new(secs, nanos))
 }
 
+/// Proof from one verified, leased native library generation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RepackEvidence<'a> {
+    /// Keep the lease on this directory and its original artifact names while compiling.
+    pub prior_dir: &'a str,
+    fingerprint: SnapshotHash,
+}
+
+impl<'a> RepackEvidence<'a> {
+    /// Binds the route, both reuse contracts and the prior files to one unit and configuration.
+    #[must_use]
+    pub fn from_verified(
+        prior_dir: &'a str,
+        (unit, config, route): (UnitId, ConfigId, CodegenPath),
+        (i09, i10): (&I09Summary, &I10Summary),
+        artifacts: &[ProducedArtifact],
+    ) -> Option<Self> {
+        let CodegenPath::DevPolicy { version, passes } = route else {
+            return None;
+        };
+        if prior_dir.is_empty()
+            || i09.metadata_hash == SnapshotHash::ZERO
+            || i10.instances_hash == SnapshotHash::ZERO
+            || !artifacts
+                .iter()
+                .any(|a| a.mandatory && a.kind == ArtifactKind::Rlib)
+        {
+            return None;
+        }
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(unit.0.as_bytes());
+        hasher.update(config.0.as_bytes());
+        hasher.update(&version.0.to_le_bytes());
+        hasher.update(&[passes.bits()]);
+        hasher.update(i09.combined_hash().as_bytes());
+        hasher.update(i10.combined_hash().as_bytes());
+        let mut files: Vec<_> = artifacts.iter().filter(|a| a.mandatory).collect();
+        files.sort_unstable_by_key(|a| Path::new(&a.path).file_name());
+        for file in files {
+            let name = Path::new(&file.path).file_name()?.as_encoded_bytes();
+            hasher.update(&[file.kind as u8]);
+            hasher.update(&(name.len() as u64).to_le_bytes());
+            hasher.update(name);
+            hasher.update(&file.byte_len.to_le_bytes());
+            hasher.update(file.digest.as_bytes());
+        }
+        Some(Self {
+            prior_dir,
+            fingerprint: SnapshotHash::from_bytes(*hasher.finalize().as_bytes()),
+        })
+    }
+}
+
+/// A leased development compilation's serialized MIR analysis, never an SVH proof.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DevMirQueries<'a>(pub &'a [u8]);
+
+/// Per-definition results from the post-borrow-check local-use query.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct MirQueryReport {
+    /// Self-checksummed development results to lease to the same library's test build.
+    pub records: Vec<u8>,
+    /// Definition paths whose previous local-use vector was consumed by Pass A.
+    pub reused: Vec<String>,
+    /// Definition paths for which the compiler visited the current checked MIR.
+    pub computed: Vec<String>,
+}
+
 /// Borrowed compilation request accepting only [`SavedDisk`] snapshots.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CompileUnitRequest<'a> {
@@ -1099,8 +1180,10 @@ pub struct CompileUnitRequest<'a> {
     pub env_pairs: StrListView<'a>,
     /// Alternating extern crate name and artifact path strings.
     pub extern_rlibs: StrListView<'a>,
-    /// Whether to repack `.rlib` SVH metadata when `I09` stayed unchanged.
-    pub repack_svh: bool,
+    /// Verified prior generation; a mismatch requires a fresh SVH.
+    pub repack_svh: Option<RepackEvidence<'a>>,
+    /// Prior dev queries, considered only by fresh test harness builds.
+    pub dev_queries: Option<DevMirQueries<'a>>,
     /// Whether to run metadata and diagnostic checking without emitting native objects.
     pub check_only: bool,
 }
@@ -1624,7 +1707,12 @@ fn encode_compile_unit(
     req.rustc_args.encode_into(writer)?;
     req.env_pairs.encode_into(writer)?;
     req.extern_rlibs.encode_into(writer)?;
-    writer.write_bool(req.repack_svh);
+    writer.write_bool(req.repack_svh.is_some());
+    if let Some(proof) = req.repack_svh {
+        writer.write_str(proof.prior_dir)?;
+        proof.fingerprint.encode(writer);
+    }
+    writer.write_opt_bytes(req.dev_queries.map(|queries| queries.0))?;
     writer.write_bool(req.check_only);
     Ok(())
 }
@@ -1645,7 +1733,15 @@ fn decode_compile_unit<'a>(
         rustc_args: StrListView::decode(reader)?,
         env_pairs: StrListView::decode(reader)?,
         extern_rlibs: StrListView::decode(reader)?,
-        repack_svh: reader.read_bool()?,
+        repack_svh: if reader.read_bool()? {
+            Some(RepackEvidence {
+                prior_dir: reader.read_str()?,
+                fingerprint: SnapshotHash::decode(reader)?,
+            })
+        } else {
+            None
+        },
+        dev_queries: reader.read_opt_bytes()?.map(DevMirQueries),
         check_only: reader.read_bool()?,
     })
 }
@@ -1778,6 +1874,43 @@ pub struct CompiledResponse {
     pub i10: I10Summary,
     /// Code generation path actually executed.
     pub codegen_path: CodegenPath,
+    /// Whether the adapter preserved the prior SVH after checking both reuse contracts.
+    pub svh_repacked: bool,
+    /// Checked local-use calculations and cross-mode hits, independent of SVH repacking.
+    pub mir_queries: MirQueryReport,
+}
+
+impl CompiledResponse {
+    /// Binds this successful response to its leased output files.
+    #[must_use]
+    pub fn repack_evidence<'a>(
+        &self,
+        config: ConfigId,
+        prior_dir: &'a str,
+    ) -> Option<RepackEvidence<'a>> {
+        if !self.success {
+            return None;
+        }
+        RepackEvidence::from_verified(
+            prior_dir,
+            (self.unit_id, config, self.codegen_path),
+            (&self.i09, &self.i10),
+            &self.artifacts,
+        )
+    }
+}
+
+/// Exact lockfile identity and Cargo manifest resolved by the version adapter.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DependencyManifestPath {
+    /// Package name in the lockfile.
+    pub name: String,
+    /// Exact locked version.
+    pub version: String,
+    /// Unmodified Cargo source identifier including its scheme.
+    pub source: String,
+    /// Path to the resolved Cargo manifest.
+    pub path: String,
 }
 
 /// Binary IPC response sent from `crabinary-rustc-1-100` back to `crabinary`.
@@ -1817,6 +1950,8 @@ pub enum AdapterResponse {
         target_dir: String,
         /// Ordered `.cargo/config.toml` files discovered.
         config_files: Vec<String>,
+        /// Registry and vendored manifests available locally, in lockfile order.
+        manifests: Vec<DependencyManifestPath>,
     },
     /// Explicit failure reply from the adapter.
     Error {
@@ -1857,6 +1992,11 @@ impl AdapterResponse {
                 compiled.i09.encode(writer);
                 compiled.i10.encode(writer);
                 compiled.codegen_path.encode(writer);
+                writer.write_bool(compiled.svh_repacked);
+                writer.write_bytes(&compiled.mir_queries.records)?;
+                for paths in [&compiled.mir_queries.reused, &compiled.mir_queries.computed] {
+                    encode_payload_vec(paths, writer, |path, writer| writer.write_str(path))?;
+                }
             }
             Self::OverlayResult {
                 request_id,
@@ -1879,6 +2019,7 @@ impl AdapterResponse {
                 vendor_dir,
                 target_dir,
                 config_files,
+                manifests,
             } => {
                 writer.write_u8(3);
                 writer.write_str(cargo_home)?;
@@ -1890,6 +2031,12 @@ impl AdapterResponse {
                 for file in config_files {
                     writer.write_str(file)?;
                 }
+                encode_payload_vec(manifests, writer, |manifest, writer| {
+                    writer.write_str(&manifest.name)?;
+                    writer.write_str(&manifest.version)?;
+                    writer.write_str(&manifest.source)?;
+                    writer.write_str(&manifest.path)
+                })?;
             }
             Self::Error { code, message } => {
                 writer.write_u8(4);
@@ -1928,6 +2075,12 @@ impl AdapterResponse {
                 i09: I09Summary::decode(reader)?,
                 i10: I10Summary::decode(reader)?,
                 codegen_path: CodegenPath::decode(reader)?,
+                svh_repacked: reader.read_bool()?,
+                mir_queries: MirQueryReport {
+                    records: reader.read_bytes()?.to_vec(),
+                    reused: decode_bounded_vec(reader, 4, |r| Ok(r.read_str()?.to_owned()))?,
+                    computed: decode_bounded_vec(reader, 4, |r| Ok(r.read_str()?.to_owned()))?,
+                },
             }))),
             2 => Ok(Self::OverlayResult {
                 request_id: reader.read_u64()?,
@@ -2035,6 +2188,14 @@ fn decode_cargo_layout(reader: &mut WireReader<'_>) -> Result<AdapterResponse, C
         vendor_dir,
         target_dir,
         config_files,
+        manifests: decode_bounded_vec(reader, 16, |reader| {
+            Ok(DependencyManifestPath {
+                name: reader.read_str()?.to_owned(),
+                version: reader.read_str()?.to_owned(),
+                source: reader.read_str()?.to_owned(),
+                path: reader.read_str()?.to_owned(),
+            })
+        })?,
     })
 }
 
@@ -3631,7 +3792,11 @@ mod tests {
             rustc_args: args,
             env_pairs: StrListView::EMPTY,
             extern_rlibs: StrListView::EMPTY,
-            repack_svh: true,
+            repack_svh: Some(RepackEvidence {
+                prior_dir: "leased",
+                fingerprint: SnapshotHash::hash_bytes(b"proof"),
+            }),
+            dev_queries: Some(DevMirQueries(b"leased queries")),
             check_only: false,
         });
         let mut wire = Vec::new();
@@ -3678,6 +3843,8 @@ mod tests {
             i09: I09Summary::default(),
             i10: I10Summary::default(),
             codegen_path: CodegenPath::Reference(FallbackReason::PolicyDisabled),
+            svh_repacked: false,
+            mir_queries: MirQueryReport::default(),
         }));
         let mut resp_wire = Vec::new();
         resp.encode(&mut WireWriter::new(&mut resp_wire)).unwrap();

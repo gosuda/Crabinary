@@ -1,0 +1,247 @@
+//! Reconcile the planner's route with the actual version-specific compiler arguments.
+
+use std::path::Path;
+
+use crabinary::adapter::{CodegenPath, CompileUnitRequest, DevPolicyVersion, FallbackReason};
+use crabinary::codegen_policy::SUPPORTED_DEV_POLICY_TARGET;
+use crabinary::error::CrabinaryError;
+use rustc_abi::ExternAbi;
+use rustc_hir::def::DefKind;
+use rustc_middle::ty::TyCtxt;
+
+pub(crate) fn invalid(detail: &str) -> CrabinaryError {
+    CrabinaryError::InvalidInput {
+        context: "compiler arguments",
+        detail: detail.to_owned(),
+    }
+}
+
+pub(crate) fn resolve(req: &CompileUnitRequest<'_>) -> Result<CodegenPath, CrabinaryError> {
+    if req.crate_name.is_empty() || req.out_dir.is_empty() || !Path::new(req.crate_root).is_file() {
+        return Err(invalid("missing crate name, source or output directory"));
+    }
+    if !req.extern_rlibs.len().is_multiple_of(2) || !req.env_pairs.len().is_multiple_of(2) {
+        return Err(invalid(
+            "environment and extern lists must contain key/value pairs",
+        ));
+    }
+    if req.emit_kind.split(',').any(|kind| {
+        !matches!(kind, "metadata" | "dep-info")
+            && (req.check_only
+                || !matches!(kind, "link" | "obj" | "mir" | "asm" | "llvm-bc" | "llvm-ir"))
+    }) {
+        return Err(invalid(
+            "invalid output kind or native output requested for check",
+        ));
+    }
+    if matches!(req.codegen_path, CodegenPath::DevPolicy { version, .. } if version != DevPolicyVersion::V1)
+    {
+        return Err(invalid("unsupported development policy version"));
+    }
+    let mut fallback = None;
+    let mut args = req.rustc_args.iter();
+    while let Some(arg) = args.next() {
+        let (key, value) = if matches!(
+            arg,
+            "-C" | "--codegen"
+                | "-Z"
+                | "--crate-type"
+                | "--target"
+                | "--edition"
+                | "--cfg"
+                | "--check-cfg"
+                | "--cap-lints"
+                | "--remap-path-prefix"
+                | "-L"
+                | "-l"
+                | "-A"
+                | "-W"
+                | "-D"
+                | "-F"
+                | "--allow"
+                | "--warn"
+                | "--deny"
+                | "--forbid"
+                | "--error-format"
+                | "--json"
+        ) {
+            (
+                arg,
+                args.next()
+                    .ok_or_else(|| invalid("missing compiler option value"))?,
+            )
+        } else if let Some(codegen) = arg.strip_prefix("-C") {
+            ("-C", codegen)
+        } else {
+            arg.split_once('=').unwrap_or((arg, ""))
+        };
+        if key.starts_with("-o")
+            || !key.starts_with('-')
+            || matches!(
+                key,
+                "--out-dir"
+                    | "--emit"
+                    | "--print"
+                    | "--sysroot"
+                    | "--crate-name"
+                    | "--extern"
+                    | "--help"
+                    | "-h"
+                    | "--version"
+                    | "-V"
+                    | "-vV"
+                    | "--explain"
+                    | "--"
+            )
+        {
+            return Err(invalid(
+                "input, outputs and externs must use typed fields; command modes are not compile requests",
+            ));
+        }
+        if let Some(reason) = exclusion(key, value) {
+            fallback.get_or_insert(reason);
+        }
+    }
+    if req.crate_name == "build_script_build"
+        || Path::new(req.crate_root)
+            .file_name()
+            .is_some_and(|name| name == "build.rs")
+    {
+        fallback = Some(FallbackReason::HostBuildScript);
+    }
+    if req.sysroot.is_some_and(|s| s != crate::DEFAULT_SYSROOT) {
+        fallback = Some(FallbackReason::CompatibilityExclusion);
+    }
+    Ok(match (req.codegen_path, fallback) {
+        (CodegenPath::DevPolicy { .. }, Some(reason)) => CodegenPath::Reference(reason),
+        _ => req.codegen_path,
+    })
+}
+
+fn exclusion(key: &str, value: &str) -> Option<FallbackReason> {
+    use FallbackReason as Reason;
+    match key {
+        "--crate-type" if value == "proc-macro" => Some(Reason::HostProcMacro),
+        "--crate-type" if !matches!(value, "lib" | "rlib" | "bin") => {
+            Some(Reason::ExternalAbiBoundary)
+        }
+        "--target" if value != SUPPORTED_DEV_POLICY_TARGET => Some(Reason::UnsupportedTarget),
+        "--target"
+        | "--crate-type"
+        | "--edition"
+        | "--cfg"
+        | "--check-cfg"
+        | "--cap-lints"
+        | "--remap-path-prefix"
+        | "--test"
+        | "-g"
+        | "-A"
+        | "-W"
+        | "-D"
+        | "-F"
+        | "--allow"
+        | "--warn"
+        | "--deny"
+        | "--forbid" => None,
+        "-O" => Some(Reason::UserOptLevelOverride),
+        "-C" | "--codegen" => codegen_exclusion(value),
+        "-Z" if value.contains("sanitizer") => Some(Reason::InstrumentationEnabled),
+        arg if arg.starts_with("-Zsanitizer") => Some(Reason::InstrumentationEnabled),
+        arg if ["-A", "-W", "-D", "-F"]
+            .iter()
+            .any(|prefix| arg.starts_with(prefix)) =>
+        {
+            None
+        }
+        _ => Some(Reason::UnclassifiedFlag),
+    }
+}
+
+fn codegen_exclusion(value: &str) -> Option<FallbackReason> {
+    use FallbackReason as Reason;
+    let (name, value) = value.split_once('=').unwrap_or((value, ""));
+    match name {
+        "opt-level" | "opt_level" => Some(Reason::UserOptLevelOverride),
+        "lto" | "linker-plugin-lto" | "linker_plugin_lto" => Some(Reason::ExplicitLto),
+        "instrument-coverage" | "instrument_coverage" | "profile-generate" | "profile-use" => {
+            Some(Reason::InstrumentationEnabled)
+        }
+        "debug-assertions" | "overflow-checks" if !matches!(value, "on" | "yes" | "true" | "y") => {
+            Some(Reason::CompatibilityExclusion)
+        }
+        "debug-assertions"
+        | "overflow-checks"
+        | "debuginfo"
+        | "metadata"
+        | "extra-filename"
+        | "codegen-units"
+        | "embed-bitcode"
+        | "panic"
+        | "split-debuginfo"
+        | "strip"
+        | "force-frame-pointers" => None,
+        _ => Some(Reason::UnclassifiedFlag),
+    }
+}
+
+/// Rustc 1.100 records the complete transitive crate list, including `MacrosOnly`,
+/// in each extern's metadata root. Inspect it before expansion without loading a dylib.
+pub(crate) fn may_expand_proc_macros(compiler: &rustc_interface::interface::Compiler) -> bool {
+    let sess = &compiler.sess;
+    let mut externs = sess.opts.externs.iter().peekable();
+    if externs.peek().is_none() {
+        return false;
+    }
+    let loader = compiler.codegen_backend.metadata_loader();
+    let kinds = ["root".to_owned()];
+    let mut listing = Vec::new();
+    externs.any(|(_, entry)| {
+        let Some(mut files) = entry.files() else {
+            return true;
+        };
+        files.any(|file| {
+            listing.clear();
+            let path = file.original();
+            if path.file_name().is_none()
+                || rustc_metadata::locator::list_file_metadata(
+                    &sess.target,
+                    path,
+                    &*loader,
+                    &mut listing,
+                    &kinds,
+                    sess.cfg_version,
+                )
+                .is_err()
+            {
+                return true;
+            }
+            let Ok(root) = std::str::from_utf8(&listing) else {
+                return true;
+            };
+            !root.lines().any(|line| line == "proc_macro false")
+                || root.lines().any(|line| line.contains(" kind MacrosOnly "))
+        })
+    })
+}
+
+pub(crate) fn external_abi(tcx: TyCtxt<'_>) -> bool {
+    use rustc_structures::CrateType;
+    if tcx
+        .crate_types()
+        .iter()
+        .any(|ty| !matches!(ty, CrateType::Executable | CrateType::Rlib))
+    {
+        return true;
+    }
+    tcx.hir_crate_items(())
+        .definitions()
+        .any(|id| match tcx.def_kind(id) {
+            DefKind::ForeignMod => true,
+            DefKind::Fn | DefKind::AssocFn => {
+                tcx.codegen_fn_attrs(id).contains_extern_indicator()
+                    || tcx.fn_sig(id).instantiate_identity().skip_norm_wip().abi()
+                        != ExternAbi::Rust
+            }
+            _ => false,
+        })
+}

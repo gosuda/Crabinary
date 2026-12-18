@@ -1,0 +1,1419 @@
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use super::AdapterClient;
+use crate::adapter::{
+    ArtifactKind, CodegenPath, CompileUnitRequest, ConfigId, DepReadKind, DevPolicyVersion,
+    DocumentSymbolsPayload, FallbackReason, InspectOverlayRequest, LocationsPayload, OverlayQuery,
+    PassMask, SavedDisk, SnapshotHash, UnitId, locate_adapter_bin,
+};
+use crate::wire::{StrListView, WireWriter};
+
+mod renew;
+
+struct Workspace(PathBuf);
+
+impl Workspace {
+    fn new(name: &str) -> Self {
+        let dir = std::env::temp_dir().join(format!("worker-{name}-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        Self(dir)
+    }
+
+    fn path(&self) -> &str {
+        self.0.to_str().unwrap()
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn list<'a>(items: &[&str], buf: &'a mut Vec<u8>) -> StrListView<'a> {
+    let mut writer = WireWriter::clear(buf);
+    for item in items {
+        writer.write_str(item).unwrap();
+    }
+    StrListView::from_raw(u32::try_from(items.len()).unwrap(), buf).unwrap()
+}
+
+pub(super) fn adapter_binary() -> &'static Path {
+    static BIN: std::sync::LazyLock<PathBuf> = std::sync::LazyLock::new(|| {
+        if std::env::var_os("CRABINARY_ADAPTER_BIN").is_some() {
+            return locate_adapter_bin().unwrap();
+        }
+        let status = Command::new(env!("CARGO"))
+            .args([
+                "build",
+                "--locked",
+                "--offline",
+                "-p",
+                "crabinary-rustc-1-100",
+                "--bin",
+                "crabinary-rustc-1-100",
+            ])
+            .current_dir(env!("CARGO_MANIFEST_DIR"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        let target = std::env::var_os("CARGO_TARGET_DIR").map_or_else(
+            || Path::new(env!("CARGO_MANIFEST_DIR")).join("target"),
+            PathBuf::from,
+        );
+        let binary = target.join("debug/crabinary-rustc-1-100");
+        assert!(binary.is_file());
+        binary
+    });
+    &BIN
+}
+
+fn worker(role: &str) -> AdapterClient {
+    AdapterClient::spawn_with_args(adapter_binary(), &["--worker", role]).unwrap()
+}
+
+fn overlay<'a>(
+    ws: &'a Workspace,
+    text: &'a str,
+    query: OverlayQuery<'a>,
+) -> InspectOverlayRequest<'a> {
+    InspectOverlayRequest {
+        session_id: 8,
+        request_id: 9,
+        document_generation: 4,
+        base: SavedDisk(SnapshotHash::hash_bytes(b"base")),
+        overlay_hash: SnapshotHash::hash_bytes(text.as_bytes()),
+        document_path: "lib.rs",
+        document_version: 3,
+        document_text: text,
+        workspace_root: ws.path(),
+        trusted: false,
+        rustc_args: StrListView::EMPTY,
+        query,
+    }
+}
+
+#[test]
+fn syntax_rejects_forged_stale_and_closed_document_versions_without_replacing_text() {
+    let mut worker = worker("syntax");
+    let ws = Workspace::new("syntax");
+    let req = overlay(&ws, "pub struct Live;", OverlayQuery::DocumentSymbols);
+    let first = worker.inspect_overlay(&req).unwrap();
+    assert_eq!(
+        DocumentSymbolsPayload::from_payload_bytes(&first.payload)
+            .unwrap()
+            .0[0]
+            .name,
+        "Live"
+    );
+    let other = overlay(&ws, "struct Stale;", OverlayQuery::DocumentSymbols);
+    for bad in [
+        InspectOverlayRequest {
+            overlay_hash: req.overlay_hash,
+            document_version: 4,
+            ..other
+        },
+        InspectOverlayRequest {
+            document_version: 2,
+            ..other
+        },
+        InspectOverlayRequest {
+            document_generation: 3,
+            document_version: 99,
+            ..other
+        },
+        other,
+    ] {
+        assert!(worker.inspect_overlay(&bad).is_err());
+    }
+    assert_eq!(worker.inspect_overlay(&req).unwrap(), first);
+    worker.close_overlay(8, "lib.rs").unwrap();
+    assert!(worker.inspect_overlay(&req).is_err());
+    let reopened = InspectOverlayRequest {
+        document_generation: 5,
+        document_version: 1,
+        ..other
+    };
+    let result = worker.inspect_overlay(&reopened).unwrap();
+    assert_eq!(
+        DocumentSymbolsPayload::from_payload_bytes(&result.payload)
+            .unwrap()
+            .0[0]
+            .name,
+        "Stale"
+    );
+    let incomplete = overlay(&ws, "fn incomplete( {", OverlayQuery::SyntaxDiagnostics);
+    let answer = worker
+        .inspect_overlay(&InspectOverlayRequest {
+            session_id: 10,
+            ..incomplete
+        })
+        .unwrap();
+    assert!(!answer.complete && answer.diagnostics.iter().any(|d| d.severity == 1));
+    worker.shutdown().unwrap();
+}
+
+#[test]
+fn syntax_diagnostics_locate_the_virtual_document_at_the_original_crlf_eof() {
+    let ws = Workspace::new("syntax-eof");
+    let mut syntax = worker("syntax");
+    let text = "pub fn broken() {\r\n";
+    let reply = syntax
+        .inspect_overlay(&overlay(&ws, text, OverlayQuery::SyntaxDiagnostics))
+        .unwrap();
+    let end = u32::try_from(text.len()).unwrap();
+    assert!(
+        !reply.complete
+            && reply.diagnostics.iter().any(|d| {
+                d.severity == 1
+                    && Path::new(&d.file) == ws.0.join("lib.rs")
+                    && (d.byte_start, d.byte_end) == (end, end)
+            }),
+        "{:?}",
+        reply.diagnostics
+    );
+    syntax.shutdown().unwrap();
+}
+
+#[test]
+fn semantic_worker_limits_arguments_and_serves_only_current_in_memory_text() {
+    let mut worker = worker("semantic");
+    let ws = Workspace::new("semantic");
+    let text = "pub fn live() {}\r\npub fn other() { live(); }";
+    let req = overlay(
+        &ws,
+        text,
+        OverlayQuery::Definition {
+            byte_offset: u32::try_from(text.rfind("live").unwrap()).unwrap(),
+        },
+    );
+    for flag in [
+        "--emit=link",
+        "-Clinker=/bin/false",
+        "--extern=dummy=/absent.rlib",
+        "-Ldependency=.",
+        "--print=sysroot",
+    ] {
+        let mut args = Vec::new();
+        assert!(
+            worker
+                .inspect_overlay(&InspectOverlayRequest {
+                    rustc_args: list(&[flag], &mut args),
+                    ..req
+                })
+                .is_err(),
+            "{flag}"
+        );
+    }
+    let first = worker.inspect_overlay(&req).unwrap();
+    assert!(first.complete, "{:?}", first.diagnostics);
+    let links = LocationsPayload::from_payload_bytes(&first.payload).unwrap();
+    assert_eq!(links.0.len(), 1);
+    assert_eq!((links.0[0].byte_start, links.0[0].byte_end), (7, 11));
+    let incomplete = overlay(
+        &ws,
+        "fn broken() { let x: u8 = true; }",
+        OverlayQuery::SemanticDiagnostics,
+    );
+    let answer = worker
+        .inspect_overlay(&InspectOverlayRequest {
+            document_version: 4,
+            ..incomplete
+        })
+        .unwrap();
+    assert!(
+        !answer.complete
+            && answer
+                .diagnostics
+                .iter()
+                .any(|d| d.code.as_deref() == Some("E0308"))
+    );
+    assert!(fs::read_dir(&ws.0).unwrap().next().is_none());
+    assert!(worker.probe_cargo_layout(ws.path(), None, false).is_err());
+    worker.shutdown().unwrap();
+}
+
+#[test]
+fn damaged_frame_exits_nonzero_instead_of_claiming_success() {
+    let mut child = Command::new(adapter_binary())
+        .arg("--ipc")
+        .stdin(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child.stdin.take().unwrap().write_all(&[1, 0]).unwrap();
+    assert!(!child.wait_with_output().unwrap().status.success());
+}
+
+fn compile<'a>(ws: &'a Workspace, src: &'a Path, args: StrListView<'a>) -> CompileUnitRequest<'a> {
+    CompileUnitRequest {
+        unit_id: UnitId(SnapshotHash::hash_bytes(b"probe")),
+        config_id: ConfigId(SnapshotHash::hash_bytes(b"dev")),
+        snapshot: SavedDisk(SnapshotHash::hash_bytes(b"disk")),
+        codegen_path: CodegenPath::DevPolicy {
+            version: DevPolicyVersion::V1,
+            passes: PassMask::ALL,
+        },
+        crate_name: "probe",
+        crate_root: src.to_str().unwrap(),
+        out_dir: ws.path(),
+        emit_kind: "link",
+        sysroot: None,
+        rustc_args: args,
+        env_pairs: StrListView::EMPTY,
+        extern_rlibs: StrListView::EMPTY,
+        repack_svh: None,
+        dev_queries: None,
+        check_only: false,
+    }
+}
+
+fn assert_rustc_diagnostics(name: &str, format: &str) {
+    let ws = Workspace::new(name);
+    let src = ws.0.join("main.rs");
+    fs::write(&src, "fn main() {\n    let _: i32 = false;\n}\n").unwrap();
+    let flags = ["--edition=2024", format];
+    let reference = Command::new("rustc")
+        .current_dir(&ws.0)
+        .arg(&src)
+        .args(["--crate-name=probe", "--emit=metadata"])
+        .args(flags)
+        .output()
+        .unwrap();
+    let expected = String::from_utf8(reference.stderr).unwrap();
+    assert!(!reference.status.success() && expected.contains("E0308"));
+    let mut args = Vec::new();
+    let request = CompileUnitRequest {
+        emit_kind: "metadata",
+        check_only: true,
+        ..compile(&ws, &src, list(&flags, &mut args))
+    };
+    let mut client = AdapterClient::spawn_binary(adapter_binary()).unwrap();
+    let result = client.compile_unit(&request).unwrap();
+    assert!(!result.success && result.artifacts.is_empty());
+    assert_eq!(result.stderr, expected);
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn compiler_diagnostics_preserve_rustc_source_labels_and_locations() {
+    assert_rustc_diagnostics("human-errors", "--error-format=human");
+}
+
+#[test]
+fn compiler_diagnostics_preserve_rustc_json_records() {
+    assert_rustc_diagnostics("json-errors", "--error-format=json");
+}
+
+#[test]
+fn compiler_option_errors_match_rustc_only_on_the_wire_and_leave_the_worker_usable() {
+    use crate::adapter::{AdapterRequest, AdapterResponse};
+    use crate::wire::{DEFAULT_MAX_FRAME_BYTES, WireReader, read_frame, write_frame};
+
+    let ws = Workspace::new("option-errors");
+    let src = ws.0.join("main.rs");
+    let out = ws.0.join("out");
+    fs::write(&src, "fn main() {}\n").unwrap();
+    let request = CompileUnitRequest {
+        emit_kind: "metadata",
+        check_only: true,
+        out_dir: out.to_str().unwrap(),
+        ..compile(&ws, &src, StrListView::EMPTY)
+    };
+    let mut child = Command::new(adapter_binary())
+        .arg("--ipc")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut bytes = Vec::new();
+    let mut exchange = |request: AdapterRequest<'_>| {
+        request.encode(&mut WireWriter::clear(&mut bytes)).unwrap();
+        write_frame(child.stdin.as_mut().unwrap(), &bytes).unwrap();
+        let frame = read_frame(
+            child.stdout.as_mut().unwrap(),
+            &mut bytes,
+            DEFAULT_MAX_FRAME_BYTES,
+        )
+        .unwrap()
+        .unwrap();
+        let mut reader = WireReader::new(frame);
+        let reply = AdapterResponse::decode(&mut reader).unwrap();
+        reader.finish().unwrap();
+        reply
+    };
+    let mut args = Vec::new();
+    for flags in [
+        &["--edition=2099"][..],
+        &["--error-format=json", "--edition=2099"],
+        &["-Copt-level=wrong"],
+        &["--error-format=json", "-Copt-level=wrong"],
+        &["--unknown-compiler-option"],
+        &["--target=unknown-crabinary-target"],
+    ] {
+        let reference = Command::new("rustc")
+            .current_dir(&ws.0)
+            .arg(&src)
+            .args(["--crate-name=probe", "--emit=metadata"])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(
+            !reference.status.success() && !reference.stderr.is_empty(),
+            "{flags:?}"
+        );
+        let reply = exchange(AdapterRequest::CompileUnit(CompileUnitRequest {
+            rustc_args: list(flags, &mut args),
+            ..request
+        }));
+        let AdapterResponse::Compiled(failed) = reply else {
+            panic!("expected compiler diagnostics for {flags:?}, got {reply:?}");
+        };
+        assert!(!failed.success && failed.artifacts.is_empty());
+        assert_eq!(Some(failed.exit_code), reference.status.code());
+        assert_eq!(
+            failed.stderr,
+            String::from_utf8(reference.stderr).unwrap(),
+            "{flags:?}"
+        );
+        assert!(out.read_dir().unwrap().next().is_none());
+        assert_eq!(
+            exchange(AdapterRequest::Ping { nonce: 37 }),
+            AdapterResponse::Pong { nonce: 37 }
+        );
+    }
+    let AdapterResponse::Compiled(built) = exchange(AdapterRequest::CompileUnit(request)) else {
+        panic!("worker did not compile valid input after option failures");
+    };
+    assert!(built.success && built.stderr.is_empty(), "{}", built.stderr);
+    assert_eq!(built.artifacts.len(), 1);
+    assert_eq!(built.artifacts[0].kind, ArtifactKind::Rmeta);
+    assert!(Path::new(&built.artifacts[0].path).is_file());
+    assert_eq!(
+        exchange(AdapterRequest::Shutdown),
+        AdapterResponse::Pong { nonce: 0 }
+    );
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn compile_records_positive_and_absent_inputs_and_refuses_stale_or_failed_outputs() {
+    let ws = Workspace::new("outputs");
+    let src = ws.0.join("main.rs");
+    let stale = ws.0.join("probe-stale.dwo");
+    fs::write(&stale, b"not produced by rustc").unwrap();
+    fs::write(&src, "fn main() { assert_eq!(env!(\"CRABINARY_TEST_READ\"), \"yes\"); assert!(option_env!(\"CRABINARY_TEST_MISSING\").is_none()); } ").unwrap();
+    let mut args = Vec::new();
+    let mut env = Vec::new();
+    let mut req = compile(
+        &ws,
+        &src,
+        list(
+            &["--edition=2024", "--crate-type=bin", "-Cdebuginfo=2"],
+            &mut args,
+        ),
+    );
+    req.env_pairs = list(&["CRABINARY_TEST_READ", "yes"], &mut env);
+    let mut client = AdapterClient::spawn_binary(adapter_binary()).unwrap();
+    let built = client.compile_unit(&req).unwrap();
+    assert!(built.success, "{}", built.stderr);
+    assert!(!built.read_log.is_ordered());
+    let (position, barrier) = built
+        .read_log
+        .first_changed(|_| panic!("unverified order must not expose any read"))
+        .unwrap();
+    assert_eq!((position, barrier.kind), (0, DepReadKind::Unordered));
+    assert!(built.read_log.iter().any(|e| e.kind == DepReadKind::EnvVar
+        && e.key == "CRABINARY_TEST_READ"
+        && e.value_hash == Some(SnapshotHash::hash_bytes(b"yes"))));
+    assert!(
+        built
+            .read_log
+            .iter()
+            .any(|e| e.kind == DepReadKind::AbsentEnvVar
+                && e.key == "CRABINARY_TEST_MISSING"
+                && e.value_hash.is_none())
+    );
+    assert!(
+        built
+            .read_log
+            .iter()
+            .any(|e| e.kind == DepReadKind::SourceFile && e.key == req.crate_root)
+    );
+    assert_eq!(built.artifacts.len(), 1);
+    assert_eq!(built.artifacts[0].kind, ArtifactKind::Executable);
+    assert!(
+        Command::new(&built.artifacts[0].path)
+            .status()
+            .unwrap()
+            .success()
+    );
+    req.env_pairs = StrListView::EMPTY;
+    let failed = client.compile_unit(&req).unwrap();
+    assert!(!failed.success && failed.exit_code != 0 && failed.artifacts.is_empty());
+    assert_eq!(fs::read(stale).unwrap(), b"not produced by rustc");
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn requested_codegen_flags_win_over_negotiated_dev_path_and_check_never_links() {
+    let ws = Workspace::new("policy");
+    let src = ws.0.join("main.rs");
+    fs::write(&src, "fn main() { assert!(!cfg!(debug_assertions)); let x = std::hint::black_box(255u8); assert_eq!(x + 1, 0); }").unwrap();
+    let mut args = Vec::new();
+    let req = compile(
+        &ws,
+        &src,
+        list(
+            &[
+                "--edition=2024",
+                "--crate-type=bin",
+                "-C",
+                "opt-level=1",
+                "-Cdebug-assertions=no",
+                "-Coverflow-checks=no",
+            ],
+            &mut args,
+        ),
+    );
+    let mut client = AdapterClient::spawn_binary(adapter_binary()).unwrap();
+    let built = client.compile_unit(&req).unwrap();
+    assert!(built.success, "{}", built.stderr);
+    assert_eq!(
+        built.codegen_path,
+        CodegenPath::Reference(FallbackReason::UserOptLevelOverride)
+    );
+    assert!(Command::new(ws.0.join("probe")).status().unwrap().success());
+    fs::remove_file(ws.0.join("probe")).unwrap();
+    let check = CompileUnitRequest {
+        check_only: true,
+        ..req
+    };
+    assert!(client.compile_unit(&check).is_err());
+    assert!(!ws.0.join("probe").exists());
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn missing_companion_and_changed_auto_traits_force_fresh_svh_across_processes() {
+    let ws = Workspace::new("prior");
+    let dir = Workspace::new("rebuild");
+    let src = ws.0.join("lib.rs");
+    let mut args = Vec::new();
+    let mut req = compile(
+        &ws,
+        &src,
+        list(
+            &[
+                "--edition=2024",
+                "--crate-type=rlib",
+                "-Cdebuginfo=2",
+                "-Csplit-debuginfo=unpacked",
+            ],
+            &mut args,
+        ),
+    );
+    req.emit_kind = "link,metadata";
+    fs::write(&src, "pub struct Handle(std::sync::Arc<u32>); #[inline(never)] pub fn get(h: &Handle) -> u32 { *h.0 }").unwrap();
+    let mut worker = AdapterClient::spawn_binary(adapter_binary()).unwrap();
+    let prior = worker.compile_unit(&req).unwrap();
+    assert!(prior.success, "{}", prior.stderr);
+    worker.shutdown().unwrap();
+    let dwo = prior
+        .artifacts
+        .iter()
+        .find(|a| a.kind == ArtifactKind::Dwo && a.mandatory)
+        .unwrap();
+    let bytes = fs::read(&dwo.path).unwrap();
+    let mut worker = AdapterClient::spawn_binary(adapter_binary()).unwrap();
+    req.out_dir = dir.path();
+    req.repack_svh = Some(prior.repack_evidence(req.config_id, ws.path()).unwrap());
+    let same = worker.compile_unit(&req).unwrap();
+    assert!(
+        same.success && same.svh_repacked,
+        "{} {:?} {:?}",
+        same.stderr,
+        same.i10,
+        prior.i10
+    );
+    fs::remove_file(&dwo.path).unwrap();
+    let missing = worker.compile_unit(&req).unwrap();
+    assert!(missing.success && !missing.svh_repacked);
+    fs::write(&dwo.path, b"corrupt companion").unwrap();
+    let corrupt = worker.compile_unit(&req).unwrap();
+    assert!(corrupt.success && !corrupt.svh_repacked);
+    fs::write(&dwo.path, bytes).unwrap();
+    fs::write(&src, "pub struct Handle(std::rc::Rc<u32>); #[inline(never)] pub fn get(h: &Handle) -> u32 { *h.0 }").unwrap();
+    let changed = worker.compile_unit(&req).unwrap();
+    assert!(changed.success && !changed.svh_repacked);
+    assert_ne!(prior.i09.auto_traits_hash, changed.i09.auto_traits_hash);
+    let dep = dir.0.join("libprobe.rlib");
+    let app = ws.0.join("main.rs");
+    fs::write(
+        &app,
+        "fn require<T: Send>() {} fn main() { require::<probe::Handle>(); }",
+    )
+    .unwrap();
+    let mut externs = Vec::new();
+    let mut args = Vec::new();
+    let mut dependent = compile(
+        &ws,
+        &app,
+        list(&["--edition=2024", "--crate-type=bin"], &mut args),
+    );
+    dependent.crate_name = "consumer";
+    dependent.extern_rlibs = list(&["probe", dep.to_str().unwrap()], &mut externs);
+    let rejection = worker.compile_unit(&dependent).unwrap();
+    assert!(
+        !rejection.success
+            && rejection.stderr.contains("E0277")
+            && rejection.stderr.contains("Send")
+            && rejection.stderr.contains("main.rs:1:"),
+        "{}",
+        rejection.stderr
+    );
+    worker.shutdown().unwrap();
+}
+
+#[test]
+fn offline_layout_matches_vendor_identity_and_rejects_wrong_versions() {
+    let ws = Workspace::new("vendor");
+    let home = Workspace::new("home");
+    let vendor = ws.0.join("vendor/fixture");
+    fs::create_dir_all(&vendor).unwrap();
+    let path = vendor.join("Cargo.toml");
+    fs::write(
+        &path,
+        "[package]\nname = \"fixture\"\nversion = \"2.1.0\"\n",
+    )
+    .unwrap();
+    let source = "registry+https://example.invalid/custom";
+    fs::create_dir_all(ws.0.join(".cargo")).unwrap();
+    fs::write(ws.0.join(".cargo/config.toml"), "[source.custom]\nregistry = \"https://example.invalid/custom\"\nreplace-with = \"local\"\n[source.local]\ndirectory = \"vendor\"\n").unwrap();
+    let package_hash = "1".repeat(64);
+    fs::write(vendor.join(".cargo-checksum.json"), format!(r#"{{"files":{{"Cargo.toml":"50c21c0cd126fa722c94c110947812070c046ddf25b415c1cb34f7af13e33db3"}},"package":"{package_hash}"}}"#)).unwrap();
+    let lock = format!(
+        "version = 4\n[[package]]\nname = \"fixture\"\nversion = \"2.1.0\"\nsource = \"{source}\"\nchecksum = \"{package_hash}\"\n[[package]]\nname = \"fixture\"\nversion = \"1.0.0\"\nsource = \"{source}\"\nchecksum = \"{package_hash}\"\n"
+    );
+    fs::write(ws.0.join("Cargo.lock"), lock).unwrap();
+    let mut worker = AdapterClient::spawn_binary(adapter_binary()).unwrap();
+    let layout = worker
+        .probe_cargo_layout(ws.path(), Some(home.path()), false)
+        .unwrap();
+    assert_eq!(
+        layout.manifests,
+        [crate::adapter::DependencyManifestPath {
+            name: "fixture".to_owned(),
+            version: "2.1.0".to_owned(),
+            source: source.to_owned(),
+            path: path.display().to_string()
+        }]
+    );
+    worker.shutdown().unwrap();
+}
+
+#[test]
+fn syntax_recovers_completed_items_and_semantic_rename_never_replaces_path_prefixes() {
+    let ws = Workspace::new("recovery");
+    let mut syntax = worker("syntax");
+    let partial = "pub struct Survives;\r\nfn unfinished(";
+    let result = syntax
+        .inspect_overlay(&overlay(&ws, partial, OverlayQuery::DocumentSymbols))
+        .unwrap();
+    assert!(!result.complete);
+    let symbols = DocumentSymbolsPayload::from_payload_bytes(&result.payload).unwrap();
+    assert!(symbols.0.iter().any(|item| item.name == "Survives"));
+    syntax.shutdown().unwrap();
+    let mut semantic = worker("semantic");
+    let text = "mod math { pub fn add() {} }\r\npub fn f() { math::add(); }";
+    let query = OverlayQuery::Rename {
+        byte_offset: u32::try_from(text.rfind("add").unwrap()).unwrap(),
+        new_name: "sum",
+    };
+    let mut req = overlay(&ws, text, query);
+    req.trusted = true;
+    let answer = semantic.inspect_overlay(&req).unwrap();
+    let rename = crate::adapter::RenamePayload::from_payload_bytes(&answer.payload).unwrap();
+    assert!(answer.complete && rename.refusal_reason.is_none());
+    assert_eq!(rename.edits.len(), 2);
+    for edit in rename.edits {
+        assert_eq!(
+            &text[edit.byte_start as usize..edit.byte_end as usize],
+            "add"
+        );
+        assert_eq!(edit.expected_file_hash, Some(req.overlay_hash));
+    }
+    semantic.shutdown().unwrap();
+}
+
+#[test]
+fn native_routes_preserve_external_abi_and_distinguish_test_from_check() {
+    let ws = Workspace::new("abi");
+    let src = ws.0.join("lib.rs");
+    fs::write(&src, "#![crate_type = \"cdylib\"]\npub fn hidden() {}").unwrap();
+    let mut args = Vec::new();
+    let req = compile(&ws, &src, list(&["--edition=2024"], &mut args));
+    let mut client = AdapterClient::spawn_binary(adapter_binary()).unwrap();
+    let external = client.compile_unit(&req).unwrap();
+    assert!(external.success, "{}", external.stderr);
+    assert_eq!(
+        external.codegen_path,
+        CodegenPath::Reference(FallbackReason::ExternalAbiBoundary)
+    );
+    fs::write(&src, "#[cfg(test)] #[test] fn checks() { let n=std::hint::black_box(255u8); assert!(std::panic::catch_unwind(|| n + 1).is_err()); }").unwrap();
+    let mut test_args = Vec::new();
+    let test = CompileUnitRequest {
+        rustc_args: list(
+            &["--edition=2024", "--test", "-Cdebuginfo=2"],
+            &mut test_args,
+        ),
+        ..req
+    };
+    let checked = client
+        .compile_unit(&CompileUnitRequest {
+            check_only: true,
+            emit_kind: "metadata",
+            ..test
+        })
+        .unwrap();
+    assert!(
+        checked.success
+            && checked
+                .artifacts
+                .iter()
+                .all(|f| f.kind == ArtifactKind::Rmeta),
+        "{}",
+        checked.stderr
+    );
+    assert!(!ws.0.join("probe").exists());
+    let harness = client.compile_unit(&test).unwrap();
+    assert!(harness.success, "{}", harness.stderr);
+    assert_eq!(harness.codegen_path, test.codegen_path);
+    let ran = Command::new(ws.0.join("probe"))
+        .args(["--exact", "checks"])
+        .output()
+        .unwrap();
+    assert!(ran.status.success() && String::from_utf8_lossy(&ran.stdout).contains("1 passed"));
+    fs::write(
+        &src,
+        "fn unused() { let owned = String::new(); drop(owned); drop(owned); }",
+    )
+    .unwrap();
+    let rejected = client.compile_unit(&test).unwrap();
+    assert!(
+        !rejected.success && rejected.artifacts.is_empty() && rejected.stderr.contains("E0382"),
+        "{}",
+        rejected.stderr
+    );
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn navigation_does_not_typecheck_unrelated_bodies_or_hide_errors_from_diagnostics() {
+    let ws = Workspace::new("local-typeck");
+    fs::write(
+        ws.0.join("other.rs"),
+        "fn unrelated() { let _: u32 = false; }",
+    )
+    .unwrap();
+    let text = "mod other; pub fn target() -> u8 { 1 } pub fn f() -> u8 { target() }";
+    let mut semantic = worker("semantic");
+    let req = overlay(
+        &ws,
+        text,
+        OverlayQuery::Definition {
+            byte_offset: u32::try_from(text.rfind("target").unwrap()).unwrap(),
+        },
+    );
+    let local = semantic.inspect_overlay(&req).unwrap();
+    assert!(local.complete, "{:?}", local.diagnostics);
+    let links = LocationsPayload::from_payload_bytes(&local.payload).unwrap();
+    let target = &links.0[0];
+    assert_eq!(
+        &text[target.byte_start as usize..target.byte_end as usize],
+        "target"
+    );
+    let diagnostics = semantic
+        .inspect_overlay(&InspectOverlayRequest {
+            query: OverlayQuery::SemanticDiagnostics,
+            ..req
+        })
+        .unwrap();
+    assert!(
+        !diagnostics.complete
+            && diagnostics
+                .diagnostics
+                .iter()
+                .any(|d| d.code.as_deref() == Some("E0308"))
+    );
+    semantic.shutdown().unwrap();
+}
+
+#[test]
+fn closed_source_drift_rejects_every_rename_edit_even_when_the_identifier_is_unchanged() {
+    let ws = Workspace::new("closed-drift");
+    let helper = ws.0.join("helper.rs");
+    fs::write(&helper, "pub fn source() -> u32 { 1 }").unwrap();
+    let text = "mod helper; pub fn get() -> u32 { helper::source() }";
+    let mut worker = worker("semantic");
+    let query = OverlayQuery::Rename {
+        byte_offset: u32::try_from(text.find("source").unwrap()).unwrap(),
+        new_name: "replacement",
+    };
+    let req = overlay(&ws, text, query);
+    let mut rename = || {
+        let reply = worker.inspect_overlay(&req).unwrap();
+        crate::adapter::RenamePayload::from_payload_bytes(&reply.payload).unwrap()
+    };
+    let ready = rename();
+    assert_eq!(ready.edits.len(), 2);
+    assert!(ready.edits.iter().any(|edit| edit.expected_file_hash
+        == Some(SnapshotHash::hash_bytes(b"pub fn source() -> u32 { 1 }"))));
+    fs::write(&helper, "pub fn source() -> u32 { 2 }").unwrap();
+    let rejected = rename();
+    assert!(rejected.edits.is_empty() && rejected.refusal_reason.is_some());
+    worker.shutdown().unwrap();
+}
+
+#[test]
+fn repair_syntax_distinguishes_leading_parents_but_not_in_root_cancellation() {
+    use crate::adapter::UnsavedOverlay;
+    let mut syntax = worker("syntax");
+    let document = |path: &str, text: &str| {
+        UnsavedOverlay::new(
+            SavedDisk(SnapshotHash::hash_bytes(b"base")),
+            8,
+            4,
+            PathBuf::from(path),
+            3,
+            text.to_owned(),
+        )
+    };
+    syntax
+        .sync_overlay(&document("lib.rs", "struct Here;"))
+        .unwrap();
+    syntax
+        .sync_overlay(&document("../../lib.rs", "struct Elsewhere;"))
+        .unwrap();
+    assert!(
+        syntax
+            .sync_overlay(&document("a/../lib.rs", "struct Conflict;"))
+            .is_err()
+    );
+    syntax.shutdown().unwrap();
+}
+
+#[test]
+fn repair_syntax_uses_requested_edition_for_initial_and_recovery_parses() {
+    let mut syntax = worker("syntax");
+    let ws = Workspace::new("syntax-editions");
+    for (version, flag, accepted) in [
+        (4, &["--edition=2021"][..], true),
+        (5, &["--edition", "2024"][..], false),
+        (6, &["--edition", "2021"][..], true),
+    ] {
+        let mut args = Vec::new();
+        let req = InspectOverlayRequest {
+            document_version: version * 2,
+            rustc_args: list(flag, &mut args),
+            ..overlay(&ws, "pub fn gen() {}", OverlayQuery::SyntaxDiagnostics)
+        };
+        let parsed = syntax.inspect_overlay(&req).unwrap();
+        assert_eq!(parsed.complete, accepted, "{:?}", parsed.diagnostics);
+        assert_eq!(
+            parsed.diagnostics.iter().any(|d| d.severity == 1),
+            !accepted
+        );
+        if accepted {
+            let recovered = syntax
+                .inspect_overlay(&InspectOverlayRequest {
+                    document_version: version * 2 + 1,
+                    rustc_args: req.rustc_args,
+                    ..overlay(
+                        &ws,
+                        "pub fn gen() {} fn unfinished(",
+                        OverlayQuery::DocumentSymbols,
+                    )
+                })
+                .unwrap();
+            assert!(!recovered.complete);
+            assert!(
+                DocumentSymbolsPayload::from_payload_bytes(&recovered.payload)
+                    .unwrap()
+                    .0
+                    .iter()
+                    .any(|s| s.name == "gen")
+            );
+        }
+    }
+    syntax.shutdown().unwrap();
+}
+
+#[test]
+fn repair_rename_validates_keywords_in_the_active_edition() {
+    let mut semantic = worker("semantic");
+    let ws = Workspace::new("rename-edition");
+    for (flag, accepted) in [("--edition=2021", true), ("--edition=2024", false)] {
+        let mut args = Vec::new();
+        let req = InspectOverlayRequest {
+            rustc_args: list(&[flag], &mut args),
+            ..overlay(
+                &ws,
+                "pub fn old() {}",
+                OverlayQuery::Rename {
+                    byte_offset: 7,
+                    new_name: "gen",
+                },
+            )
+        };
+        let reply = semantic.inspect_overlay(&req).unwrap();
+        let payload = crate::adapter::RenamePayload::from_payload_bytes(&reply.payload).unwrap();
+        assert_eq!(payload.refusal_reason.is_none(), accepted);
+        assert_eq!(payload.edits.len(), usize::from(accepted));
+    }
+    semantic.shutdown().unwrap();
+}
+
+#[test]
+fn repair_rename_edits_each_import_and_reexport_and_recompiles() {
+    let mut semantic = worker("semantic");
+    let ws = Workspace::new("rename-import");
+    for (version, text, expected) in [
+        (
+            4,
+            "mod m { pub fn f() {} } use m::f; pub fn g() { f(); }",
+            "mod m { pub fn renamed() {} } use m::renamed; pub fn g() { renamed(); }",
+        ),
+        (
+            5,
+            "mod m { pub fn f() {} } mod api { pub use crate::m::{f}; } pub fn g() { api::f(); }",
+            "mod m { pub fn renamed() {} } mod api { pub use crate::m::{renamed}; } pub fn g() { api::renamed(); }",
+        ),
+    ] {
+        let req = InspectOverlayRequest {
+            document_version: version,
+            trusted: true,
+            ..overlay(
+                &ws,
+                text,
+                OverlayQuery::Rename {
+                    byte_offset: u32::try_from(text.find("f()").unwrap()).unwrap(),
+                    new_name: "renamed",
+                },
+            )
+        };
+        let reply = semantic.inspect_overlay(&req).unwrap();
+        let mut payload =
+            crate::adapter::RenamePayload::from_payload_bytes(&reply.payload).unwrap();
+        assert!(
+            reply.complete && payload.refusal_reason.is_none(),
+            "{payload:?}"
+        );
+        let mut edited = text.to_owned();
+        payload
+            .edits
+            .sort_by_key(|edit| std::cmp::Reverse(edit.byte_start));
+        for edit in payload.edits {
+            assert_eq!(edit.expected_file_hash, Some(req.overlay_hash));
+            edited.replace_range(
+                edit.byte_start as usize..edit.byte_end as usize,
+                &edit.new_text,
+            );
+        }
+        fs::write(ws.0.join("lib.rs"), &edited).unwrap();
+        let checked = Command::new("rustc")
+            .current_dir(&ws.0)
+            .args([
+                "--edition=2024",
+                "--crate-type=lib",
+                "--emit=metadata",
+                "lib.rs",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            checked.status.success(),
+            "{edited}\n{}",
+            String::from_utf8_lossy(&checked.stderr)
+        );
+        assert_eq!(edited, expected);
+    }
+    semantic.shutdown().unwrap();
+}
+
+#[test]
+fn repair_rename_refuses_the_whole_edit_for_aliases_or_expanded_references() {
+    let mut semantic = worker("semantic");
+    let ws = Workspace::new("rename-ambiguous");
+    for (version, text) in [
+        (4, "mod m { pub fn f() {} } pub use m::f as alias;"),
+        (
+            5,
+            "pub fn f() {} macro_rules! invoke { () => { f() } } pub fn g() { invoke!(); }",
+        ),
+        (
+            6,
+            "mod m { pub fn f() {} } use m::f as alias; pub fn g() { alias(); }",
+        ),
+    ] {
+        let req = InspectOverlayRequest {
+            document_version: version,
+            trusted: true,
+            ..overlay(
+                &ws,
+                text,
+                OverlayQuery::Rename {
+                    byte_offset: u32::try_from(text.find("f()").unwrap()).unwrap(),
+                    new_name: "renamed",
+                },
+            )
+        };
+        let reply = semantic.inspect_overlay(&req).unwrap();
+        let payload = crate::adapter::RenamePayload::from_payload_bytes(&reply.payload).unwrap();
+        assert!(
+            payload.refusal_reason.is_some() && payload.edits.is_empty(),
+            "{text}: {payload:?}"
+        );
+    }
+    semantic.shutdown().unwrap();
+}
+
+#[test]
+fn repair_completion_excludes_unrelated_bodies_later_lets_and_sibling_blocks() {
+    let mut semantic = worker("semantic");
+    let ws = Workspace::new("completion-locals");
+    let text = "mod sibling { fn inaccessible() {} } fn first(){ let hidden = 1; } fn second(arg:u8){ let prior = arg; { let gone = 2; } let here = 2; }";
+    let req = overlay(
+        &ws,
+        text,
+        OverlayQuery::Completion {
+            byte_offset: u32::try_from(text.find("let here").unwrap()).unwrap(),
+        },
+    );
+    let reply = semantic.inspect_overlay(&req).unwrap();
+    let payload = crate::adapter::CompletionPayload::from_payload_bytes(&reply.payload).unwrap();
+    for name in ["arg", "prior", "first"] {
+        assert!(
+            payload.items.iter().any(|i| i.label == name),
+            "{name}: {payload:?}"
+        );
+    }
+    assert!(
+        !payload.items.iter().any(|i| matches!(
+            i.label.as_str(),
+            "hidden" | "here" | "gone" | "inaccessible"
+        )),
+        "{payload:?}"
+    );
+    semantic.shutdown().unwrap();
+}
+
+#[test]
+fn repair_dot_completion_uses_resolved_shadow_and_only_accessible_receiver_methods() {
+    let mut semantic = worker("semantic");
+    let ws = Workspace::new("completion-shadow");
+    let text = "struct A; impl A { fn alpha(&self) {} } struct B; impl B { fn beta(&self) {} fn free() {} } fn f() { let x = A; { let x = B; x.beta(); } x.alpha(); }";
+    for (method, other) in [("beta", "alpha"), ("alpha", "beta")] {
+        let byte_offset = u32::try_from(text.rfind(method).unwrap()).unwrap();
+        let reply = semantic
+            .inspect_overlay(&overlay(
+                &ws,
+                text,
+                OverlayQuery::Completion { byte_offset },
+            ))
+            .unwrap();
+        let payload =
+            crate::adapter::CompletionPayload::from_payload_bytes(&reply.payload).unwrap();
+        assert!(
+            payload.items.iter().any(|i| i.label == method),
+            "{payload:?}"
+        );
+        assert!(
+            !payload
+                .items
+                .iter()
+                .any(|i| i.label == other || i.label == "free" || i.label == "f"),
+            "{payload:?}"
+        );
+    }
+    semantic.shutdown().unwrap();
+}
+
+#[test]
+fn repair_environment_selector_cuts_off_before_an_obsolete_include() {
+    let ws = Workspace::new("include-env");
+    let src = ws.0.join("lib.rs");
+    let old = ws.0.join("old.rs");
+    fs::write(&src, "include!(env!(\"GENERATED_RS\"));").unwrap();
+    fs::write(&old, "pub fn value() -> u32 { 1 }").unwrap();
+    fs::write(ws.0.join("new.rs"), "pub fn value() -> u32 { 2 }").unwrap();
+    let mut args = Vec::new();
+    let mut env = Vec::new();
+    let mut req = compile(
+        &ws,
+        &src,
+        list(&["--edition=2024", "--crate-type=rlib"], &mut args),
+    );
+    req.env_pairs = list(&["GENERATED_RS", "old.rs"], &mut env);
+    let mut client = AdapterClient::spawn_binary(adapter_binary()).unwrap();
+    let built = client.compile_unit(&req).unwrap();
+    assert!(built.success, "{}", built.stderr);
+    assert!(
+        built
+            .read_log
+            .iter()
+            .any(|entry| entry.kind == DepReadKind::EnvVar && entry.key == "GENERATED_RS")
+    );
+    assert!(
+        built
+            .read_log
+            .iter()
+            .any(|entry| Path::new(entry.key) == old)
+    );
+    fs::remove_file(&old).unwrap();
+    let changed = built.read_log.first_changed(|entry| {
+        assert_ne!(Path::new(entry.key), old, "obsolete include probed");
+        Some(
+            if entry.kind == DepReadKind::EnvVar && entry.key == "GENERATED_RS" {
+                Some(SnapshotHash::hash_bytes(b"new.rs"))
+            } else {
+                entry.value_hash
+            },
+        )
+    });
+    assert!(changed.is_some());
+    assert!(built.read_log.is_ordered());
+    assert_eq!(changed.unwrap().1.kind, DepReadKind::EnvVar);
+    let mut new_env = Vec::new();
+    req.env_pairs = list(&["GENERATED_RS", "new.rs"], &mut new_env);
+    let current = client.compile_unit(&req).unwrap();
+    assert!(
+        current.success
+            && current
+                .read_log
+                .iter()
+                .any(|entry| Path::new(entry.key) == ws.0.join("new.rs")),
+        "{}",
+        current.stderr
+    );
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn repair_vendor_requires_exact_replacement_and_locked_checksum_for_each_origin() {
+    use std::fmt::Write as _;
+    let ws = Workspace::new("vendor-origins");
+    let home = Workspace::new("origin-home");
+    let mut client = AdapterClient::spawn_binary(adapter_binary()).unwrap();
+    let manifest = "[package]\nname = \"codec\"\nversion = \"1.0.0\"\n";
+    let mut lock = String::from("version = 4\n");
+    let mut config = String::new();
+    for (origin, dir, digest) in [
+        ("one", "vendor", "a".repeat(64)),
+        ("two", "alt", "b".repeat(64)),
+    ] {
+        let path = ws.0.join(dir).join("codec");
+        fs::create_dir_all(&path).unwrap();
+        fs::write(path.join("Cargo.toml"), manifest).unwrap();
+        fs::write(path.join(".cargo-checksum.json"), format!(r#"{{"files":{{"Cargo.toml":"d84e601b7d164e1ec26be14248341b0fff97c6dd79cfca97c655db361e379cb6"}},"package":"{digest}"}}"#)).unwrap();
+        write!(lock, "[[package]]\nname = \"codec\"\nversion = \"1.0.0\"\nsource = \"registry+https://example.invalid/{origin}\"\nchecksum = \"{digest}\"\n").unwrap();
+        write!(config, "[source.{origin}]\nregistry = \"https://example.invalid/{origin}\"\nreplace-with = \"{dir}\"\n[source.{dir}]\ndirectory = \"{dir}\"\n").unwrap();
+    }
+    fs::write(ws.0.join("Cargo.lock"), lock).unwrap();
+    let mut probe = || client.probe_cargo_layout(ws.path(), Some(home.path()), false);
+    assert!(
+        probe().unwrap().manifests.is_empty(),
+        "unconfigured vendor is not a source"
+    );
+    fs::create_dir_all(ws.0.join(".cargo")).unwrap();
+    let cfg = ws.0.join(".cargo/config.toml");
+    fs::write(&cfg, &config).unwrap();
+    let found = probe().unwrap();
+    for (origin, dir) in [("one", "vendor"), ("two", "alt")] {
+        let item = found
+            .manifests
+            .iter()
+            .find(|m| m.source == format!("registry+https://example.invalid/{origin}"))
+            .unwrap();
+        assert_eq!(
+            Path::new(&item.path),
+            ws.0.join(dir).join("codec/Cargo.toml")
+        );
+    }
+    fs::write(
+        &cfg,
+        config.replace("replace-with = \"alt\"", "replace-with = \"vendor\""),
+    )
+    .unwrap();
+    assert!(
+        probe().is_err(),
+        "a replacement may not override the lock checksum"
+    );
+    fs::write(&cfg, format!("{config}\n[source.conflict]\nregistry = \"https://example.invalid/one\"\nreplace-with = \"alt\"\n")).unwrap();
+    assert!(probe().is_err(), "ambiguous replacement");
+    fs::write(&cfg, config).unwrap();
+    fs::write(
+        ws.0.join("vendor/codec/Cargo.toml"),
+        format!("{manifest}edition = \"2024\"\n"),
+    )
+    .unwrap();
+    assert!(
+        probe().is_err(),
+        "vendor checksum must cover the manifest bytes"
+    );
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn repair_same_host_registry_cache_cannot_impersonate_another_index() {
+    let ws = Workspace::new("same-host");
+    let home = Workspace::new("same-host-home");
+    let dir = home
+        .0
+        .join("registry/src/example.invalid-unrelated/codec-1.0.0");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(dir.join(".cargo-ok"), r#"{"v":1}"#).unwrap();
+    fs::write(
+        dir.join("Cargo.toml"),
+        "[package]\nname = \"codec\"\nversion = \"1.0.0\"\n",
+    )
+    .unwrap();
+    fs::write(ws.0.join("Cargo.lock"), format!("version = 4\n[[package]]\nname = \"codec\"\nversion = \"1.0.0\"\nsource = \"registry+https://example.invalid/custom\"\nchecksum = \"{}\"\n", "a".repeat(64))).unwrap();
+    let mut client = AdapterClient::spawn_binary(adapter_binary()).unwrap();
+    let found = client
+        .probe_cargo_layout(ws.path(), Some(home.path()), false)
+        .unwrap();
+    assert!(found.manifests.is_empty(), "{:?}", found.manifests);
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn repair_checked_mir_reuses_invariant_work_but_recomputes_cfg_and_new_bodies() {
+    use crate::adapter::DevMirQueries;
+    let ws = Workspace::new("dev-test-query");
+    let src = ws.0.join("lib.rs");
+    let source = r"
+        #[inline(never)] pub fn helper(n: u32) -> u32 { n + 1 }
+        #[inline(never)] pub fn branch() -> u32 { if cfg!(test) { 9 } else { 3 } }
+        #[cfg(test)] #[test] fn harness_only() { assert_eq!(helper(branch()), 10); }
+    ";
+    fs::write(&src, source).unwrap();
+    let mut dev_args = Vec::new();
+    let dev = compile(
+        &ws,
+        &src,
+        list(
+            &["--edition=2024", "--crate-type=rlib", "-Cmetadata=dev"],
+            &mut dev_args,
+        ),
+    );
+    let mut client = AdapterClient::spawn_binary(adapter_binary()).unwrap();
+    let lib = client.compile_unit(&dev).unwrap();
+    assert!(lib.success, "{}", lib.stderr);
+    client.shutdown().unwrap();
+    let mut test_args = Vec::new();
+    let test = CompileUnitRequest {
+        unit_id: UnitId(SnapshotHash::hash_bytes(b"unit-test")),
+        config_id: ConfigId(SnapshotHash::hash_bytes(b"harness")),
+        rustc_args: list(
+            &["--edition=2024", "--test", "-Cmetadata=harness"],
+            &mut test_args,
+        ),
+        dev_queries: Some(DevMirQueries(&lib.mir_queries.records)),
+        ..dev
+    };
+    let mut client = AdapterClient::spawn_binary(adapter_binary()).unwrap();
+    let built = client.compile_unit(&test).unwrap();
+    assert!(built.success && !built.svh_repacked, "{}", built.stderr);
+    assert_ne!(built.unit_id, lib.unit_id);
+    let has = |paths: &[String], name: &str| {
+        paths
+            .iter()
+            .any(|path| path.rsplit("::").next() == Some(name))
+    };
+    assert!(
+        has(&built.mir_queries.reused, "helper"),
+        "no checked dev hit: {:?}",
+        built.mir_queries
+    );
+    assert!(has(&lib.mir_queries.computed, "helper") && has(&lib.mir_queries.computed, "branch"));
+    assert!(!has(&built.mir_queries.computed, "helper"));
+    for fresh in ["branch", "harness_only"] {
+        assert!(
+            has(&built.mir_queries.computed, fresh) && !has(&built.mir_queries.reused, fresh),
+            "{:?}",
+            built.mir_queries
+        );
+    }
+    let run = Command::new(ws.0.join("probe"))
+        .args(["--exact", "harness_only"])
+        .output()
+        .unwrap();
+    assert!(run.status.success() && String::from_utf8_lossy(&run.stdout).contains("1 passed"));
+    let mut damaged = lib.mir_queries.records.clone();
+    *damaged.last_mut().unwrap() ^= 1;
+    let cold = client
+        .compile_unit(&CompileUnitRequest {
+            dev_queries: Some(DevMirQueries(&damaged)),
+            ..test
+        })
+        .unwrap();
+    assert!(
+        cold.success
+            && cold.mir_queries.reused.is_empty()
+            && has(&cold.mir_queries.computed, "helper")
+    );
+    fs::write(&src, source.replace("n + 1", "n + 2")).unwrap();
+    let changed = client.compile_unit(&test).unwrap();
+    assert!(
+        changed.success
+            && has(&changed.mir_queries.computed, "helper")
+            && !has(&changed.mir_queries.reused, "helper")
+    );
+    fs::write(
+        &src,
+        format!("{source}\n#[cfg(test)] fn unused() {{ let _: u8 = false; }}"),
+    )
+    .unwrap();
+    let error = client.compile_unit(&test).unwrap();
+    assert!(
+        !error.success && error.artifacts.is_empty() && error.stderr.contains("E0308"),
+        "{}",
+        error.stderr
+    );
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn repair_manifest_lints_keep_dev_eligibility_and_user_opt_level_zero_wins() {
+    let ws = Workspace::new("manifest-lints");
+    let src = ws.0.join("lib.rs");
+    fs::write(&src, "pub fn value() -> u32 { 7 }").unwrap();
+    let mut client = AdapterClient::spawn_binary(adapter_binary()).unwrap();
+    let mut flags = vec![
+        "--edition=2024",
+        "--crate-type=rlib",
+        "--allow=unused",
+        "--warn=missing_docs",
+        "--deny=unused_variables",
+        "--forbid=unsafe_code",
+        "--check-cfg",
+        "cfg(custom)",
+    ];
+    for overrides in [
+        &[][..],
+        &["--codegen", "opt-level=0"][..],
+        &["--codegen=opt-level=0"][..],
+    ] {
+        flags.extend_from_slice(overrides);
+        let mut buf = Vec::new();
+        let request = compile(&ws, &src, list(&flags, &mut buf));
+        let result = client.compile_unit(&request).unwrap();
+        assert!(result.success, "{}", result.stderr);
+        assert_eq!(
+            result.codegen_path,
+            if overrides.is_empty() {
+                request.codegen_path
+            } else {
+                CodegenPath::Reference(FallbackReason::UserOptLevelOverride)
+            }
+        );
+        flags.truncate(flags.len() - overrides.len());
+    }
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn repair_rename_refuses_unindexed_uses_and_shorthand_with_two_bindings() {
+    let mut semantic = worker("semantic");
+    let ws = Workspace::new("rename-unmapped");
+    for (version, text, cursor) in [
+        (
+            4,
+            "struct Pair { field: u8 } fn f(field: u8) -> Pair { Pair { field } }",
+            "field: u8)",
+        ),
+        (
+            5,
+            "pub fn old() {} macro_rules! trigger { () => { old() } }",
+            "old()",
+        ),
+        (
+            6,
+            "struct Pair { field: u8 } fn f(p: Pair) -> u8 { p.field }",
+            "field: u8",
+        ),
+    ] {
+        let req = InspectOverlayRequest {
+            document_version: version,
+            trusted: true,
+            ..overlay(
+                &ws,
+                text,
+                OverlayQuery::Rename {
+                    byte_offset: u32::try_from(text.find(cursor).unwrap()).unwrap(),
+                    new_name: "renamed",
+                },
+            )
+        };
+        let reply = semantic.inspect_overlay(&req).unwrap();
+        let payload = crate::adapter::RenamePayload::from_payload_bytes(&reply.payload).unwrap();
+        assert!(
+            payload.edits.is_empty() && payload.refusal_reason.is_some(),
+            "{text}: {payload:?}"
+        );
+    }
+    semantic.shutdown().unwrap();
+}
+
+#[test]
+fn repair_generated_inputs_validate_prebound_environment_before_source_files() {
+    let ws = Workspace::new("generated");
+    let src = ws.0.join("lib.rs");
+    fs::write(
+        &src,
+        "include!(concat!(env!(\"OUT_DIR\"), \"/generated.rs\"));",
+    )
+    .unwrap();
+    let generated = ws.0.join("generated.rs");
+    fs::write(&generated, "pub fn value() -> i32 { 9 }").unwrap();
+    let mut args = Vec::new();
+    let mut env = Vec::new();
+    let mut req = compile(
+        &ws,
+        &src,
+        list(&["--edition=2024", "--crate-type=rlib"], &mut args),
+    );
+    req.env_pairs = list(&["OUT_DIR", ws.path()], &mut env);
+    let mut client = AdapterClient::spawn_binary(adapter_binary()).unwrap();
+    let built = client.compile_unit(&req).unwrap();
+    assert!(built.success, "{}", built.stderr);
+    assert!(built.read_log.is_ordered());
+    let mut selected = false;
+    let mut observed = false;
+    let changed = built.read_log.first_changed(|entry| {
+        if entry.key == "OUT_DIR" {
+            assert_eq!(
+                entry.value_hash,
+                Some(SnapshotHash::hash_bytes(ws.path().as_bytes()))
+            );
+            selected = true;
+        } else if Path::new(entry.key) == generated {
+            assert!(selected);
+            observed = true;
+        }
+        Some(entry.value_hash)
+    });
+    assert!(observed && changed.is_none());
+    client.shutdown().unwrap();
+}

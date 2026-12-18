@@ -1,0 +1,510 @@
+use std::path::{Path, PathBuf};
+
+use crabinary::adapter::{InlayHintItem, OverlaySpan, SemanticTokenSpan};
+use rustc_hir as hir;
+use rustc_hir::def::Res;
+use rustc_hir::def_id::DefId;
+use rustc_hir::intravisit::{self as hir_visit, Visitor as HirVisitor};
+use rustc_middle::hir::nested_filter;
+use rustc_middle::ty::{self, TyCtxt};
+use rustc_span::source_map::SourceMap;
+use rustc_span::{FileName, Span};
+
+use super::{BodyScope, CallSite, DefTargetKey, HoverEntry, ResolvedDefInfo, SemanticIndex};
+use crate::overlay::normalize_overlay_path;
+
+mod scopes;
+
+fn def_key(tcx: TyCtxt<'_>, id: DefId) -> DefTargetKey {
+    DefTargetKey::Def(u128::from_le_bytes(tcx.def_path_hash(id).0.to_le_bytes()))
+}
+
+pub(super) fn extract_semantic_index_from_tcx(
+    tcx: TyCtxt<'_>,
+    ws_root: &Path,
+    local_document: Option<&Path>,
+) -> SemanticIndex {
+    let mut index = SemanticIndex {
+        has_errors: tcx.dcx().has_errors().is_some(),
+        ..SemanticIndex::default()
+    };
+    let sm = tcx.sess.source_map();
+
+    for local_def in tcx.hir_crate_items(()).definitions() {
+        let def_id = local_def.to_def_id();
+        let def_kind = tcx.def_kind(def_id);
+        if matches!(def_kind, hir::def::DefKind::Use) {
+            continue;
+        }
+        let Some(name_sym) = tcx.opt_item_name(def_id) else {
+            continue;
+        };
+        let name = name_sym.as_str().to_owned();
+        let ident_span = tcx
+            .def_ident_span(def_id)
+            .unwrap_or_else(|| tcx.def_span(def_id));
+        let Some(def_span) = span_to_overlay_span(sm, ws_root, ident_span) else {
+            continue;
+        };
+
+        let key = def_key(tcx, def_id);
+        let (kind, _, hover, params) = describe_def(tcx, def_id, def_kind, &name);
+
+        index.hovers.push(HoverEntry {
+            span: def_span.clone(),
+            contents: hover.clone(),
+        });
+        index.record_occurrence(&def_span, key);
+        if let Some(trait_item) = tcx.trait_item_of(def_id) {
+            index.unmapped.insert(def_key(tcx, trait_item));
+            index.unmapped.insert(key);
+        }
+
+        index.defs.insert(
+            key,
+            ResolvedDefInfo {
+                name,
+                kind,
+                hover,
+                def_span,
+                container: None,
+                is_workspace_local: true,
+                params,
+            },
+        );
+    }
+
+    let mut visitor = HirSemanticVisitor {
+        local_document,
+        tcx,
+        ws_root,
+        index: &mut index,
+        current_typeck: None,
+        body_scope: None,
+    };
+    tcx.hir_visit_all_item_likes_in_crate(&mut visitor);
+
+    for tokens in index.tokens_by_file.values_mut() {
+        tokens.sort_by_key(|t| (t.byte_start, t.byte_len));
+        tokens.dedup();
+    }
+    for hints in index.hints_by_file.values_mut() {
+        hints.sort_by_key(|h| h.byte_offset);
+        hints.dedup();
+    }
+
+    index
+}
+
+fn describe_def(
+    tcx: TyCtxt<'_>,
+    def_id: DefId,
+    def_kind: rustc_hir::def::DefKind,
+    name: &str,
+) -> (u8, u8, String, Vec<(String, String)>) {
+    let mut params = Vec::new();
+    match def_kind {
+        rustc_hir::def::DefKind::Fn | rustc_hir::def::DefKind::AssocFn => {
+            let sig = tcx.fn_sig(def_id).instantiate_identity().skip_binder();
+            let param_names = tcx.fn_arg_idents(def_id);
+            let mut param_strs = Vec::new();
+            for (idx, ty) in sig.inputs().iter().enumerate() {
+                let pname = param_names
+                    .get(idx)
+                    .and_then(|opt| *opt)
+                    .map_or_else(|| format!("arg{idx}"), |id| id.name.as_str().to_owned());
+                let pty = ty.to_string();
+                param_strs.push(format!("{pname}: {pty}"));
+                params.push((pname, pty));
+            }
+            let ret = sig.output().to_string();
+            let hover = format!("fn {name}({}) -> {ret}", param_strs.join(", "));
+            let comp_kind = if def_kind == rustc_hir::def::DefKind::AssocFn {
+                2
+            } else {
+                3
+            };
+            (12, comp_kind, hover, params)
+        }
+        rustc_hir::def::DefKind::Struct => (23, 22, format!("struct {name}"), params),
+        rustc_hir::def::DefKind::Enum => (10, 13, format!("enum {name}"), params),
+        rustc_hir::def::DefKind::Trait => (11, 8, format!("trait {name}"), params),
+        rustc_hir::def::DefKind::Mod => (2, 9, format!("mod {name}"), params),
+        rustc_hir::def::DefKind::Const | rustc_hir::def::DefKind::AssocConst => {
+            let ty = tcx.type_of(def_id).instantiate_identity().skip_norm_wip();
+            (14, 21, format!("const {name}: {ty}"), params)
+        }
+        rustc_hir::def::DefKind::Static { .. } => {
+            let ty = tcx.type_of(def_id).instantiate_identity().skip_norm_wip();
+            (13, 21, format!("static {name}: {ty}"), params)
+        }
+        rustc_hir::def::DefKind::Field => {
+            let ty = tcx.type_of(def_id).instantiate_identity().skip_norm_wip();
+            (8, 5, format!("{name}: {ty}"), params)
+        }
+        _ => (13, 6, name.to_owned(), params),
+    }
+}
+
+fn span_to_overlay_span(sm: &SourceMap, ws_root: &Path, span: Span) -> Option<OverlaySpan> {
+    if span.is_dummy() || span.from_expansion() {
+        return None;
+    }
+    let lo = sm.lookup_byte_offset(span.lo());
+    let hi = sm.lookup_byte_offset(span.hi());
+    if lo.sf.stable_id != hi.sf.stable_id || hi.pos.0 < lo.pos.0 {
+        return None;
+    }
+    let file = match &lo.sf.name {
+        FileName::Real(real) => real.local_path().map(|p| {
+            normalize_overlay_path(Some(ws_root), &p.display().to_string())
+                .display()
+                .to_string()
+        })?,
+        _ => return None,
+    };
+    Some(OverlaySpan {
+        file,
+        byte_start: lo.sf.original_relative_byte_pos(span.lo()).0,
+        byte_end: hi.sf.original_relative_byte_pos(span.hi()).0,
+    })
+}
+
+struct HirSemanticVisitor<'a, 'tcx> {
+    local_document: Option<&'a Path>,
+    tcx: TyCtxt<'tcx>,
+    ws_root: &'a Path,
+    index: &'a mut SemanticIndex,
+    current_typeck: Option<&'tcx ty::TypeckResults<'tcx>>,
+    body_scope: Option<usize>,
+}
+
+impl HirSemanticVisitor<'_, '_> {
+    fn sm(&self) -> &SourceMap {
+        self.tcx.sess.source_map()
+    }
+
+    fn record_field_label(&mut self, ident: rustc_span::Ident) {
+        if self.local_document.is_none()
+            && let Some(span) = span_to_overlay_span(self.sm(), self.ws_root, ident.span)
+        {
+            self.index
+                .field_only_sites
+                .entry(span.file)
+                .or_default()
+                .insert((span.byte_start, span.byte_end));
+        }
+    }
+
+    fn record_token(&mut self, span: &OverlaySpan, token_type: u32, modifiers: u32) {
+        let len = span.byte_end.saturating_sub(span.byte_start);
+        if len == 0 {
+            return;
+        }
+        self.index
+            .tokens_by_file
+            .entry(PathBuf::from(&span.file))
+            .or_default()
+            .push(SemanticTokenSpan {
+                byte_start: span.byte_start,
+                byte_len: len,
+                token_type,
+                token_modifiers: modifiers,
+            });
+    }
+
+    fn record_res(&mut self, res: Res, use_span: OverlaySpan, token_type: u32) {
+        self.record_token(&use_span, token_type, 0);
+        let Some(key) = self.target(res) else { return };
+        self.index.record_occurrence(&use_span, key);
+        if let Res::Def(_, def_id) = res
+            && !self.index.defs.contains_key(&key)
+            && let Some(def_span) =
+                span_to_overlay_span(self.sm(), self.ws_root, self.tcx.def_span(def_id))
+            && let Some(item_name) = self.tcx.opt_item_name(def_id)
+        {
+            let name = item_name.as_str().to_owned();
+            let (kind, _, hover, params) =
+                describe_def(self.tcx, def_id, self.tcx.def_kind(def_id), &name);
+            self.index.defs.insert(
+                key,
+                ResolvedDefInfo {
+                    name,
+                    kind,
+                    hover,
+                    def_span,
+                    container: None,
+                    is_workspace_local: def_id.is_local(),
+                    params,
+                },
+            );
+        }
+        let contents = match res {
+            Res::Local(id) => self
+                .current_typeck
+                .and_then(|typeck| typeck.node_type_opt(id))
+                .map(|ty| ty.to_string()),
+            _ => self.index.defs.get(&key).map(|info| info.hover.clone()),
+        };
+        if let Some(contents) = contents {
+            self.index.hovers.push(HoverEntry {
+                span: use_span,
+                contents,
+            });
+        }
+    }
+
+    fn record_call(
+        &mut self,
+        id: DefId,
+        span: Span,
+        args: &[hir::Expr<'_>],
+        first_parameter: usize,
+    ) {
+        let Some(span) = span_to_overlay_span(self.sm(), self.ws_root, span) else {
+            return;
+        };
+        let target = def_key(self.tcx, id);
+        let Some(def) = self.index.defs.get(&target) else {
+            return;
+        };
+        let mut arguments = Vec::with_capacity(args.len());
+        for (idx, arg) in args.iter().enumerate() {
+            let Some(arg_span) = span_to_overlay_span(self.sm(), self.ws_root, arg.span) else {
+                return;
+            };
+            if arg_span.file != span.file
+                || arg_span.byte_start < span.byte_start
+                || arg_span.byte_end > span.byte_end
+            {
+                return;
+            }
+            arguments.push(arg_span.byte_start..arg_span.byte_end);
+            if let Some((pname, _)) = def.params.get(idx + first_parameter) {
+                self.index
+                    .hints_by_file
+                    .entry(PathBuf::from(&span.file))
+                    .or_default()
+                    .push(InlayHintItem {
+                        byte_offset: arg_span.byte_start,
+                        label: format!("{pname}:"),
+                        kind: 2,
+                        padding_left: false,
+                        padding_right: true,
+                    });
+            }
+        }
+        self.index.call_sites.push(CallSite {
+            span,
+            target,
+            arguments,
+            first_parameter,
+        });
+    }
+}
+
+impl<'tcx> HirVisitor<'tcx> for HirSemanticVisitor<'_, 'tcx> {
+    type NestedFilter = nested_filter::All;
+
+    fn maybe_tcx(&mut self) -> Self::MaybeTyCtxt {
+        self.tcx
+    }
+
+    fn visit_body(&mut self, body: &hir::Body<'tcx>) {
+        if let Some(doc) = self.local_document
+            && span_to_overlay_span(self.sm(), self.ws_root, body.value.span)
+                .is_none_or(|span| Path::new(&span.file) != doc)
+        {
+            return;
+        }
+        let owner = self.tcx.hir_body_owner_def_id(body.id());
+        let prev = self.current_typeck;
+        if self.tcx.has_typeck_results(owner) {
+            self.current_typeck = Some(self.tcx.typeck(owner));
+        }
+        let previous_scope = self.body_scope;
+        self.body_scope = self.body_scope(owner, body.value.span);
+        for param in body.params {
+            self.bindings(param.pat, body.value.span);
+        }
+        hir_visit::walk_body(self, body);
+        self.body_scope = previous_scope;
+        self.current_typeck = prev;
+    }
+
+    fn visit_block(&mut self, block: &'tcx hir::Block<'tcx>) {
+        for stmt in block.stmts {
+            if let hir::StmtKind::Let(binding) = stmt.kind
+                && block.span.contains(stmt.span)
+                && !stmt.span.from_expansion()
+            {
+                self.bindings(binding.pat, block.span.with_lo(stmt.span.hi()));
+            }
+        }
+        hir_visit::walk_block(self, block);
+    }
+
+    fn visit_stmt(&mut self, stmt: &'tcx hir::Stmt<'tcx>) {
+        if let hir::StmtKind::Let(let_stmt) = stmt.kind
+            && let_stmt.ty.is_none()
+            && matches!(let_stmt.source, hir::LocalSource::Normal)
+            && let Some(typeck) = self.current_typeck
+            && let Some(ty) = typeck.node_type_opt(let_stmt.pat.hir_id)
+            && !matches!(ty.kind(), ty::Error(_))
+            && let Some(pat_span) = span_to_overlay_span(self.sm(), self.ws_root, let_stmt.pat.span)
+        {
+            self.index
+                .hints_by_file
+                .entry(PathBuf::from(&pat_span.file))
+                .or_default()
+                .push(InlayHintItem {
+                    byte_offset: pat_span.byte_end,
+                    label: format!(": {ty}"),
+                    kind: 1,
+                    padding_left: false,
+                    padding_right: true,
+                });
+        }
+        hir_visit::walk_stmt(self, stmt);
+    }
+
+    fn visit_pat(&mut self, pat: &'tcx hir::Pat<'tcx>) {
+        if let hir::PatKind::Binding(_, canonical_hir_id, ident, _) = pat.kind {
+            let key = DefTargetKey::Local(canonical_hir_id);
+            let Some(span) = span_to_overlay_span(self.sm(), self.ws_root, ident.span) else {
+                self.index.unmapped.insert(key);
+                return hir_visit::walk_pat(self, pat);
+            };
+            let hover = self
+                .current_typeck
+                .and_then(|t| t.node_type_opt(pat.hir_id))
+                .map_or_else(
+                    || ident.name.as_str().to_owned(),
+                    |ty| format!("let {}: {ty}", ident.name),
+                );
+            self.index.defs.entry(key).or_insert(ResolvedDefInfo {
+                name: ident.name.as_str().to_owned(),
+                kind: 13,
+                hover: hover.clone(),
+                def_span: span.clone(),
+                container: None,
+                is_workspace_local: true,
+                params: Vec::new(),
+            });
+            self.index.hovers.push(HoverEntry {
+                span: span.clone(),
+                contents: hover,
+            });
+            self.record_token(&span, 11, 0);
+            self.index.record_occurrence(&span, key);
+        }
+        hir_visit::walk_pat(self, pat);
+    }
+
+    fn visit_expr(&mut self, expr: &'tcx hir::Expr<'tcx>) {
+        if let Some(typeck) = self.current_typeck {
+            if let Some(expr_span) = span_to_overlay_span(self.sm(), self.ws_root, expr.span)
+                && let Some(ty) = typeck.expr_ty_opt(expr)
+                && !matches!(ty.kind(), ty::Error(_))
+            {
+                self.index.hovers.push(HoverEntry {
+                    span: expr_span,
+                    contents: format!("{ty}"),
+                });
+            }
+
+            match expr.kind {
+                hir::ExprKind::Path(ref path @ hir::QPath::TypeRelative(_, segment)) => {
+                    self.record_path(typeck.qpath_res(path, expr.hir_id), segment.ident.span, 11);
+                }
+                hir::ExprKind::Field(_, ident) => self.record_field_label(ident),
+                hir::ExprKind::MethodCall(seg, recv, args, call_span) => {
+                    if let Some(def_id) = typeck.type_dependent_def_id(expr.hir_id) {
+                        self.record_path(
+                            Res::Def(hir::def::DefKind::AssocFn, def_id),
+                            seg.ident.span,
+                            8,
+                        );
+                        self.receiver(recv, seg.ident.span, def_id);
+                        self.record_call(def_id, call_span, args, 1);
+                    }
+                }
+                hir::ExprKind::Call(callee, args) => {
+                    if let hir::ExprKind::Path(qpath) = &callee.kind
+                        && let Res::Def(_, def_id) = typeck.qpath_res(qpath, callee.hir_id)
+                    {
+                        self.record_call(def_id, expr.span, args, 0);
+                    }
+                }
+                _ => {}
+            }
+        }
+        hir_visit::walk_expr(self, expr);
+    }
+
+    fn visit_field_def(&mut self, field: &'tcx hir::FieldDef<'tcx>) {
+        if !field.is_positional() {
+            self.record_field_label(field.ident);
+        }
+        hir_visit::walk_field_def(self, field);
+    }
+
+    fn visit_expr_field(&mut self, field: &'tcx hir::ExprField<'tcx>) {
+        if !field.is_shorthand {
+            self.record_field_label(field.ident);
+        } else if let hir::ExprKind::Path(path) = &field.expr.kind
+            && let Some(typeck) = self.current_typeck
+            && let Some(target) = self.target(typeck.qpath_res(path, field.expr.hir_id))
+        {
+            self.index.shorthand.insert(target);
+        }
+        hir_visit::walk_expr_field(self, field);
+    }
+
+    fn visit_pat_field(&mut self, field: &'tcx hir::PatField<'tcx>) {
+        if field.is_shorthand {
+            field.pat.each_binding(|_, id, _, _| {
+                self.index.shorthand.insert(DefTargetKey::Local(id));
+            });
+        } else {
+            self.record_field_label(field.ident);
+        }
+        hir_visit::walk_pat_field(self, field);
+    }
+
+    fn visit_path(&mut self, path: &hir::Path<'tcx>, _: hir::HirId) {
+        if let Some((last, prefix)) = path.segments.split_last() {
+            for segment in prefix {
+                if let Res::Def(_, _) = segment.res {
+                    self.record_path(segment.res, segment.ident.span, 1);
+                }
+            }
+            self.record_path(path.res, last.ident.span, 11);
+        } else if let Some(target) = self.target(path.res) {
+            self.index.unmapped.insert(target);
+        }
+        hir_visit::walk_path(self, path);
+    }
+
+    fn visit_use(
+        &mut self,
+        tree: &'tcx hir::UseTree<'tcx>,
+        id: hir::HirId,
+        _: hir::def_id::LocalDefId,
+    ) {
+        if let hir::UseKind::Single(binding) = tree.kind
+            && tree
+                .prefix
+                .segments
+                .last()
+                .is_none_or(|last| last.ident.name != binding.name)
+        {
+            for res in tree.prefix.res.present_items() {
+                if let Some(target) = self.target(res) {
+                    self.index.unmapped.insert(target);
+                }
+            }
+        }
+        hir_visit::walk_use(self, tree, id);
+    }
+}

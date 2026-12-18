@@ -1,0 +1,1152 @@
+use super::*;
+use crate::adapter::{AdapterRequest, AdapterResponse, RenamePayload, SignatureHelpPayload};
+use crate::error::CrabinaryError;
+use crate::wire::{DEFAULT_MAX_FRAME_BYTES, WireReader, read_frame, write_frame};
+
+fn rustc(ws: &Workspace, args: &[&str]) {
+    let run = Command::new("rustc")
+        .current_dir(&ws.0)
+        .arg("--edition=2024")
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+fn build_observer(ws: &Workspace, external_output: &str) -> PathBuf {
+    let log = ws.0.join("invocations");
+    fs::write(ws.0.join("observer.rs"), format!(r#"
+        extern crate proc_macro;
+        use proc_macro::TokenStream;
+        use std::io::Write;
+        #[proc_macro_attribute]
+        pub fn observe(_: TokenStream, item: TokenStream) -> TokenStream {{
+            let mut log = std::fs::OpenOptions::new().create(true).append(true).open({log:?}).unwrap();
+            writeln!(log, "expanded").unwrap();
+            {external_output}
+            item
+        }}
+    "#)).unwrap();
+    rustc(ws, &["--crate-type=proc-macro", "observer.rs"]);
+    log
+}
+
+#[test]
+fn metadata_reuse_stops_before_an_unobservable_proc_macro_read_on_both_routes() {
+    let ws = Workspace::new("macro-read");
+    let input = ws.0.join("value");
+    let log = build_observer(
+        &ws,
+        &format!(
+            r#"
+        let n = std::fs::read_to_string({input:?}).unwrap();
+        let mut item = item;
+        item.extend(format!("pub const GENERATED: usize = {{n}};").parse::<TokenStream>().unwrap());
+    "#
+        ),
+    );
+    let src = ws.0.join("lib.rs");
+    fs::write(&src, "#[observer::observe] pub fn f() {}").unwrap();
+    let mut args = Vec::new();
+    let mut externs = Vec::new();
+    let mut req = compile(
+        &ws,
+        &src,
+        list(&["--edition=2024", "--crate-type=rlib"], &mut args),
+    );
+    let library = ws.0.join("libobserver.so");
+    req.extern_rlibs = list(&["observer", library.to_str().unwrap()], &mut externs);
+    req.emit_kind = "metadata";
+    req.check_only = true;
+    let mut client = AdapterClient::spawn_binary(adapter_binary()).unwrap();
+    let mut barriers = Vec::new();
+    for (value, route) in [
+        ("1", CodegenPath::Reference(FallbackReason::PolicyDisabled)),
+        ("2", req.codegen_path),
+    ] {
+        fs::write(&input, value).unwrap();
+        req.codegen_path = route;
+        let result = client.compile_unit(&req).unwrap();
+        assert!(result.success, "{}", result.stderr);
+        assert!(matches!(result.codegen_path, CodegenPath::Reference(_)));
+        assert!(
+            result
+                .read_log
+                .iter()
+                .any(|entry| entry.kind == DepReadKind::UpstreamExtern
+                    && Path::new(entry.key) == library)
+        );
+        fs::write(
+            ws.0.join("verify.rs"),
+            format!("const _: [(); {value}] = [(); probe::GENERATED];"),
+        )
+        .unwrap();
+        rustc(
+            &ws,
+            &[
+                "--crate-type=lib",
+                "--emit=metadata",
+                "--extern",
+                "probe=libprobe.rmeta",
+                "-Ldependency=.",
+                "verify.rs",
+            ],
+        );
+        fs::write(&input, "3").unwrap();
+        barriers.push(
+            result
+                .read_log
+                .first_changed(|entry| Some(entry.value_hash))
+                .map(|(index, entry)| (index, entry.kind)),
+        );
+    }
+    assert_eq!(fs::read(&log).unwrap(), b"expanded\nexpanded\n");
+    assert_eq!(barriers, [Some((0, DepReadKind::Unordered)); 2]);
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn only_selected_externs_determine_policy_not_neighboring_shared_objects() {
+    let ws = Workspace::new("stale-dylib");
+    fs::write(ws.0.join("dep.rs"), "pub const N: usize = 7;").unwrap();
+    rustc(&ws, &["--crate-type=rlib", "dep.rs"]);
+    let src = ws.0.join("lib.rs");
+    fs::write(&src, "const _: [(); 7] = [(); dep::N];").unwrap();
+    let mut args = Vec::new();
+    let mut externs = Vec::new();
+    let mut req = compile(
+        &ws,
+        &src,
+        list(&["--edition=2024", "--crate-type=rlib"], &mut args),
+    );
+    let library = ws.0.join("libdep.rlib");
+    req.extern_rlibs = list(&["dep", library.to_str().unwrap()], &mut externs);
+    let mut client = AdapterClient::spawn_binary(adapter_binary()).unwrap();
+    let clean = client.compile_unit(&req).unwrap();
+    assert!(clean.success, "{}", clean.stderr);
+    assert_eq!(clean.codegen_path, req.codegen_path);
+    fs::write(ws.0.join("libunused.so"), b"stale").unwrap();
+    let populated = client.compile_unit(&req).unwrap();
+    assert!(populated.success, "{}", populated.stderr);
+    assert_eq!(populated.codegen_path, clean.codegen_path);
+    assert!(clean.read_log.is_ordered() && populated.read_log.is_ordered());
+    assert_eq!(populated.read_log, clean.read_log);
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn a_reexported_macro_forces_reference_before_abi_fallback_and_prevents_reuse() {
+    let ws = Workspace::new("macro-reexport");
+    let log = build_observer(&ws, "");
+    fs::write(ws.0.join("bridge.rs"), "pub use observer::observe;").unwrap();
+    rustc(
+        &ws,
+        &[
+            "--crate-type=rlib",
+            "--extern",
+            "observer=libobserver.so",
+            "bridge.rs",
+        ],
+    );
+    let src = ws.0.join("lib.rs");
+    fs::write(&src, "#[bridge::observe] pub extern \"C\" fn exported() {}").unwrap();
+    let mut args = Vec::new();
+    let mut externs = Vec::new();
+    let mut req = compile(
+        &ws,
+        &src,
+        list(&["--edition=2024", "--crate-type=rlib"], &mut args),
+    );
+    let bridge = ws.0.join("libbridge.rlib");
+    req.extern_rlibs = list(&["bridge", bridge.to_str().unwrap()], &mut externs);
+    let mut client = AdapterClient::spawn_binary(adapter_binary()).unwrap();
+    let result = client.compile_unit(&req).unwrap();
+    assert!(result.success, "{}", result.stderr);
+    assert_eq!(fs::read(log).unwrap(), b"expanded\n");
+    assert_eq!(
+        result.codegen_path,
+        CodegenPath::Reference(FallbackReason::ExternalGeneratorUnverified)
+    );
+    assert!(!result.read_log.is_ordered());
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn rename_does_not_replay_external_expansion_from_a_metadata_reexport() {
+    let ws = Workspace::new("rename-macro");
+    let log = build_observer(&ws, "");
+    fs::write(ws.0.join("bridge.rs"), "pub use observer::observe;").unwrap();
+    rustc(
+        &ws,
+        &[
+            "--crate-type=rlib",
+            "--emit=metadata",
+            "--extern",
+            "observer=libobserver.so",
+            "bridge.rs",
+        ],
+    );
+    let mut args = Vec::new();
+    let text = "#[bridge::observe] pub fn generated() {} pub fn original() {}";
+    let request = InspectOverlayRequest {
+        trusted: true,
+        rustc_args: list(
+            &[
+                &format!("--extern=bridge={}/libbridge.rmeta", ws.path()),
+                &format!("-Ldependency={}", ws.path()),
+            ],
+            &mut args,
+        ),
+        ..overlay(&ws, text, OverlayQuery::SemanticDiagnostics)
+    };
+    let mut client = worker("semantic");
+    let analysis = client.inspect_overlay(&request).unwrap();
+    assert!(analysis.complete, "{analysis:?}");
+    assert_eq!(fs::read(&log).unwrap(), b"expanded\n");
+    let reply = client
+        .inspect_overlay(&InspectOverlayRequest {
+            query: OverlayQuery::Rename {
+                byte_offset: u32::try_from(text.find("original").unwrap()).unwrap(),
+                new_name: "renamed",
+            },
+            ..request
+        })
+        .unwrap();
+    assert_eq!(fs::read(log).unwrap(), b"expanded\n");
+    let refused = RenamePayload::from_payload_bytes(&reply.payload).unwrap();
+    assert!(refused.edits.is_empty() && refused.refusal_reason.is_some());
+    client.shutdown().unwrap();
+}
+
+fn check_macro_consumer(name: &str, external_output: &str) {
+    let ws = Workspace::new(name);
+    let log = build_observer(&ws, external_output);
+    let src = ws.0.join("lib.rs");
+    fs::write(
+        &src,
+        "#[observer::observe] pub extern \"C\" fn exported() {} ",
+    )
+    .unwrap();
+    rustc(
+        &ws,
+        &[
+            "--crate-type=rlib",
+            "--extern",
+            "observer=libobserver.so",
+            "lib.rs",
+        ],
+    );
+    let reference = fs::read(&log).unwrap();
+    assert_eq!(reference, b"expanded\n");
+    fs::remove_file(&log).unwrap();
+    let mut args = Vec::new();
+    let mut externs = Vec::new();
+    let mut req = compile(
+        &ws,
+        &src,
+        list(&["--edition=2024", "--crate-type=rlib"], &mut args),
+    );
+    let library = ws.0.join("libobserver.so");
+    req.extern_rlibs = list(&["observer", library.to_str().unwrap()], &mut externs);
+    let mut client = AdapterClient::spawn_binary(adapter_binary()).unwrap();
+    let result = client.compile_unit(&req).unwrap();
+    assert!(result.success, "{}", result.stderr);
+    assert_eq!(fs::read(&log).unwrap(), reference);
+    assert!(matches!(result.codegen_path, CodegenPath::Reference(_)));
+    assert_eq!(client.ping(0x0bad_f00d).unwrap(), 0x0bad_f00d);
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn abi_fallback_does_not_replay_an_attribute_macro() {
+    check_macro_consumer("single-expansion", "");
+}
+
+#[test]
+fn macro_and_inherited_child_stdout_cannot_damage_worker_frames() {
+    check_macro_consumer(
+        "noisy-expansion",
+        r#"assert!(std::process::Command::new("/bin/echo").arg("notice").status().unwrap().success()); println!("macro stdout");"#,
+    );
+}
+
+#[test]
+fn canonical_binding_includes_every_alternative_and_nested_capture_without_shadowing() {
+    let ws = Workspace::new("binding-sites");
+    let mut client = worker("semantic");
+    let text = "fn f(r: Result<i32,i32>) -> i32 { match r { Ok(x) | Err(x) => { let get = || x; { let x = 0; get() + x } } } }";
+    let expected = "fn f(r: Result<i32,i32>) -> i32 { match r { Ok(y) | Err(y) => { let get = || y; { let x = 0; get() + x } } } }";
+    let byte_offset = u32::try_from(text.find("x) =>").unwrap()).unwrap();
+    let request = overlay(
+        &ws,
+        text,
+        OverlayQuery::Rename {
+            byte_offset,
+            new_name: "y",
+        },
+    );
+    let result = client.inspect_overlay(&request).unwrap();
+    let mut rename = RenamePayload::from_payload_bytes(&result.payload).unwrap();
+    assert!(
+        result.complete && rename.refusal_reason.is_none(),
+        "{rename:?}"
+    );
+    rename
+        .edits
+        .sort_by_key(|edit| std::cmp::Reverse(edit.byte_start));
+    let mut edited = text.to_owned();
+    for edit in &rename.edits {
+        assert_eq!(edit.expected_file_hash, Some(request.overlay_hash));
+        edited.replace_range(
+            edit.byte_start as usize..edit.byte_end as usize,
+            &edit.new_text,
+        );
+    }
+    fs::write(ws.0.join("lib.rs"), &edited).unwrap();
+    rustc(&ws, &["--crate-type=lib", "--emit=metadata", "lib.rs"]);
+    assert_eq!(edited, expected);
+    let result = client
+        .inspect_overlay(&InspectOverlayRequest {
+            query: OverlayQuery::References { byte_offset },
+            ..request
+        })
+        .unwrap();
+    let mut locations = LocationsPayload::from_payload_bytes(&result.payload)
+        .unwrap()
+        .0;
+    locations.sort_by_key(|span| std::cmp::Reverse(span.byte_start));
+    assert_eq!(locations.len(), 3);
+    for (span, edit) in locations.iter().zip(&rename.edits) {
+        assert_eq!(
+            (&span.file, span.byte_start, span.byte_end),
+            (&edit.file, edit.byte_start, edit.byte_end)
+        );
+    }
+    let rejected = client
+        .inspect_overlay(&InspectOverlayRequest {
+            query: OverlayQuery::Rename {
+                byte_offset,
+                new_name: "None",
+            },
+            ..request
+        })
+        .unwrap();
+    let conflict = RenamePayload::from_payload_bytes(&rejected.payload).unwrap();
+    assert!(
+        conflict.refusal_reason.is_some() && conflict.edits.is_empty(),
+        "{conflict:?}"
+    );
+    let changed = InspectOverlayRequest {
+        document_version: 4,
+        ..overlay(&ws, &edited, OverlayQuery::References { byte_offset })
+    };
+    let resolved = client.inspect_overlay(&changed).unwrap();
+    let mut updated = LocationsPayload::from_payload_bytes(&resolved.payload)
+        .unwrap()
+        .0;
+    updated.sort_by_key(|span| std::cmp::Reverse(span.byte_start));
+    assert_eq!(updated, locations);
+    for span in &updated {
+        let reply = client
+            .inspect_overlay(&InspectOverlayRequest {
+                query: OverlayQuery::Definition {
+                    byte_offset: span.byte_start,
+                },
+                ..changed
+            })
+            .unwrap();
+        assert_eq!(
+            LocationsPayload::from_payload_bytes(&reply.payload)
+                .unwrap()
+                .0,
+            [updated.last().unwrap().clone()]
+        );
+    }
+    client.shutdown().unwrap();
+}
+
+fn propose_rename(ws: &Workspace, text: &str, cursor: &str, new_name: &str) -> RenamePayload {
+    let mut client = worker("semantic");
+    let query = OverlayQuery::Rename {
+        byte_offset: u32::try_from(text.find(cursor).unwrap()).unwrap(),
+        new_name,
+    };
+    let reply = client
+        .inspect_overlay(&InspectOverlayRequest {
+            trusted: true,
+            ..overlay(ws, text, query)
+        })
+        .unwrap();
+    client.shutdown().unwrap();
+    assert!(reply.complete, "{text}: {:?}", reply.diagnostics);
+    RenamePayload::from_payload_bytes(&reply.payload).unwrap()
+}
+
+fn run_pair(ws: &Workspace, original: &str, edited: &str, checks: &str) {
+    let program =
+        format!("mod before {{ {original} }}\nmod after {{ {edited} }}\nfn main() {{ {checks} }}");
+    fs::write(ws.0.join("verify.rs"), program).unwrap();
+    rustc(ws, &["verify.rs"]);
+    let run = Command::new(ws.0.join("verify")).output().unwrap();
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+}
+
+fn assert_rename(
+    ws: &Workspace,
+    (text, cursor, new_name): (&str, &str, &str),
+    (count, expected, checks): (usize, &str, &str),
+) {
+    let mut rename = propose_rename(ws, text, cursor, new_name);
+    assert!(rename.refusal_reason.is_none(), "{text}: {rename:?}");
+    assert_eq!(rename.edits.len(), count, "{text}");
+    rename
+        .edits
+        .sort_by_key(|edit| std::cmp::Reverse(edit.byte_start));
+    let mut edited = text.to_owned();
+    let file = ws.0.join("lib.rs");
+    let hash = Some(SnapshotHash::hash_bytes(text.as_bytes()));
+    for edit in rename.edits {
+        assert_eq!(Path::new(&edit.file), file);
+        assert_eq!(edit.expected_file_hash, hash);
+        assert_eq!(edit.new_text, new_name);
+        edited.replace_range(
+            edit.byte_start as usize..edit.byte_end as usize,
+            &edit.new_text,
+        );
+    }
+    assert_eq!(edited, expected);
+    run_pair(ws, text, &edited, checks);
+}
+
+#[test]
+fn local_rename_preserves_field_roles_of_both_spellings() {
+    let ws = Workspace::new("field-renames");
+    for (other, checks) in [
+        (
+            "struct S{x:i32} pub fn g(x:i32)->i32{S{x}.x}",
+            "assert_eq!((before::f(7),before::g(3)),(7,3)); assert_eq!((after::f(7),after::g(3)),(7,3));",
+        ),
+        (
+            "struct S{x:i32} pub fn g(n:i32)->i32{let s=S{x:n};s.x}",
+            "assert_eq!(before::g(before::f(7)),7); assert_eq!(after::g(after::f(7)),7);",
+        ),
+        (
+            "pub struct S{pub x:i32} pub fn g(s:S)->i32{let S{x:k}=s;k}",
+            "assert_eq!(before::g(before::S{x:before::f(7)}),7); assert_eq!(after::g(after::S{x:after::f(7)}),7);",
+        ),
+        (
+            "pub struct S{pub x:i32,pub answer:i32} pub fn g(a:S)->i32{a.answer+a.x}",
+            "assert_eq!(before::g(before::S{x:before::f(7),answer:3}),10); assert_eq!(after::g(after::S{x:after::f(7),answer:3}),10);",
+        ),
+        (
+            "struct S{x:fn()->i32} fn x()->i32{11} pub fn g()->i32{(S{x}.x)()}",
+            "assert_eq!((before::f(7),before::g()),(7,11)); assert_eq!((after::f(7),after::g()),(7,11));",
+        ),
+    ] {
+        let text = format!("{other} pub fn f(x:i32)->i32{{x}}");
+        let expected = format!("{other} pub fn f(answer:i32)->i32{{answer}}");
+        assert_rename(
+            &ws,
+            (&text, "x:i32)->i32{x}", "answer"),
+            (2, &expected, checks),
+        );
+    }
+    let other = "struct S{x:i32,answer:i32} pub fn g(x:i32,answer:i32)->i32{let S{x,answer}=S{x,answer};x-answer}";
+    let text = format!(
+        "pub fn f(answer:i32)->i32{{let S{{x:a,answer:b}}=S{{x:answer,answer:answer+2}};a+b}} {other}"
+    );
+    let expected =
+        format!("pub fn f(x:i32)->i32{{let S{{x:a,answer:b}}=S{{x:x,answer:x+2}};a+b}} {other}");
+    let checks = "assert_eq!((before::f(7),before::g(8,3)),(16,5)); assert_eq!((after::f(7),after::g(8,3)),(16,5));";
+    assert_rename(&ws, (&text, "answer+2", "x"), (3, &expected, checks));
+}
+
+#[test]
+fn scoped_rename_edits_only_the_selected_binding_in_disjoint_scopes() {
+    let ws = Workspace::new("disjoint-renames");
+    for (text, cursor, new_name, count, expected, checks) in [
+        (
+            "pub struct S { pub x:i32 } pub fn g(x:i32, y:i32)->S { S { x } } pub fn f(x:i32)->i32 { x }",
+            "x:i32)",
+            "y",
+            2,
+            "pub struct S { pub x:i32 } pub fn g(x:i32, y:i32)->S { S { x } } pub fn f(y:i32)->i32 { y }",
+            "assert_eq!((before::f(7), before::g(8,9).x), (7,8)); assert_eq!((after::f(7), after::g(8,9).x), (7,8));",
+        ),
+        (
+            "pub fn f(x:i32)->i32 { x } pub struct S { pub x:i32 } pub fn g(S { x }:S, answer:i32)->i32 { x + answer }",
+            "x:i32)",
+            "answer",
+            2,
+            "pub fn f(answer:i32)->i32 { answer } pub struct S { pub x:i32 } pub fn g(S { x }:S, answer:i32)->i32 { x + answer }",
+            "assert_eq!((before::f(7), before::g(before::S { x:8 },9)), (7,17)); assert_eq!((after::f(7), after::g(after::S { x:8 },9)), (7,17));",
+        ),
+        (
+            "fn g(π:i32) -> i32 { π * 2 } pub fn f(a:i32) -> i32 { let x = g(a); let limit = 7; x + limit }",
+            "x =",
+            "π",
+            2,
+            "fn g(π:i32) -> i32 { π * 2 } pub fn f(a:i32) -> i32 { let π = g(a); let limit = 7; π + limit }",
+            "assert_eq!(before::f(5), 17); assert_eq!(after::f(5), 17);",
+        ),
+        (
+            "pub fn f(a:i32) -> i32 { let x = a + 1; x + other::read() } mod other { struct Data { y:i32 } pub fn read() -> i32 { Data { y: 5 }.y } }",
+            "x =",
+            "y",
+            2,
+            "pub fn f(a:i32) -> i32 { let y = a + 1; y + other::read() } mod other { struct Data { y:i32 } pub fn read() -> i32 { Data { y: 5 }.y } }",
+            "assert_eq!(before::f(5), 11); assert_eq!(after::f(5), 11);",
+        ),
+        (
+            "pub fn g(y:i32) -> i32 { y + 7 }\npub fn f(r: Result<i32,i32>) -> i32 { match r { Ok(x) | Err(x) => x } }\n",
+            "x) =>",
+            "y",
+            3,
+            "pub fn g(y:i32) -> i32 { y + 7 }\npub fn f(r: Result<i32,i32>) -> i32 { match r { Ok(y) | Err(y) => y } }\n",
+            "for n in [-7, 3] { assert_eq!(before::g(n), n+7); assert_eq!(after::g(n), n+7); for r in [Ok(n), Err(n)] { assert_eq!(before::f(r), n); assert_eq!(after::f(r), n); } }",
+        ),
+        (
+            "pub fn f(π:i32) -> i32 { let value = π + 1; g(value) + π }\r\nfn g(answer:i32) -> i32 { answer * 3 }",
+            "π +",
+            "answer",
+            3,
+            "pub fn f(answer:i32) -> i32 { let value = answer + 1; g(value) + answer }\r\nfn g(answer:i32) -> i32 { answer * 3 }",
+            "assert_eq!(before::f(5), 23); assert_eq!(after::f(5), 23);",
+        ),
+        (
+            "pub fn f(a:i32) -> i32 { let left = { let y=a; y }; { let x=a+1; x+left } }",
+            "x=a",
+            "y",
+            2,
+            "pub fn f(a:i32) -> i32 { let left = { let y=a; y }; { let y=a+1; y+left } }",
+            "assert_eq!(before::f(3), 7); assert_eq!(after::f(3), 7);",
+        ),
+        (
+            "mod a { pub fn original() -> i32 { 3 } } mod b { pub fn y() -> i32 { 11 } } pub fn f() -> i32 { a::original() + b::y() }",
+            "original()",
+            "y",
+            2,
+            "mod a { pub fn y() -> i32 { 3 } } mod b { pub fn y() -> i32 { 11 } } pub fn f() -> i32 { a::y() + b::y() }",
+            "assert_eq!(before::f(), 14); assert_eq!(after::f(), 14);",
+        ),
+        (
+            "pub fn f(y:i32) -> i32 { let old = y + 1; let read = || old; let y = 17; read() + y }",
+            "old;",
+            "y",
+            2,
+            "pub fn f(y:i32) -> i32 { let y = y + 1; let read = || y; let y = 17; read() + y }",
+            "assert_eq!(before::f(5), 23); assert_eq!(after::f(5), 23);",
+        ),
+    ] {
+        assert_rename(&ws, (text, cursor, new_name), (count, expected, checks));
+    }
+}
+
+#[test]
+fn local_references_exclude_field_roles_and_unrelated_bindings_of_either_spelling() {
+    let ws = Workspace::new("field-references");
+    let mut client = worker("semantic");
+    let text = "struct S{x:i32,answer:i32} fn g(x:i32,answer:i32)->i32{let S{x:n,answer:m}=S{x,answer};S{x:n,answer:m}.x} fn f(x:i32)->i32{x} fn h(answer:i32)->i32{answer}";
+    for name in ["x", "answer"] {
+        let declaration = text.rfind(&format!("{name}:")).unwrap();
+        let usage = text.rfind(name).unwrap();
+        let reply = client
+            .inspect_overlay(&overlay(
+                &ws,
+                text,
+                OverlayQuery::References {
+                    byte_offset: u32::try_from(usage).unwrap(),
+                },
+            ))
+            .unwrap();
+        assert!(reply.complete, "{:?}", reply.diagnostics);
+        let mut references = LocationsPayload::from_payload_bytes(&reply.payload)
+            .unwrap()
+            .0;
+        references.sort_by_key(|span| span.byte_start);
+        assert_eq!(
+            references,
+            [declaration, usage].map(|start| crate::adapter::OverlaySpan {
+                file: ws.0.join("lib.rs").display().to_string(),
+                byte_start: u32::try_from(start).unwrap(),
+                byte_end: u32::try_from(start + name.len()).unwrap(),
+            })
+        );
+    }
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn shorthand_blocks_only_its_own_field_and_binding_not_an_independent_reference_search() {
+    let ws = Workspace::new("shorthand-roles");
+    let mut client = worker("semantic");
+    let text = "struct S { x:i32 } fn g(x:i32, y:i32)->S { S { x } } fn f(x:i32)->i32 { x }";
+    for byte_offset in [11, 24, 47] {
+        let req = overlay(&ws, text, OverlayQuery::References { byte_offset });
+        assert!(matches!(
+            client.inspect_overlay(&req),
+            Err(CrabinaryError::AdapterFailed { .. })
+        ));
+        let reply = client
+            .inspect_overlay(&InspectOverlayRequest {
+                query: OverlayQuery::Rename {
+                    byte_offset,
+                    new_name: "other",
+                },
+                ..req
+            })
+            .unwrap();
+        let rename = RenamePayload::from_payload_bytes(&reply.payload).unwrap();
+        assert!(
+            reply.complete && rename.refusal_reason.is_some() && rename.edits.is_empty(),
+            "{byte_offset}: {rename:?}"
+        );
+    }
+    let result = client
+        .inspect_overlay(&overlay(
+            &ws,
+            text,
+            OverlayQuery::References { byte_offset: 72 },
+        ))
+        .unwrap();
+    assert!(result.complete, "{:?}", result.diagnostics);
+    let mut references = LocationsPayload::from_payload_bytes(&result.payload)
+        .unwrap()
+        .0;
+    references.sort_by_key(|span| span.byte_start);
+    assert_eq!(
+        references,
+        [58, 72].map(|byte_start| crate::adapter::OverlaySpan {
+            file: ws.0.join("lib.rs").display().to_string(),
+            byte_start,
+            byte_end: byte_start + 1,
+        })
+    );
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn scoped_rename_refuses_capture_in_either_direction_even_when_both_programs_compile() {
+    let ws = Workspace::new("capturing-renames");
+    for (text, new_name, before, after) in [
+        (
+            "pub fn f() -> i32 { let y = 11; let x = 3; x + y }",
+            "y",
+            14,
+            6,
+        ),
+        (
+            "pub fn f() -> i32 { let x = 3; let y = 11; x + y }",
+            "y",
+            14,
+            22,
+        ),
+        (
+            "pub fn f() -> i32 { let answer = 11; let x = 3; let read = || answer; x + read() }",
+            "answer",
+            14,
+            6,
+        ),
+        (
+            "mod a { pub fn value() -> i32 { 11 } } use self::a::*; fn x() -> i32 { 3 } pub fn f() -> i32 { x() + value() }",
+            "value",
+            14,
+            6,
+        ),
+    ] {
+        let edited = text.replace('x', new_name);
+        run_pair(
+            &ws,
+            text,
+            &edited,
+            &format!("assert_eq!(before::f(), {before}); assert_eq!(after::f(), {after});"),
+        );
+        let rename = propose_rename(&ws, text, "x", new_name);
+        assert!(
+            rename.edits.is_empty() && rename.refusal_reason.is_some(),
+            "{text}: {rename:?}"
+        );
+    }
+}
+
+#[test]
+fn scoped_rename_refuses_a_macro_argument_with_a_second_unmapped_meaning() {
+    let ws = Workspace::new("stringified-rename");
+    let text = "macro_rules! label { ($v:ident) => { ($v, stringify!($v)) } } pub fn f(x:i32) -> (i32, &'static str) { label!(x) }";
+    let edited = text.replace('x', "labelled");
+    run_pair(
+        &ws,
+        text,
+        &edited,
+        r#"assert_eq!(before::f(7), (7, "x")); assert_eq!(after::f(7), (7, "labelled"));"#,
+    );
+    let rename = propose_rename(&ws, text, "x:", "labelled");
+    assert!(
+        rename.edits.is_empty() && rename.refusal_reason.is_some(),
+        "{rename:?}"
+    );
+}
+
+#[test]
+fn compiling_patterns_must_still_resolve_to_the_renamed_binding() {
+    let ws = Workspace::new("variant-capture");
+    let mut client = worker("semantic");
+    for (version, text, new_name) in [
+        (
+            3,
+            "fn f(r: Option<()>) -> Option<()> { match r { x => x, _ => Some(()) } }",
+            "None",
+        ),
+        (
+            4,
+            "use std::cmp::Ordering::*; fn f(r: std::cmp::Ordering) -> std::cmp::Ordering { match r { x => x, _ => Less } }",
+            "Equal",
+        ),
+    ] {
+        fs::write(
+            ws.0.join("edited.rs"),
+            text.replace("x => x", &format!("{new_name} => {new_name}")),
+        )
+        .unwrap();
+        rustc(&ws, &["--crate-type=lib", "--emit=metadata", "edited.rs"]);
+        let request = InspectOverlayRequest {
+            document_version: version,
+            ..overlay(
+                &ws,
+                text,
+                OverlayQuery::Rename {
+                    byte_offset: u32::try_from(text.find("x =>").unwrap()).unwrap(),
+                    new_name,
+                },
+            )
+        };
+        let reply = client.inspect_overlay(&request).unwrap();
+        let conflict = RenamePayload::from_payload_bytes(&reply.payload).unwrap();
+        assert!(
+            reply.complete && conflict.refusal_reason.is_some() && conflict.edits.is_empty(),
+            "{conflict:?}"
+        );
+    }
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn unmappable_uses_cannot_certify_partial_references_or_rename() {
+    let ws = Workspace::new("partial-references");
+    let mut client = worker("semantic");
+    for (version, text, cursor) in [
+        (
+            4,
+            "pub fn f() {} macro_rules! call { () => { f() } } pub fn g() { call!(); }",
+            "f()",
+        ),
+        (
+            5,
+            "mod a { pub fn f() {} } mod b { pub use crate::a::f as alias; } fn g() { b::alias(); }",
+            "f()",
+        ),
+        (
+            6,
+            "struct A { f: i32 } fn g(value: A) -> i32 { value.f }",
+            "f:",
+        ),
+        (7, "fn g(S { f }: S) -> i32 { f } struct S { f:i32 }", "f }"),
+        (
+            8,
+            "fn g(f:i32)->i32{f} struct S{f:i32} macro_rules! both { ($v:ident) => { S{$v:0}.$v + $v } } fn h(f:i32)->i32{both!(f)}",
+            "f:",
+        ),
+    ] {
+        let byte_offset = u32::try_from(text.find(cursor).unwrap()).unwrap();
+        let req = InspectOverlayRequest {
+            trusted: true,
+            document_version: version,
+            ..overlay(&ws, text, OverlayQuery::References { byte_offset })
+        };
+        assert!(
+            matches!(
+                client.inspect_overlay(&req),
+                Err(CrabinaryError::AdapterFailed { .. })
+            ),
+            "{text}"
+        );
+        let result = client
+            .inspect_overlay(&InspectOverlayRequest {
+                query: OverlayQuery::Rename {
+                    byte_offset,
+                    new_name: "renamed",
+                },
+                ..req
+            })
+            .unwrap();
+        let rename = RenamePayload::from_payload_bytes(&result.payload).unwrap();
+        assert!(
+            rename.refusal_reason.is_some() && rename.edits.is_empty(),
+            "{text}"
+        );
+    }
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn only_the_participating_target_can_certify_overlay_diagnostics() {
+    let ws = Workspace::new("target-selection");
+    fs::create_dir(ws.0.join("src")).unwrap();
+    fs::write(ws.0.join("src/lib.rs"), "pub fn clean() {}").unwrap();
+    fs::write(ws.0.join("src/main.rs"), "fn main() {}").unwrap();
+    let mut client = worker("semantic");
+    let req = InspectOverlayRequest {
+        document_path: "src/main.rs",
+        ..overlay(
+            &ws,
+            "fn main() { let _: bool = 1; }",
+            OverlayQuery::SemanticDiagnostics,
+        )
+    };
+    let reply = client.inspect_overlay(&req).unwrap();
+    assert!(!reply.complete && reply.diagnostics.iter().any(|diag| diag.code.as_deref() == Some("E0308") && diag.file.ends_with("main.rs")), "{reply:?}");
+    let mut args = Vec::new();
+    let excluded = InspectOverlayRequest {
+        rustc_args: list(&["src/lib.rs"], &mut args),
+        ..req
+    };
+    assert!(!client.inspect_overlay(&excluded).unwrap().complete);
+    assert!(matches!(
+        client.inspect_overlay(&InspectOverlayRequest {
+            query: OverlayQuery::References { byte_offset: 3 },
+            ..excluded
+        }),
+        Err(CrabinaryError::AdapterFailed { .. })
+    ));
+    let corrected = InspectOverlayRequest {
+        document_path: req.document_path,
+        document_version: 4,
+        ..overlay(&ws, "fn main() {}", OverlayQuery::SemanticDiagnostics)
+    };
+    assert!(client.inspect_overlay(&corrected).unwrap().complete);
+    assert!(matches!(
+        client.inspect_overlay(&req),
+        Err(CrabinaryError::AdapterFailed { .. })
+    ));
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn inferred_binary_requires_an_entry_point_but_explicit_library_does_not() {
+    let ws = Workspace::new("entry-point");
+    fs::create_dir(ws.0.join("src")).unwrap();
+    fs::write(ws.0.join("src/lib.rs"), "pub fn clean() {}").unwrap();
+    let mut client = worker("semantic");
+    let req = InspectOverlayRequest {
+        document_path: "src/main.rs",
+        ..overlay(&ws, "pub fn helper() {}", OverlayQuery::SemanticDiagnostics)
+    };
+    let mut args = Vec::new();
+    let explicit = InspectOverlayRequest {
+        rustc_args: list(&["--crate-type", "lib"], &mut args),
+        ..req
+    };
+    assert!(client.inspect_overlay(&explicit).unwrap().complete);
+    let missing = client.inspect_overlay(&req).unwrap();
+    assert!(
+        !missing.complete
+            && missing
+                .diagnostics
+                .iter()
+                .any(|d| d.code.as_deref() == Some("E0601") && d.file.ends_with("main.rs")),
+        "{missing:?}"
+    );
+    let rename = InspectOverlayRequest {
+        document_path: req.document_path,
+        document_version: 4,
+        ..overlay(
+            &ws,
+            "fn main() {}",
+            OverlayQuery::Rename {
+                byte_offset: 3,
+                new_name: "helper",
+            },
+        )
+    };
+    let reply = client.inspect_overlay(&rename).unwrap();
+    let conflict = RenamePayload::from_payload_bytes(&reply.payload).unwrap();
+    assert!(reply.complete && conflict.refusal_reason.is_some() && conflict.edits.is_empty());
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn a_standalone_unknown_target_needs_an_explicit_owner_type_for_certification() {
+    let ws = Workspace::new("unknown-target");
+    let mut client = worker("semantic");
+    let req = InspectOverlayRequest {
+        document_path: "custom.rs",
+        ..overlay(&ws, "pub fn helper() {}", OverlayQuery::SemanticDiagnostics)
+    };
+    let mut args = Vec::new();
+    let explicit = InspectOverlayRequest {
+        rustc_args: list(&["--crate-type=lib"], &mut args),
+        ..req
+    };
+    assert!(client.inspect_overlay(&explicit).unwrap().complete);
+    assert!(!client.inspect_overlay(&req).unwrap().complete);
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn closed_module_changes_invalidate_warm_analysis_even_for_an_unchanged_overlay() {
+    let ws = Workspace::new("closed-source-revalidation");
+    let helper = ws.0.join("helper.rs");
+    fs::write(&helper, "pub fn get() -> bool { true }").unwrap();
+    let mut client = worker("semantic");
+    let req = overlay(
+        &ws,
+        "mod helper; fn run() -> bool { helper::get() }",
+        OverlayQuery::SemanticDiagnostics,
+    );
+    assert!(client.inspect_overlay(&req).unwrap().complete);
+    fs::write(&helper, "pub fn get() -> i32 { 1234 }").unwrap();
+    let changed = client.inspect_overlay(&req).unwrap();
+    assert!(
+        !changed.complete
+            && changed
+                .diagnostics
+                .iter()
+                .any(|d| d.code.as_deref() == Some("E0308")),
+        "{changed:?}"
+    );
+    fs::write(&helper, "pub fn get() -> bool { true }").unwrap();
+    assert!(client.inspect_overlay(&req).unwrap().complete);
+    fs::create_dir(ws.0.join("helper")).unwrap();
+    fs::write(ws.0.join("helper/mod.rs"), "").unwrap();
+    let ambiguous = client.inspect_overlay(&req).unwrap();
+    assert!(
+        !ambiguous.complete
+            && ambiguous
+                .diagnostics
+                .iter()
+                .any(|d| d.code.as_deref() == Some("E0761")),
+        "{ambiguous:?}"
+    );
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn signature_indices_follow_argument_spans_not_commas_inside_expressions() {
+    let ws = Workspace::new("argument-spans");
+    let mut client = worker("semantic");
+    let text = r#"struct S;
+        impl S { fn apply(&self, left: i32, right: i32) {} }
+        fn pair(a: &str, b: i32) -> i32 { b }
+        fn run(op: fn(i32,i32)->i32, last: i32) {}
+        fn go() {
+            S.apply(pair(",", 13), 27);
+            run(|a, b| a + b, 42);
+            pair("a,b", 51);
+        }"#;
+    for (cursor, function, parameter, count) in [
+        ("13", "pair", 1, 2),
+        ("27", "apply", 2, 3),
+        ("a + b", "run", 0, 2),
+        ("42", "run", 1, 2),
+        ("51", "pair", 1, 2),
+    ] {
+        let byte_offset = u32::try_from(text.find(cursor).unwrap()).unwrap();
+        let answer = client
+            .inspect_overlay(&overlay(
+                &ws,
+                text,
+                OverlayQuery::SignatureHelp { byte_offset },
+            ))
+            .unwrap();
+        let sig = SignatureHelpPayload::from_payload_bytes(&answer.payload).unwrap();
+        assert!(
+            answer.complete && sig.signatures[0].label.contains(function),
+            "{sig:?}"
+        );
+        assert_eq!(sig.signatures[0].params.len(), count);
+        assert_eq!(sig.active_parameter, parameter, "{cursor}: {sig:?}");
+    }
+    client.shutdown().unwrap();
+}
+
+fn probe_without_target_env(root: &Path, home: &Path) -> AdapterResponse {
+    let mut child = Command::new(adapter_binary())
+        .arg("--ipc")
+        .current_dir(root)
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut bytes = Vec::new();
+    AdapterRequest::ProbeCargoLayout {
+        workspace_root: root.to_str().unwrap(),
+        cargo_home: home.to_str(),
+        fetch_if_missing: false,
+    }
+    .encode(&mut WireWriter::new(&mut bytes))
+    .unwrap();
+    write_frame(&mut child.stdin.take().unwrap(), &bytes).unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let frame = read_frame(
+        &mut output.stdout.as_slice(),
+        &mut bytes,
+        DEFAULT_MAX_FRAME_BYTES,
+    )
+    .unwrap()
+    .unwrap();
+    AdapterResponse::decode(&mut WireReader::new(frame)).unwrap()
+}
+
+#[test]
+fn layout_uses_cargo_config_priority_and_workspace_relative_build_outputs() {
+    let ws = Workspace::new("cargo-priority");
+    let home = ws.0.join("home");
+    let member = ws.0.join("member");
+    for dir in [
+        &home,
+        &ws.0.join(".cargo"),
+        &member.join(".cargo"),
+        &member.join("src"),
+    ] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    fs::write(
+        ws.0.join("Cargo.toml"),
+        "[workspace]\nresolver='3'\nmembers=['member']\n",
+    )
+    .unwrap();
+    fs::write(
+        member.join("Cargo.toml"),
+        "[package]\nname='demo'\nversion='1.0.0'\nedition='2024'\n",
+    )
+    .unwrap();
+    fs::write(member.join("src/lib.rs"), "pub fn f() {}").unwrap();
+    let global = home.join("config.toml");
+    let workspace = ws.0.join(".cargo/config.toml");
+    let legacy = member.join(".cargo/config");
+    let ignored = member.join(".cargo/config.toml");
+    fs::write(&global, "[build]\ntarget-dir='global'\n").unwrap();
+    fs::write(&workspace, "[build]\ntarget-dir='parent'\n").unwrap();
+    fs::write(&ignored, "[build]\ntarget-dir='other'\n").unwrap();
+    fs::write(&legacy, "build.target-dir='legacy'\n").unwrap();
+    for target in [
+        member.join("legacy"),
+        ws.0.join("parent"),
+        ws.0.join("target"),
+    ] {
+        let output = Command::new(env!("CARGO"))
+            .current_dir(&member)
+            .env("CARGO_HOME", &home)
+            .env_remove("CARGO_TARGET_DIR")
+            .env_remove("CARGO_BUILD_TARGET_DIR")
+            .env_remove("CARGO_BUILD_BUILD_DIR")
+            .args(["build", "--offline"])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && target.join("debug/libdemo.rlib").is_file(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let AdapterResponse::CargoLayout {
+            config_files,
+            target_dir,
+            ..
+        } = probe_without_target_env(&member, &home)
+        else {
+            panic!("missing layout")
+        };
+        assert_eq!(Path::new(&target_dir), target);
+        let local: Vec<_> = config_files
+            .iter()
+            .map(Path::new)
+            .filter(|p| p.starts_with(&ws.0))
+            .collect();
+        assert_eq!(
+            local,
+            [&global, &workspace, &legacy]
+                .into_iter()
+                .filter(|path| path.exists())
+                .collect::<Vec<_>>()
+        );
+        if legacy.exists() {
+            fs::remove_file(&legacy).unwrap();
+            fs::remove_file(&ignored).unwrap();
+        } else if workspace.exists() {
+            fs::remove_file(&workspace).unwrap();
+            fs::remove_file(&global).unwrap();
+        }
+    }
+}
+
+#[test]
+fn included_configs_take_effect_before_their_owner_and_resolve_paths_from_their_location() {
+    let ws = Workspace::new("config-inclusion");
+    let home = ws.0.join("home");
+    let configs = ws.0.join(".cargo");
+    fs::create_dir_all(configs.join("common")).unwrap();
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir(ws.0.join("src")).unwrap();
+    fs::write(
+        ws.0.join("Cargo.toml"),
+        "[workspace]\n[package]\nname='single'\nversion='1.0.0'\nedition='2024'\n",
+    )
+    .unwrap();
+    fs::write(ws.0.join("src/lib.rs"), "pub fn f() {}").unwrap();
+    let owner = configs.join("config.toml");
+    let base = configs.join("common/base.toml");
+    let shared = configs.join("shared.toml");
+    fs::write(
+        &owner,
+        "include = ['shared.toml', { path = 'absent.toml', optional = true }]\n",
+    )
+    .unwrap();
+    fs::write(&shared, "include = ['common/base.toml']\n").unwrap();
+    fs::write(&base, "[build]\ntarget-dir='included-target'\n").unwrap();
+    let target = configs.join("included-target");
+    let built = Command::new(env!("CARGO"))
+        .current_dir(&ws.0)
+        .env("CARGO_HOME", &home)
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .env_remove("CARGO_BUILD_BUILD_DIR")
+        .args(["build", "--offline"])
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success() && target.join("debug/libsingle.rlib").is_file(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let AdapterResponse::CargoLayout {
+        config_files,
+        target_dir,
+        ..
+    } = probe_without_target_env(&ws.0, &home)
+    else {
+        panic!("missing layout")
+    };
+    assert_eq!(Path::new(&target_dir), target);
+    let files: Vec<_> = config_files
+        .iter()
+        .map(Path::new)
+        .filter(|p| p.starts_with(&ws.0))
+        .collect();
+    assert_eq!(files, [base.as_path(), shared.as_path(), owner.as_path()]);
+    fs::write(&shared, "include=['config.toml']\n").unwrap();
+    assert!(matches!(
+        probe_without_target_env(&ws.0, &home),
+        AdapterResponse::Error { .. }
+    ));
+}
