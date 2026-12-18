@@ -8,7 +8,7 @@ use rustix::io::Errno;
 
 use super::conflict::{Conflict, conflict_key, rejected};
 use super::{
-    CrabinaryError, GcReport, GenerationManifest, GenerationStore, ReadOutcome, SnapshotHash,
+    CrabinaryError, GcReport, GenerationManifest, GenerationStore, SnapshotHash,
     StoredArtifactEntry, check_private_dir, entries, invalid, load_manifest, manifest_metadata,
     open_lock_file, sync_parent,
 };
@@ -23,22 +23,39 @@ struct Reader {
 #[derive(Default)]
 struct Collection {
     archived: HashSet<SnapshotHash>,
-    archive_predecessors: Vec<SnapshotHash>,
+    referenced: HashSet<SnapshotHash>,
     records: HashMap<SnapshotHash, Candidate>,
-    witnessed: HashSet<SnapshotHash>,
+    reader_keys: HashSet<SnapshotHash>,
+    unmatched: HashSet<(SnapshotHash, SnapshotHash)>,
     ambiguous_outputs: bool,
     expired: Vec<(SnapshotHash, PathBuf)>,
     blobs: HashSet<SnapshotHash>,
 }
 
 impl Collection {
+    fn record_readers(
+        &mut self,
+        key: SnapshotHash,
+        readers: &[Reader],
+        current: Option<SnapshotHash>,
+    ) {
+        if readers.is_empty() {
+            return;
+        }
+        self.reader_keys.insert(key);
+        self.unmatched.extend(
+            readers
+                .iter()
+                .filter(|reader| Some(reader.digest) != current)
+                .map(|reader| (key, reader.digest)),
+        );
+    }
+
     /// A predecessor key authenticates the lineage but not the output bytes. Keep its
     /// digest lease after the reader closes until no retained edge needs that identity.
     fn trace(&mut self, mut pending: Vec<SnapshotHash>) -> bool {
-        let mut referenced = HashSet::new();
-        for key in self.archive_predecessors.drain(..) {
+        for &key in &self.referenced {
             if !self.archived.contains(&key) || self.records.contains_key(&key) {
-                referenced.insert(key);
                 pending.push(key);
             }
         }
@@ -50,12 +67,17 @@ impl Collection {
             let Some((_, predecessors, artifacts)) = self.records.remove(&key) else {
                 return false;
             };
-            referenced.extend(&predecessors);
+            self.referenced.extend(&predecessors);
             pending.extend(predecessors);
             mark_artifacts(&mut self.blobs, &artifacts);
         }
-        self.expired.retain(|(key, _)| !referenced.contains(key));
-        self.ambiguous_outputs |= !referenced.is_subset(&self.witnessed);
+        self.expired
+            .retain(|(key, _)| !self.referenced.contains(key));
+        self.ambiguous_outputs |= !self.referenced.is_subset(&self.reader_keys)
+            || self
+                .unmatched
+                .iter()
+                .any(|(key, _)| self.referenced.contains(key));
         true
     }
 }
@@ -100,8 +122,9 @@ impl GenerationStore {
                 if active {
                     report.skipped_active_generations += 1;
                 }
-                let ReadOutcome::Stored((manifest, pin)) = load_manifest(&path, k1, key, None)?
-                else {
+                let record = load_manifest(&path, k1, key, None)?.into_stored();
+                live.record_readers(key, &readers, record.as_ref().map(|(_, pin)| pin.digest));
+                let Some((manifest, pin)) = record else {
                     if active {
                         defer_sweep = true;
                         continue;
@@ -113,9 +136,6 @@ impl GenerationStore {
                 };
                 if active && !active_digests.eq([pin.digest]) {
                     live.ambiguous_outputs = true;
-                }
-                if matches!(readers.as_slice(), [reader] if reader.digest == pin.digest) {
-                    live.witnessed.insert(key);
                 }
                 if active || !is_obsolete(&manifest) {
                     pending.push(key);
@@ -242,8 +262,8 @@ fn mark_quarantined_bundle(
         mark_artifacts(&mut live.blobs, &pair.old.artifacts);
         mark_artifacts(&mut live.blobs, &pair.incoming.artifacts);
         live.archived.insert(key);
-        live.archive_predecessors
-            .extend(pair.old.predecessor_generations);
+        live.unmatched.remove(&(key, pair.publication_digest));
+        live.referenced.extend(pair.old.predecessor_generations);
     }
     Ok(())
 }

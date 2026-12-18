@@ -74,6 +74,7 @@ fn install_directory(prepared: &Path, dst: &Path) -> Result<(), CrabinaryError> 
 
 pub(super) struct Conflict {
     pub(super) old: GenerationManifest,
+    pub(super) publication_digest: SnapshotHash,
     pub(super) incoming: GenerationManifest,
     original: File,
     proposal: File,
@@ -106,6 +107,7 @@ impl Conflict {
         }
         Ok(Self {
             old,
+            publication_digest: pin.digest,
             incoming,
             original: pin.file,
             proposal: other.file,

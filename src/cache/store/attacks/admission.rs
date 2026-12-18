@@ -532,6 +532,129 @@ fn archived_conflicts_cannot_stand_in_for_a_missing_live_predecessor() {
     }
 }
 
+fn successor_with_companion(store: &GenerationStore) -> GenerationLease {
+    disagreement(store, Interruption::Archived);
+    let mut record = sample();
+
+    let mut staged = stage(store);
+    record.artifacts.push(StoredArtifactEntry {
+        kind: ArtifactKind::Other,
+        logical_path: "$TARGET/debug/symbols".into(),
+        blob_digest: staged.stage_blob_bytes(b"names").unwrap(),
+        byte_len: 5,
+        mandatory: false,
+        optional_omitted: false,
+    });
+    staged.commit(&record, || Ok(true)).unwrap();
+    let successor = lookup(store).outcome.into_stored().unwrap();
+    assert_eq!(successor.gen_key(), sample().generation_key());
+    assert_eq!(successor.manifest(), &record);
+    successor
+}
+
+fn disputed_child(store: &GenerationStore, parent: &GenerationLease) -> GenerationLease {
+    let parents = [parent];
+    let (plan, mut record) = child(&parents);
+    publish_child(store, plan, &record);
+    let held = store
+        .lookup_k1(plan, &mut |entry: &DepReadEntry<'_>| Some(entry.value_hash))
+        .unwrap()
+        .outcome
+        .into_stored()
+        .unwrap();
+    let mut staged = store.begin_stage(plan).unwrap();
+    record.artifacts[0].blob_digest = staged.stage_blob_bytes(b"diverged").unwrap();
+    assert!(matches!(
+        staged.commit(&record, || Ok(true)),
+        Err(CrabinaryError::CacheConflict { .. })
+    ));
+    assert!(
+        !store
+            .manifest_path(record.k1, held.gen_key())
+            .try_exists()
+            .unwrap()
+    );
+    held
+}
+
+#[test]
+fn pinned_archived_child_keeps_missing_successor_bytes_until_lineage_repair() {
+    for (parent_first, read_original) in
+        [(true, false), (false, false), (true, true), (false, true)]
+    {
+        let store = sandbox();
+        let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+        publish(&store, &sample()).unwrap();
+        let original = read_original.then(|| lookup(&store).outcome.into_stored().unwrap());
+        let parent = successor_with_companion(&store);
+        drop(original);
+        let successor = parent.manifest().clone();
+        let child = disputed_child(&store, &parent);
+        let (first, last) = if parent_first {
+            (parent, child)
+        } else {
+            (child, parent)
+        };
+        drop(first);
+        if read_original {
+            store.gc_unreferenced(|_| true).unwrap();
+        }
+        drop(last);
+        if read_original {
+            store.gc_unreferenced(|_| true).unwrap();
+        }
+        substitute(&store, &successor, "missing");
+        let obsolete = descendant(&store, b"obsolete", &[]);
+        let path = store.manifest_path(obsolete.manifest().k1, obsolete.gen_key());
+        drop(obsolete);
+
+        let collector = GenerationStore::open(store.root().to_owned()).unwrap();
+        for _ in 0..2 {
+            collector.gc_unreferenced(|_| true).unwrap();
+            assert_eq!(fs::read(store.blob_path(hash(b"names"))).unwrap(), b"names");
+            assert!(!path.try_exists().unwrap());
+        }
+        publish(&store, &successor).unwrap();
+        for _ in 0..2 {
+            collector.gc_unreferenced(|_| true).unwrap();
+            assert!(!store.blob_path(hash(b"obsolete")).try_exists().unwrap());
+            let restored = lookup(&store).outcome.into_stored().unwrap();
+            assert_eq!(
+                restored.read_optional_artifact(&successor.artifacts[1]),
+                ReadOutcome::Stored(b"names".to_vec())
+            );
+        }
+        for bytes in [PAYLOAD, b"conflict", b"children", b"diverged"] {
+            assert_eq!(fs::read(store.blob_path(hash(bytes))).unwrap(), bytes);
+        }
+    }
+}
+
+#[test]
+fn pinned_unrelated_archive_does_not_retain_a_lost_successors_companion() {
+    let store = sandbox();
+    let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+    publish(&store, &sample()).unwrap();
+    let successor = successor_with_companion(&store);
+    let other = descendant(&store, b"independent", &[]);
+    let child = disputed_child(&store, &other);
+    substitute(&store, successor.manifest(), "missing");
+    drop((successor, other, child));
+    for _ in 0..2 {
+        store.gc_unreferenced(|_| true).unwrap();
+        assert!(!store.blob_path(hash(b"names")).try_exists().unwrap());
+        for bytes in [
+            PAYLOAD,
+            b"conflict",
+            b"children",
+            b"diverged",
+            b"independent",
+        ] {
+            assert_eq!(fs::read(store.blob_path(hash(bytes))).unwrap(), bytes);
+        }
+    }
+}
+
 #[test]
 fn an_intact_archive_chain_does_not_pin_an_unrelated_generation_or_its_blob() {
     let store = sandbox();
