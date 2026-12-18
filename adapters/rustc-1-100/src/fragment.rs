@@ -58,7 +58,7 @@ fn read_header(input: &mut impl BufRead) -> io::Result<(NonterminalKind, usize)>
     for byte in bytes {
         match byte? {
             b'\n' => return Ok((kind, length.ok_or(io::ErrorKind::InvalidData)?)),
-            digit @ b'0'..=b'9' => {
+            digit @ b'0'..=b'9' if length != Some(0) => {
                 let next = length.unwrap_or(0) * 10 + usize::from(digit - b'0');
                 if next > MAX_BYTES {
                     return Err(io::ErrorKind::InvalidData.into());
