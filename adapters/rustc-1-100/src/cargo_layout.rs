@@ -1,22 +1,21 @@
 //! Cargo 1.100.1 directory layout discovery and locked `.crate` extraction.
 
 use std::env;
-use std::fs::{self, File, OpenOptions};
-use std::io::{ErrorKind, Write};
+use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use crabinary::adapter::{AdapterResponse, DependencyManifestPath};
 use crabinary::error::CrabinaryError;
-use rustix::fs::{FlockOperation, flock};
-
 use crabinary::plan::{LockPackage, Lockfile, TomlArena, TomlDoc, TomlLimits};
 
 mod checksum;
 mod config;
-use config::CargoConfig;
+mod extraction;
 mod sources;
 
+use config::CargoConfig;
 use sources::{Location, invalid, registry_dirs};
 
 /// Resolves Cargo 1.100.1 directories, config hierarchy, vendor dir, and cached registry crates.
@@ -95,10 +94,16 @@ struct Inventory {
     manifests: Vec<DependencyManifestPath>,
     missing_registry: bool,
     missing_directory: bool,
+    missing_git: bool,
 }
 
 impl Inventory {
     fn needs_fetch(&self) -> Result<bool, CrabinaryError> {
+        if self.missing_git {
+            return Err(invalid(
+                "cannot verify a pinned Git checkout as a Cargo registry source",
+            ));
+        }
         if self.missing_directory {
             return Err(invalid(
                 "local Cargo source has no manifest matching the locked package",
@@ -175,9 +180,8 @@ impl PackageSources<'_> {
                 continue;
             };
             if source.starts_with("git+") {
-                return Err(invalid(
-                    "cannot verify a pinned Git checkout as a Cargo registry source",
-                ));
+                inventory.missing_git = true;
+                continue;
             }
             let location = self.config.sources.location(source)?;
             let Some(path) = self.locate(package, &location)? else {
@@ -256,7 +260,7 @@ impl PackageSources<'_> {
             if registry_file(&archive)? {
                 checksum::verify_file(&archive, locked_checksum(package)?)?;
                 if !extracted {
-                    extract_cached_crate(&destination, &archive, dir_name)?;
+                    extraction::extract_cached_crate(&destination, &archive, dir_name)?;
                 }
                 return Ok(Some(dir));
             }
@@ -264,12 +268,8 @@ impl PackageSources<'_> {
                 unpacked = Some(dir);
             }
         }
-        if let Some(dir) = &unpacked
-            && checksum::verify_directory(dir, locked_checksum(package)?)? == 0
-        {
-            return Err(invalid(
-                "unpacked registry package without a .crate requires file checksums",
-            ));
+        if let Some(dir) = &unpacked {
+            checksum::verify_unpacked(dir, locked_checksum(package)?)?;
         }
         Ok(unpacked)
     }
@@ -317,73 +317,6 @@ fn matching_manifest(package: &LockPackage, dir: &Path) -> Result<Option<PathBuf
     Ok((name_matches && version == package.version.as_str()).then_some(path))
 }
 
-fn extract_cached_crate(
-    index_src_dir: &Path,
-    crate_archive: &Path,
-    dir_name: &str,
-) -> Result<(), CrabinaryError> {
-    fs::create_dir_all(index_src_dir)
-        .map_err(|err| CrabinaryError::io_path("create registry src dir", index_src_dir, err))?;
-
-    let lock_path = index_src_dir.join(".crabinary-extract.lock");
-    let lock_file = OpenOptions::new()
-        .create(true)
-        .read(true)
-        .write(true)
-        .truncate(false)
-        .open(&lock_path)
-        .map_err(|err| CrabinaryError::io_path("open crate extract lock", &lock_path, err))?;
-    flock(&lock_file, FlockOperation::LockExclusive)
-        .map_err(|err| CrabinaryError::io_path("lock crate extraction", &lock_path, err.into()))?;
-
-    let target_dir = index_src_dir.join(dir_name);
-    let ok_path = target_dir.join(".cargo-ok");
-    if registry_file(&ok_path)? {
-        let _ = flock(&lock_file, FlockOperation::Unlock);
-        return Ok(());
-    }
-
-    let output = Command::new("/bin/tar")
-        .arg("-xzf")
-        .arg(crate_archive)
-        .arg("-C")
-        .arg(index_src_dir)
-        .arg("--no-same-owner")
-        .arg("--no-same-permissions")
-        .arg("--")
-        .arg(dir_name)
-        .output()
-        .map_err(|err| CrabinaryError::io_path("run /bin/tar", crate_archive, err))?;
-    if !output.status.success() {
-        let _ = flock(&lock_file, FlockOperation::Unlock);
-        return Err(CrabinaryError::Process {
-            program: "/bin/tar".to_owned(),
-            detail: String::from_utf8_lossy(&output.stderr).into_owned(),
-        });
-    }
-
-    let tmp_ok = target_dir.join(".cargo-ok.tmp");
-    if let Err(err) = fs::remove_file(&tmp_ok)
-        && err.kind() != ErrorKind::NotFound
-    {
-        return Err(CrabinaryError::io_path(
-            "remove stale .cargo-ok.tmp",
-            &tmp_ok,
-            err,
-        ));
-    }
-    let mut file = File::create_new(&tmp_ok)
-        .map_err(|err| CrabinaryError::io_path("create .cargo-ok.tmp", &tmp_ok, err))?;
-    file.write_all(br#"{"v":1}"#)
-        .and_then(|()| file.sync_all())
-        .map_err(|err| CrabinaryError::io_path("write .cargo-ok", &tmp_ok, err))?;
-    fs::rename(&tmp_ok, &ok_path)
-        .map_err(|err| CrabinaryError::io_path("commit .cargo-ok", &ok_path, err))?;
-
-    let _ = flock(&lock_file, FlockOperation::Unlock);
-    Ok(())
-}
-
 fn run_cargo_subcommand(
     args_prefix: &[&str],
     manifest_path: &Path,
@@ -411,6 +344,8 @@ fn run_cargo_subcommand(
 
 #[cfg(test)]
 mod tests {
+    use std::fs::File;
+
     use super::*;
     use crate::tests::TempTestDir;
 
@@ -466,6 +401,145 @@ mod tests {
         tmp.write("src/lib.rs", "");
         tmp.write("Cargo.lock", &format!("version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['demo-dep']\n[[package]]\nname='demo-dep'\nversion='0.1.0'\nsource='registry+https://github.com/rust-lang/crates.io-index'\nchecksum='{checksum}'\n"));
         (home, checksum)
+    }
+
+    #[test]
+    fn source_membership_mixed_lock_preserves_local_packages_and_blocks_fetch() {
+        let tmp = TempTestDir::new("mixed-lock");
+        let (home, checksum) = locked_registry(&tmp);
+        let revision = "0123456789abcdef0123456789abcdef01234567";
+        let url = format!("file://{}", tmp.path().join("unavailable").display());
+        let origin = "registry+https://github.com/rust-lang/crates.io-index";
+        tmp.write(
+            "Cargo.toml",
+            &format!(
+                "[workspace]\n[package]\nname='app'\nversion='0.1.0'\n[dependencies]\n\
+                 demo-dep='=0.1.0'\ndep={{git='{url}',rev='{revision}'}}\n"
+            ),
+        );
+        let app = "version=4\n[[package]]\nname='app'\nversion='0.1.0'\ndependencies=['demo-dep','dep']\n";
+        let git = format!(
+            "[[package]]\nname='dep'\nversion='1.0.0'\nsource='git+{url}?rev={revision}#{revision}'\n"
+        );
+        let registry = format!(
+            "[[package]]\nname='demo-dep'\nversion='0.1.0'\nsource='{origin}'\nchecksum='{checksum}'\n"
+        );
+        let dir = home.join("registry/src/index.crates.io-1949cf8c6b5b557f/demo-dep-0.1.0");
+        let probe = |fetch| probe_cargo_layout(tmp.path().to_str().unwrap(), home.to_str(), fetch);
+        for available in [true, false] {
+            if !available {
+                fs::remove_file(
+                    home.join(
+                        "registry/cache/index.crates.io-1949cf8c6b5b557f/demo-dep-0.1.0.crate",
+                    ),
+                )
+                .unwrap();
+                fs::remove_dir_all(&dir).unwrap();
+            }
+            for (first, second) in [(&registry, &git), (&git, &registry)] {
+                tmp.write("Cargo.lock", &format!("{app}{first}{second}"));
+                let AdapterResponse::CargoLayout { manifests, .. } = probe(false).unwrap() else {
+                    panic!("expected layout")
+                };
+                if available {
+                    assert_eq!(manifests.len(), 1);
+                    assert_eq!(manifests[0].name, "demo-dep");
+                    assert_eq!(manifests[0].version, "0.1.0");
+                    assert_eq!(manifests[0].source, origin);
+                    assert_eq!(Path::new(&manifests[0].path), dir.join("Cargo.toml"));
+                } else {
+                    assert_eq!(
+                        manifests,
+                        [] as [crabinary::adapter::DependencyManifestPath; 0]
+                    );
+                }
+                assert!(matches!(
+                    probe(true),
+                    Err(CrabinaryError::InvalidInput {
+                        context: "Cargo source",
+                        ..
+                    })
+                ));
+                assert!(!home.join(".package-cache").try_exists().unwrap());
+            }
+        }
+    }
+
+    #[test]
+    fn source_membership_unpacked_registry_rejects_an_unlisted_library() {
+        use crabinary::adapter::SnapshotHash;
+        use rustc_span::{SourceFileHash, SourceFileHashAlgorithm};
+
+        let tmp = TempTestDir::new("unlisted-library");
+        let (home, checksum) = locked_registry(&tmp);
+        let probe = |fetch| probe_cargo_layout(tmp.path().to_str().unwrap(), home.to_str(), fetch);
+        let AdapterResponse::CargoLayout { manifests, .. } = probe(false).unwrap() else {
+            panic!("expected layout")
+        };
+        let dir = home.join("registry/src/index.crates.io-1949cf8c6b5b557f/demo-dep-0.1.0");
+        assert_eq!(Path::new(&manifests[0].path), dir.join("Cargo.toml"));
+        fs::remove_file(
+            home.join("registry/cache/index.crates.io-1949cf8c6b5b557f/demo-dep-0.1.0.crate"),
+        )
+        .unwrap();
+        let digest = |name: &str| {
+            let file = File::open(tmp.path().join("stage/demo-dep-0.1.0").join(name)).unwrap();
+            let hash = SourceFileHash::new(SourceFileHashAlgorithm::Sha256, file).unwrap();
+            SnapshotHash::from_bytes(hash.hash_bytes().try_into().unwrap())
+        };
+        let manifest = digest("Cargo.toml");
+        let library = digest("src/lib.rs");
+        let evidence = dir.join(".cargo-checksum.json");
+        fs::write(
+            &evidence,
+            format!(r#"{{"package":"{checksum}","files":{{"Cargo.toml":"{manifest}","src/lib.rs":"{library}"}}}}"#),
+        )
+        .unwrap();
+        for fetch in [false, true] {
+            assert!(
+                matches!(probe(fetch), Ok(AdapterResponse::CargoLayout { manifests: local, .. }) if local == manifests)
+            );
+        }
+        fs::write(
+            evidence,
+            format!(r#"{{"package":"{checksum}","files":{{"Cargo.toml":"{manifest}"}}}}"#),
+        )
+        .unwrap();
+        fs::write(dir.join("src/lib.rs"), "pub fn dep() -> u32 { 8 }\n").unwrap();
+        for fetch in [false, true] {
+            assert!(matches!(
+                probe(fetch),
+                Err(CrabinaryError::InvalidInput { .. })
+            ));
+        }
+    }
+
+    #[test]
+    fn source_membership_interrupted_extraction_discards_a_stale_build_script() {
+        let tmp = TempTestDir::new("stale-build-script");
+        let (home, _) = locked_registry(&tmp);
+        let dir = home.join("registry/src/index.crates.io-1949cf8c6b5b557f/demo-dep-0.1.0");
+        fs::create_dir_all(&dir).unwrap();
+        let partial = dir.join(".cargo-ok.tmp");
+        let stray = dir.join("build.rs");
+        fs::write(&partial, b"{").unwrap();
+        fs::write(&stray, "fn main() {}\n").unwrap();
+        for fetch in [false, true] {
+            let AdapterResponse::CargoLayout { manifests, .. } =
+                probe_cargo_layout(tmp.path().to_str().unwrap(), home.to_str(), fetch).unwrap()
+            else {
+                panic!("expected layout")
+            };
+            assert_eq!(manifests.len(), 1);
+            assert_eq!(Path::new(&manifests[0].path), dir.join("Cargo.toml"));
+            assert_eq!(
+                fs::read(dir.join("src/lib.rs")).unwrap(),
+                b"pub fn dep() -> u32 { 7 }\n"
+            );
+            assert_eq!(fs::read(dir.join(".cargo-ok")).unwrap(), br#"{"v":1}"#);
+            assert!(!partial.try_exists().unwrap());
+            assert!(!stray.try_exists().unwrap());
+        }
     }
 
     #[test]
