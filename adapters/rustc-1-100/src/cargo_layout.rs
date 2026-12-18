@@ -580,6 +580,57 @@ mod tests {
     }
 
     #[test]
+    fn resolve_symlinked_tmpdir_preserves_warm_registry_files() {
+        const WORKSPACE: &str = "CRABINARY_TEST_LINKED_TMPDIR_WORKSPACE";
+        const PACKAGE: &str = "home/registry/src/index.crates.io-1949cf8c6b5b557f/demo-dep-0.1.0";
+
+        if let Some(root) = env::var_os(WORKSPACE) {
+            let root = PathBuf::from(root);
+            assert!(env::temp_dir().is_symlink());
+            let dir = root.join(PACKAGE);
+            let probe = || {
+                let AdapterResponse::CargoLayout { manifests, .. } =
+                    probe_cargo_layout(root.to_str().unwrap(), Some("home"), false).unwrap()
+                else {
+                    panic!("expected registry layout")
+                };
+                assert_eq!(manifests.len(), 1);
+                assert_eq!(Path::new(&manifests[0].path), dir.join("Cargo.toml"));
+            };
+            assert!(!dir.try_exists().unwrap());
+            probe();
+            let library = dir.join("src/lib.rs");
+            let original = File::open(&library).unwrap();
+            probe();
+            let before = original.metadata().unwrap();
+            let after = fs::symlink_metadata(&library).unwrap();
+            assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+            return;
+        }
+
+        let tmp = TempTestDir::new("linked-tmpdir");
+        locked_registry(&tmp);
+        let root = tmp.path().canonicalize().unwrap();
+        let scratch = root.join("scratch");
+        fs::create_dir(&scratch).unwrap();
+        let alias = root.join("linked-scratch");
+        std::os::unix::fs::symlink(&scratch, &alias).unwrap();
+        let status = Command::new(env::current_exe().unwrap())
+            .arg("--exact")
+            .arg(std::thread::current().name().unwrap())
+            .env(WORKSPACE, &root)
+            .env("TMPDIR", alias)
+            .status()
+            .unwrap();
+        assert!(status.success());
+        assert_eq!(
+            fs::read(root.join(PACKAGE).join("src/lib.rs")).unwrap(),
+            b"pub fn dep() -> u32 { 7 }\n"
+        );
+        assert_eq!(fs::read_dir(scratch).unwrap().count(), 0);
+    }
+
+    #[test]
     fn pinned_marked_archive_rejects_an_added_build_script_without_removing_it() {
         let tmp = TempTestDir::new("marked-build-script");
         let dir = marked_registry(&tmp);

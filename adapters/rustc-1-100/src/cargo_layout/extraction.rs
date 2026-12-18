@@ -23,8 +23,15 @@ pub(super) fn extract_cached_crate(
     })?;
     let _lock = extraction_lock(index_src_dir)?;
     let target = index_src_dir.join(dir_name);
-    let scratch =
-        matches!(package_state(&target)?, PackageState::Complete).then(std::env::temp_dir);
+    let scratch = match package_state(&target)? {
+        PackageState::Complete => {
+            let path = std::env::temp_dir();
+            Some(fs::canonicalize(&path).map_err(|err| {
+                CrabinaryError::io_path("resolve extraction scratch directory", &path, err)
+            })?)
+        }
+        PackageState::Missing | PackageState::Interrupted => None,
+    };
     let stage = claim_sibling(
         scratch.as_deref().unwrap_or(index_src_dir),
         "extract",
