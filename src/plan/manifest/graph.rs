@@ -73,7 +73,7 @@ impl Producers {
 struct Graph<'a> {
     input: &'a WorkspacePlanInput<'a>,
     packages: &'a Packages<'a>,
-    profiles: &'a Profiles,
+    profiles: &'a Profiles<'a>,
     flags: &'a FlagAudit,
     policy: DevPolicyVersion,
     active: HashMap<Domain, Activation>,
@@ -89,7 +89,7 @@ fn invalid(detail: String) -> CrabinaryError {
 pub(super) fn resolve(
     input: &WorkspacePlanInput<'_>,
     packages: &Packages<'_>,
-    profiles: &Profiles,
+    profiles: &Profiles<'_>,
     flags: &FlagAudit,
     policy: DevPolicyVersion,
 ) -> Result<(Vec<PlannedUnit>, Vec<UnitId>), CrabinaryError> {
@@ -420,7 +420,7 @@ impl Graph<'_> {
         let script = target.kind == TargetKind::BuildScript;
         let host = key.domain.host || script;
         let rustflags = self.flags.for_host(self.input, host);
-        let mut profile = self.profiles.for_package(pkg, host);
+        let mut profile = self.profiles.for_package(pkg, host)?;
         if key.requires_unwind() {
             profile.panic = PanicStrategy::Unwind;
         }
@@ -460,7 +460,9 @@ impl Graph<'_> {
             crate_root: target.path.clone(),
             deps: Vec::with_capacity(edges.len()),
             externs: Vec::new(),
-            script_env: script.then(|| self.script_env(pkg, key.domain)),
+            script_env: script
+                .then(|| self.script_env(pkg, key.domain))
+                .transpose()?,
             codegen_path,
             is_host: host,
             is_test: key.mode != UnitMode::Normal,
@@ -546,9 +548,9 @@ impl Graph<'_> {
         ))
     }
 
-    fn script_env(&self, pkg: &Package, domain: Domain) -> BuildScriptEnv {
-        let profile = self.profiles.for_package(pkg, domain.host);
-        BuildScriptEnv {
+    fn script_env(&self, pkg: &Package, domain: Domain) -> Result<BuildScriptEnv, CrabinaryError> {
+        let profile = self.profiles.for_package(pkg, domain.host)?;
+        Ok(BuildScriptEnv {
             opt_level: profile.opt_level_str(),
             debug: profile.debug != 0,
             profile: if self.profiles.release {
@@ -558,7 +560,7 @@ impl Graph<'_> {
             },
             target: self.triple(domain.host).to_owned(),
             rustflags: self.flags.for_host(self.input, domain.host).to_vec(),
-        }
+        })
     }
 
     fn config_id(&self, unit: &PlannedUnit) -> ConfigId {

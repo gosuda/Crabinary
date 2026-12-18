@@ -16,22 +16,32 @@ fn release_plan(
     );
     let leaf = format!("[package]\nname='leaf'\nversion='{version}'\nedition='2024'");
     plan_from_saved_disk(&WorkspacePlanInput {
-        snapshot: SavedDisk(SnapshotHash::hash_bytes(root.as_bytes())),
-        toolchain: SnapshotHash::hash_bytes(b"rustc-1.100.1"),
-        workspace_root: "/ws",
-        root_manifest_toml: &root,
-        member_manifests: &[],
         dependency_manifests: &[DependencyManifest {
             path: "leaf/Cargo.toml",
             text: &leaf,
             source: None,
         }],
-        lockfile_toml: "",
         files: &["src/main.rs", "leaf/src/lib.rs"],
         options: PlanOptions {
             profile,
             ..PlanOptions::default()
         },
+        release: profile.is_none(),
+        ..release_request(&root)
+    })
+}
+
+fn release_request(root: &str) -> WorkspacePlanInput<'_> {
+    WorkspacePlanInput {
+        snapshot: SavedDisk(SnapshotHash::hash_bytes(root.as_bytes())),
+        toolchain: SnapshotHash::hash_bytes(b"rustc-1.100.1"),
+        workspace_root: "/ws",
+        root_manifest_toml: root,
+        member_manifests: &[],
+        dependency_manifests: &[],
+        lockfile_toml: "",
+        files: &[],
+        options: PlanOptions::default(),
         config: CargoConfigInputs::default(),
         target_triple: "x86_64-unknown-linux-gnu",
         host_triple: "x86_64-unknown-linux-gnu",
@@ -40,8 +50,8 @@ fn release_plan(
         features: &[],
         all_features: false,
         no_default_features: false,
-        release: profile.is_none(),
-    })
+        release: true,
+    }
 }
 
 #[test]
@@ -133,4 +143,63 @@ fn pinned_overlapping_package_specs_cannot_choose_safety_by_key_order() {
                     [profile.release.package.'leaf:1.2']\noverflow-checks=false";
     assert!(matches!(release_plan("1.2.3", profiles, None),
         Err(CrabinaryError::Manifest { message, .. }) if message.contains("leaf")));
+}
+
+const OVERLAP: &str = "[profile.release.package.'leaf@1']\noverflow-checks=true\n\
+                       [profile.release.package.'leaf:1.2']\noverflow-checks=false";
+
+fn plan_with_discovered_leaf(dependency: &str) -> Result<BuildPlan, CrabinaryError> {
+    let root = format!(
+        "[package]\nname='top'\nversion='0.1.0'\nedition='2024'\n[dependencies]\n{dependency}"
+    );
+    plan_from_saved_disk(&WorkspacePlanInput {
+        dependency_manifests: &[
+            DependencyManifest {
+                path: "leaf/Cargo.toml",
+                text: "[package]\nname='leaf'\nversion='1.2.3'\nedition='2024'",
+                source: None,
+            },
+            DependencyManifest {
+                path: "bridge/Cargo.toml",
+                text: "[package]\nname='bridge'\nversion='0.1.0'\nedition='2024'\n\
+                       [dependencies]\nleaf={path='../leaf'}",
+                source: None,
+            },
+        ],
+        files: &["src/main.rs", "leaf/src/lib.rs", "bridge/src/lib.rs"],
+        config: CargoConfigInputs {
+            config_tomls: &[(".cargo/config.toml", OVERLAP)],
+            ..CargoConfigInputs::default()
+        },
+        ..release_request(&root)
+    })
+}
+
+#[test]
+fn resolve_unused_nonmember_overrides_do_not_reject_top() -> Result<(), CrabinaryError> {
+    let plan = plan_with_discovered_leaf("")?;
+    assert_eq!(plan.units.len(), 1);
+    assert_eq!(plan.units[0].package_name, "top");
+    assert!(!plan.units[0].profile.overflow_checks);
+    Ok(())
+}
+
+#[test]
+fn resolve_direct_and_transitive_overlaps_point_to_the_conflicting_config_selector() {
+    for dependency in ["leaf={path='leaf'}", "bridge={path='bridge'}"] {
+        assert!(
+            matches!(plan_with_discovered_leaf(dependency),
+                Err(CrabinaryError::Manifest { path, line: 3, message })
+                    if path == std::path::Path::new(".cargo/config.toml")
+                        && message.contains("leaf@1.2.3")),
+            "{dependency}"
+        );
+    }
+}
+
+#[test]
+fn resolve_manifest_overlap_points_to_the_second_matching_selector() {
+    assert!(matches!(release_plan("1.2.3", OVERLAP, None),
+        Err(CrabinaryError::Manifest { path, line: 9, message })
+            if path == std::path::Path::new("Cargo.toml") && message.contains("leaf@1.2.3")));
 }

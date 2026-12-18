@@ -17,6 +17,7 @@ struct ProfileOptions {
 
 #[derive(Clone, Debug)]
 struct PackageOverride {
+    line: usize,
     version: Option<String>,
     options: ProfileOptions,
 }
@@ -161,6 +162,7 @@ fn parse_profile_pkg_overrides(
                 .entry(name.to_owned())
                 .or_default()
                 .push(PackageOverride {
+                    line: entry.line(),
                     version: version.map(str::to_owned),
                     options: ov,
                 });
@@ -208,13 +210,29 @@ impl PackageOverride {
 }
 
 impl ParsedProfile {
-    fn package_options(&self, pkg: &Package) -> impl Iterator<Item = &ProfileOptions> {
-        self.pkg_overrides
+    fn package_options(
+        &self,
+        path: &Path,
+        pkg: &Package,
+    ) -> Result<Option<&ProfileOptions>, CrabinaryError> {
+        let mut matches = self
+            .pkg_overrides
             .get(&pkg.name)
             .into_iter()
             .flatten()
-            .filter(move |ov| ov.matches(&pkg.version))
-            .map(|ov| &ov.options)
+            .filter(|ov| ov.matches(&pkg.version));
+        let first = matches.next();
+        if let Some(conflict) = matches.next() {
+            return Err(manifest_err(
+                path,
+                conflict.line,
+                format!(
+                    "multiple profile overrides match {}@{}",
+                    pkg.name, pkg.version
+                ),
+            ));
+        }
+        Ok(first.map(|ov| &ov.options))
     }
 }
 
@@ -480,16 +498,16 @@ fn validate_keys(
     Ok(())
 }
 
-pub(super) struct Profiles {
-    layers: Vec<ParsedProfile>,
+pub(super) struct Profiles<'a> {
+    layers: Vec<(&'a Path, ParsedProfile)>,
     name: String,
     pub(super) release: bool,
     pub(super) panic: PanicStrategy,
 }
 
-impl Profiles {
+impl<'a> Profiles<'a> {
     pub(super) fn parse(
-        input: &WorkspacePlanInput<'_>,
+        input: &WorkspacePlanInput<'a>,
         doc: TomlDoc<'_>,
         flags: &mut super::flags::FlagAudit,
         audit: &mut Vec<super::SettingAuditEntry>,
@@ -505,10 +523,10 @@ impl Profiles {
             flags.inspect_config(parsed.root(), audit);
             let layer = parse_profiles(file, parsed)?;
             if !layer.is_empty() {
-                config.push(layer);
+                config.push((file, layer));
             }
         }
-        for layer in &config {
+        for (_, layer) in &config {
             for (name, profile) in layer {
                 if let Some(parent) = &profile.inherits {
                     profiles.entry(name.clone()).or_default().inherits = Some(parent.clone());
@@ -533,9 +551,9 @@ impl Profiles {
         let release = chain.last().is_some_and(|p| p == "release");
         let mut layers = Vec::new();
         for name in chain.iter().rev() {
-            layers.extend(profiles.remove(name));
-            for layer in &mut config {
-                layers.extend(layer.remove(name));
+            layers.extend(profiles.remove(name).map(|profile| (path, profile)));
+            for (file, layer) in &mut config {
+                layers.extend(layer.remove(name).map(|profile| (*file, profile)));
             }
         }
         let panic = if test {
@@ -544,7 +562,7 @@ impl Profiles {
             layers
                 .iter()
                 .rev()
-                .find_map(|layer| layer.panic)
+                .find_map(|(_, layer)| layer.panic)
                 .unwrap_or_default()
         };
         Ok(Self {
@@ -555,25 +573,11 @@ impl Profiles {
         })
     }
 
-    pub(super) fn validate_package_overrides(&self, pkg: &Package) -> Result<(), CrabinaryError> {
-        if self
-            .layers
-            .iter()
-            .any(|layer| layer.package_options(pkg).nth(1).is_some())
-        {
-            return Err(manifest_err(
-                Path::new("Cargo.toml"),
-                1,
-                format!(
-                    "multiple profile overrides match {}@{}",
-                    pkg.name, pkg.version
-                ),
-            ));
-        }
-        Ok(())
-    }
-
-    pub(super) fn for_package(&self, pkg: &Package, host: bool) -> ProfileSettings {
+    pub(super) fn for_package(
+        &self,
+        pkg: &Package,
+        host: bool,
+    ) -> Result<ProfileSettings, CrabinaryError> {
         let mut settings = ProfileSettings {
             opt_level: if self.release && !host { 3 } else { 0 },
             opt_level_explicit: false,
@@ -590,7 +594,7 @@ impl Profiles {
             codegen: BTreeMap::new(),
             incremental: None,
         };
-        for layer in &self.layers {
+        for (_, layer) in &self.layers {
             apply_options(&mut settings, &layer.options);
             if let Some(lto) = layer.lto {
                 settings.lto = lto;
@@ -599,25 +603,25 @@ impl Profiles {
         if host {
             settings.opt_level = 0;
             settings.opt_level_explicit = false;
-            for layer in &self.layers {
+            for (_, layer) in &self.layers {
                 if let Some(ov) = &layer.build {
                     apply_options(&mut settings, ov);
                 }
             }
         }
         if !pkg.member {
-            for layer in &self.layers {
+            for (_, layer) in &self.layers {
                 if let Some(ov) = &layer.wildcard_pkg {
                     apply_options(&mut settings, ov);
                 }
             }
         }
-        for layer in &self.layers {
-            if let Some(ov) = layer.package_options(pkg).next() {
+        for (path, layer) in &self.layers {
+            if let Some(ov) = layer.package_options(path, pkg)? {
                 apply_options(&mut settings, ov);
             }
         }
-        settings
+        Ok(settings)
     }
 }
 fn parse_codegen(
