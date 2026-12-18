@@ -52,6 +52,7 @@ PY
 python3 - <<'PY'
 import os
 import sys
+from collections.abc import Iterator
 from pathlib import Path
 
 ROOT = Path(".").resolve()
@@ -233,25 +234,81 @@ def check_floor_tokens(tokens: list[tuple[str, int, int]], rel_path: str, errors
                 errors.append(f"{rel_path}:{line}:{col}: forbidden lint suppression `{tokens[pos + 1][0]}`")
 
 
-def collect_private_children(tokens: list[tuple[str, int, int]], children: set[str]) -> None:
-    public_mods: set[str] = set()
-    depth = 0
-    for idx, (tok, _, _) in enumerate(tokens):
-        if tok in ("(", "[", "{"):
-            depth += 1
-        elif tok in (")", "]", "}"):
-            depth -= 1
-        elif tok == "mod" and idx + 1 < len(tokens):
-            name = tokens[idx + 1][0]
-            if not is_ident_start(name[0]):
+Tree = str | tuple["Tree", ...]
+
+
+def item_stream(tokens: list[tuple[str, int, int]]) -> tuple[Tree, ...]:
+    stack: list[list[Tree]] = [[]]
+    for token, _, _ in tokens:
+        if token in ("(", "[", "{"):
+            stack.append([token])
+        elif token in (")", "]", "}") and len(stack) > 1:
+            group = tuple(stack.pop())
+            stack[-1].append(group)
+        else:
+            stack[-1].append(token)
+    return tuple(stack[0])
+
+
+def macro_items(rules: tuple[Tree, ...], args: tuple[Tree, ...]) -> Iterator[tuple[Tree, ...]]:
+    for i in range(1, len(rules) - 3):
+        matcher, eq, arrow, output = rules[i:i + 4]
+        if (eq, arrow) != ("=", ">") or not isinstance(matcher, tuple) or not isinstance(output, tuple):
+            continue
+        if "$" not in matcher:
+            if matcher[1:] == args[1:]:
+                yield output[1:]
+                return
+            continue
+        yield output[1:]
+        if "$" in output:
+            yield args[1:]
+
+
+def declaration_streams(root: tuple[Tree, ...]) -> Iterator[tuple[Tree, ...]]:
+    macros: dict[str, tuple[Tree, ...]] = {}
+    pending = [root]
+    seen: set[tuple[Tree, ...]] = set()
+    while pending:
+        items = pending.pop()
+        if items in seen:
+            continue
+        seen.add(items)
+        yield items
+        for i, token in enumerate(items):
+            if token == "$" and i + 1 < len(items):
+                group = items[i + 1]
+                if isinstance(group, tuple) and group[0] == "(":
+                    pending.append(group[1:])
+            if token != "!" or i == 0 or i + 1 == len(items):
                 continue
-            sub = name.removeprefix("r#")
-            if idx > 0 and tokens[idx - 1][0] == "pub":
-                if depth == 0:
-                    public_mods.add(sub)
+            name, target = items[i - 1], items[i + 1]
+            if name == "macro_rules" and isinstance(target, str) and i + 2 < len(items):
+                body = items[i + 2]
+                if isinstance(body, tuple):
+                    macros[target.removeprefix("r#")] = body
+            elif isinstance(name, str) and isinstance(target, tuple):
+                rules = macros.get(name.removeprefix("r#"))
+                if rules:
+                    pending.extend(macro_items(rules, target))
+
+
+def collect_private_children(tokens: list[tuple[str, int, int]], children: set[str]) -> None:
+    root = item_stream(tokens)
+    public: set[str] = set()
+    for items in declaration_streams(root):
+        for i, token in enumerate(items):
+            if token != "mod" or i + 1 == len(items):
+                continue
+            name = items[i + 1]
+            if not isinstance(name, str) or not is_ident_start(name[0]):
+                continue
+            if i and items[i - 1] == "pub":
+                if items is root:
+                    public.add(name.removeprefix("r#"))
             else:
-                children.add(sub)
-    children.difference_update(public_mods)
+                children.add(name.removeprefix("r#"))
+    children.difference_update(public)
 
 
 def collect_private_submodules() -> dict[str, set[str]]:
@@ -432,7 +489,12 @@ def check_direct_module_visibility(errors: list[str]) -> None:
         "src/lib.rs",
         errors,
     )
-    for source, children in ((direct, {"visible"}), (macro, set())):
+    for source, children in (
+        (direct, {"visible"}),
+        (macro, set()),
+        ("macro_rules! m { () => { pub mod stats; } } m!();", {"stats"}),
+        ("macro_rules! m { ($i:item) => { $i } } m! { pub(crate) mod stats {} }", set()),
+    ):
         declarations = tokenize_rust(source, "src/measurement/mod.rs", errors)
         collect_private_children(declarations, children)
         findings: list[str] = []
@@ -441,6 +503,26 @@ def check_direct_module_visibility(errors: list[str]) -> None:
             "deep import into private submodule `crate::measurement::stats`"
         ):
             errors.append(f"{source}: expected only a deep import into measurement::stats, got {findings}")
+
+    for source in (
+        "pub fn stats() {} pub mod api { mod stats {} }",
+        "macro_rules! m { () => { pub mod api { mod stats {} } } } m!(); pub fn stats() {}",
+        "macro_rules! m { () => { pub fn f() { mod stats {} } } } m!(); pub fn stats() {}",
+        "const S: &str = stringify!(mod stats); pub fn stats() {}",
+        "macro_rules! m { (mod stats) => { pub fn stats() {} } } m!(mod stats);",
+        "macro_rules! m { (a) => { mod stats {} }; (b) => { pub fn stats() {} } } m!(b);",
+        "macro_rules! m { () => { mod stats {} } } pub fn stats() {}",
+    ):
+        children: set[str] = set()
+        collect_private_children(tokenize_rust(source, "src/measurement/mod.rs", errors), children)
+        for consumer in ("use measurement::stats;", "crate::measurement::stats();"):
+            findings = []
+            check_module_boundaries(
+                tokenize_rust(consumer, "src/lib.rs", errors), "src/lib.rs",
+                {"measurement": children}, findings,
+            )
+            if findings:
+                errors.append(f"{source}: {consumer} must name the function, got {findings}")
 
 
 def main() -> int:
