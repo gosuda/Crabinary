@@ -534,7 +534,7 @@ fn execute_rustc_compile(
             apply_dev_policy_session_pins(&mut opts, passes);
         }
 
-        let outputs =
+        let mut outputs =
             Outputs::begin(req, &opts.cg.extra_filename).map_err(CompileFailure::Output)?;
         let capture = diags.capture(&opts);
         let config = interface::Config {
@@ -602,7 +602,9 @@ fn execute_rustc_compile(
 
             let (i09, i10, linker_opt) = tcx_out?;
             if let Some(linker) = linker_opt {
-                linker.link(sess, incr_comp, codegen_backend);
+                outputs
+                    .link(linker, compiler, incr_comp)
+                    .map_err(CompileFailure::Output)?;
             }
             if sess.dcx().has_errors().is_some() {
                 return Err(CompileFailure::Error(String::new()));

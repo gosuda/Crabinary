@@ -1,5 +1,10 @@
 //! Native outputs belong to one invocation; old files can only supply verified reuse evidence.
 
+extern crate rustc_codegen_ssa;
+extern crate rustc_target;
+
+use std::any::Any;
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io;
@@ -11,6 +16,16 @@ use crabinary::adapter::{
     SnapshotHash,
 };
 use crabinary::error::CrabinaryError;
+use rustc_interface::{Linker, interface::Compiler};
+use rustc_metadata::EncodedMetadata;
+use rustc_middle::dep_graph::WorkProductMap;
+use rustc_middle::ty::TyCtxt;
+use rustc_session::config::{DebugInfo, OutputFilenames};
+use rustc_session::{IncrCompSession, Session};
+
+use self::rustc_codegen_ssa::traits::CodegenBackend;
+use self::rustc_codegen_ssa::{CompiledModules, CrateInfo};
+use self::rustc_target::spec::SplitDebuginfo;
 
 use crate::svh::{CRATE_HASH_LEN, patch_rlib_svh, patch_rmeta_svh, read_rlib_svh, read_rmeta_svh};
 
@@ -21,7 +36,79 @@ type CompanionDigests = HashMap<String, (ArtifactKind, SnapshotHash, u64)>;
 pub(crate) struct Outputs {
     stem: String,
     before: UnitFiles,
+    required_dwo: Option<UnitFiles>,
     prior: Option<Prior>,
+}
+
+/// Rustc's `Linker` owns the final, post-LTO modules. Observe their identities at
+/// the handoff to the real linker, before it can move or replace a companion.
+struct SplitDebugLink<'a> {
+    backend: &'a dyn CodegenBackend,
+    required: Cell<Option<Result<UnitFiles, CrabinaryError>>>,
+}
+
+impl CodegenBackend for SplitDebugLink<'_> {
+    fn name(&self) -> &'static str {
+        self.backend.name()
+    }
+
+    fn target_cpu(&self, sess: &Session) -> String {
+        self.backend.target_cpu(sess)
+    }
+
+    fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {
+        self.backend.codegen_crate(tcx)
+    }
+
+    fn join_codegen(
+        &self,
+        ongoing: Box<dyn Any>,
+        sess: &Session,
+        incremental: Option<&IncrCompSession>,
+        outputs: &OutputFilenames,
+        info: &CrateInfo,
+    ) -> (CompiledModules, WorkProductMap) {
+        self.backend
+            .join_codegen(ongoing, sess, incremental, outputs, info)
+    }
+
+    fn print_pass_timings(&self) {
+        self.backend.print_pass_timings();
+    }
+
+    fn print_statistics(&self) {
+        self.backend.print_statistics();
+    }
+
+    fn print_statistics_json(&self) -> String {
+        self.backend.print_statistics_json()
+    }
+
+    fn link(
+        &self,
+        sess: &Session,
+        modules: CompiledModules,
+        info: CrateInfo,
+        metadata: EncodedMetadata,
+        outputs: &OutputFilenames,
+    ) {
+        let retained = modules.modules.iter().chain(
+            modules
+                .allocator_module
+                .iter()
+                .filter(|_| sess.opts.cg.save_temps),
+        );
+        let required = retained
+            .filter_map(|m| m.dwarf_object.as_ref())
+            .map(|path| {
+                let meta = fs::symlink_metadata(path)
+                    .map_err(|err| CrabinaryError::io_path("stat split debug output", path, err))?;
+                Ok((path.clone(), (ArtifactKind::Dwo, identity(&meta))))
+            })
+            .collect();
+        self.required.set(Some(required));
+        self.backend.link(sess, modules, info, metadata, outputs);
+    }
 }
 
 enum Prior {
@@ -147,21 +234,82 @@ impl Outputs {
         Ok(Self {
             stem,
             before,
+            required_dwo: None,
             prior,
         })
     }
 
+    pub(crate) fn link(
+        &mut self,
+        linker: Linker,
+        compiler: &Compiler,
+        incremental: Option<IncrCompSession>,
+    ) -> Result<(), CrabinaryError> {
+        let sess = &compiler.sess;
+        let backend = &*compiler.codegen_backend;
+        if !sess.opts.output_types.should_link()
+            || sess.opts.debuginfo == DebugInfo::None
+            || sess.split_debuginfo() != SplitDebuginfo::Unpacked
+        {
+            linker.link(sess, incremental, backend);
+            return Ok(());
+        }
+        let observer = SplitDebugLink {
+            backend,
+            required: Cell::new(None),
+        };
+        linker.link(sess, incremental, &observer);
+        let required =
+            observer
+                .required
+                .into_inner()
+                .ok_or_else(|| CrabinaryError::InvalidInput {
+                    context: "native outputs",
+                    detail: "missing split debug link evidence".to_owned(),
+                })?;
+        self.required_dwo = Some(required?);
+        Ok(())
+    }
+
+    fn fresh_artifacts(&mut self, dir: &Path) -> Result<Vec<ProducedArtifact>, CrabinaryError> {
+        let files = unit_files(dir, &self.stem)?;
+        if let Some(required) = &self.required_dwo {
+            for (path, file) in required {
+                let intact = files.get(path).map_or_else(
+                    || unchanged(required, path, ArtifactKind::Dwo),
+                    |current| current == file,
+                );
+                if !intact || self.before.get(path) == Some(file) {
+                    return Err(CrabinaryError::InvalidInput {
+                        context: "native outputs",
+                        detail: format!(
+                            "missing or changed fresh split debug output {}",
+                            path.display()
+                        ),
+                    });
+                }
+            }
+        }
+        let required = self.required_dwo.take();
+        let scan_dwo = required.is_none();
+        let fresh = files.into_iter().filter_map(|(path, file)| {
+            (self.before.get(&path) != Some(&file) && (file.0 != ArtifactKind::Dwo || scan_dwo))
+                .then_some((path, file.0))
+        });
+        let companions = required
+            .into_iter()
+            .flat_map(HashMap::into_keys)
+            .map(|path| (path, ArtifactKind::Dwo));
+        artifacts(fresh.chain(companions))
+    }
+
     pub(crate) fn finish(
-        self,
+        mut self,
         req: &CompileUnitRequest<'_>,
         i09: &I09Summary,
         i10: &mut I10Summary,
     ) -> Result<(Vec<ProducedArtifact>, bool), CrabinaryError> {
-        let files = unit_files(Path::new(req.out_dir), &self.stem)?;
-        let changed = files.into_iter().filter_map(|(path, file)| {
-            (self.before.get(&path) != Some(&file)).then_some((path, file.0))
-        });
-        let mut emitted = artifacts(changed)?;
+        let mut emitted = self.fresh_artifacts(Path::new(req.out_dir))?;
         verify_requested(req.emit_kind, &emitted)?;
         i10.companions_hash = companion_contract(&emitted);
         let (Some(proof), Some(snapshot)) = (req.repack_svh, self.prior) else {

@@ -543,6 +543,123 @@ fn extra_filename_repack_tracks_its_own_split_debug_files_and_excludes_neighbors
     client.shutdown().unwrap();
 }
 
+fn split_debug_linker(ws: &Workspace) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+
+    let linker = ws.0.join("cc");
+    fs::write(
+        &linker,
+        r#"#!/bin/sh
+set -eu
+/usr/bin/cc "$@"
+cd "${0%/*}"
+if [ -f victim ]; then
+    IFS= read -r name < victim
+    mv "out/$name" moved.dwo
+    if [ -f decoy ]; then
+        cp moved.dwo out/probe.neighbor.rcgu.dwo
+    fi
+fi
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&linker, fs::Permissions::from_mode(0o700)).unwrap();
+    linker
+}
+
+#[test]
+fn contract_link_requires_every_fresh_split_debug_companion_over_ipc() {
+    use crate::adapter::{AdapterRequest, AdapterResponse};
+
+    let mut client = AdapterClient::spawn_binary(adapter_binary()).unwrap();
+    for units in [1, 8] {
+        let ws = Workspace::new(&format!("split-link-{units}"));
+        let src = ws.0.join("main.rs");
+        fs::write(
+            &src,
+            "mod a { #[inline(never)] pub fn add(x: u32) -> u32 { x + 1 } }
+             mod b { #[inline(never)] pub fn twice(x: u32) -> u32 { x * 2 } }
+             fn main() { assert_eq!(b::twice(a::add(2)), 6); }",
+        )
+        .unwrap();
+        let linker = split_debug_linker(&ws);
+        let out = ws.0.join("out");
+        let mut args = Vec::new();
+        let request = CompileUnitRequest {
+            out_dir: out.to_str().unwrap(),
+            ..compile(
+                &ws,
+                &src,
+                list(
+                    &[
+                        "--crate-type=bin",
+                        "-Cdebuginfo=2",
+                        "-Csplit-debuginfo=unpacked",
+                        &format!("-Ccodegen-units={units}"),
+                        &format!("-Clinker={}", linker.display()),
+                    ],
+                    &mut args,
+                ),
+            )
+        };
+        let built = client.compile_unit(&request).unwrap();
+        assert!(built.success, "{}", built.stderr);
+        let mut companions: Vec<_> = out
+            .read_dir()
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "dwo"))
+            .collect();
+        companions.sort_unstable();
+        if units == 1 {
+            assert_eq!(companions.len(), 1);
+        } else {
+            assert!(companions.len() > 1);
+            fs::write(ws.0.join("decoy"), []).unwrap();
+        }
+        let claimed: Vec<_> = built
+            .artifacts
+            .iter()
+            .filter(|a| a.kind == ArtifactKind::Dwo && a.mandatory)
+            .map(|a| Path::new(&a.path))
+            .collect();
+        assert_eq!(claimed, companions);
+        let victim = companions[0].file_name().unwrap().to_str().unwrap();
+        fs::write(ws.0.join("victim"), format!("{victim}\n")).unwrap();
+        fs::rename(&out, ws.0.join("control")).unwrap();
+        fs::create_dir(&out).unwrap();
+        fs::write(out.join("probe.stale.rcgu.dwo"), b"unrelated").unwrap();
+
+        let reply = client
+            .request(&AdapterRequest::CompileUnit(request))
+            .unwrap();
+        assert!(Command::new(out.join("probe")).status().unwrap().success());
+        assert!(
+            fs::read(ws.0.join("moved.dwo"))
+                .unwrap()
+                .starts_with(b"\x7fELF")
+        );
+        assert!(!companions[0].exists());
+        assert!(companions[1..].iter().all(|path| path.is_file()));
+        assert!(
+            matches!(reply, AdapterResponse::Error { code: 1, .. }),
+            "{reply:?}"
+        );
+        assert_eq!(client.ping(17).unwrap(), 17);
+        let checked = client
+            .compile_unit(&CompileUnitRequest {
+                emit_kind: "metadata",
+                check_only: true,
+                ..request
+            })
+            .unwrap();
+        assert!(checked.success, "{}", checked.stderr);
+        assert_eq!(checked.artifacts.len(), 1);
+        assert_eq!(checked.artifacts[0].kind, ArtifactKind::Rmeta);
+    }
+    client.shutdown().unwrap();
+}
+
 #[test]
 fn compiler_option_errors_match_rustc_only_on_the_wire_and_leave_the_worker_usable() {
     use crate::adapter::{AdapterRequest, AdapterResponse};
