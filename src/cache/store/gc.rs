@@ -17,7 +17,8 @@ type Candidate = (PathBuf, Vec<SnapshotHash>, Vec<StoredArtifactEntry>);
 
 #[derive(Default)]
 struct Collection {
-    pending: Vec<SnapshotHash>,
+    archived: HashSet<SnapshotHash>,
+    archive_predecessors: Vec<SnapshotHash>,
     records: HashMap<SnapshotHash, Candidate>,
     blobs: HashSet<SnapshotHash>,
 }
@@ -35,6 +36,7 @@ impl GenerationStore {
         let _transaction = self.transaction(FlockOperation::LockExclusive)?;
         let mut report = GcReport::default();
         let mut live = Collection::default();
+        let mut pending = Vec::new();
         let mut rejected = Vec::new();
         let mut defer_sweep = false;
         for entry in entries(&self.root.join("generations"))? {
@@ -71,7 +73,7 @@ impl GenerationStore {
                     continue;
                 }
                 if active || !is_obsolete(&manifest) {
-                    live.pending.push(key);
+                    pending.push(key);
                 }
                 live.records.insert(
                     key,
@@ -80,11 +82,16 @@ impl GenerationStore {
             }
         }
         self.mark_conflicts(&mut live)?;
+        for key in live.archive_predecessors {
+            if !live.archived.contains(&key) || live.records.contains_key(&key) {
+                pending.push(key);
+            }
+        }
         let mut traced = HashSet::new();
-        while let Some(key) = live.pending.pop() {
+        while let Some(key) = pending.pop() {
             if let Some((_, predecessors, artifacts)) = live.records.remove(&key) {
                 traced.insert(key);
-                live.pending.extend(predecessors);
+                pending.extend(predecessors);
                 mark_artifacts(&mut live.blobs, &artifacts);
             } else if !traced.contains(&key) {
                 defer_sweep = true;
@@ -197,7 +204,9 @@ fn mark_quarantined_bundle(
         }
         mark_artifacts(&mut live.blobs, &pair.old.artifacts);
         mark_artifacts(&mut live.blobs, &pair.incoming.artifacts);
-        live.pending.extend(pair.old.predecessor_generations);
+        live.archived.insert(key);
+        live.archive_predecessors
+            .extend(pair.old.predecessor_generations);
     }
     Ok(())
 }

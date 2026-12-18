@@ -431,6 +431,77 @@ fn archived_conflicts_cannot_stand_in_for_a_missing_live_predecessor() {
 }
 
 #[test]
+fn an_intact_archive_chain_does_not_pin_an_unrelated_generation_or_its_blob() {
+    let store = sandbox();
+    let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+    let archive = |plan: GenerationRequest<'_>, existing: &GenerationManifest, bytes: &[u8]| {
+        let mut staged = store.begin_stage(plan).unwrap();
+        let mut incoming = existing.clone();
+        incoming.artifacts[0].blob_digest = staged.stage_blob_bytes(bytes).unwrap();
+        assert!(matches!(
+            staged.commit(&incoming, || Ok(true)),
+            Err(CrabinaryError::CacheConflict { .. })
+        ));
+        assert!(
+            !store
+                .manifest_path(existing.k1, existing.generation_key())
+                .try_exists()
+                .unwrap()
+        );
+        incoming
+    };
+
+    let parent = sample();
+    publish(&store, &parent).unwrap();
+    let lease = lookup(&store).outcome.into_stored().unwrap();
+    let parents = [&lease];
+    let (plan, record) = child(&parents);
+    publish_child(&store, plan, &record);
+    let other_child = archive(plan, &record, b"diverged");
+    drop(lease);
+    let other_parent = archive(request(), &parent, b"conflict");
+
+    let mut unrelated = sample();
+    unrelated.k1 = hash(b"unrelated");
+    let mut staged = store
+        .begin_stage(GenerationRequest {
+            k1: unrelated.k1,
+            ..request()
+        })
+        .unwrap();
+    unrelated.artifacts[0].blob_digest = staged.stage_blob_bytes(b"obsolete").unwrap();
+    staged.commit(&unrelated, || Ok(true)).unwrap();
+    let path = store.manifest_path(unrelated.k1, unrelated.generation_key());
+    let blob = store.blob_path(hash(b"obsolete"));
+    assert_eq!(fs::read(&blob).unwrap(), b"obsolete");
+
+    for removed in [1, 0] {
+        let report = store.gc_unreferenced(|_| true).unwrap();
+        assert_eq!(report.removed_generations, removed);
+        assert_eq!(report.removed_blobs, removed);
+        assert!(!path.try_exists().unwrap());
+        assert!(!blob.try_exists().unwrap());
+        for bytes in [PAYLOAD, b"children", b"diverged", b"conflict"] {
+            assert_eq!(fs::read(store.blob_path(hash(bytes))).unwrap(), bytes);
+        }
+    }
+    for (old, incoming) in [(&record, &other_child), (&parent, &other_parent)] {
+        let pair = fs::read_dir(store.root().join("isolated").join(old.k1.to_string()))
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        for (name, expected) in [("existing.manifest", old), ("incoming.manifest", incoming)] {
+            assert_eq!(
+                fs::read(pair.join(name)).unwrap(),
+                expected.to_bytes().unwrap()
+            );
+        }
+    }
+}
+
+#[test]
 fn a_shared_predecessor_does_not_prevent_reclaiming_an_independent_obsolete_branch() {
     let store = sandbox();
     let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
