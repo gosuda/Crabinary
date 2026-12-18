@@ -462,6 +462,8 @@ fn extra_filename_uses_rustc_output_names_for_every_spelling_and_the_last_overri
 
 #[test]
 fn extra_filename_repack_tracks_its_own_split_debug_files_and_excludes_neighbors() {
+    use std::os::unix::fs::PermissionsExt;
+
     let ws = Workspace::new("extra-prior");
     let fresh = Workspace::new("extra-rebuilt");
     let src = ws.0.join("lib.rs");
@@ -499,14 +501,44 @@ fn extra_filename_repack_tracks_its_own_split_debug_files_and_excludes_neighbors
         repack_svh: Some(prior.repack_evidence(req.config_id, ws.path()).unwrap()),
         ..req
     };
-    let same = client.compile_unit(&rebuild).unwrap();
-    assert!(same.success && same.svh_repacked, "{}", same.stderr);
+    let mut expect_repack = |neighbor: &str| {
+        let same = client.compile_unit(&rebuild).unwrap();
+        assert!(
+            same.success && same.svh_repacked,
+            "{neighbor}: {}",
+            same.stderr
+        );
+    };
+    expect_repack("neighboring crate names");
+    for (neighbor, mode) in [
+        ("probe_v2.notes.rcgu.txt", 0o644),
+        ("probe_v2", 0o755),
+        ("probe_v2.o", 0o644),
+    ] {
+        let path = ws.0.join(neighbor);
+        fs::write(&path, b"unrelated").unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(mode)).unwrap();
+        expect_repack(neighbor);
+        fs::remove_file(path).unwrap();
+    }
+    let other_dwo = "probe_v2.probe.0123456789abcdef-cgu.0.rcgu.dwo";
+    let mut bytes = fs::read(&dwo.path).unwrap();
+    fs::write(ws.0.join(other_dwo), &bytes).unwrap();
+    expect_repack(other_dwo);
     fs::remove_file(&dwo.path).unwrap();
     let missing = client.compile_unit(&rebuild).unwrap();
     assert!(
         missing.success && !missing.svh_repacked,
         "{}",
         missing.stderr
+    );
+    *bytes.last_mut().unwrap() ^= 1;
+    fs::write(&dwo.path, bytes).unwrap();
+    let changed = client.compile_unit(&rebuild).unwrap();
+    assert!(
+        changed.success && !changed.svh_repacked,
+        "{}",
+        changed.stderr
     );
     client.shutdown().unwrap();
 }

@@ -15,12 +15,122 @@ use crabinary::error::CrabinaryError;
 use crate::svh::{CRATE_HASH_LEN, patch_rlib_svh, patch_rmeta_svh, read_rlib_svh, read_rmeta_svh};
 
 type Identity = (u64, u64, i64, i64, u64);
-type UnitFiles = HashMap<(PathBuf, ArtifactKind), Identity>;
+type UnitFiles = HashMap<PathBuf, (ArtifactKind, Identity)>;
 
 pub(crate) struct Outputs {
     stem: String,
     before: UnitFiles,
-    prior: Option<(Vec<ProducedArtifact>, [u8; CRATE_HASH_LEN])>,
+    prior: Option<Prior>,
+}
+
+enum Prior {
+    Leased(UnitFiles),
+    InPlace {
+        saved: Vec<ProducedArtifact>,
+        companions: HashMap<PathBuf, (File, std::time::SystemTime)>,
+        svh: [u8; CRATE_HASH_LEN],
+    },
+}
+
+impl Prior {
+    fn capture(req: &CompileUnitRequest<'_>, stem: &str, before: &UnitFiles) -> Option<Self> {
+        let dir = Path::new(req.repack_svh?.prior_dir);
+        if !req.emit_kind.split(',').any(|kind| kind == "link") {
+            return None;
+        }
+        let old = fs::metadata(dir).ok()?;
+        let out = fs::metadata(req.out_dir).ok()?;
+        if (old.dev(), old.ino()) != (out.dev(), out.ino()) {
+            return Some(Self::Leased(unit_files(dir, stem).ok()?));
+        }
+
+        let metadata = req.emit_kind.split(',').any(|kind| kind == "metadata");
+        let saved = before
+            .iter()
+            .filter(|(_, (kind, _))| {
+                *kind == ArtifactKind::Rlib || (metadata && *kind == ArtifactKind::Rmeta)
+            })
+            .map(|(path, (kind, _))| artifact(path, *kind))
+            .collect::<Result<Vec<_>, _>>()
+            .ok()?;
+        let svh = snapshot_svh(&saved, before)?;
+        let companions = before
+            .iter()
+            .filter(|(_, (kind, _))| {
+                matches!(
+                    kind,
+                    ArtifactKind::Dwo | ArtifactKind::Object | ArtifactKind::Other
+                )
+            })
+            .filter_map(|(path, (_, stamp))| {
+                let file = File::open(path).ok()?;
+                let meta = file.metadata().ok()?;
+                let modified = meta.modified().ok()?;
+                (identity(&meta) == *stamp).then(|| (path.clone(), (file, modified)))
+            })
+            .collect();
+        Some(Self::InPlace {
+            saved,
+            companions,
+            svh,
+        })
+    }
+
+    fn required(
+        self,
+        dir: &Path,
+        emitted: &[ProducedArtifact],
+    ) -> Option<(Vec<ProducedArtifact>, [u8; CRATE_HASH_LEN])> {
+        let required = emitted.iter().filter(|art| art.mandatory);
+        match self {
+            Self::Leased(before) => {
+                let mut prior = Vec::with_capacity(emitted.len());
+                for art in required {
+                    let path = dir.join(Path::new(&art.path).file_name()?);
+                    if !unchanged(&before, &path, art.kind) {
+                        return None;
+                    }
+                    prior.push(artifact(&path, art.kind).ok()?);
+                }
+                let svh = snapshot_svh(&prior, &before)?;
+                Some((prior, svh))
+            }
+            Self::InPlace {
+                mut saved,
+                mut companions,
+                svh,
+            } => {
+                let mut prior = Vec::with_capacity(emitted.len());
+                for art in required {
+                    if let Some(i) = saved
+                        .iter()
+                        .position(|a| a.path == art.path && a.kind == art.kind)
+                    {
+                        prior.push(saved.swap_remove(i));
+                        continue;
+                    }
+                    let path = Path::new(&art.path);
+                    let (file, modified) = companions.remove(path)?;
+                    let old = file.metadata().ok()?;
+                    let fresh = fs::metadata(path).ok()?;
+                    if old.modified().ok()? != modified
+                        || (old.dev(), old.ino()) == (fresh.dev(), fresh.ino())
+                    {
+                        return None;
+                    }
+                    let (digest, byte_len) = digest_file(file, path).ok()?;
+                    prior.push(ProducedArtifact {
+                        kind: art.kind,
+                        path: art.path.clone(),
+                        digest,
+                        byte_len,
+                        mandatory: true,
+                    });
+                }
+                Some((prior, svh))
+            }
+        }
+    }
 }
 
 impl Outputs {
@@ -30,12 +140,7 @@ impl Outputs {
     ) -> Result<Self, CrabinaryError> {
         let stem = format!("{}{extra_filename}", req.crate_name);
         let before = unit_files(Path::new(req.out_dir), &stem)?;
-        let prior = req.repack_svh.and_then(|proof| {
-            let files = unit_files(Path::new(proof.prior_dir), &stem).ok()?;
-            let outputs = artifacts(files.into_keys()).ok()?;
-            let hash = library_svh(&outputs)?;
-            Some((outputs, hash))
-        });
+        let prior = Prior::capture(req, &stem, &before);
         Ok(Self {
             stem,
             before,
@@ -50,13 +155,16 @@ impl Outputs {
         i10: &mut I10Summary,
     ) -> Result<(Vec<ProducedArtifact>, bool), CrabinaryError> {
         let files = unit_files(Path::new(req.out_dir), &self.stem)?;
-        let changed = files
-            .into_iter()
-            .filter_map(|(file, stamp)| (self.before.get(&file) != Some(&stamp)).then_some(file));
+        let changed = files.into_iter().filter_map(|(path, file)| {
+            (self.before.get(&path) != Some(&file)).then_some((path, file.0))
+        });
         let mut emitted = artifacts(changed)?;
         verify_requested(req.emit_kind, &emitted)?;
         i10.companions_hash = companion_contract(&emitted);
-        let (Some(proof), Some((prior, svh))) = (req.repack_svh, self.prior) else {
+        let (Some(proof), Some(snapshot)) = (req.repack_svh, self.prior) else {
+            return Ok((emitted, false));
+        };
+        let Some((prior, svh)) = snapshot.required(Path::new(proof.prior_dir), &emitted) else {
             return Ok((emitted, false));
         };
         if RepackEvidence::from_verified(
@@ -101,6 +209,22 @@ fn companion_contract(emitted: &[ProducedArtifact]) -> SnapshotHash {
         hasher.update(name);
     }
     SnapshotHash::from_bytes(*hasher.finalize().as_bytes())
+}
+
+fn unchanged(before: &UnitFiles, path: &Path, kind: ArtifactKind) -> bool {
+    before.get(path).is_some_and(|&(original, stamp)| {
+        original == kind
+            && fs::symlink_metadata(path)
+                .is_ok_and(|meta| meta.is_file() && identity(&meta) == stamp)
+    })
+}
+
+fn snapshot_svh(outputs: &[ProducedArtifact], before: &UnitFiles) -> Option<[u8; CRATE_HASH_LEN]> {
+    let svh = library_svh(outputs)?;
+    outputs
+        .iter()
+        .all(|art| unchanged(before, Path::new(&art.path), art.kind))
+        .then_some(svh)
 }
 
 fn library_svh(outputs: &[ProducedArtifact]) -> Option<[u8; CRATE_HASH_LEN]> {
@@ -168,8 +292,18 @@ fn output_kind(file: &str, stem: &str, base: &str) -> Option<ArtifactKind> {
         "dwo" => Some(ArtifactKind::Dwo),
         "d" => Some(ArtifactKind::DepInfo),
         "mir" | "ll" | "bc" | "s" | "dwp" => Some(ArtifactKind::Other),
-        _ => cgu.map(|_| ArtifactKind::Other),
+        _ => None,
     }
+}
+
+fn identity(meta: &fs::Metadata) -> Identity {
+    (
+        meta.dev(),
+        meta.ino(),
+        meta.ctime(),
+        meta.ctime_nsec(),
+        meta.len(),
+    )
 }
 
 fn unit_files(dir: &Path, stem: &str) -> Result<UnitFiles, CrabinaryError> {
@@ -190,28 +324,33 @@ fn unit_files(dir: &Path, stem: &str) -> Result<UnitFiles, CrabinaryError> {
             .metadata()
             .map_err(|err| CrabinaryError::io_path("stat output", &path, err))?;
         if meta.is_file() {
-            files.insert(
-                (path, kind),
-                (
-                    meta.dev(),
-                    meta.ino(),
-                    meta.ctime(),
-                    meta.ctime_nsec(),
-                    meta.len(),
-                ),
-            );
+            files.insert(path, (kind, identity(&meta)));
         }
     }
     Ok(files)
 }
 
 fn digest(path: &Path) -> Result<(SnapshotHash, u64), CrabinaryError> {
-    let mut file =
-        File::open(path).map_err(|err| CrabinaryError::io_path("open output", path, err))?;
+    let file = File::open(path).map_err(|err| CrabinaryError::io_path("open output", path, err))?;
+    digest_file(file, path)
+}
+
+fn digest_file(mut file: File, path: &Path) -> Result<(SnapshotHash, u64), CrabinaryError> {
     let mut hasher = blake3::Hasher::new();
     let len = io::copy(&mut file, &mut hasher)
         .map_err(|err| CrabinaryError::io_path("hash output", path, err))?;
     Ok((SnapshotHash::from_bytes(*hasher.finalize().as_bytes()), len))
+}
+
+fn artifact(path: &Path, kind: ArtifactKind) -> Result<ProducedArtifact, CrabinaryError> {
+    let (digest, byte_len) = digest(path)?;
+    Ok(ProducedArtifact {
+        kind,
+        path: path.display().to_string(),
+        digest,
+        byte_len,
+        mandatory: kind != ArtifactKind::DepInfo,
+    })
 }
 
 fn artifacts(
@@ -219,15 +358,59 @@ fn artifacts(
 ) -> Result<Vec<ProducedArtifact>, CrabinaryError> {
     let mut outputs = Vec::new();
     for (path, kind) in paths {
-        let (digest, byte_len) = digest(&path)?;
-        outputs.push(ProducedArtifact {
-            kind,
-            path: path.display().to_string(),
-            digest,
-            byte_len,
-            mandatory: kind != ArtifactKind::DepInfo,
-        });
+        outputs.push(artifact(&path, kind)?);
     }
     outputs.sort_unstable_by(|a, b| a.path.cmp(&b.path));
     Ok(outputs)
+}
+
+#[cfg(test)]
+mod tests {
+    use crabinary::adapter::{CodegenPath, FallbackReason};
+    use crabinary::wire::StrListView;
+
+    use super::*;
+    use crate::tests::{TempTestDir, config_id, saved_disk, unit_id};
+
+    #[test]
+    fn fresh_cgu_notes_are_not_mandatory_outputs() -> Result<(), CrabinaryError> {
+        let dir = TempTestDir::new("output-membership");
+        let out_dir = dir.path().display().to_string();
+        let req = CompileUnitRequest {
+            unit_id: unit_id(1),
+            config_id: config_id(1),
+            snapshot: saved_disk(1),
+            codegen_path: CodegenPath::Reference(FallbackReason::PolicyDisabled),
+            crate_name: "probe",
+            crate_root: "lib.rs",
+            out_dir: &out_dir,
+            emit_kind: "obj",
+            sysroot: None,
+            rustc_args: StrListView::EMPTY,
+            env_pairs: StrListView::EMPTY,
+            extern_rlibs: StrListView::EMPTY,
+            repack_svh: None,
+            dev_queries: None,
+            check_only: false,
+        };
+        dir.write("probe_v2.old.rcgu.dwo", "stale");
+        let capture = Outputs::begin(&req, "_v2")?;
+        dir.write("probe_v2.notes.rcgu.txt", "not a compiler output");
+        let object = dir.write("probe_v2.unit.rcgu.o", "code");
+        let debug = dir.write("probe_v2.unit.rcgu.dwo", "debug");
+        let (files, _) =
+            capture.finish(&req, &I09Summary::default(), &mut I10Summary::default())?;
+        let actual: Vec<_> = files
+            .iter()
+            .map(|a| (Path::new(&a.path), a.kind, a.mandatory))
+            .collect();
+        assert_eq!(
+            actual,
+            [
+                (debug.as_path(), ArtifactKind::Dwo, true),
+                (object.as_path(), ArtifactKind::Object, true),
+            ]
+        );
+        Ok(())
+    }
 }
