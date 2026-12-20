@@ -1,10 +1,11 @@
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, Read, Write};
+use std::os::fd::AsRawFd;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rustix::fs::{FlockOperation, Mode, OFlags};
+use rustix::fs::{Access, AtFlags, CWD, FlockOperation, Mode, OFlags, accessat};
 use rustix::io::Errno;
 
 use super::{CrabinaryError, MaterializeMethod, RejectionReason, SnapshotHash};
@@ -211,6 +212,30 @@ pub(super) fn rejection(error: &CrabinaryError) -> RejectionReason {
 pub(crate) fn temp_sibling_path(dst: &Path) -> PathBuf {
     let seq = UNIQUE_SEQ.fetch_add(1, Ordering::Relaxed);
     parent(dst).join(format!(".crabinary-{}-{seq}.tmp", std::process::id()))
+}
+
+pub(super) fn runnable(path: &Path) -> io::Result<bool> {
+    let file = File::from(rustix::fs::open(
+        path,
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )?);
+    let held = file.metadata()?;
+    if !held.is_file() {
+        return Ok(false);
+    }
+    let mut descriptor = [0; 32];
+    let mut tail = descriptor.as_mut_slice();
+    write!(tail, "/proc/self/fd/{}", file.as_raw_fd())?;
+    let unused = tail.len();
+    let name = &descriptor[..descriptor.len() - unused];
+    match accessat(CWD, name, Access::EXEC_OK, AtFlags::EACCESS) {
+        Ok(()) => {}
+        Err(Errno::ACCESS) => return Ok(false),
+        Err(err) => return Err(err.into()),
+    }
+    let named = fs::symlink_metadata(path)?;
+    Ok(named.dev() == held.dev() && named.ino() == held.ino())
 }
 
 pub(super) fn materialize(

@@ -1784,6 +1784,77 @@ fn a_lost_predecessor_cannot_authorize_publication_or_orphan_a_reader() {
     fs::remove_dir_all(store.root()).unwrap();
 }
 
+fn caller_can_execute(path: &Path) -> bool {
+    let status = std::process::Command::new("/usr/bin/test")
+        .arg("-x")
+        .arg(path)
+        .status()
+        .unwrap();
+    assert!(matches!(status.code(), Some(0 | 1)), "test -x: {status}");
+    status.success()
+}
+
+#[test]
+fn third_same_path_executable_matches_effective_access_without_replacement() {
+    let store = sandbox();
+    let path = store.root().join("program");
+    fs::write(&path, PAYLOAD).unwrap();
+    let original = File::open(&path).unwrap();
+    let before = original.metadata().unwrap();
+    let outcomes = [0o700, 0o100, 0o644, 0o641, 0o655].map(|mode| {
+        original
+            .set_permissions(fs::Permissions::from_mode(mode))
+            .unwrap();
+        let allowed = caller_can_execute(&path);
+        let ready = GenerationStore::materialize_executable(&path, &path).is_ok();
+        let after = fs::symlink_metadata(&path).unwrap();
+        assert_eq!((after.dev(), after.ino()), (before.dev(), before.ino()));
+        assert_eq!(after.mode() & 0o7777, mode);
+        (mode, allowed, ready)
+    });
+    assert_eq!(fs::read(&path).unwrap(), PAYLOAD);
+    fs::remove_dir_all(store.root()).unwrap();
+    for (mode, allowed, ready) in outcomes {
+        assert_eq!(ready, allowed, "owner mode {mode:04o}");
+    }
+}
+
+#[test]
+fn third_same_path_executable_rejects_links_directories_and_absent_outputs() {
+    let store = sandbox();
+    let link = store.root().join("link");
+    let absent = store.root().join("absent");
+    std::os::unix::fs::symlink("/usr/bin/test", &link).unwrap();
+    assert!(caller_can_execute(&link));
+    assert!(caller_can_execute(store.root()));
+    for path in [link.as_path(), store.root(), absent.as_path()] {
+        assert!(GenerationStore::materialize_executable(path, path).is_err());
+    }
+    assert_eq!(fs::read_link(link).unwrap(), Path::new("/usr/bin/test"));
+    assert!(!absent.try_exists().unwrap());
+    fs::remove_dir_all(store.root()).unwrap();
+}
+
+#[test]
+fn third_distinct_executable_copy_needs_no_source_execute_permission() {
+    let store = sandbox();
+    let src = store.root().join("source");
+    let dst = store.root().join("installed");
+    fs::write(&src, PAYLOAD).unwrap();
+    for mode in [0o444, 0o644] {
+        fs::set_permissions(&src, fs::Permissions::from_mode(mode)).unwrap();
+        assert!(!caller_can_execute(&src));
+        GenerationStore::materialize_executable(&src, &dst).unwrap();
+        let source = fs::symlink_metadata(&src).unwrap();
+        let installed = fs::symlink_metadata(&dst).unwrap();
+        assert_eq!(source.mode() & 0o7777, mode);
+        assert_ne!(source.ino(), installed.ino());
+        assert!(installed.is_file() && caller_can_execute(&dst));
+        assert_eq!(fs::read(&dst).unwrap(), PAYLOAD);
+    }
+    fs::remove_dir_all(store.root()).unwrap();
+}
+
 #[test]
 fn missing_executable_cannot_succeed_as_its_own_replacement() {
     let store = sandbox();

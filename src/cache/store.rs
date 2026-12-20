@@ -942,9 +942,9 @@ impl GenerationStore {
     /// Returns the failed output operation without first removing a prior executable.
     pub fn materialize_executable(src: &Path, dst: &Path) -> Result<(), CrabinaryError> {
         if src == dst {
-            let meta = fs::symlink_metadata(src)
+            let runnable = files::runnable(src)
                 .map_err(|err| CrabinaryError::io_path("check executable", src, err))?;
-            if !meta.is_file() || meta.mode() & 0o111 == 0 {
+            if !runnable {
                 return Err(invalid("requested executable is not runnable"));
             }
             return Ok(());
