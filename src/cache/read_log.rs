@@ -63,7 +63,7 @@ pub(super) fn validate_ordered_view<'a, R: DepReadResolver + ?Sized>(
         Some((index, entry)) => OrderedValidationOutcome::StoppedAtMismatch {
             index,
             entry,
-            observed,
+            observed: observed.filter(|_| entry.kind != DepReadKind::Unordered),
         },
     }
 }
@@ -238,5 +238,88 @@ mod tests {
                 ..
             } if h == appeared
         ));
+    }
+
+    #[test]
+    fn unordered_barrier_stops_at_barrier_with_none_observation() {
+        let h_old = SnapshotHash::hash_bytes(b"old");
+        let h_new = SnapshotHash::hash_bytes(b"new");
+        let lib = DepReadEntry {
+            kind: DepReadKind::SourceFile,
+            key: "src/lib.rs",
+            value_hash: Some(h_old),
+        };
+        let absent = DepReadEntry {
+            kind: DepReadKind::AbsentFile,
+            key: "src/absent.rs",
+            value_hash: None,
+        };
+        let barrier = DepReadEntry {
+            kind: DepReadKind::Unordered,
+            key: "rustc-session",
+            value_hash: None,
+        };
+        let tail = DepReadEntry {
+            key: "src/obsolete.rs",
+            ..lib
+        };
+        let gone = DepReadEntry {
+            key: "src/gone.rs",
+            ..lib
+        };
+        let changed = DepReadEntry {
+            key: "src/changed.rs",
+            ..lib
+        };
+        let unverifiable = DepReadEntry {
+            key: "src/unverifiable.rs",
+            ..lib
+        };
+
+        for (mismatch, observed) in [
+            (gone, Some(None)),
+            (changed, Some(Some(h_new))),
+            (unverifiable, None),
+        ] {
+            let entries = [lib, mismatch, tail];
+            let log = SealedReadLog::from_entries(&entries).unwrap();
+            let mut expected = [(lib, Some(lib.value_hash)), (mismatch, observed)].into_iter();
+            let outcome = validate_ordered(&log, &mut |entry: &DepReadEntry<'_>| {
+                let (next, value) = expected.next().expect("resolver ran past the mismatch");
+                assert_eq!(*entry, next);
+                value
+            });
+            assert_eq!(expected.next(), None);
+            assert_eq!(
+                outcome,
+                OrderedValidationOutcome::StoppedAtMismatch {
+                    index: 1,
+                    entry: mismatch,
+                    observed,
+                }
+            );
+        }
+
+        for (entries, index) in [
+            (&[barrier, tail][..], 0),
+            (&[lib, barrier, tail][..], 1),
+            (&[absent, barrier, tail][..], 1),
+        ] {
+            let log = SealedReadLog::from_entries(entries).unwrap();
+            let mut expected = entries[..index].iter();
+            let outcome = validate_ordered(&log, &mut |entry: &DepReadEntry<'_>| {
+                assert_eq!(expected.next(), Some(entry));
+                Some(entry.value_hash)
+            });
+            assert_eq!(expected.next(), None);
+            assert_eq!(
+                outcome,
+                OrderedValidationOutcome::StoppedAtMismatch {
+                    index,
+                    entry: barrier,
+                    observed: None,
+                }
+            );
+        }
     }
 }
