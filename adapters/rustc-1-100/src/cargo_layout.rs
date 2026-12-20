@@ -1180,6 +1180,15 @@ mod tests {
         }
     }
 
+    fn expected_target_dir(invocation: &Path, configured: &str) -> PathBuf {
+        for key in ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"] {
+            if let Some(target) = env::var_os(key).filter(|value| !value.is_empty()) {
+                return invocation.join(target);
+            }
+        }
+        invocation.join(configured)
+    }
+
     #[test]
     fn probe_discovers_configs_target_vendor_and_extracts_cached_crate() {
         let tmp = TempTestDir::new("cargo-layout");
@@ -1248,11 +1257,7 @@ mod tests {
         );
         assert_eq!(
             PathBuf::from(target_dir),
-            ws.join(
-                env::var_os("CARGO_TARGET_DIR")
-                    .filter(|v| !v.is_empty())
-                    .unwrap_or_else(|| "custom-target".into())
-            )
+            expected_target_dir(&ws, "custom-target")
         );
         assert!(
             config_files
@@ -1509,8 +1514,7 @@ mod tests {
         );
         assert_eq!(
             Path::new(&target_dir),
-            tmp.path()
-                .join(env::var_os("CARGO_TARGET_DIR").unwrap_or_else(|| "out".into()))
+            expected_target_dir(tmp.path(), "out")
         );
     }
 }
