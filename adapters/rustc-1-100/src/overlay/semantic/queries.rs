@@ -3,13 +3,13 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crabinary::adapter::{
+use crabinary_engine::adapter::{
     AdapterResponse, CompletionItemPayload, CompletionPayload, HoverPayload, InlayHintsPayload,
     LocationsPayload, OverlayQuery, OverlaySpan, RenamePayload, SemanticTokensPayload,
     SignatureHelpPayload, SignatureItem, SignatureParam, SnapshotHash, WorkspaceSymbolItem,
     WorkspaceSymbolsPayload, WorkspaceTextEdit,
 };
-use crabinary::error::CrabinaryError;
+use crabinary_engine::error::CrabinaryError;
 
 use super::{
     DefTargetKey, HoverEntry, ResolvedDefInfo, SemanticIndex, SemanticQuery, build_semantic_index,

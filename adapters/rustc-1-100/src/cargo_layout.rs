@@ -7,9 +7,9 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use crabinary::adapter::{AdapterResponse, DependencyManifestPath};
-use crabinary::error::CrabinaryError;
-use crabinary::plan::{LockPackage, Lockfile, TomlArena, TomlDoc, TomlLimits};
+use crabinary_engine::adapter::{AdapterResponse, DependencyManifestPath};
+use crabinary_engine::error::CrabinaryError;
+use crabinary_engine::plan::{LockPackage, Lockfile, TomlArena, TomlDoc, TomlLimits};
 use rustix::fs::{CWD, Mode, OFlags, ResolveFlags, openat2};
 use rustix::io::Errno;
 
@@ -968,7 +968,7 @@ mod tests {
                 } else {
                     assert_eq!(
                         manifests,
-                        [] as [crabinary::adapter::DependencyManifestPath; 0]
+                        [] as [crabinary_engine::adapter::DependencyManifestPath; 0]
                     );
                 }
                 assert!(matches!(
@@ -985,7 +985,7 @@ mod tests {
 
     #[test]
     fn source_membership_unpacked_registry_rejects_an_unlisted_library() {
-        use crabinary::adapter::SnapshotHash;
+        use crabinary_engine::adapter::SnapshotHash;
         use rustc_span::{SourceFileHash, SourceFileHashAlgorithm};
 
         let tmp = TempTestDir::new("unlisted-library");
@@ -1100,7 +1100,7 @@ mod tests {
 
     #[test]
     fn local_sources_unpacked_registry_needs_file_checksums_without_an_archive() {
-        use crabinary::adapter::SnapshotHash;
+        use crabinary_engine::adapter::SnapshotHash;
         use rustc_span::{SourceFileHash, SourceFileHashAlgorithm};
 
         let tmp = TempTestDir::new("unpacked-registry");

@@ -13,12 +13,12 @@ use std::io::{self, Seek};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use crabinary::adapter::{
+use crabinary_engine::adapter::{
     ArtifactKind, CompileUnitRequest, I09Summary, I10Summary, ProducedArtifact, RepackEvidence,
     SnapshotHash,
 };
-use crabinary::codegen_policy::SUPPORTED_DEV_POLICY_TARGET;
-use crabinary::error::CrabinaryError;
+use crabinary_engine::codegen_policy::SUPPORTED_DEV_POLICY_TARGET;
+use crabinary_engine::error::CrabinaryError;
 use rustc_hir::def_id::LOCAL_CRATE;
 use rustc_interface::{Linker, interface::Compiler};
 use rustc_metadata::EncodedMetadata;
@@ -721,8 +721,8 @@ fn artifact(
 
 #[cfg(test)]
 mod tests {
-    use crabinary::adapter::{CodegenPath, FallbackReason};
-    use crabinary::wire::StrListView;
+    use crabinary_engine::adapter::{CodegenPath, FallbackReason};
+    use crabinary_engine::wire::StrListView;
 
     use super::*;
     use crate::tests::{TempTestDir, config_id, saved_disk, unit_id};

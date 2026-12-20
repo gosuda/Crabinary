@@ -1,4 +1,4 @@
-use crabinary::adapter::{
+use crabinary_engine::adapter::{
     AdapterResponse, InspectOverlayRequest, OverlayQuery, SelectionRangeItem,
     SelectionRangesPayload, SnapshotHash, U32SliceView,
 };

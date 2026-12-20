@@ -6,8 +6,8 @@ use std::io;
 use std::path::Path;
 use std::process::Command;
 
-use crabinary::adapter::{I09Summary, I10Summary, SnapshotHash};
-use crabinary::error::CrabinaryError;
+use crabinary_engine::adapter::{I09Summary, I10Summary, SnapshotHash};
+use crabinary_engine::error::CrabinaryError;
 use rustc_hir::def::DefKind;
 use rustc_hir::def_id::{DefId, LOCAL_CRATE};
 use rustc_metadata::METADATA_HEADER;
@@ -761,7 +761,7 @@ pub fn compute_i10_summary(tcx: TyCtxt<'_>, include_mono: bool) -> I10Summary {
 
 #[cfg(test)]
 mod tests {
-    use crabinary::adapter::{
+    use crabinary_engine::adapter::{
         AdapterResponse, CodegenPath, CompileUnitRequest, CompiledResponse, DevPolicyVersion,
         PassMask,
     };

@@ -3,7 +3,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crabinary::adapter::{
+use crabinary_engine::adapter::{
     AdapterDiagnostic, InlayHintItem, OverlaySpan, SemanticTokenSpan, SnapshotHash,
 };
 use rustc_driver::catch_fatal_errors;
@@ -478,7 +478,7 @@ pub(super) fn build_semantic_index(
         interface::run_compiler(config, |compiler| {
             if matches!(
                 query.request.query,
-                crabinary::adapter::OverlayQuery::Rename { .. }
+                crabinary_engine::adapter::OverlayQuery::Rename { .. }
             ) && crate::options::may_expand_proc_macros(compiler)
             {
                 return;

@@ -1,8 +1,8 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use crabinary::error::CrabinaryError;
-use crabinary::plan::{TomlArena, TomlDoc, TomlLimits, TomlNode};
+use crabinary_engine::error::CrabinaryError;
+use crabinary_engine::plan::{TomlArena, TomlDoc, TomlLimits, TomlNode};
 
 use super::sources::{Sources, invalid};
 

@@ -1,8 +1,8 @@
-use crabinary::adapter::{
+use crabinary_engine::adapter::{
     AdapterResponse, CompletionPayload, HoverPayload, InspectOverlayRequest, LocationsPayload,
     OverlayQuery, RenamePayload, SEMANTIC_TOKEN_TYPES, SemanticTokensPayload, SnapshotHash,
 };
-use crabinary::error::CrabinaryError;
+use crabinary_engine::error::CrabinaryError;
 
 use crate::overlay::OverlaySessionState;
 use crate::tests::{TEST_COMPILER_LOCK, TempTestDir, empty_str_list, saved_disk};

@@ -5,9 +5,11 @@
 use std::collections::BTreeMap;
 use std::sync::Mutex;
 
-use crabinary::adapter::{CodegenPath, CompileUnitRequest, MirQueryReport, PassMask, SnapshotHash};
-use crabinary::error::CrabinaryError;
-use crabinary::wire::{WireReader, WireWriter};
+use crabinary_engine::adapter::{
+    CodegenPath, CompileUnitRequest, MirQueryReport, PassMask, SnapshotHash,
+};
+use crabinary_engine::error::CrabinaryError;
+use crabinary_engine::wire::{WireReader, WireWriter};
 use rustc_data_structures::fingerprint::Fingerprint;
 use rustc_data_structures::stable_hash::{StableHash, StableHasher};
 use rustc_hir::def_id::LocalDefId;

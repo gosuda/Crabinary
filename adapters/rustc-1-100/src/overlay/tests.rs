@@ -1,4 +1,4 @@
-use crabinary::adapter::{
+use crabinary_engine::adapter::{
     CompletionPayload, DocumentSymbolsPayload, FoldingRangesPayload, HoverPayload,
     InlayHintsPayload, LocationsPayload, RenamePayload, SelectionRangesPayload, SemanticTokenSpan,
     SemanticTokensPayload, SignatureHelpPayload, U32SliceView, WorkspaceSymbolsPayload,
@@ -13,7 +13,7 @@ fn inspect_req<'a>(
     ws_str: &'a str,
     text: &'a str,
     trusted: bool,
-    args: crabinary::wire::StrListView<'a>,
+    args: crabinary_engine::wire::StrListView<'a>,
     query: OverlayQuery<'a>,
 ) -> InspectOverlayRequest<'a> {
     InspectOverlayRequest {

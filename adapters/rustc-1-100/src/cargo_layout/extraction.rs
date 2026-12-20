@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crabinary::error::CrabinaryError;
+use crabinary_engine::error::CrabinaryError;
 use rustix::fs::{CWD, FlockOperation, RenameFlags, ResolveFlags, flock, renameat_with};
 
 use super::checksum;

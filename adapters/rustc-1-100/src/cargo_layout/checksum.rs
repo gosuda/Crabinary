@@ -5,8 +5,8 @@ use std::io::Read;
 use std::os::unix::ffi::OsStrExt;
 use std::path::Path;
 
-use crabinary::adapter::SnapshotHash;
-use crabinary::error::CrabinaryError;
+use crabinary_engine::adapter::SnapshotHash;
+use crabinary_engine::error::CrabinaryError;
 use rustc_span::{SourceFileHash, SourceFileHashAlgorithm};
 use rustix::fs::{CWD, Dir, FileType, Mode, OFlags, ResolveFlags, openat2};
 

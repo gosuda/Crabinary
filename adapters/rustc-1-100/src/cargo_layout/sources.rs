@@ -2,10 +2,10 @@ use std::collections::BTreeMap;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
 
-use crabinary::error::CrabinaryError;
+use crabinary_engine::error::CrabinaryError;
 use rustc_data_structures::stable_hash::StableHasher;
 
-use crabinary::plan::TomlDoc;
+use crabinary_engine::plan::TomlDoc;
 
 const CRATES_IO: &str = "registry+https://github.com/rust-lang/crates.io-index";
 const SPARSE_IO: &str = "sparse+https://index.crates.io/";

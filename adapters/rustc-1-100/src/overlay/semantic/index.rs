@@ -2,7 +2,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use crabinary::adapter::{InlayHintItem, OverlaySpan, SEMANTIC_TOKEN_TYPES, SemanticTokenSpan};
+use crabinary_engine::adapter::{
+    InlayHintItem, OverlaySpan, SEMANTIC_TOKEN_TYPES, SemanticTokenSpan,
+};
 use rustc_hir as hir;
 use rustc_hir::def::{CtorOf, DefKind, Res};
 use rustc_hir::def_id::DefId;

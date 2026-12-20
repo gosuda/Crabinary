@@ -5,10 +5,10 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use crabinary::adapter::{
+use crabinary_engine::adapter::{
     AdapterResponse, InspectOverlayRequest, OverlayQuery, SavedDisk, SnapshotHash,
 };
-use crabinary::error::CrabinaryError;
+use crabinary_engine::error::CrabinaryError;
 use rustc_lexer::{FrontmatterAllowed, TokenKind, tokenize};
 use rustc_span::edition::Edition;
 
@@ -603,7 +603,7 @@ fn stale_rename(req: &InspectOverlayRequest<'_>) -> Result<AdapterResponse, Crab
         document_generation: req.document_generation,
         complete: false,
         diagnostics: Vec::new(),
-        payload: crabinary::adapter::RenamePayload {
+        payload: crabinary_engine::adapter::RenamePayload {
             refusal_reason: Some("analysis inputs changed; retry the rename".to_owned()),
             edits: Vec::new(),
         }
@@ -618,7 +618,7 @@ fn unavailable_result(req: &InspectOverlayRequest<'_>) -> Result<AdapterResponse
                 "reference search is incomplete; retry after refreshing analysis",
             ));
         }
-        OverlayQuery::Rename { .. } => crabinary::adapter::RenamePayload {
+        OverlayQuery::Rename { .. } => crabinary_engine::adapter::RenamePayload {
             refusal_reason: Some("an open document exceeds the analysis limits".to_owned()),
             edits: Vec::new(),
         }
@@ -787,7 +787,7 @@ fn infer_crate_root(ws_root: &Path, norm_doc: &Path, raw_doc: &str) -> PathBuf {
     ws_root.join(raw_doc)
 }
 
-fn hash_rustc_args(args: crabinary::wire::StrListView<'_>) -> SnapshotHash {
+fn hash_rustc_args(args: crabinary_engine::wire::StrListView<'_>) -> SnapshotHash {
     let mut hasher = blake3::Hasher::new();
     for arg in args.iter() {
         hasher.update(&(arg.len() as u64).to_le_bytes());

@@ -1,12 +1,12 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
-use crabinary::adapter::{
+use crabinary_engine::adapter::{
     AdapterResponse, DocumentSymbolItem, DocumentSymbolsPayload, FoldingRangeItem,
     FoldingRangesPayload, InspectOverlayRequest, OverlayQuery, OverlaySpan, SelectionRangeItem,
     SelectionRangesPayload,
 };
-use crabinary::error::CrabinaryError;
+use crabinary_engine::error::CrabinaryError;
 use rustc_ast::ast::{self, AssocItemKind, ItemKind, ModKind, VariantData};
 use rustc_ast::visit::{self as ast_visit, Visitor as AstVisitor};
 use rustc_ast_pretty::pprust;

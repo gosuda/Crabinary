@@ -11,11 +11,11 @@ use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use crabinary::adapter::{
+use crabinary_engine::adapter::{
     AdapterDiagnostic, AdapterResponse, CodegenPath, CompileUnitRequest, CompiledResponse,
     DepReadEntry, DepReadKind, FallbackReason, I09Summary, I10Summary, SealedReadLog, SnapshotHash,
 };
-use crabinary::error::CrabinaryError;
+use crabinary_engine::error::CrabinaryError;
 use rustc_driver::catch_fatal_errors;
 use rustc_errors::annotate_snippet_emitter_writer::AnnotateSnippetEmitter;
 use rustc_errors::emitter::{Destination, Emitter, OutputTheme};
@@ -34,8 +34,8 @@ use crate::options;
 use crate::outputs::Outputs;
 use crate::svh::{compute_i09_summary, compute_i10_summary};
 use crate::{DEFAULT_SYSROOT, RedirectStderr};
-use crabinary::codegen_policy::AdapterClient;
-use crabinary::wire::{DEFAULT_MAX_FRAME_BYTES, StrListView};
+use crabinary_engine::codegen_policy::AdapterClient;
+use crabinary_engine::wire::{DEFAULT_MAX_FRAME_BYTES, StrListView};
 
 static COMPILE_LOCK: Mutex<()> = Mutex::new(());
 const ENV_BARRIER: &str = "rustc-environment";
@@ -335,7 +335,7 @@ pub(super) fn compile_with_stderr(
     request.codegen_path = options::resolve(req)?;
     let env = parse_env_pairs(req.env_pairs)?;
     if !env.is_empty() {
-        let bin = crabinary::adapter::locate_adapter_bin()?;
+        let bin = crabinary_engine::adapter::locate_adapter_bin()?;
         let selectors: Vec<_> = env
             .iter()
             .map(|&(key, value)| DepReadEntry {
@@ -400,7 +400,7 @@ pub(super) fn compile_with_stderr(
             mir_queries: if success {
                 queries.finish()?
             } else {
-                crabinary::adapter::MirQueryReport::default()
+                crabinary_engine::adapter::MirQueryReport::default()
             },
         })));
     }
@@ -752,7 +752,7 @@ fn seal_reads(reads: &Arc<Mutex<Vec<RecordedRead>>>) -> Result<SealedReadLog, Cr
 
 #[cfg(test)]
 mod tests {
-    use crabinary::adapter::{
+    use crabinary_engine::adapter::{
         CodegenPath, CompileUnitRequest, CompiledResponse, DepReadKind, DevPolicyVersion, PassMask,
     };
 
@@ -782,7 +782,9 @@ mod tests {
 
     #[test]
     fn public_dispatch_compiles_env_inputs_in_the_adapter_not_the_caller() {
-        use std::process::Command;
+        use std::ffi::OsString;
+        use std::os::unix::ffi::OsStringExt;
+        use std::process::{Command, Stdio};
 
         if let Some(out) = std::env::var_os("CRABINARY_DISPATCH_TEST_OUT") {
             let out = PathBuf::from(out);
@@ -806,9 +808,10 @@ mod tests {
                 dev_queries: None,
                 check_only: false,
             };
-            let response =
-                crate::dispatch_request(&crabinary::adapter::AdapterRequest::CompileUnit(req))
-                    .unwrap();
+            let response = crate::dispatch_request(
+                &crabinary_engine::adapter::AdapterRequest::CompileUnit(req),
+            )
+            .unwrap();
             let AdapterResponse::Compiled(built) = response else {
                 panic!("expected compiler response")
             };
@@ -831,26 +834,16 @@ mod tests {
             r#"fn main() { print!("{}", env!("CUSTOM_VAR")); }"#,
         );
         let bin = if std::env::var_os("CRABINARY_ADAPTER_BIN").is_some() {
-            crabinary::adapter::locate_adapter_bin().unwrap()
+            crabinary_engine::adapter::locate_adapter_bin().unwrap()
         } else {
-            let workspace = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
-            let target = std::env::var_os("CARGO_TARGET_DIR")
-                .map_or_else(|| workspace.join("target"), PathBuf::from);
-            let status = Command::new(env!("CARGO"))
-                .current_dir(workspace)
-                .args([
-                    "build",
-                    "--offline",
-                    "--locked",
-                    "-p",
-                    "crabinary-rustc-1-100",
-                    "--bin",
-                    "crabinary-rustc-1-100",
-                ])
-                .status()
+            let output = Command::new("python3")
+                .arg(concat!(env!("CARGO_MANIFEST_DIR"), "/test_binary.py"))
+                .arg(env!("CARGO"))
+                .stderr(Stdio::inherit())
+                .output()
                 .unwrap();
-            assert!(status.success());
-            target.join("debug/crabinary-rustc-1-100")
+            assert!(output.status.success(), "adapter build: {}", output.status);
+            PathBuf::from(OsString::from_vec(output.stdout))
         };
         let status = Command::new(std::env::current_exe().unwrap())
             .arg("--exact")
@@ -875,7 +868,7 @@ mod tests {
         emit_kind: &'a str,
         externs: &'a [&'a str],
         env: &'a [&'a str],
-        repack_svh: Option<crabinary::adapter::RepackEvidence<'a>>,
+        repack_svh: Option<crabinary_engine::adapter::RepackEvidence<'a>>,
     }
 
     fn run_compile(case: &CompileCase<'_>) -> CompiledResponse {

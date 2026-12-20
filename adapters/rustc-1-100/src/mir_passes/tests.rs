@@ -2,7 +2,7 @@ use std::fs;
 use std::path::Path;
 use std::process::Command;
 
-use crabinary::adapter::{
+use crabinary_engine::adapter::{
     AdapterResponse, CodegenPath, CompileUnitRequest, DevPolicyVersion, FallbackReason, PassMask,
 };
 

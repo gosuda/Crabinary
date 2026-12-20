@@ -3,9 +3,11 @@
 use std::ops::ControlFlow;
 use std::path::Path;
 
-use crabinary::adapter::{CodegenPath, CompileUnitRequest, DevPolicyVersion, FallbackReason};
-use crabinary::codegen_policy::SUPPORTED_DEV_POLICY_TARGET;
-use crabinary::error::CrabinaryError;
+use crabinary_engine::adapter::{
+    CodegenPath, CompileUnitRequest, DevPolicyVersion, FallbackReason,
+};
+use crabinary_engine::codegen_policy::SUPPORTED_DEV_POLICY_TARGET;
+use crabinary_engine::error::CrabinaryError;
 use rustc_abi::ExternAbi;
 use rustc_hir::def::DefKind;
 use rustc_hir::intravisit::{self, Visitor};

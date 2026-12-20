@@ -1,5 +1,7 @@
+use std::ffi::OsString;
 use std::fs;
 use std::io::Write;
+use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -49,27 +51,17 @@ pub(super) fn adapter_binary() -> &'static Path {
         if std::env::var_os("CRABINARY_ADAPTER_BIN").is_some() {
             return locate_adapter_bin().unwrap();
         }
-        let status = Command::new(env!("CARGO"))
-            .args([
-                "build",
-                "--locked",
-                "--offline",
-                "-p",
-                "crabinary-rustc-1-100",
-                "--bin",
-                "crabinary-rustc-1-100",
-            ])
-            .current_dir(env!("CARGO_MANIFEST_DIR"))
-            .status()
+        let output = Command::new("python3")
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../adapters/rustc-1-100/test_binary.py"
+            ))
+            .arg(env!("CARGO"))
+            .stderr(Stdio::inherit())
+            .output()
             .unwrap();
-        assert!(status.success());
-        let target = std::env::var_os("CARGO_TARGET_DIR").map_or_else(
-            || Path::new(env!("CARGO_MANIFEST_DIR")).join("target"),
-            PathBuf::from,
-        );
-        let binary = target.join("debug/crabinary-rustc-1-100");
-        assert!(binary.is_file());
-        binary
+        assert!(output.status.success(), "adapter build: {}", output.status);
+        PathBuf::from(OsString::from_vec(output.stdout))
     });
     &BIN
 }

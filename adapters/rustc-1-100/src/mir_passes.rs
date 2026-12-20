@@ -4,7 +4,7 @@ use std::cell::RefCell;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 
-use crabinary::adapter::{CodegenPath, PassMask};
+use crabinary_engine::adapter::{CodegenPath, PassMask};
 use rustc_attr_ir::OptimizeAttr;
 use rustc_hir::def_id::{DefId, LocalDefId};
 use rustc_index::IndexVec;

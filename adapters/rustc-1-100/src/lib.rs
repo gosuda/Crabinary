@@ -25,9 +25,11 @@ use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::fd::BorrowedFd;
 use std::process::ExitCode;
 
-use crabinary::adapter::{AdapterRequest, AdapterResponse};
-use crabinary::error::CrabinaryError;
-use crabinary::wire::{DEFAULT_MAX_FRAME_BYTES, WireReader, WireWriter, read_frame, write_frame};
+use crabinary_engine::adapter::{AdapterRequest, AdapterResponse};
+use crabinary_engine::error::CrabinaryError;
+use crabinary_engine::wire::{
+    DEFAULT_MAX_FRAME_BYTES, WireReader, WireWriter, read_frame, write_frame,
+};
 
 pub mod cargo_layout;
 pub mod compile;
@@ -247,10 +249,10 @@ pub(crate) mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicU64, Ordering};
 
-    use crabinary::adapter::{
+    use crabinary_engine::adapter::{
         ConfigId, InspectOverlayRequest, OverlayQuery, SavedDisk, SnapshotHash, UnitId,
     };
-    use crabinary::wire::StrListView;
+    use crabinary_engine::wire::StrListView;
 
     use super::*;
 
@@ -373,7 +375,7 @@ pub(crate) mod tests {
         let mut tmp = Vec::new();
         while reader.position() < req_buf.len() as u64 {
             let pos = usize::try_from(reader.position()).unwrap();
-            let mut wire = crabinary::wire::WireReader::new(&req_buf[pos..]);
+            let mut wire = crabinary_engine::wire::WireReader::new(&req_buf[pos..]);
             let req = AdapterRequest::decode(&mut wire).unwrap();
             let used = req_buf.len() - pos - wire.remaining_len();
             reader.set_position((pos + used) as u64);
