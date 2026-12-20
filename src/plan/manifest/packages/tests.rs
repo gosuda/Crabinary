@@ -399,6 +399,104 @@ fn resolve_declared_members_match_saved_aliases_in_both_directions() -> Result<(
 }
 
 #[test]
+fn third_selected_tool_links_the_saved_member_across_workspace_reentry()
+-> Result<(), Box<dyn std::error::Error>> {
+    for (declared, saved, dependency) in [
+        ("pkgs/app", "../project/pkgs/app", "../pkgs/app"),
+        ("../project/pkgs/app", "pkgs/app", "../../project/pkgs/app"),
+        ("pkgs/app", "/home/me/project/pkgs/app", "../pkgs/app"),
+    ] {
+        let root = format!("[workspace]\nresolver='3'\nmembers=['{declared}','tool']");
+        let tool = format!(
+            "[package]\nname='tool'\nversion='1.0.0'\nedition='2024'\n\
+             [dependencies]\napp={{path='{dependency}'}}"
+        );
+        let manifest = format!("{saved}/Cargo.toml");
+        let source = format!("{saved}/src/lib.rs");
+        let plan = plan_from_saved_disk(&WorkspacePlanInput {
+            workspace_root: "/home/me/project",
+            member_manifests: &[
+                (&manifest, "[package]\nname='app'\nversion='1.0.0'"),
+                ("tool/Cargo.toml", &tool),
+            ],
+            files: &[&source, "tool/src/main.rs"],
+            package_filter: &["tool"],
+            ..input(&root, "")
+        })?;
+        let [app, tool] = plan.units.as_slice() else {
+            return Err("expected the app library and its tool consumer".into());
+        };
+        assert_eq!(tool.package_name, "tool");
+        assert_eq!(plan.roots, [tool.unit_id]);
+        assert_eq!(app.package_name, "app");
+        assert_eq!(app.manifest_dir, Path::new(saved));
+        assert_eq!(app.crate_root, Path::new(&source));
+        assert_eq!(tool.deps, [app.unit_id]);
+        let [edge] = tool.externs.as_slice() else {
+            return Err("expected one library input to tool".into());
+        };
+        assert_eq!(edge.name, "app");
+        assert_eq!(edge.unit_id, app.unit_id);
+        assert_eq!(edge.crate_root, app.crate_root);
+    }
+    Ok(())
+}
+
+#[test]
+fn third_root_path_dependency_distinguishes_reentry_from_sibling_and_registry()
+-> Result<(), Box<dyn std::error::Error>> {
+    let leaf = "[package]\nname='leaf'\nversion='1.0.0'";
+    let registry = "registry+https://github.com/rust-lang/crates.io-index";
+    let manifests = [
+        DependencyManifest {
+            path: "../project/leaf/Cargo.toml",
+            text: leaf,
+            source: None,
+        },
+        DependencyManifest {
+            path: "../project-copy/leaf/Cargo.toml",
+            text: leaf,
+            source: None,
+        },
+        DependencyManifest {
+            path: "leaf/Cargo.toml",
+            text: leaf,
+            source: Some(registry),
+        },
+    ];
+    for (dependency, source, origin) in [
+        (
+            "{path='../project-copy/leaf'}",
+            "../project-copy/leaf/src/lib.rs",
+            None,
+        ),
+        ("'1'", "leaf/src/lib.rs", Some(registry)),
+        ("{path='leaf'}", "../project/leaf/src/lib.rs", None),
+    ] {
+        let root = format!("[package]\nname='tool'\n[dependencies]\nleaf={dependency}");
+        let plan = plan_from_saved_disk(&WorkspacePlanInput {
+            workspace_root: "/home/me/project",
+            dependency_manifests: &manifests,
+            files: &[
+                "src/main.rs",
+                "../project/leaf/src/lib.rs",
+                "../project-copy/leaf/src/lib.rs",
+                "leaf/src/lib.rs",
+            ],
+            ..input(&root, "")
+        })?;
+        let [leaf, tool] = plan.units.as_slice() else {
+            return Err("expected only the requested leaf and tool".into());
+        };
+        assert_eq!(plan.roots, [tool.unit_id]);
+        assert_eq!(leaf.source.as_deref(), origin);
+        assert_eq!(leaf.crate_root, Path::new(source));
+        assert_eq!(tool.deps, [leaf.unit_id]);
+    }
+    Ok(())
+}
+
+#[test]
 fn resolve_member_exclusions_distinguish_reentry_from_an_external_exact_key()
 -> Result<(), CrabinaryError> {
     for (declared, excluded) in [

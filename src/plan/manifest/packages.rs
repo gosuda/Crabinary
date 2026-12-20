@@ -73,6 +73,7 @@ pub(super) struct Packages<'a> {
     pub resolver: u8,
     pub files: BTreeSet<PathBuf>,
     pub lock: &'a Lockfile,
+    workspace_root: PathBuf,
     names: HashMap<String, Vec<usize>>,
     registries: HashMap<String, String>,
 }
@@ -485,6 +486,7 @@ impl<'a> Packages<'a> {
                 .iter()
                 .map(|&(k, v)| (k.to_owned(), v.to_owned()))
                 .collect(),
+            workspace_root: normalized(Path::new(input.workspace_root)),
             names: HashMap::new(),
         };
         if doc.root().get("package").is_some() {
@@ -537,10 +539,11 @@ impl<'a> Packages<'a> {
 
     fn insert(&mut self, mut pkg: Package) -> Result<(), CrabinaryError> {
         let ids = self.names.entry(pkg.name.clone()).or_default();
+        let root = &self.workspace_root;
         let identity = |p: &Package| {
             p.source == pkg.source
                 && p.version == pkg.version
-                && (p.source.is_some() || p.dir == pkg.dir)
+                && (p.source.is_some() || member_key(root, &p.dir) == member_key(root, &pkg.dir))
         };
         if ids
             .iter()
@@ -604,7 +607,7 @@ impl<'a> Packages<'a> {
             },
         };
         let defaults = if let Some(workspace) = workspace {
-            self.workspace_selection(workspace, input.workspace_root, &mut scratch)?
+            self.workspace_selection(workspace, &mut scratch)?
         } else {
             None
         };
@@ -646,7 +649,6 @@ impl<'a> Packages<'a> {
     fn workspace_selection(
         &self,
         workspace: TomlNode<'_>,
-        workspace_root: &str,
         scratch: &mut String,
     ) -> Result<Option<Vec<bool>>, CrabinaryError> {
         let members = workspace.get("members");
@@ -655,7 +657,7 @@ impl<'a> Packages<'a> {
             return Ok(None);
         }
         let path = Path::new("Cargo.toml");
-        let root = normalized(Path::new(workspace_root));
+        let root = &self.workspace_root;
         let mut dirs = BTreeMap::new();
         for (idx, pkg) in self
             .entries
@@ -663,7 +665,7 @@ impl<'a> Packages<'a> {
             .enumerate()
             .filter(|(_, pkg)| pkg.member)
         {
-            dirs.insert(member_key(&root, &pkg.dir), Some(idx));
+            dirs.insert(member_key(root, &pkg.dir), Some(idx));
         }
         if let Some(members) = members {
             let excluded: Vec<_> = workspace
@@ -679,8 +681,8 @@ impl<'a> Packages<'a> {
                     continue;
                 }
                 let dir = normalized(Path::new(&member));
-                let key = member_key(&root, &dir);
-                if dirs.contains_key(key) || excluded.iter().any(|p| member_key(&root, p) == key) {
+                let key = member_key(root, &dir);
+                if dirs.contains_key(key) || excluded.iter().any(|p| member_key(root, p) == key) {
                     continue;
                 }
                 return Err(manifest_err(
@@ -699,7 +701,7 @@ impl<'a> Packages<'a> {
             let manifests = self.entries.iter().map(|pkg| pkg.dir.as_path());
             for ancestor in files
                 .chain(manifests)
-                .filter_map(|dir| workspace_dir(&root, dir))
+                .filter_map(|dir| workspace_dir(root, dir))
                 .flat_map(Path::ancestors)
             {
                 dirs.entry(ancestor).or_default();
@@ -707,7 +709,7 @@ impl<'a> Packages<'a> {
         }
         let mut selected = vec![false; self.entries.len()];
         for default in &defaults {
-            select_default(&root, default, &dirs, &mut selected)?;
+            select_default(root, default, &dirs, &mut selected)?;
         }
         Ok(Some(selected))
     }
@@ -726,7 +728,7 @@ impl<'a> Packages<'a> {
             {
                 continue;
             }
-            if !dep.matches_source(pkg, &self.registries, self.lock.format_version) {
+            if !dep.matches_source(pkg, self) {
                 continue;
             }
             if let Some(requirement) = &dep.requirement
@@ -959,25 +961,21 @@ impl GitSource {
 }
 
 impl Dependency {
-    fn matches_source(
-        &self,
-        pkg: &Package,
-        registries: &HashMap<String, String>,
-        lock_format: u32,
-    ) -> bool {
+    fn matches_source(&self, pkg: &Package, packages: &Packages<'_>) -> bool {
         if let Some(path) = &self.path {
-            return pkg.dir == *path && pkg.source.is_none();
+            let root = &packages.workspace_root;
+            return pkg.source.is_none() && member_key(root, &pkg.dir) == member_key(root, path);
         }
         let Some(source) = &pkg.source else {
             return false;
         };
         if let Some(git) = &self.git {
-            return pkg.lock_index.is_some() && git.matches(source, lock_format);
+            return pkg.lock_index.is_some() && git.matches(source, packages.lock.format_version);
         }
         if let Some(registry) = &self.registry {
-            return registries.get(registry) == Some(source);
+            return packages.registries.get(registry) == Some(source);
         }
-        if let Some(default) = registries.get("crates-io") {
+        if let Some(default) = packages.registries.get("crates-io") {
             return source == default;
         }
         source == "registry+https://github.com/rust-lang/crates.io-index"
