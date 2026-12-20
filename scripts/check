@@ -499,108 +499,179 @@ def macro_items(rules: Stream, args: Arguments, budget: Iterator[int]) -> Stream
     raise SystemExit("error: no matching module boundary macro arm")
 
 
-def local_macro_imports(items: Stream, start: int) -> Iterator[tuple[str, str, bool]]:
-    pending = [(items, start, False)]
+MacroPath = tuple[str, ...]
+MacroImport = tuple[MacroPath, str, bool]
+
+
+def local_macro_imports(items: Stream, start: int) -> Iterator[MacroImport]:
+    pending: list[tuple[Stream, int, MacroPath]] = [(items, start, ())]
     while pending:
-        group, i, qualified = pending.pop()
-        if group[i:i + 2] == ("self", "::"):
-            qualified = True
-            i += 2
-        if i == len(group):
-            continue
-        source = group[i]
-        if isinstance(source, tuple):
-            if source[0] == "{":
-                pending.extend(
-                    (source, j, qualified) for j in range(1, len(source))
-                    if j == 1 or source[j - 1] == ","
-                )
-            continue
-        if not is_ident_start(source[0]):
-            continue
-        i += 1
-        alias = source
-        if i + 1 < len(group) and group[i] == "as":
-            alias = group[i + 1]
-            i += 2
-        if i < len(group) and group[i] not in (",", ";"):
-            continue
-        if isinstance(alias, str) and alias != "_":
-            yield source.removeprefix("r#"), alias.removeprefix("r#"), qualified
+        group, i, prefix = pending.pop()
+        if not prefix and i + 1 < len(group) and group[i] == "$" and group[i + 1] == "crate":
+            i += 1
+        path = list(prefix)
+        while i < len(group):
+            source = group[i]
+            if isinstance(source, tuple):
+                if source[0] == "{":
+                    base = tuple(path)
+                    pending.extend(
+                        (source, j, base) for j in range(1, len(source))
+                        if j == 1 or source[j - 1] == ","
+                    )
+                break
+            if not is_ident_start(source[0]):
+                break
+            i += 1
+            if i < len(group) and group[i] == "::":
+                path.append(source.removeprefix("r#"))
+                i += 1
+                continue
+            module_only = bool(path) and source == "self"
+            if not module_only:
+                path.append(source.removeprefix("r#"))
+            alias = path[-1]
+            if i + 1 < len(group) and group[i] == "as":
+                alias = group[i + 1]
+                i += 2
+            if i < len(group) and group[i] not in (",", ";"):
+                break
+            if isinstance(alias, str) and alias != "_":
+                yield tuple(path), alias.removeprefix("r#"), module_only
+            break
 
 
-def macro_actions(
-    items: Stream, macros: dict[str, Stream], aliases: dict[str, Tree],
-) -> list[tuple[str, str, Tree]]:
-    definitions: dict[str, Stream] = {}
-    actions: list[tuple[str, str, Tree]] = []
-    for i, token in enumerate(items):
-        if token == "use":
-            for source, alias, qualified in local_macro_imports(items, i + 1):
-                if qualified:
-                    aliases[alias] = source
-                else:
-                    aliases[alias] = definitions.get(source, macros.get(source, source))
-                    actions.append(("use", alias, source))
-        if token != "!" or i == 0 or i + 1 == len(items):
-            continue
-        name, target = items[i - 1], items[i + 1]
-        qualified = i >= 2 and items[i - 2] == "::"
-        if qualified and (i < 3 or items[i - 3] != "self" or (i >= 4 and items[i - 4] == "::")):
-            continue
-        if name == "macro_rules" and not qualified and isinstance(target, str) and i + 2 < len(items):
-            body = items[i + 2]
-            if isinstance(body, tuple):
-                key = target.removeprefix("r#")
-                definitions[key] = body
-                actions.append(("define", key, body))
-        elif isinstance(name, str) and isinstance(target, tuple):
-            actions.append(("self" if qualified else "call", name.removeprefix("r#"), target))
-    return actions
+class LocalMacros:
+    def __init__(self, module: str) -> None:
+        self.module = module
+        self.textual: dict[str, Stream] = {}
+        self.exports: dict[str, Stream] = {}
+        self.modules = {"self": "self", "crate": "crate", "super": "crate"}
+        self.waiting: dict[str, list[MacroImport]] = {}
 
+    def local_path(self, path: MacroPath) -> MacroPath:
+        name = path[0]
+        for i in range(1, len(path)):
+            scope = self.modules.get(name)
+            if scope is None:
+                return path[i - 1:]
+            if scope == "crate":
+                if path[i] != self.module:
+                    return ()
+                name = "self"
+            else:
+                name = path[i]
+        return (name,)
 
-def declaration_streams(root: Stream, limit: int, parser: subprocess.Popen[bytes]) -> Iterator[Stream]:
-    budget = iter(range(limit))
-    macros: dict[str, Stream] = {}
-    aliases: dict[str, Tree] = {}
-    pending: list[tuple[str, str, Tree]] = []
-    items = root
-    while True:
-        yield items
-        pending.extend(reversed(macro_actions(items, macros, aliases)))
+    def exported(self, path: MacroPath) -> Stream | None:
+        local = self.local_path(path)
+        return self.exports.get(local[0]) if len(local) == 1 else None
+
+    def bind_import(self, path: MacroPath, alias: str, module_only: bool, rules: Stream | None) -> None:
+        pending = [(path, alias, module_only or rules is not None)]
+        if rules is not None:
+            self.exports[alias] = rules
+            pending.extend(self.waiting.pop(alias, ()))
         while pending:
-            kind, name, target = pending.pop()
+            path, alias, module_only = pending.pop()
+            path = self.local_path(path)
+            if not path:
+                continue
+            name = path[0]
+            self.waiting.setdefault(name, []).append((path, alias, module_only))
+            if len(path) > 1:
+                continue
+            changed = False
+            if name in self.modules and alias not in self.modules:
+                self.modules[alias] = self.modules[name]
+                changed = True
+            if not module_only and name in self.exports and alias not in self.exports:
+                self.exports[alias] = self.exports[name]
+                changed = True
+            if changed:
+                pending.extend(self.waiting.pop(alias, ()))
+
+    def actions(self, items: Stream) -> list[tuple[str, MacroPath, Tree]]:
+        definitions: dict[str, Stream] = {}
+        actions: list[tuple[str, MacroPath, Tree]] = []
+        for i, token in enumerate(items):
+            if token == "use":
+                for path, alias, module_only in local_macro_imports(items, i + 1):
+                    rules = None
+                    if not module_only and len(path) == 1:
+                        rules = definitions.get(path[0], self.textual.get(path[0]))
+                        if rules is None:
+                            actions.append(("use", path, alias))
+                    self.bind_import(path, alias, module_only, rules)
+            if token != "!" or i == 0 or i + 1 == len(items):
+                continue
+            name, target = items[i - 1], items[i + 1]
+            if not isinstance(name, str) or not is_ident_start(name[0]):
+                continue
+            if name == "macro_rules" and isinstance(target, str) and i + 2 < len(items):
+                body = items[i + 2]
+                if isinstance(body, tuple):
+                    key = target.removeprefix("r#")
+                    definitions[key] = body
+                    actions.append(("define", (key,), body))
+            elif isinstance(target, tuple):
+                start = i - 1
+                while start >= 2 and items[start - 1] == "::" and isinstance(items[start - 2], str):
+                    if not is_ident_start(items[start - 2][0]):
+                        break
+                    start -= 2
+                if start and items[start - 1] == "::":
+                    continue
+                path = tuple(part.removeprefix("r#") for part in items[start:i:2])
+                actions.append(("call", path, target))
+        return actions
+
+
+def declaration_streams(
+    root: Stream, module: str, limit: int, parser: subprocess.Popen[bytes],
+) -> Iterator[Stream]:
+    budget = iter(range(limit))
+    macros = LocalMacros(module)
+    yield root
+    pending = macros.actions(root)
+    while pending:
+        pending.reverse()
+        deferred: list[tuple[str, MacroPath, Tree]] = []
+        while pending:
+            action = pending.pop()
+            kind, path, target = action
+            name = path[0]
             if isinstance(target, str):
-                aliases[name] = macros.get(target, target)
+                if name in macros.textual:
+                    macros.bind_import(path, target, False, macros.textual[name])
+                else:
+                    deferred.append(action)
                 continue
             if kind == "define":
-                macros[name] = target
+                macros.textual[name] = target
+                deferred.append(action)
                 continue
-            rules = macros.get(name) if kind == "call" else None
+            rules = macros.textual.get(name) if len(path) == 1 else None
             if rules is None:
-                rules = aliases.get(name)
-                if isinstance(rules, str):
-                    chain = {name}
-                    while isinstance(rules, str) and rules not in chain:
-                        spend(budget)
-                        chain.add(rules)
-                        rules = aliases.get(rules)
-                    if isinstance(rules, tuple):
-                        for alias in chain:
-                            aliases[alias] = rules
-            if isinstance(rules, tuple):
-                items = macro_items(rules, Arguments(target[1:], parser), budget)
-                break
-        else:
+                rules = macros.exported(path)
+            if rules is None:
+                deferred.append(action)
+                continue
+            items = macro_items(rules, Arguments(target[1:], parser), budget)
+            yield items
+            pending.extend(reversed(macros.actions(items)))
+        if not any(kind == "call" and macros.exported(path) is not None for kind, path, _ in deferred):
             return
+        macros.textual.clear()
+        pending = deferred
 
 
 def collect_private_children(
-    tokens: list[tuple[str, int, int]], children: set[str], parser: subprocess.Popen[bytes],
+    tokens: list[tuple[str, int, int]], children: set[str], parser: subprocess.Popen[bytes], module: str,
 ) -> None:
     root = item_stream(tokens)
     public: set[str] = set()
-    for items in declaration_streams(root, 128 * len(tokens), parser):
+    for items in declaration_streams(root, module, 128 * len(tokens), parser):
         for i, token in enumerate(items):
             if token != "mod" or i + 1 == len(items):
                 continue
@@ -631,7 +702,7 @@ def collect_private_submodules(parser: subprocess.Popen[bytes]) -> dict[str, set
             elif child.is_dir() and (child / "mod.rs").is_file():
                 candidates.add(child.name)
         tokens = tokenize_rust(mod_rs.read_text(encoding="utf-8"), str(mod_rs.relative_to(ROOT)), [])
-        collect_private_children(tokens, candidates, parser)
+        collect_private_children(tokens, candidates, parser, entry.name)
         if candidates:
             private[entry.name] = candidates
     return private
@@ -800,7 +871,7 @@ def check_direct_module_visibility(errors: list[str], parser: subprocess.Popen[b
         ("macro_rules! m { ($i:item) => { $i } } m! { pub(crate) mod stats {} }", set()),
     ):
         declarations = tokenize_rust(source, "src/measurement/mod.rs", errors)
-        collect_private_children(declarations, children, parser)
+        collect_private_children(declarations, children, parser, "measurement")
         findings: list[str] = []
         check_module_boundaries(imports, "src/lib.rs", {"measurement": children}, findings)
         if len(findings) != 1 or not findings[0].endswith(
@@ -818,7 +889,9 @@ def check_direct_module_visibility(errors: list[str], parser: subprocess.Popen[b
         "macro_rules! m { () => { mod stats {} } } pub fn stats() {}",
     ):
         children: set[str] = set()
-        collect_private_children(tokenize_rust(source, "src/measurement/mod.rs", errors), children, parser)
+        collect_private_children(
+            tokenize_rust(source, "src/measurement/mod.rs", errors), children, parser, "measurement"
+        )
         for consumer in ("use measurement::stats;", "crate::measurement::stats();"):
             findings = []
             check_module_boundaries(
@@ -897,6 +970,52 @@ def resolve_local_macro_aliases() -> Iterator[tuple[bool, str]]:
         "mod api { macro_rules! define { () => {} } pub(crate) use define; } api::define!();",
     ):
         yield False, f"{unused} {source} pub fn stats() {{}}"
+
+
+def third_local_macro_namespaces() -> Iterator[tuple[bool, str]]:
+    direct = "pub(crate) mod stats { pub fn median() {} }"
+    nested = "pub mod api { mod stats {} } pub fn stats() {}"
+    for deny, selected, other in ((True, direct, nested), (False, nested, direct)):
+        define = f"macro_rules! define {{ () => {{ {selected} }} }}"
+        yield deny, (
+            f"macro_rules! install {{ () => {{ {define} }} }} "
+            "macro_rules! publish { () => { pub(crate) use install as init; } } "
+            "crate::measurement::init!(); pub(crate) use define as emit; "
+            "crate::measurement::emit!(); publish!();"
+        )
+        forward = (
+            "macro_rules! forward { () => { use $crate::measurement::emit as run; run!(); } } "
+            "macro_rules! publish { () => { pub(crate) use define as emit; } } forward!();"
+        )
+        for invocation in (
+            "pub(crate) use define; crate::measurement::define!();",
+            "pub(crate) use define as emit; super::measurement::emit!();",
+            "pub(crate) use define; use crate::measurement::define as emit; emit!();",
+            "pub(crate) use define as emit; macro_rules! forward { () => { "
+            "use $crate::measurement::emit as run; run!(); } } forward!();",
+            "macro_rules! publish { () => { pub(crate) use define as emit; } } "
+            "crate::measurement::emit!(); publish!();",
+            f"{forward} publish!();",
+            f"{forward} macro_rules! run {{ () => {{ {other} }} }} publish!();",
+            "macro_rules! route { () => { define!(); } } "
+            "macro_rules! publish { () => { pub(crate) use route as emit; use $crate::measurement as here; } } "
+            f"here::emit!(); macro_rules! define {{ () => {{ {other} }} }} publish!();",
+            "pub(crate) use define as emit; use crate::measurement as here; here::emit!();",
+            "pub(crate) use define as emit; use crate::measurement::{self as here}; here::emit!();",
+            "pub(crate) use define as emit; use here::emit as first; use first as run; "
+            "use super::{r#measurement::{self as r#here}}; r#run!();",
+            "use define as Emit; pub struct Marker; use Marker as Emit; Emit!(); pub fn keep(_: Emit) {}",
+            "pub struct Marker; use Marker as Emit; use define as Emit; Emit!(); pub fn keep(_: Emit) {}",
+            f"use define as emit; macro_rules! define {{ () => {{ {other} }} }} self::emit!();",
+            f"macro_rules! emit {{ () => {{ {other} }} }} macro_rules! emit {{ () => {{ {selected} }} }} emit!();",
+        ):
+            yield deny, f"{define} {invocation}"
+    unused = f"macro_rules! define {{ () => {{ {direct} }} }} pub(crate) use define as emit;"
+    yield False, f"{unused} pub fn stats() {{}}"
+    yield False, (
+        f"{unused} mod other {{ macro_rules! emit {{ () => {{ pub fn stats() {{}} }} }} pub(crate) use emit; }} "
+        "use crate::measurement::other as here; here::emit!();"
+    )
 
 
 def contract_macro_child_imports(errors: list[str], parser: subprocess.Popen[bytes]) -> None:
@@ -999,9 +1118,12 @@ def contract_macro_child_imports(errors: list[str], parser: subprocess.Popen[byt
                         "((1 + 2), $n:ident) => { #[cfg(any())] pub(super) mod $n {} } } m!((1 + 2), r#stats);"))
     cases.extend(pinned_fragment_child_imports())
     cases.extend(resolve_local_macro_aliases())
+    cases.extend(third_local_macro_namespaces())
     for deny, source in cases:
         children: set[str] = set()
-        collect_private_children(tokenize_rust(source, "src/measurement/mod.rs", errors), children, parser)
+        collect_private_children(
+            tokenize_rust(source, "src/measurement/mod.rs", errors), children, parser, "measurement"
+        )
         consumers = (
             "use measurement::stats;",
             "use measurement::stats as internal;",
