@@ -95,7 +95,7 @@ fn pinned_package_override_preserves_inheritance_and_wildcard_scope() -> Result<
     let plan = release_plan(
         "1.2.3",
         "[profile.release.package.'*']\ndebug-assertions=true\n\
-         [profile.release.package.leaf]\noverflow-checks=false\n\
+         [profile.release.package.'leaf:1.2']\noverflow-checks=false\n\
          [profile.fast]\ninherits='release'\n\
          [profile.fast.package.'leaf@1.2']\noverflow-checks=true\n\
          [profile.fast.package.'leaf@2']\noverflow-checks=false\n\
@@ -149,8 +149,17 @@ const OVERLAP: &str = "[profile.release.package.'leaf@1']\noverflow-checks=true\
                        [profile.release.package.'leaf:1.2']\noverflow-checks=false";
 
 fn plan_with_discovered_leaf(dependency: &str) -> Result<BuildPlan, CrabinaryError> {
+    layered_plan(dependency, "", &[(".cargo/config.toml", OVERLAP)], None)
+}
+
+fn layered_plan(
+    dependency: &str,
+    profiles: &str,
+    config_tomls: &[(&str, &str)],
+    profile: Option<&str>,
+) -> Result<BuildPlan, CrabinaryError> {
     let root = format!(
-        "[package]\nname='top'\nversion='0.1.0'\nedition='2024'\n[dependencies]\n{dependency}"
+        "[package]\nname='top'\nversion='0.1.0'\nedition='2024'\n[dependencies]\n{dependency}\n{profiles}"
     );
     plan_from_saved_disk(&WorkspacePlanInput {
         dependency_manifests: &[
@@ -168,9 +177,14 @@ fn plan_with_discovered_leaf(dependency: &str) -> Result<BuildPlan, CrabinaryErr
         ],
         files: &["src/main.rs", "leaf/src/lib.rs", "bridge/src/lib.rs"],
         config: CargoConfigInputs {
-            config_tomls: &[(".cargo/config.toml", OVERLAP)],
+            config_tomls,
             ..CargoConfigInputs::default()
         },
+        options: PlanOptions {
+            profile,
+            ..PlanOptions::default()
+        },
+        release: profile.is_none(),
         ..release_request(&root)
     })
 }
@@ -202,4 +216,103 @@ fn resolve_manifest_overlap_points_to_the_second_matching_selector() {
     assert!(matches!(release_plan("1.2.3", OVERLAP, None),
         Err(CrabinaryError::Manifest { path, line: 9, message })
             if path == std::path::Path::new("Cargo.toml") && message.contains("leaf@1.2.3")));
+}
+
+#[test]
+fn third_distinct_selectors_conflict_only_for_planned_packages() -> Result<(), CrabinaryError> {
+    for (outer_key, inner_key) in [
+        ("leaf@1", "leaf:1.2"),
+        ("leaf@1", "leaf@1.2"),
+        ("leaf", "leaf@1"),
+    ] {
+        let outer = format!("[profile.release.package.'{outer_key}']\noverflow-checks=true");
+        let inner = format!("\n\n[profile.release.package.'{inner_key}']\noverflow-checks=false");
+        let configs = [
+            ("../.cargo/config.toml", outer.as_str()),
+            (".cargo/config.toml", inner.as_str()),
+        ];
+        for (manifest, layers) in [("", &configs[..]), (outer.as_str(), &configs[1..])] {
+            let inactive = layered_plan("", manifest, layers, None)?;
+            assert_eq!(inactive.units.len(), 1);
+            assert_eq!(inactive.units[0].package_name, "top");
+            assert!(
+                matches!(layered_plan("leaf={path='leaf'}", manifest, layers, None),
+                    Err(CrabinaryError::Manifest { path, line: 3, message })
+                        if path == std::path::Path::new(".cargo/config.toml")
+                            && message.contains("leaf@1.2.3")),
+                "{outer_key} vs {inner_key} with {manifest:?}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn third_inherited_conflict_identifies_the_selected_child_rule() -> Result<(), CrabinaryError> {
+    let inherited = "[profile.observed]\ninherits='release'";
+    let configs = [
+        (
+            "../.cargo/config.toml",
+            "[profile.release.package.'leaf@1']\noverflow-checks=true",
+        ),
+        (
+            ".cargo/config.toml",
+            "\n[profile.observed.package.'leaf:1.2']\noverflow-checks=false",
+        ),
+    ];
+    let dependency = "bridge={path='bridge'}";
+    let release = layered_plan(dependency, inherited, &configs, None)?;
+    assert_eq!(release.units[0].package_name, "leaf");
+    assert!(release.units[0].profile.overflow_checks);
+    assert!(
+        matches!(layered_plan(dependency, inherited, &configs, Some("observed")),
+        Err(CrabinaryError::Manifest { path, line: 2, message })
+            if path == std::path::Path::new(".cargo/config.toml") && message.contains("leaf@1.2.3"))
+    );
+    Ok(())
+}
+
+#[test]
+fn third_inherited_unversioned_and_versioned_rules_are_distinct() {
+    let profiles = "[profile.release.package.'*']\ndebug-assertions=true\n\
+                    [profile.release.package.leaf]\noverflow-checks=false\n\
+                    [profile.fast]\ninherits='release'\n\
+                    [profile.fast.package.'leaf@1.2']\noverflow-checks=true";
+    assert!(matches!(release_plan("1.2.3", profiles, Some("fast")),
+        Err(CrabinaryError::Manifest { path, line: 13, message })
+            if path == std::path::Path::new("Cargo.toml") && message.contains("leaf@1.2.3")));
+}
+
+#[test]
+fn third_equivalent_selectors_merge_fields_above_wildcards() -> Result<(), CrabinaryError> {
+    for (outer, inner) in [
+        ("leaf@1", "leaf@1"),
+        ("leaf@1", "leaf:1"),
+        ("leaf@1.2", "leaf:1.2"),
+    ] {
+        let far = format!(
+            "[profile.release.package.'{outer}']\noverflow-checks=true\ndebug-assertions=true"
+        );
+        for (selected, profile) in [("release", None), ("observed", Some("observed"))] {
+            let near = format!(
+                "[profile.{selected}.package.'*']\ndebug-assertions=false\ndebug=2\n\
+                 [profile.{selected}.package.'{inner}']\noverflow-checks=false"
+            );
+            let plan = layered_plan(
+                "leaf={path='leaf'}",
+                "[profile.observed]\ninherits='release'",
+                &[
+                    ("../.cargo/config.toml", &far),
+                    (".cargo/config.toml", &near),
+                ],
+                profile,
+            )?;
+            let leaf = &plan.units[0].profile;
+            assert!(!leaf.overflow_checks, "{outer} vs {inner} in {selected}");
+            assert!(leaf.debug_assertions);
+            assert_eq!(leaf.debug, 2);
+            assert_eq!(plan.units[1].profile.debug, 0);
+        }
+    }
+    Ok(())
 }

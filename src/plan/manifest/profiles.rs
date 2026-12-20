@@ -22,9 +22,14 @@ struct PackageOverride {
     options: ProfileOptions,
 }
 
-#[derive(Clone, Debug, Default)]
-struct ParsedProfile {
+struct ParsedProfile<'a> {
+    path: &'a Path,
+    line: usize,
     inherits: Option<String>,
+    layers: Vec<(&'a Path, ProfileLayer)>,
+}
+
+struct ProfileLayer {
     options: ProfileOptions,
     lto: Option<LtoMode>,
     panic: Option<PanicStrategy>,
@@ -33,13 +38,13 @@ struct ParsedProfile {
     pkg_overrides: BTreeMap<String, Vec<PackageOverride>>,
 }
 
-fn parse_profiles(
-    path: &Path,
+fn parse_profiles<'a>(
+    path: &'a Path,
     doc: TomlDoc<'_>,
-) -> Result<BTreeMap<String, ParsedProfile>, CrabinaryError> {
-    let mut map = BTreeMap::new();
+    map: &mut BTreeMap<String, ParsedProfile<'a>>,
+) -> Result<(), CrabinaryError> {
     let Some(profiles) = doc.root().get("profile") else {
-        return Ok(map);
+        return Ok(());
     };
     if !profiles.is_table() {
         return Err(manifest_err(
@@ -58,11 +63,28 @@ fn parse_profiles(
                 format!("invalid profile name `{name}`"),
             ));
         }
-        let parsed = parse_one_profile(path, name, entry, &mut scratch)?;
-        map.insert(name.to_owned(), parsed);
+        let layer = parse_one_profile(path, name, entry, &mut scratch)?;
+        let profile = map.entry(name.to_owned()).or_insert_with(|| ParsedProfile {
+            path,
+            line: entry.line(),
+            inherits: None,
+            layers: Vec::new(),
+        });
+        if let Some(node) = entry.get("inherits") {
+            if matches!(name, "dev" | "release") {
+                return Err(manifest_err(
+                    path,
+                    node.line(),
+                    format!("root profile `{name}` cannot set `inherits`"),
+                ));
+            }
+            profile.inherits = Some(read_string(path, node, &mut scratch)?);
+            profile.path = path;
+            profile.line = node.line();
+        }
+        profile.layers.push((path, layer));
     }
-    validate_profile_inheritance(path, &map)?;
-    Ok(map)
+    Ok(())
 }
 
 fn parse_one_profile(
@@ -70,7 +92,7 @@ fn parse_one_profile(
     name: &str,
     table: TomlNode<'_>,
     scratch: &mut String,
-) -> Result<ParsedProfile, CrabinaryError> {
+) -> Result<ProfileLayer, CrabinaryError> {
     if !table.is_table() {
         return Err(manifest_err(
             path,
@@ -79,30 +101,7 @@ fn parse_one_profile(
         ));
     }
     validate_keys(path, table, false)?;
-    let is_root = matches!(name, "dev" | "release");
-    let is_builtin = is_root || matches!(name, "test" | "bench");
-    let inherits = match table.get("inherits") {
-        Some(node) => {
-            if is_root {
-                return Err(manifest_err(
-                    path,
-                    node.line(),
-                    format!("root profile `{name}` cannot set `inherits`"),
-                ));
-            }
-            Some(read_string(path, node, scratch)?)
-        }
-        None if !is_builtin => {
-            return Err(manifest_err(
-                path,
-                table.line(),
-                format!("custom profile `{name}` must specify `inherits`"),
-            ));
-        }
-        None => None,
-    };
-    let mut parsed = ParsedProfile {
-        inherits,
+    let mut parsed = ProfileLayer {
         options: parse_options(path, table, scratch)?,
         lto: table
             .get("lto")
@@ -127,7 +126,7 @@ fn parse_profile_pkg_overrides(
     path: &Path,
     profile_name: &str,
     table: TomlNode<'_>,
-    out: &mut ParsedProfile,
+    out: &mut ProfileLayer,
     scratch: &mut String,
 ) -> Result<(), CrabinaryError> {
     let Some(pkgs) = table.get("package") else {
@@ -209,70 +208,41 @@ impl PackageOverride {
     }
 }
 
-impl ParsedProfile {
-    fn package_options(
-        &self,
-        path: &Path,
-        pkg: &Package,
-    ) -> Result<Option<&ProfileOptions>, CrabinaryError> {
-        let mut matches = self
-            .pkg_overrides
-            .get(&pkg.name)
-            .into_iter()
-            .flatten()
-            .filter(|ov| ov.matches(&pkg.version));
-        let first = matches.next();
-        if let Some(conflict) = matches.next() {
-            return Err(manifest_err(
-                path,
-                conflict.line,
-                format!(
-                    "multiple profile overrides match {}@{}",
-                    pkg.name, pkg.version
-                ),
-            ));
-        }
-        Ok(first.map(|ov| &ov.options))
-    }
-}
-
 fn validate_profile_inheritance(
-    path: &Path,
-    map: &BTreeMap<String, ParsedProfile>,
+    profiles: &BTreeMap<String, ParsedProfile<'_>>,
 ) -> Result<(), CrabinaryError> {
-    for (name, profile) in map {
+    for (name, profile) in profiles {
         if let Some(target) = &profile.inherits {
-            let known = matches!(target.as_str(), "dev" | "release" | "test" | "bench")
-                || map.contains_key(target);
-            if !known {
+            if !builtin_profile(target) && !profiles.contains_key(target) {
                 return Err(manifest_err(
-                    path,
-                    1,
+                    profile.path,
+                    profile.line,
                     format!("profile `{name}` inherits unknown profile `{target}`"),
                 ));
             }
+        } else if !builtin_profile(name) {
+            return Err(manifest_err(
+                profile.path,
+                profile.line,
+                format!("custom profile `{name}` must specify `inherits`"),
+            ));
         }
         let mut seen = HashSet::new();
-        let mut cur = name.as_str();
-        loop {
-            if !seen.insert(cur) {
+        for ancestor in profile_chain(profiles, name) {
+            if !seen.insert(ancestor) {
                 return Err(manifest_err(
-                    path,
-                    1,
+                    profile.path,
+                    profile.line,
                     format!("profile `{name}` has cyclic inheritance"),
                 ));
             }
-            cur = match map.get(cur).and_then(|p| p.inherits.as_deref()) {
-                Some(next) => next,
-                None => match cur {
-                    "test" => "dev",
-                    "bench" => "release",
-                    _ => break,
-                },
-            };
         }
     }
     Ok(())
+}
+
+fn builtin_profile(name: &str) -> bool {
+    matches!(name, "dev" | "release" | "test" | "bench")
 }
 
 fn parse_opt_level(
@@ -377,26 +347,20 @@ fn parse_panic_strategy(
     }
 }
 
-fn profile_chain(profiles: &BTreeMap<String, ParsedProfile>, start: &str) -> Vec<String> {
-    let mut chain = Vec::new();
-    let mut cur = Some(start);
-    let mut steps = 0_usize;
-    while let Some(name) = cur {
-        if steps > profiles.len() + 4 {
-            break;
-        }
-        chain.push(name.to_owned());
-        cur = profiles
+fn profile_chain<'a>(
+    profiles: &'a BTreeMap<String, ParsedProfile<'_>>,
+    start: &'a str,
+) -> impl Iterator<Item = &'a str> {
+    std::iter::successors(Some(start), move |&name| {
+        profiles
             .get(name)
-            .and_then(|p| p.inherits.as_deref())
+            .and_then(|profile| profile.inherits.as_deref())
             .or(match name {
                 "test" => Some("dev"),
                 "bench" => Some("release"),
                 _ => None,
-            });
-        steps += 1;
-    }
-    chain
+            })
+    })
 }
 
 fn apply_options(settings: &mut ProfileSettings, ov: &ProfileOptions) {
@@ -499,7 +463,7 @@ fn validate_keys(
 }
 
 pub(super) struct Profiles<'a> {
-    layers: Vec<(&'a Path, ParsedProfile)>,
+    layers: Vec<(&'a Path, ProfileLayer)>,
     name: String,
     pub(super) release: bool,
     pub(super) panic: PanicStrategy,
@@ -513,29 +477,17 @@ impl<'a> Profiles<'a> {
         audit: &mut Vec<super::SettingAuditEntry>,
     ) -> Result<Self, CrabinaryError> {
         let path = Path::new("Cargo.toml");
-        let mut profiles = parse_profiles(path, doc)?;
+        let mut profiles = BTreeMap::new();
+        parse_profiles(path, doc, &mut profiles)?;
         let mut arena = TomlArena::new();
-        let mut config = Vec::new();
         for &(file, text) in input.config.config_tomls {
             let file = Path::new(file);
             let parsed = TomlDoc::parse_into(text, TomlLimits::CARGO, &mut arena)
                 .map_err(|err| manifest_err(file, 1, err.to_string()))?;
             flags.inspect_config(parsed.root(), audit);
-            let layer = parse_profiles(file, parsed)?;
-            if !layer.is_empty() {
-                config.push((file, layer));
-            }
+            parse_profiles(file, parsed, &mut profiles)?;
         }
-        for (_, layer) in &config {
-            for (name, profile) in layer {
-                if let Some(parent) = &profile.inherits {
-                    profiles.entry(name.clone()).or_default().inherits = Some(parent.clone());
-                }
-            }
-        }
-        if !config.is_empty() {
-            validate_profile_inheritance(path, &profiles)?;
-        }
+        validate_profile_inheritance(&profiles)?;
         let test = input.command == PlanCommand::Test;
         let name = input.options.profile.unwrap_or(if input.release {
             "release"
@@ -544,16 +496,15 @@ impl<'a> Profiles<'a> {
         } else {
             "dev"
         });
-        if !matches!(name, "dev" | "test" | "release" | "bench") && !profiles.contains_key(name) {
+        if !builtin_profile(name) && !profiles.contains_key(name) {
             return Err(manifest_err(path, 1, format!("unknown profile {name}")));
         }
-        let chain = profile_chain(&profiles, name);
+        let chain: Vec<_> = profile_chain(&profiles, name).map(str::to_owned).collect();
         let release = chain.last().is_some_and(|p| p == "release");
         let mut layers = Vec::new();
         for name in chain.iter().rev() {
-            layers.extend(profiles.remove(name).map(|profile| (path, profile)));
-            for (file, layer) in &mut config {
-                layers.extend(layer.remove(name).map(|profile| (*file, profile)));
+            if let Some(profile) = profiles.remove(name) {
+                layers.extend(profile.layers);
             }
         }
         let panic = if test {
@@ -609,19 +560,43 @@ impl<'a> Profiles<'a> {
                 }
             }
         }
+        self.apply_package_overrides(pkg, &mut settings)?;
+        Ok(settings)
+    }
+
+    fn apply_package_overrides(
+        &self,
+        pkg: &Package,
+        settings: &mut ProfileSettings,
+    ) -> Result<(), CrabinaryError> {
         if !pkg.member {
             for (_, layer) in &self.layers {
                 if let Some(ov) = &layer.wildcard_pkg {
-                    apply_options(&mut settings, ov);
+                    apply_options(settings, ov);
                 }
             }
         }
+        let mut matched: Option<&PackageOverride> = None;
         for (path, layer) in &self.layers {
-            if let Some(ov) = layer.package_options(path, pkg)? {
-                apply_options(&mut settings, ov);
+            let Some(overrides) = layer.pkg_overrides.get(&pkg.name) else {
+                continue;
+            };
+            for rule in overrides.iter().filter(|rule| rule.matches(&pkg.version)) {
+                if matched.is_some_and(|previous| previous.version != rule.version) {
+                    return Err(manifest_err(
+                        path,
+                        rule.line,
+                        format!(
+                            "multiple profile overrides match {}@{}",
+                            pkg.name, pkg.version
+                        ),
+                    ));
+                }
+                matched = Some(rule);
+                apply_options(settings, &rule.options);
             }
         }
-        Ok(settings)
+        Ok(())
     }
 }
 fn parse_codegen(
