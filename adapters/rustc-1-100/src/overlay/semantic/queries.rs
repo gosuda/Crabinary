@@ -11,7 +11,9 @@ use crabinary::adapter::{
 };
 use crabinary::error::CrabinaryError;
 
-use super::{DefTargetKey, HoverEntry, SemanticIndex, SemanticQuery, build_semantic_index};
+use super::{
+    DefTargetKey, HoverEntry, ResolvedDefInfo, SemanticIndex, SemanticQuery, build_semantic_index,
+};
 use crate::overlay::invalid_overlay;
 
 impl SemanticIndex {
@@ -183,11 +185,15 @@ fn find_target_at<'a>(
         .map(|(_, occurrence)| &occurrence.target)
 }
 
-fn build_completions(
-    text: &str,
+fn binding_name(spelling: &str) -> &str {
+    spelling.strip_prefix("r#").unwrap_or(spelling)
+}
+
+fn build_completions<'a>(
+    text: &'a str,
     file: &str,
     byte_offset: u32,
-    source: &SemanticIndex,
+    source: &'a SemanticIndex,
 ) -> CompletionPayload {
     let mut result = CompletionPayload {
         is_incomplete: true,
@@ -198,7 +204,7 @@ fn build_completions(
     }
     let prefix = &text[..byte_offset as usize];
     let start = prefix
-        .rmatch_indices(|c: char| !c.is_alphanumeric() && c != '_')
+        .rmatch_indices(|c| !rustc_lexer::is_id_continue(c))
         .next()
         .map_or(0, |(idx, c)| idx + c.len());
     let start = prefix[..start].strip_suffix("r#").map_or(start, str::len);
@@ -208,12 +214,14 @@ fn build_completions(
         span.file == file && span.byte_start <= byte_offset && byte_offset <= span.byte_end
     };
     let mut seen = HashSet::new();
-    let mut add = |key: &DefTargetKey, alias: Option<&str>, priority: u8| {
-        let Some(def) = source.defs.get(key) else {
+    let mut add = |def: Option<&'a ResolvedDefInfo>, alias: Option<&'a str>, priority: u8| {
+        let Some(name) = alias.or_else(|| def.map(|info| info.name.as_str())) else {
             return;
         };
-        let name = alias.unwrap_or(&def.name);
-        if name.starts_with(typed) && seen.insert(name.to_owned()) {
+        if seen.insert(binding_name(name))
+            && name.starts_with(typed)
+            && let Some(def) = def
+        {
             result.items.push(CompletionItemPayload {
                 label: name.to_owned(),
                 detail: Some(def.hover.clone()),
@@ -235,7 +243,7 @@ fn build_completions(
     if before.ends_with('.') {
         if let Some((_, methods)) = source.receivers.iter().find(|(span, _)| contains(span)) {
             for method in methods {
-                add(method, None, 0);
+                add(source.defs.get(method), None, 0);
             }
         }
     } else if before.ends_with("::") {
@@ -247,7 +255,7 @@ fn build_completions(
                 .next()
             && let Some(name) = text.get(start..end as usize)
         {
-            add(&occurrence.target, Some(name), 0);
+            add(source.defs.get(&occurrence.target), Some(name), 0);
         }
     } else if let Some(body) = source
         .bodies
@@ -263,19 +271,25 @@ fn build_completions(
                     continue;
                 }
                 if let DefTargetKey::Def(key) = binding
-                    && let Some(imports) = source.modules.get(key)
+                    && let Some(values) = source.modules.get(key)
                 {
-                    for (name, target) in imports {
-                        add(target, Some(name), 0);
+                    for candidates in
+                        values.chunk_by(|a, b| binding_name(&a.0) == binding_name(&b.0))
+                    {
+                        let def = match candidates {
+                            [(_, target)] => source.defs.get(target),
+                            _ => None,
+                        };
+                        add(def, Some(&candidates[0].0), 0);
                     }
                 } else {
-                    add(binding, None, 0);
+                    add(source.defs.get(binding), None, 0);
                 }
             }
         }
         if let Some(module) = source.modules.get(&body.module) {
             for (name, def) in module {
-                add(def, Some(name), 1);
+                add(source.defs.get(def), Some(name), 1);
             }
         }
     }

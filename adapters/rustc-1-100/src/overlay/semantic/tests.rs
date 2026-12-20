@@ -496,6 +496,269 @@ fn resolve_completion_raw_qualified_segments_keep_the_resolved_alias_and_exclude
 }
 
 #[test]
+fn third_block_globs_offer_only_accessible_unambiguous_values_before_captures() {
+    let text = "pub fn original() -> u16 { 1 }
+        mod api {
+            pub fn x() -> i32 { 2 }
+            pub fn xray() {}
+            pub fn xconflict() {}
+            fn xprivate() {}
+            pub type xtype = bool;
+            pub use crate::original as xalias;
+        }
+        mod other {
+            pub fn xconflict() -> bool { false }
+            pub use crate::original as xalias;
+        }
+        fn f(x: u8) {
+            let _glob = || { use crate::api::*; x() };
+            let _sibling = || x;
+            let _shadow = || { use crate::api::*; let x = true; x };
+            let _first = || { use crate::original as x; use crate::api::*; x() };
+            let _last = || { use crate::api::*; use crate::original as x; x() };
+            let _nested = || { use crate::{api::*, other::*}; move || xray() };
+        }";
+    let mut ask = session(text);
+    for (prefix, kind, ty) in [
+        ("_sibling = || x", 6, "u8"),
+        ("let x = true; x", 6, "bool"),
+        (
+            "_first = || { use crate::original as x; use crate::api::*; x",
+            3,
+            "u16",
+        ),
+        (
+            "_last = || { use crate::api::*; use crate::original as x; x",
+            3,
+            "u16",
+        ),
+        ("_glob = || { use crate::api::*; x", 3, "i32"),
+        ("move || x", 3, "i32"),
+    ] {
+        let byte_offset = offset(text, prefix);
+        let payload = ask(OverlayQuery::Completion { byte_offset }).unwrap();
+        let completion = CompletionPayload::from_payload_bytes(&payload).unwrap();
+        let mut matches = completion.items.iter().filter(|item| item.label == "x");
+        let item = matches.next().unwrap();
+        assert_eq!(item.kind, kind, "{prefix}");
+        assert_eq!(
+            item.detail.as_deref().unwrap().split_whitespace().last(),
+            Some(ty),
+            "{prefix}"
+        );
+        assert!(matches.next().is_none(), "{prefix}");
+        if prefix == "move || x" {
+            let labels = completion
+                .items
+                .iter()
+                .map(|item| (item.label.as_str(), item.kind))
+                .collect::<Vec<_>>();
+            assert_eq!(labels, [("x", 3), ("xalias", 3), ("xray", 3)]);
+        }
+    }
+}
+
+#[test]
+fn third_completion_prefers_local_tuple_and_unit_constructors_to_glob_functions() {
+    let text = "mod api {
+            pub fn Point() -> i32 { 1 }
+            pub fn Marker() -> i32 { 2 }
+            pub fn Record() -> i32 { 3 }
+        }
+        fn f() {
+            use crate::api::*;
+            struct Point(u8);
+            struct Marker;
+            struct Record { field: u8 }
+            let _ = Point(1);
+            let _ = Marker;
+            let _ = Record();
+        }";
+    let mut ask = session(text);
+    for (prefix, name) in [
+        ("let _ = Point", "Point"),
+        ("let _ = Marker", "Marker"),
+        ("let _ = Record", "Record"),
+    ] {
+        let payload = ask(OverlayQuery::Completion {
+            byte_offset: offset(text, prefix),
+        })
+        .unwrap();
+        let completion = CompletionPayload::from_payload_bytes(&payload).unwrap();
+        let [item] = completion.items.as_slice() else {
+            panic!("expected only {name}");
+        };
+        assert_eq!(item.label, name);
+        let detail = item.detail.as_deref().unwrap();
+        assert!(detail.contains(name), "{detail}");
+        assert_eq!(item.kind == 3, name == "Record", "{detail}");
+        assert_eq!(detail.contains("i32"), name == "Record", "{detail}");
+    }
+}
+
+#[test]
+fn third_completion_raw_constructor_shadows_glob_function_before_its_first_use() {
+    let text = "mod api { pub fn r#type() -> i32 { 1 } pub fn r#typeof() {} }
+        fn f() { use crate::api::*; struct r#type(u8); r#typeof(); }";
+    let mut ask = session(text);
+    for prefix in ["; r#ty", "struct r#type(u8); "] {
+        let payload = ask(OverlayQuery::Completion {
+            byte_offset: offset(text, prefix),
+        })
+        .unwrap();
+        let completion = CompletionPayload::from_payload_bytes(&payload).unwrap();
+        let mut matches = completion
+            .items
+            .iter()
+            .filter(|item| matches!(item.label.as_str(), "type" | "r#type"));
+        let item = matches.next().unwrap();
+        assert_eq!((item.label.as_str(), item.kind), ("r#type", 6), "{prefix}");
+        let detail = item.detail.as_deref().unwrap();
+        assert!(
+            detail.contains("type") && !detail.contains("i32"),
+            "{detail}"
+        );
+        assert!(matches.next().is_none(), "{prefix}");
+        assert!(
+            completion
+                .items
+                .iter()
+                .any(|item| item.label == "r#typeof" && item.kind == 3)
+        );
+    }
+}
+
+#[test]
+fn third_completion_macro_generated_block_item_masks_only_the_shadowed_glob() {
+    let text = "macro_rules! make { () => { fn x() -> bool { true } } }
+        mod api { pub fn x() -> i32 { 1 } pub fn xray() {} }
+        fn f() { use crate::api::*; make!(); xray(); }
+        fn g() { use crate::api::*; xray(); }";
+    let mut ask = session(text);
+    for (prefix, shadowed) in [("make!(); x", true), ("api::*; x", false)] {
+        let payload = ask(OverlayQuery::Completion {
+            byte_offset: offset(text, prefix),
+        })
+        .unwrap();
+        let completion = CompletionPayload::from_payload_bytes(&payload).unwrap();
+        assert!(
+            completion
+                .items
+                .iter()
+                .any(|item| item.label == "xray" && item.kind == 3)
+        );
+        let mut matches = completion.items.iter().filter(|item| item.label == "x");
+        if let Some(item) = matches.next() {
+            assert_eq!(item.kind, 3);
+            let detail = item.detail.as_deref().unwrap();
+            assert_eq!(
+                detail.split_whitespace().last(),
+                Some(if shadowed { "bool" } else { "i32" }),
+                "{prefix}: {detail}"
+            );
+        } else {
+            assert!(shadowed, "{prefix}");
+        }
+        assert!(matches.next().is_none(), "{prefix}");
+    }
+}
+
+#[test]
+fn third_completion_masks_ambiguous_glob_reexports_unless_explicitly_shadowed() {
+    let text = "mod a { pub fn x() {} }
+        mod b { pub fn x() {} }
+        mod facade { pub use crate::a::*; pub use crate::b::*; }
+        mod c { pub fn x() {} pub fn xray() {} }
+        fn f() { use crate::{facade::*, c::*}; xray(); }
+        fn g() { use crate::{facade::*, c::*}; use crate::c::x; xray(); }
+        fn h() { use crate::{facade::*, c::*}; let x @ _ = true; xray(); }";
+    let mut ask = session(text);
+    for (prefix, expected) in [
+        ("c::*}; x", None),
+        ("use crate::c::x; x", Some(3)),
+        ("let x @ _ = true; x", Some(6)),
+    ] {
+        let payload = ask(OverlayQuery::Completion {
+            byte_offset: offset(text, prefix),
+        })
+        .unwrap();
+        let completion = CompletionPayload::from_payload_bytes(&payload).unwrap();
+        assert!(completion.items.iter().any(|item| item.label == "xray"));
+        let mut matches = completion.items.iter().filter(|item| item.label == "x");
+        assert_eq!(matches.next().map(|item| item.kind), expected, "{prefix}");
+        assert!(matches.next().is_none(), "{prefix}");
+    }
+}
+
+#[test]
+fn third_completion_expanded_module_children_still_conflict_with_globs() {
+    let text = "mod a { macro_rules! make { () => { pub fn x() -> bool { true } } } make!(); } mod b { pub fn x() -> i32 { 1 } pub fn xray() {} } fn f() { use crate::{a::*, b::*}; xray(); }";
+    let payload = session(text)(OverlayQuery::Completion {
+        byte_offset: offset(text, "b::*}; x"),
+    })
+    .unwrap();
+    let completion = CompletionPayload::from_payload_bytes(&payload).unwrap();
+    assert!(completion.items.iter().any(|item| item.label == "xray"));
+    assert!(!completion.items.iter().any(|item| item.label == "x"));
+}
+
+#[test]
+fn third_completion_block_foreign_items_mask_glob_values() {
+    let text = "macro_rules! make { () => { unsafe extern \"C\" { fn x() -> bool; } } } mod api { pub fn x() -> i32 { 1 } pub fn xray() {} } fn f() { use crate::api::*; make!(); xray(); }";
+    let payload = session(text)(OverlayQuery::Completion {
+        byte_offset: offset(text, "make!(); x"),
+    })
+    .unwrap();
+    let completion = CompletionPayload::from_payload_bytes(&payload).unwrap();
+    assert!(completion.items.iter().any(|item| item.label == "xray"));
+    assert!(!completion.items.iter().any(|item| {
+        item.label == "x"
+            && item
+                .detail
+                .as_deref()
+                .is_some_and(|detail| detail.split_whitespace().last() == Some("i32"))
+    }));
+}
+
+#[test]
+fn third_completion_offers_glob_variant_constructors_before_their_first_use() {
+    let text = "enum Choice { Xray, Xother }
+        fn f() { use crate::Choice::*; let _ = Xray; }";
+    let payload = session(text)(OverlayQuery::Completion {
+        byte_offset: offset(text, "let _ = X"),
+    })
+    .unwrap();
+    let completion = CompletionPayload::from_payload_bytes(&payload).unwrap();
+    let labels = completion
+        .items
+        .iter()
+        .map(|item| item.label.as_str())
+        .collect::<Vec<_>>();
+    assert_eq!(labels, ["Xother", "Xray"]);
+}
+
+#[test]
+fn third_qualified_raw_completion_keeps_original_bytes_across_combining_marks() {
+    let text = "mod b { pub use crate::original as café; }\r\n\
+        pub fn original() -> u8 { 8 }\r\n\
+        fn f(other: u8) { let _ = b::r#cafe\u{301}() + b::r#café() + other; }";
+    let mut ask = session(text);
+    for (prefix, spelling) in [
+        ("b::r#café", "r#café"),
+        ("b::r#cafe", "r#cafe\u{301}"),
+        ("b::r#cafe\u{301}", "r#cafe\u{301}"),
+    ] {
+        let byte_offset = offset(text, prefix);
+        let payload = ask(OverlayQuery::Completion { byte_offset }).unwrap();
+        let completion = CompletionPayload::from_payload_bytes(&payload).unwrap();
+        let [item] = completion.items.as_slice() else {
+            panic!("expected only the resolved reexport at {prefix}");
+        };
+        assert_eq!((item.label.as_str(), item.kind), (spelling, 3), "{prefix}");
+    }
+}
+
+#[test]
 fn boundary_closure_completion_follows_visible_bindings_only_until_an_item() {
     let text = "fn x() {}
         fn xray() {}
