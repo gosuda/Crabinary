@@ -7,17 +7,32 @@ use rustix::fs::FlockOperation;
 use rustix::io::Errno;
 
 use super::conflict::{Conflict, conflict_key, rejected};
+use super::publication::EnrichmentRecovery;
 use super::{
     CrabinaryError, GcReport, GenerationManifest, GenerationStore, SnapshotHash,
     StoredArtifactEntry, check_private_dir, entries, invalid, load_manifest, manifest_metadata,
-    open_lock_file, sync_parent,
+    open_lock_file, reader_path, sync_parent,
 };
 
 type Candidate = (PathBuf, Vec<SnapshotHash>, Vec<StoredArtifactEntry>);
 
 struct Reader {
+    path: PathBuf,
     digest: SnapshotHash,
     active: bool,
+}
+
+#[derive(Default)]
+struct Generation {
+    readers: Vec<Reader>,
+    unresolved: Option<Vec<SnapshotHash>>,
+}
+
+struct AbandonedGeneration {
+    key: SnapshotHash,
+    path: PathBuf,
+    readers: Vec<Reader>,
+    predecessors: Vec<SnapshotHash>,
 }
 
 #[derive(Default)]
@@ -36,19 +51,21 @@ impl Collection {
     fn record_readers(
         &mut self,
         key: SnapshotHash,
-        readers: &[Reader],
+        readers: Vec<Reader>,
         current: Option<SnapshotHash>,
     ) {
         if readers.is_empty() {
             return;
         }
         self.reader_keys.insert(key);
-        self.unmatched.extend(
-            readers
-                .iter()
-                .filter(|reader| Some(reader.digest) != current)
-                .map(|reader| (key, reader.digest)),
-        );
+        for reader in readers {
+            if Some(reader.digest) != current {
+                self.unmatched.insert((key, reader.digest));
+            }
+            if !reader.active {
+                self.expired.push((key, reader.path));
+            }
+        }
     }
 
     /// A predecessor key authenticates the lineage but not the output bytes. Keep its
@@ -98,6 +115,7 @@ impl GenerationStore {
         let mut live = Collection::default();
         let mut pending = Vec::new();
         let mut rejected = Vec::new();
+        let mut abandoned = Vec::new();
         let mut defer_sweep = false;
         for entry in entries(&self.root.join("generations"))? {
             let dir = entry?.path();
@@ -109,7 +127,14 @@ impl GenerationStore {
                 continue;
             };
             check_private_dir(&dir)?;
-            for (key, readers) in generation_keys(self, k1, &dir, &mut live.expired)? {
+            for (
+                key,
+                Generation {
+                    readers,
+                    unresolved,
+                },
+            ) in generation_keys(self, k1, &dir)?
+            {
                 let path = self.manifest_path(k1, key);
                 let slot = self.lock_path(k1, key);
                 let mut active_digests = readers
@@ -123,8 +148,32 @@ impl GenerationStore {
                     report.skipped_active_generations += 1;
                 }
                 let record = load_manifest(&path, k1, key, None)?.into_stored();
-                live.record_readers(key, &readers, record.as_ref().map(|(_, pin)| pin.digest));
-                let Some((manifest, pin)) = record else {
+                let current = record.as_ref().map(|(_, pin)| pin.digest);
+                if active && current.is_some_and(|digest| !active_digests.eq([digest])) {
+                    live.ambiguous_outputs = true;
+                }
+                let obsolete = !active && record.as_ref().is_some_and(|(m, _)| is_obsolete(m));
+                match unresolved {
+                    Some(predecessors)
+                        if obsolete
+                            || (!active
+                                && record.is_none()
+                                && manifest_metadata(&path)?.is_none()) =>
+                    {
+                        abandoned.push(AbandonedGeneration {
+                            key,
+                            path: path.clone(),
+                            readers,
+                            predecessors,
+                        });
+                    }
+                    Some(predecessors) => {
+                        live.ambiguous_outputs = true;
+                        live.referenced.extend(predecessors);
+                    }
+                    None => live.record_readers(key, readers, current),
+                }
+                let Some((manifest, _)) = record else {
                     if active {
                         defer_sweep = true;
                         continue;
@@ -134,10 +183,7 @@ impl GenerationStore {
                     }
                     continue;
                 };
-                if active && !active_digests.eq([pin.digest]) {
-                    live.ambiguous_outputs = true;
-                }
-                if active || !is_obsolete(&manifest) {
+                if !obsolete {
                     pending.push(key);
                 }
                 live.records.insert(
@@ -151,25 +197,49 @@ impl GenerationStore {
             self.sweep_blobs(None, &mut report)?;
             return Ok(report);
         }
-        for path in rejected
-            .into_iter()
-            .chain(live.records.into_values().map(|(path, ..)| path))
-        {
+        self.remove_obsolete(&mut live, rejected, abandoned, &mut report)?;
+        Ok(report)
+    }
+
+    fn remove_obsolete(
+        &self,
+        live: &mut Collection,
+        rejected: Vec<PathBuf>,
+        abandoned: Vec<AbandonedGeneration>,
+        report: &mut GcReport,
+    ) -> Result<(), CrabinaryError> {
+        for path in rejected.into_iter().chain(
+            std::mem::take(&mut live.records)
+                .into_values()
+                .map(|(path, ..)| path),
+        ) {
             fs::remove_file(&path)
                 .map_err(|err| CrabinaryError::io_path("remove obsolete manifest", &path, err))?;
             sync_parent(&path)?;
             report.removed_generations += 1;
         }
-        for (_, path) in live.expired {
+        for AbandonedGeneration {
+            key,
+            path,
+            readers,
+            predecessors,
+        } in abandoned
+        {
+            if live.referenced.contains(&key) {
+                live.ambiguous_outputs = true;
+                live.referenced.extend(predecessors);
+                continue;
+            }
+            self.retire_enrichment(&path, key)?;
+            live.expired
+                .extend(readers.into_iter().map(|reader| (key, reader.path)));
+        }
+        for (_, path) in live.expired.drain(..) {
             fs::remove_file(&path).map_err(|err| {
                 CrabinaryError::io_path("remove expired generation reader", &path, err)
             })?;
         }
-        self.sweep_blobs(
-            (!live.ambiguous_outputs).then_some(&live.blobs),
-            &mut report,
-        )?;
-        Ok(report)
+        self.sweep_blobs((!live.ambiguous_outputs).then_some(&live.blobs), report)
     }
 
     fn mark_conflicts(&self, live: &mut Collection) -> Result<(), CrabinaryError> {
@@ -293,41 +363,53 @@ fn reader_identity(path: &Path) -> Result<(SnapshotHash, SnapshotHash), Crabinar
     ))
 }
 
-fn generation_keys(
+fn recover_readers(
     store: &GenerationStore,
     k1: SnapshotHash,
-    dir: &Path,
-    expired: &mut Vec<(SnapshotHash, PathBuf)>,
-) -> Result<HashMap<SnapshotHash, Vec<Reader>>, CrabinaryError> {
-    let mut keys = HashMap::<_, Vec<_>>::new();
-    let mut pairs = Vec::new();
-    for entry in entries(dir)? {
-        let path = entry?.path();
-        if let Some(key) = conflict_key(&path) {
-            check_private_dir(&path)?;
-            pairs.push((key, path));
-            continue;
+    key: SnapshotHash,
+    generation: &mut Generation,
+) -> Result<(), CrabinaryError> {
+    let (next, witnesses) = match store.recover_enrichment(k1, key, None)? {
+        EnrichmentRecovery::Original => return Ok(()),
+        EnrichmentRecovery::Pending(pending) => {
+            generation.unresolved = Some(pending.successor.predecessor_generations);
+            return Ok(());
         }
-        if path.extension().is_some_and(|ext| ext == "lease") {
-            let (key, digest) = reader_identity(&path)?;
-            let active = lease_active(&path)?;
-            keys.entry(key).or_default().push(Reader { digest, active });
-            if !active {
-                expired.push((key, path));
-            }
-            continue;
-        }
-        if matches!(
-            path.extension().and_then(|s| s.to_str()),
-            Some("manifest" | "lock")
-        ) && let Some(key) = path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .and_then(|s| SnapshotHash::from_hex(s).ok())
-        {
-            keys.entry(key).or_default();
-        }
+        EnrichmentRecovery::Transferred(next, witnesses) => (next, witnesses),
+    };
+    let readers = &mut generation.readers;
+    let dst = store.manifest_path(k1, key);
+    readers.retain(|reader| reader.digest == next || !witnesses.contains(&Some(reader.digest)));
+    let path = reader_path(&dst, next);
+    if !readers.iter().any(|reader| reader.path == path) {
+        readers.push(Reader {
+            path,
+            digest: next,
+            active: false,
+        });
     }
+    Ok(())
+}
+
+fn record_lease(
+    keys: &mut HashMap<SnapshotHash, Generation>,
+    path: PathBuf,
+) -> Result<(), CrabinaryError> {
+    let (key, digest) = reader_identity(&path)?;
+    let active = lease_active(&path)?;
+    keys.entry(key).or_default().readers.push(Reader {
+        path,
+        digest,
+        active,
+    });
+    Ok(())
+}
+
+fn archive_pending_pairs(
+    store: &GenerationStore,
+    k1: SnapshotHash,
+    pairs: Vec<(SnapshotHash, PathBuf)>,
+) -> Result<(), CrabinaryError> {
     for (key, pair) in pairs {
         let incoming = pair.join("incoming.manifest");
         if pair.extension().is_some_and(|ext| ext == "sealed")
@@ -348,6 +430,61 @@ fn generation_keys(
         fs::remove_dir(&pair)
             .map_err(|err| CrabinaryError::io_path("remove unfinished pair", &pair, err))?;
         sync_parent(&pair)?;
+    }
+    Ok(())
+}
+
+fn generation_keys(
+    store: &GenerationStore,
+    k1: SnapshotHash,
+    dir: &Path,
+) -> Result<HashMap<SnapshotHash, Generation>, CrabinaryError> {
+    let mut keys = HashMap::<_, Generation>::new();
+    let mut pairs = Vec::new();
+    let mut enrichments = Vec::new();
+    for entry in entries(dir)? {
+        let path = entry?.path();
+        if let Some(key) = conflict_key(&path) {
+            check_private_dir(&path)?;
+            pairs.push((key, path));
+            continue;
+        }
+        if path.extension().is_some_and(|ext| ext == "lease") {
+            record_lease(&mut keys, path)?;
+            continue;
+        }
+        let extension = path.extension().and_then(|s| s.to_str());
+        if matches!(extension, Some("manifest" | "lock" | "enrich"))
+            && let Some(key) = path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .and_then(|s| SnapshotHash::from_hex(s).ok())
+        {
+            keys.entry(key).or_default();
+            if extension == Some("enrich") {
+                enrichments.push(key);
+            }
+        }
+    }
+    archive_pending_pairs(store, k1, pairs)?;
+    let mut refresh_readers = false;
+    for key in enrichments {
+        if manifest_metadata(&store.manifest_path(k1, key).with_extension("enrich"))?.is_some() {
+            recover_readers(store, k1, key, keys.entry(key).or_default())?;
+        } else {
+            refresh_readers = true;
+        }
+    }
+    if refresh_readers {
+        for generation in keys.values_mut() {
+            generation.readers.clear();
+        }
+        for entry in entries(dir)? {
+            let path = entry?.path();
+            if path.extension().is_some_and(|ext| ext == "lease") {
+                record_lease(&mut keys, path)?;
+            }
+        }
     }
     Ok(keys)
 }

@@ -24,13 +24,16 @@ fn corrupt(key: SnapshotHash) -> CrabinaryError {
     }
 }
 
-fn fingerprint(old: &ManifestPin, incoming: &ManifestPin) -> Result<SnapshotHash, CrabinaryError> {
+pub(super) fn fingerprint(
+    old: &ManifestPin,
+    incoming: &ManifestPin,
+) -> Result<SnapshotHash, CrabinaryError> {
     let mut hash = blake3::Hasher::new();
     for pin in [old, incoming] {
         let meta = pin
             .file
             .metadata()
-            .map_err(|err| CrabinaryError::io("stat conflict identity", err))?;
+            .map_err(|err| CrabinaryError::io("stat publication identity", err))?;
         hash.update(&meta.dev().to_le_bytes());
         hash.update(&meta.ino().to_le_bytes());
         hash.update(pin.digest.as_bytes());
@@ -65,9 +68,9 @@ pub(super) fn seal(
     Ok(pair)
 }
 
-fn install_directory(prepared: &Path, dst: &Path) -> Result<(), CrabinaryError> {
+pub(super) fn install_directory(prepared: &Path, dst: &Path) -> Result<(), CrabinaryError> {
     rustix::fs::renameat_with(CWD, prepared, CWD, dst, RenameFlags::NOREPLACE)
-        .map_err(|err| CrabinaryError::io_path("install quarantine directory", dst, err.into()))?;
+        .map_err(|err| CrabinaryError::io_path("install publication evidence", dst, err.into()))?;
     sync_parent(dst)?;
     sync_parent(prepared)
 }
@@ -129,6 +132,9 @@ impl Conflict {
         let current = store.manifest_path(k1, key);
         if !self.contains(&current)? {
             return Ok(false);
+        }
+        if manifest_metadata(&current.with_extension("enrich"))?.is_some() {
+            store.retire_disputed_enrichment(&current, &self.old, self.publication_digest)?;
         }
         let lock = store.lock_path(k1, key);
         if let Err(err) = fs::remove_file(&lock)

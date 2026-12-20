@@ -36,9 +36,9 @@ use crate::error::CrabinaryError;
 
 use conflict::Disputes;
 use files::{
-    BLOB_MODE, UNIQUE_SEQ, check_private_dir, ensure_private_dir, finish_file, lock, materialize,
-    open_immutable, open_lock_file, read_blob, rejection, sync_parent, unique_dir, verify_blob,
-    write_synced_readonly_file,
+    BLOB_MODE, StoreLock, UNIQUE_SEQ, check_private_dir, ensure_private_dir, finish_file, lock,
+    materialize, open_immutable, open_lock_file, read_blob, rejection, sync_parent, unique_dir,
+    verify_blob, write_synced_readonly_file,
 };
 pub(super) use files::{replace, temp_sibling_path};
 
@@ -297,8 +297,8 @@ enum Eligibility<T> {
 
 #[derive(Debug)]
 struct LeasePins {
-    lock: File,
-    _reader: File,
+    lock: StoreLock,
+    _reader: StoreLock,
     pin: ManifestPin,
     k1: SnapshotHash,
     gen_key: SnapshotHash,
@@ -682,7 +682,7 @@ impl GenerationStore {
         self.generation_dir(k1).join(format!("{gen_key}.lock"))
     }
 
-    fn transaction(&self, operation: FlockOperation) -> Result<File, CrabinaryError> {
+    fn transaction(&self, operation: FlockOperation) -> Result<StoreLock, CrabinaryError> {
         check_private_dir(&self.root)?;
         check_private_dir(&self.root.join("generations"))?;
         check_private_dir(&self.root.join("blobs"))?;

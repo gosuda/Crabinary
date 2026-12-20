@@ -1,3 +1,4 @@
+use super::super::publication::EnrichmentRecovery;
 use super::*;
 
 fn child<'a>(parents: &'a [&'a GenerationLease]) -> (GenerationRequest<'a>, GenerationManifest) {
@@ -626,6 +627,1135 @@ fn pinned_archived_child_keeps_missing_successor_bytes_until_lineage_repair() {
         }
         for bytes in [PAYLOAD, b"conflict", b"children", b"diverged"] {
             assert_eq!(fs::read(store.blob_path(hash(bytes))).unwrap(), bytes);
+        }
+    }
+}
+
+fn archived_child_parent(store: &GenerationStore) -> GenerationManifest {
+    publish(store, &sample()).unwrap();
+    let first = successor_with_companion(store);
+    drop(disputed_child(store, &first));
+    first.manifest().clone()
+}
+
+fn interrupted_enrichment(
+    store: &GenerationStore,
+    mut enriched: GenerationManifest,
+) -> GenerationManifest {
+    let mut staged = stage(store);
+    stage_names(&mut staged, &mut enriched);
+    interrupt_staged_enrichment(store, staged, enriched)
+}
+
+fn interrupt_staged_enrichment(
+    store: &GenerationStore,
+    staged: StagedGeneration<'_>,
+    enriched: GenerationManifest,
+) -> GenerationManifest {
+    let live = store.manifest_path(enriched.k1, enriched.generation_key());
+    let bytes = enriched.to_bytes().unwrap();
+    let blocked = live.with_extension(format!("{}.lease", hash(&bytes)));
+    fs::create_dir(&blocked).unwrap();
+    let result = staged.commit(&enriched, || Ok(true));
+    assert!(matches!(result, Err(CrabinaryError::Io { .. })));
+    assert_eq!(fs::read(live).unwrap(), bytes);
+    fs::remove_dir(blocked).unwrap();
+    drop(descendant(store, b"obsolete", &[]));
+    enriched
+}
+
+#[test]
+fn third_exact_retry_retires_only_the_interrupted_enrichments_predecessor() {
+    for missing in [true, false] {
+        let store = sandbox();
+        let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+        let mut parent = archived_child_parent(&store);
+        if missing {
+            substitute(&store, &parent, "missing");
+            let mut replacement = stage(&store);
+            parent.artifacts[1].blob_digest = replacement.stage_blob_bytes(b"other").unwrap();
+            replacement.commit(&parent, || Ok(true)).unwrap();
+            drop(lookup(&store).outcome.into_stored().unwrap());
+        }
+        let enriched = interrupted_enrichment(&store, parent);
+        let reopened = GenerationStore::open(store.root().to_owned()).unwrap();
+        for _ in 0..2 {
+            assert!(matches!(
+                publish(&reopened, &enriched),
+                Ok(PublishOutcome::AlreadyPublished { .. })
+            ));
+            reopened.gc_unreferenced(|_| true).unwrap();
+            for bytes in [
+                PAYLOAD,
+                b"names",
+                NAMES,
+                b"conflict",
+                b"children",
+                b"diverged",
+            ] {
+                assert_eq!(fs::read(store.blob_path(hash(bytes))).unwrap(), bytes);
+            }
+            let restored = lookup(&reopened).outcome.into_stored().unwrap();
+            assert_eq!(restored.manifest(), &enriched);
+            assert_eq!(
+                store.blob_path(hash(b"obsolete")).try_exists().unwrap(),
+                missing
+            );
+        }
+    }
+}
+
+#[test]
+fn third_recovery_requires_the_installed_successor_even_after_partial_transfer() {
+    for prior_missing in [false, true] {
+        let store = sandbox();
+        let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+        let parent = archived_child_parent(&store);
+        let live = store.manifest_path(parent.k1, parent.generation_key());
+        let old = live.with_extension(format!("{}.lease", hash(&parent.to_bytes().unwrap())));
+        let enriched = interrupted_enrichment(&store, parent);
+        let obsolete = store.blob_path(hash(b"obsolete"));
+        if prior_missing {
+            fs::remove_file(old).unwrap();
+        }
+        substitute(&store, &enriched, "same-bytes");
+        for _ in 0..2 {
+            assert!(matches!(
+                store.gc_unreferenced(|_| true),
+                Err(CrabinaryError::CacheCorrupt { .. })
+                    | Ok(GcReport {
+                        removed_blobs: 0,
+                        ..
+                    })
+            ));
+            assert_eq!(fs::read(&obsolete).unwrap(), b"obsolete");
+        }
+        fs::rename(store.root().join("prior"), live).unwrap();
+        for _ in 0..2 {
+            store.gc_unreferenced(|_| true).unwrap();
+            assert!(!obsolete.try_exists().unwrap());
+            for bytes in [
+                PAYLOAD,
+                b"names",
+                NAMES,
+                b"conflict",
+                b"children",
+                b"diverged",
+            ] {
+                assert_eq!(fs::read(store.blob_path(hash(bytes))).unwrap(), bytes);
+            }
+        }
+    }
+}
+
+#[test]
+fn third_quarantined_enrichment_accepts_exact_repair_and_releases_unrelated_blobs() {
+    for collect_first in [false, true] {
+        let store = sandbox();
+        let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+        let enriched = interrupted_enrichment(&store, archived_child_parent(&store));
+        fs::remove_file(store.blob_path(hash(NAMES))).unwrap();
+        assert!(lookup(&store).isolated_path.is_some());
+        let reopened = GenerationStore::open(store.root().to_owned()).unwrap();
+        let obsolete = store.blob_path(hash(b"obsolete"));
+        if collect_first {
+            let report = reopened.gc_unreferenced(|_| true).unwrap();
+            assert_eq!(report.removed_generations, 1);
+            assert_eq!(fs::read(&obsolete).unwrap(), b"obsolete");
+            assert_eq!(fs::read(store.blob_path(hash(b"names"))).unwrap(), b"names");
+        }
+        let mut staged = stage(&reopened);
+        staged.stage_blob_bytes(NAMES).unwrap();
+        assert!(matches!(
+            staged.commit(&enriched, || Ok(true)),
+            Ok(PublishOutcome::Published { .. })
+        ));
+        assert_eq!(
+            lookup(&reopened).outcome.into_stored().unwrap().manifest(),
+            &enriched
+        );
+        for removed in [1, 0] {
+            let report = reopened.gc_unreferenced(|_| true).unwrap();
+            assert_eq!(report.removed_blobs, removed);
+            assert!(!obsolete.try_exists().unwrap());
+            for bytes in [
+                PAYLOAD,
+                b"names",
+                NAMES,
+                b"conflict",
+                b"children",
+                b"diverged",
+            ] {
+                assert_eq!(fs::read(store.blob_path(hash(bytes))).unwrap(), bytes);
+            }
+            let current = lookup(&store).outcome.into_stored().unwrap();
+            assert_eq!(current.manifest(), &enriched);
+            assert_eq!(
+                current.read_optional_artifact(&enriched.artifacts[2]),
+                ReadOutcome::Stored(NAMES.to_vec())
+            );
+        }
+    }
+}
+
+#[test]
+fn third_unreferenced_quarantined_enrichment_releases_obsolete_blobs() {
+    let store = sandbox();
+    let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+    publish(&store, &sample()).unwrap();
+    drop(lookup(&store).outcome.into_stored().unwrap());
+    let enriched = interrupted_enrichment(&store, sample());
+    let live = store.manifest_path(enriched.k1, enriched.generation_key());
+    fs::remove_file(store.blob_path(enriched.artifacts[1].blob_digest)).unwrap();
+    assert!(lookup(&store).isolated_path.is_some());
+    assert!(live.with_extension("enrich").is_dir());
+    let reopened = GenerationStore::open(store.root().to_owned()).unwrap();
+    for removed in [2, 0] {
+        let report = reopened.gc_unreferenced(|_| true).unwrap();
+        assert_eq!(report.removed_blobs, removed);
+        assert!(!reopened.blob_path(hash(b"obsolete")).try_exists().unwrap());
+        assert!(!reopened.blob_path(hash(PAYLOAD)).try_exists().unwrap());
+        assert!(!live.with_extension("enrich").try_exists().unwrap());
+        assert!(lookup(&reopened).outcome.into_stored().is_none());
+    }
+}
+
+#[test]
+fn third_obsolete_installed_enrichment_needs_no_quarantining_lookup() {
+    let store = sandbox();
+    let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+    publish(&store, &sample()).unwrap();
+    drop(lookup(&store).outcome.into_stored().unwrap());
+    let enriched = interrupted_enrichment(&store, sample());
+    let live = store.manifest_path(enriched.k1, enriched.generation_key());
+    fs::remove_file(store.blob_path(hash(NAMES))).unwrap();
+    let reopened = GenerationStore::open(store.root().to_owned()).unwrap();
+    for removed in [2, 0] {
+        assert_eq!(
+            reopened.gc_unreferenced(|_| true).unwrap().removed_blobs,
+            removed
+        );
+        assert!(!live.try_exists().unwrap());
+        assert!(!live.with_extension("enrich").try_exists().unwrap());
+        for bytes in [PAYLOAD, b"obsolete"] {
+            assert!(!store.blob_path(hash(bytes)).try_exists().unwrap());
+        }
+        assert!(lookup(&reopened).outcome.into_stored().is_none());
+    }
+}
+
+#[test]
+fn third_archived_conflict_does_not_retain_an_abandoned_same_key_successor() {
+    let store = sandbox();
+    let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+    publish(&store, &sample()).unwrap();
+    let successor = successor_with_companion(&store).manifest().clone();
+    let enriched = interrupted_enrichment(&store, successor);
+    let live = store.manifest_path(enriched.k1, enriched.generation_key());
+    fs::remove_file(store.blob_path(hash(NAMES))).unwrap();
+    assert!(lookup(&store).isolated_path.is_some());
+    for removed in [2, 0] {
+        assert_eq!(
+            store.gc_unreferenced(|_| true).unwrap().removed_blobs,
+            removed
+        );
+        assert!(!live.with_extension("enrich").try_exists().unwrap());
+        for bytes in [PAYLOAD, b"conflict"] {
+            assert_eq!(fs::read(store.blob_path(hash(bytes))).unwrap(), bytes);
+        }
+        for bytes in [b"names".as_slice(), b"obsolete"] {
+            assert!(!store.blob_path(hash(bytes)).try_exists().unwrap());
+        }
+    }
+}
+
+#[test]
+fn third_pending_enrichment_allows_damaged_optional_omission_only_after_reader_release() {
+    for read_first in [false, true] {
+        let store = sandbox();
+        let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+        publish(&store, &sample()).unwrap();
+        drop(lookup(&store).outcome.into_stored().unwrap());
+        let mut omitted = interrupted_enrichment(&store, sample());
+        let reader = read_first.then(|| lookup(&store).outcome.into_stored().unwrap());
+        let names = &mut omitted.artifacts[1];
+        fs::remove_file(store.blob_path(names.blob_digest)).unwrap();
+        names.optional_omitted = true;
+        names.blob_digest = SnapshotHash::ZERO;
+        names.byte_len = 0;
+        if let Some(reader) = reader {
+            assert!(
+                matches!(publish(&store, &omitted), Err(CrabinaryError::Io { source, .. })
+                if source.kind() == io::ErrorKind::WouldBlock)
+            );
+            drop(reader);
+        }
+        assert!(lookup(&store).isolated_path.is_some());
+        assert!(matches!(
+            publish(&store, &omitted),
+            Ok(PublishOutcome::Published { .. })
+        ));
+        let current = lookup(&store).outcome.into_stored().unwrap();
+        assert_eq!(current.manifest(), &omitted);
+        assert_eq!(
+            current.read_optional_artifact(&omitted.artifacts[1]),
+            ReadOutcome::IntentionallyOmitted
+        );
+        drop(current);
+        let restored = publish_names(&store);
+        assert_eq!(
+            lookup(&store).outcome.into_stored().unwrap().manifest(),
+            &restored
+        );
+    }
+}
+
+#[test]
+fn third_reenrichment_after_optional_omission_retires_the_original_parent_witness() {
+    let store = sandbox();
+    let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+    let enriched = interrupted_enrichment(&store, archived_child_parent(&store));
+    let mut omitted = enriched.clone();
+    let names = &mut omitted.artifacts[2];
+    fs::remove_file(store.blob_path(names.blob_digest)).unwrap();
+    names.optional_omitted = true;
+    names.blob_digest = SnapshotHash::ZERO;
+    names.byte_len = 0;
+    assert!(matches!(
+        publish(&store, &omitted),
+        Ok(PublishOutcome::Published { .. })
+    ));
+    let current = lookup(&store).outcome.into_stored().unwrap();
+    assert_eq!(current.manifest(), &omitted);
+    assert_eq!(
+        current.read_optional_artifact(&omitted.artifacts[2]),
+        ReadOutcome::IntentionallyOmitted
+    );
+    drop(current);
+    let mut staged = stage(&store);
+    staged.stage_blob_bytes(NAMES).unwrap();
+    assert!(matches!(
+        staged.commit(&enriched, || Ok(true)),
+        Ok(PublishOutcome::Published { .. })
+    ));
+    let obsolete = store.blob_path(hash(b"obsolete"));
+    for removed in [1, 0] {
+        let report = store.gc_unreferenced(|_| true).unwrap();
+        assert_eq!(report.removed_blobs, removed);
+        assert!(!obsolete.try_exists().unwrap());
+        for bytes in [
+            PAYLOAD,
+            b"names",
+            NAMES,
+            b"conflict",
+            b"children",
+            b"diverged",
+        ] {
+            assert_eq!(fs::read(store.blob_path(hash(bytes))).unwrap(), bytes);
+        }
+        assert_eq!(
+            lookup(&store).outcome.into_stored().unwrap().manifest(),
+            &enriched
+        );
+    }
+}
+
+#[test]
+fn third_covering_reenrichment_of_a_pending_omission_retires_both_witnesses() {
+    let store = sandbox();
+    let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+    let enriched = interrupted_enrichment(&store, archived_child_parent(&store));
+    let mut omitted = enriched.clone();
+    for entry in &mut omitted.artifacts[1..] {
+        fs::remove_file(store.blob_path(entry.blob_digest)).unwrap();
+        entry.optional_omitted = true;
+        entry.blob_digest = SnapshotHash::ZERO;
+        entry.byte_len = 0;
+    }
+    assert!(matches!(
+        publish(&store, &omitted),
+        Ok(PublishOutcome::Published { .. })
+    ));
+    let current = lookup(&store).outcome.into_stored().unwrap();
+    assert_eq!(current.manifest(), &omitted);
+    for entry in &omitted.artifacts[1..] {
+        assert_eq!(
+            current.read_optional_artifact(entry),
+            ReadOutcome::IntentionallyOmitted
+        );
+    }
+    drop(current);
+    let mut restored = omitted.clone();
+    restored.artifacts[1] = enriched.artifacts[1].clone();
+    let mut staged = stage(&store);
+    staged.stage_blob_bytes(b"names").unwrap();
+    assert!(matches!(
+        staged.commit(&restored, || Ok(true)),
+        Ok(PublishOutcome::Published { .. })
+    ));
+    let obsolete = store.blob_path(hash(b"obsolete"));
+    for removed in [1, 0] {
+        let report = store.gc_unreferenced(|_| true).unwrap();
+        assert_eq!(report.removed_blobs, removed);
+        assert!(!obsolete.try_exists().unwrap());
+        for bytes in [PAYLOAD, b"names", b"conflict", b"children", b"diverged"] {
+            assert_eq!(fs::read(store.blob_path(hash(bytes))).unwrap(), bytes);
+        }
+        let current = lookup(&store).outcome.into_stored().unwrap();
+        assert_eq!(current.manifest(), &restored);
+        assert_eq!(
+            current.read_optional_artifact(&restored.artifacts[1]),
+            ReadOutcome::Stored(b"names".to_vec())
+        );
+        assert_eq!(
+            current.read_optional_artifact(&restored.artifacts[2]),
+            ReadOutcome::IntentionallyOmitted
+        );
+    }
+}
+
+fn pending_optional_pair(
+    store: &GenerationStore,
+    missing: &[&[u8]],
+) -> (GenerationManifest, GenerationManifest) {
+    let enriched = interrupted_enrichment(store, archived_child_parent(store));
+    publish_omission(store, enriched, missing)
+}
+
+fn publish_omission(
+    store: &GenerationStore,
+    enriched: GenerationManifest,
+    missing: &[&[u8]],
+) -> (GenerationManifest, GenerationManifest) {
+    let mut omitted = enriched.clone();
+    for bytes in missing {
+        fs::remove_file(store.blob_path(hash(bytes))).unwrap();
+    }
+    for entry in &mut omitted.artifacts[1..] {
+        entry.optional_omitted = true;
+        entry.blob_digest = SnapshotHash::ZERO;
+        entry.byte_len = 0;
+    }
+    assert!(matches!(
+        publish(store, &omitted),
+        Ok(PublishOutcome::Published { .. })
+    ));
+    assert_eq!(
+        lookup(store).outcome.into_stored().unwrap().manifest(),
+        &omitted
+    );
+    (enriched, omitted)
+}
+
+#[test]
+fn third_pending_omission_isolates_deterministic_conflict_even_with_reader() {
+    for active in [false, true] {
+        let store = sandbox();
+        let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+        let (_, omitted) = pending_optional_pair(&store, &[NAMES]);
+        let reader = active.then(|| lookup(&store).outcome.into_stored().unwrap());
+        assert_pending_conflict(&store, &omitted, omitted.clone());
+        drop(reader);
+        let reopened = GenerationStore::open(store.root().to_owned()).unwrap();
+        assert!(lookup(&reopened).outcome.into_stored().is_none());
+    }
+}
+
+#[test]
+fn third_damaged_installed_enrichment_isolates_conflict_even_with_reader() {
+    for active in [false, true] {
+        let store = sandbox();
+        let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+        let parent = archived_child_parent(&store);
+        let live = store.manifest_path(parent.k1, parent.generation_key());
+        let prior = live.with_extension(format!("{}.lease", hash(&parent.to_bytes().unwrap())));
+        let enriched = interrupted_enrichment(&store, parent);
+        let reader = active.then(|| lookup(&store).outcome.into_stored().unwrap());
+        fs::remove_file(store.blob_path(hash(NAMES))).unwrap();
+        assert_pending_conflict(&store, &enriched, sample());
+        drop(reader);
+        let reopened = GenerationStore::open(store.root().to_owned()).unwrap();
+        assert!(lookup(&reopened).outcome.into_stored().is_none());
+        assert!(!prior.try_exists().unwrap());
+        let mut staged = stage(&reopened);
+        staged.stage_blob_bytes(NAMES).unwrap();
+        staged.commit(&enriched, || Ok(true)).unwrap();
+        assert_covering_collection(&reopened, &enriched, 1);
+    }
+}
+
+#[test]
+fn third_collection_reconciles_a_sealed_damaged_enrichment_before_tracing_readers() {
+    let store = sandbox();
+    let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+    let parent = archived_child_parent(&store);
+    let live = store.manifest_path(parent.k1, parent.generation_key());
+    let prior = live.with_extension(format!("{}.lease", hash(&parent.to_bytes().unwrap())));
+    let enriched = interrupted_enrichment(&store, parent);
+    fs::remove_file(store.blob_path(hash(NAMES))).unwrap();
+    disagreement(&store, Interruption::SealSync);
+    assert!(prior.try_exists().unwrap());
+    assert!(live.with_extension("enrich").try_exists().unwrap());
+    let reopened = GenerationStore::open(store.root().to_owned()).unwrap();
+    let report = reopened.gc_unreferenced(|_| true).unwrap();
+    assert_eq!(report.removed_blobs, 1);
+    assert!(!prior.try_exists().unwrap());
+    let target = live.with_extension(format!("{}.lease", hash(&enriched.to_bytes().unwrap())));
+    assert!(target.try_exists().unwrap());
+    assert!(!live.try_exists().unwrap());
+    assert!(!live.with_extension("enrich").try_exists().unwrap());
+    assert!(!store.blob_path(hash(b"obsolete")).try_exists().unwrap());
+    let mut staged = stage(&reopened);
+    staged.stage_blob_bytes(NAMES).unwrap();
+    staged.commit(&enriched, || Ok(true)).unwrap();
+    for _ in 0..2 {
+        assert_eq!(reopened.gc_unreferenced(|_| true).unwrap().removed_blobs, 0);
+        assert_eq!(
+            lookup(&reopened).outcome.into_stored().unwrap().manifest(),
+            &enriched
+        );
+    }
+}
+
+fn assert_pending_conflict(
+    store: &GenerationStore,
+    installed: &GenerationManifest,
+    mut incoming: GenerationManifest,
+) {
+    let live = store.manifest_path(installed.k1, installed.generation_key());
+    let mut staged = store.begin_stage(request()).unwrap();
+    incoming.artifacts[0].blob_digest = staged.stage_blob_bytes(b"diverged").unwrap();
+    assert!(matches!(
+        staged.commit(&incoming, || Ok(true)),
+        Err(CrabinaryError::CacheConflict { .. })
+    ));
+    assert!(!live.try_exists().unwrap());
+    assert!(!live.with_extension("enrich").try_exists().unwrap());
+    let archived = store.root().join("isolated").join(installed.k1.to_string());
+    let original = installed.to_bytes().unwrap();
+    let pair = fs::read_dir(archived)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .find(|path| fs::read(path.join("existing.manifest")).is_ok_and(|bytes| bytes == original))
+        .unwrap();
+    assert_eq!(
+        fs::read(pair.join("incoming.manifest")).unwrap(),
+        incoming.to_bytes().unwrap()
+    );
+    assert!(lookup(store).outcome.into_stored().is_none());
+}
+
+#[test]
+fn third_interrupted_partial_covering_then_interrupted_restore_reconciles_both_leases() {
+    let store = sandbox();
+    let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+    let (enriched, mut partial) = pending_optional_pair(&store, &[NAMES]);
+    let live = store.manifest_path(enriched.k1, enriched.generation_key());
+    let omission = live.with_extension(format!("{}.lease", hash(&partial.to_bytes().unwrap())));
+    partial.artifacts[2] = enriched.artifacts[2].clone();
+    for (record, blob) in [(&partial, NAMES), (&enriched, b"names".as_slice())] {
+        let bytes = record.to_bytes().unwrap();
+        let blocked = live.with_extension(format!("{}.lease", hash(&bytes)));
+        fs::create_dir(&blocked).unwrap();
+        let mut staged = stage(&store);
+        staged.stage_blob_bytes(blob).unwrap();
+        assert!(matches!(
+            staged.commit(record, || Ok(true)),
+            Err(CrabinaryError::Io { .. })
+        ));
+        fs::remove_dir(blocked).unwrap();
+        assert_eq!(fs::read(&live).unwrap(), bytes);
+        if record == &partial {
+            assert!(omission.is_file());
+        }
+    }
+    assert_covering_collection(&store, &enriched, 1);
+}
+
+fn assert_covering_collection(
+    store: &GenerationStore,
+    record: &GenerationManifest,
+    first_removed: usize,
+) {
+    let reopened = GenerationStore::open(store.root().to_owned()).unwrap();
+    for removed in [first_removed, 0] {
+        let report = reopened.gc_unreferenced(|_| true).unwrap();
+        assert_eq!(report.removed_blobs, removed);
+        let obsolete = reopened.blob_path(hash(b"obsolete"));
+        if first_removed != 0 {
+            assert!(!obsolete.try_exists().unwrap());
+        } else {
+            assert_eq!(fs::read(obsolete).unwrap(), b"obsolete");
+        }
+        for bytes in [PAYLOAD, b"names", b"conflict", b"children", b"diverged"] {
+            assert_eq!(fs::read(reopened.blob_path(hash(bytes))).unwrap(), bytes);
+        }
+        if !record.artifacts[2].optional_omitted {
+            assert_eq!(fs::read(reopened.blob_path(hash(NAMES))).unwrap(), NAMES);
+        }
+        assert_eq!(
+            lookup(&reopened).outcome.into_stored().unwrap().manifest(),
+            record
+        );
+    }
+}
+
+#[test]
+fn third_covering_only_the_omission_preserves_the_archived_parents_outputs() {
+    for (quarantine, exact) in [(false, false), (true, false), (true, true)] {
+        let store = sandbox();
+        let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+        let missing: &[&[u8]] = if quarantine {
+            &[b"names", NAMES]
+        } else {
+            &[NAMES]
+        };
+        let (enriched, mut restored) = pending_optional_pair(&store, missing);
+        let mut incremental = restored.clone();
+        incremental.artifacts[1] = enriched.artifacts[1].clone();
+        restored.artifacts[2] = enriched.artifacts[2].clone();
+        let mut staged = stage(&store);
+        staged.stage_blob_bytes(NAMES).unwrap();
+        assert!(matches!(
+            staged.commit(&restored, || Ok(true)),
+            Ok(PublishOutcome::Published { .. })
+        ));
+        if quarantine {
+            fs::remove_file(store.blob_path(hash(NAMES))).unwrap();
+            assert!(lookup(&store).isolated_path.is_some());
+            let mut staged = stage(&store);
+            staged.stage_blob_bytes(NAMES).unwrap();
+            staged.commit(&restored, || Ok(true)).unwrap();
+        } else {
+            assert_covering_collection(&store, &restored, 0);
+        }
+        let retry = if exact { &enriched } else { &incremental };
+        let mut staged = stage(&store);
+        staged.stage_blob_bytes(b"names").unwrap();
+        assert!(matches!(
+            staged.commit(retry, || Ok(true)),
+            Ok(PublishOutcome::Published { .. })
+        ));
+        assert_covering_collection(&store, &enriched, 1);
+    }
+}
+
+fn interrupted_optional_triple(store: &GenerationStore) -> GenerationManifest {
+    let mut enriched = archived_child_parent(store);
+    let mut staged = stage(store);
+    stage_names(&mut staged, &mut enriched);
+    enriched.artifacts.push(StoredArtifactEntry {
+        kind: ArtifactKind::Other,
+        logical_path: "$TARGET/debug/extra".into(),
+        blob_digest: staged.stage_blob_bytes(b"extra").unwrap(),
+        byte_len: 5,
+        mandatory: false,
+        optional_omitted: false,
+    });
+    interrupt_staged_enrichment(store, staged, enriched)
+}
+
+#[test]
+fn third_installed_covering_advances_with_an_optional_output_still_omitted() {
+    let store = sandbox();
+    let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+    let enriched = interrupted_optional_triple(&store);
+    let (enriched, mut partial) = publish_omission(&store, enriched, &[b"extra"]);
+    partial.artifacts[2] = enriched.artifacts[2].clone();
+    publish(&store, &partial).unwrap();
+    let reopened = GenerationStore::open(store.root().to_owned()).unwrap();
+    partial.artifacts[1] = enriched.artifacts[1].clone();
+    assert!(matches!(
+        publish(&reopened, &partial),
+        Ok(PublishOutcome::Published { .. })
+    ));
+    assert_covering_collection(&reopened, &partial, 1);
+    let current = lookup(&reopened).outcome.into_stored().unwrap();
+    for (entry, bytes) in partial.artifacts[1..3]
+        .iter()
+        .zip([b"names".as_slice(), NAMES])
+    {
+        assert_eq!(
+            current.read_optional_artifact(entry),
+            ReadOutcome::Stored(bytes.to_vec())
+        );
+    }
+    assert_eq!(
+        current.read_optional_artifact(&partial.artifacts[3]),
+        ReadOutcome::IntentionallyOmitted
+    );
+}
+
+#[test]
+fn third_quarantined_partial_covering_transfers_its_lease_on_restore_and_restart() {
+    for interrupt in [false, true] {
+        let store = sandbox();
+        let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+        let enriched = interrupted_optional_triple(&store);
+        let (enriched, mut partial) = publish_omission(&store, enriched, &[NAMES]);
+        let mut incompatible = partial.clone();
+        incompatible.artifacts[1] = enriched.artifacts[1].clone();
+        partial.artifacts[2..].clone_from_slice(&enriched.artifacts[2..]);
+        let mut staged = stage(&store);
+        staged.stage_blob_bytes(NAMES).unwrap();
+        staged.commit(&partial, || Ok(true)).unwrap();
+        let parent = lookup(&store).outcome.into_stored().unwrap();
+        let child = descendant(&store, b"retained", &[&parent]);
+        drop(parent);
+        fs::remove_file(store.blob_path(hash(NAMES))).unwrap();
+        assert!(lookup(&store).isolated_path.is_some());
+        let live = store.manifest_path(enriched.k1, enriched.generation_key());
+        let covering = live.with_extension(format!("{}.lease", hash(&partial.to_bytes().unwrap())));
+        assert!(publish(&store, &incompatible).is_err());
+        assert!(!live.try_exists().unwrap());
+        store.gc_unreferenced(|_| true).unwrap();
+        assert!(live.with_extension("enrich").try_exists().unwrap());
+        assert!(covering.try_exists().unwrap());
+        assert_eq!(fs::read(store.blob_path(hash(b"extra"))).unwrap(), b"extra");
+        let bytes = enriched.to_bytes().unwrap();
+        let blocked = live.with_extension(format!("{}.lease", hash(&bytes)));
+        if interrupt {
+            fs::create_dir(&blocked).unwrap();
+        }
+        let mut staged = stage(&store);
+        staged.stage_blob_bytes(NAMES).unwrap();
+        let result = staged.commit(&enriched, || Ok(true));
+        if interrupt {
+            assert!(matches!(result, Err(CrabinaryError::Io { .. })));
+            fs::remove_dir(blocked).unwrap();
+        } else {
+            assert!(matches!(result, Ok(PublishOutcome::Published { .. })));
+        }
+        assert_eq!(fs::read(&live).unwrap(), bytes);
+        assert_covering_collection(&store, &enriched, 1);
+        assert!(!covering.try_exists().unwrap());
+        assert!(!live.with_extension("enrich").try_exists().unwrap());
+        assert_eq!(fs::read(store.blob_path(hash(b"extra"))).unwrap(), b"extra");
+        drop(child);
+    }
+}
+
+fn snapshot_journal(dir: &Path) -> Vec<(PathBuf, Vec<u8>)> {
+    let mut snapshot = Vec::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(current) = pending.pop() {
+        for entry in fs::read_dir(current).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path);
+            } else {
+                snapshot.push((
+                    path.strip_prefix(dir).unwrap().to_path_buf(),
+                    fs::read(&path).unwrap(),
+                ));
+            }
+        }
+    }
+    snapshot.sort();
+    snapshot
+}
+
+#[test]
+fn third_quarantined_covering_rejects_superset_repromotion_and_preserves_exact_repair() {
+    let store = sandbox();
+    let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+    let enriched = interrupted_optional_triple(&store);
+    let (enriched, omitted) = publish_omission(&store, enriched, &[b"names", NAMES]);
+    let mut partial = omitted.clone();
+    partial.artifacts[2] = enriched.artifacts[2].clone();
+    {
+        let mut staged = stage(&store);
+        staged.stage_blob_bytes(NAMES).unwrap();
+        assert!(matches!(
+            staged.commit(&partial, || Ok(true)),
+            Ok(PublishOutcome::Published { .. })
+        ));
+    }
+    fs::remove_file(store.blob_path(hash(NAMES))).unwrap();
+    assert!(lookup(&store).isolated_path.is_some());
+    let live = store.manifest_path(enriched.k1, enriched.generation_key());
+    assert!(!live.try_exists().unwrap());
+    let journal = live.with_extension("enrich");
+    let journal_snapshot = snapshot_journal(&journal);
+    let mut superset = partial.clone();
+    superset.artifacts[3] = enriched.artifacts[3].clone();
+    {
+        let mut staged = stage(&store);
+        staged.stage_blob_bytes(NAMES).unwrap();
+        staged.stage_blob_bytes(b"extra").unwrap();
+        assert!(staged.commit(&superset, || Ok(true)).is_err());
+    }
+    assert!(!live.try_exists().unwrap());
+    assert_eq!(snapshot_journal(&journal), journal_snapshot);
+    let enriched_bytes = enriched.to_bytes().unwrap();
+    let blocked = live.with_extension(format!("{}.lease", hash(&enriched_bytes)));
+    fs::create_dir(&blocked).unwrap();
+    {
+        let mut staged = stage(&store);
+        staged.stage_blob_bytes(b"names").unwrap();
+        assert!(matches!(
+            staged.commit(&enriched, || Ok(true)),
+            Err(CrabinaryError::Io { .. })
+        ));
+    }
+    fs::remove_dir(blocked).unwrap();
+    assert_eq!(fs::read(&live).unwrap(), enriched_bytes);
+    let restored_journal_snapshot = snapshot_journal(&journal);
+    fs::remove_file(store.blob_path(hash(b"names"))).unwrap();
+    {
+        let mut staged = stage(&store);
+        staged.stage_blob_bytes(NAMES).unwrap();
+        staged.stage_blob_bytes(b"extra").unwrap();
+        assert!(staged.commit(&superset, || Ok(true)).is_err());
+    }
+    assert_eq!(fs::read(&live).unwrap(), enriched_bytes);
+    assert_eq!(snapshot_journal(&journal), restored_journal_snapshot);
+    let reopened = GenerationStore::open(store.root().to_owned()).unwrap();
+    fs::remove_file(&live).unwrap();
+    assert_eq!(snapshot_journal(&journal), restored_journal_snapshot);
+    let mut staged = stage(&reopened);
+    staged.stage_blob_bytes(b"names").unwrap();
+    assert!(matches!(
+        staged.commit(&enriched, || Ok(true)),
+        Ok(PublishOutcome::Published { .. } | PublishOutcome::AlreadyPublished { .. })
+    ));
+    let obsolete = reopened.blob_path(hash(b"obsolete"));
+    for _ in 0..2 {
+        reopened.gc_unreferenced(|_| true).unwrap();
+        assert!(!obsolete.try_exists().unwrap());
+        for bytes in [b"names".as_slice(), NAMES, b"extra".as_slice()] {
+            assert_eq!(fs::read(reopened.blob_path(hash(bytes))).unwrap(), bytes);
+        }
+        let current = lookup(&reopened).outcome.into_stored().unwrap();
+        assert_eq!(current.manifest(), &enriched);
+        for (entry, bytes) in
+            enriched.artifacts[1..]
+                .iter()
+                .zip([b"names".as_slice(), NAMES, b"extra".as_slice()])
+        {
+            assert_eq!(
+                current.read_optional_artifact(entry),
+                ReadOutcome::Stored(bytes.to_vec())
+            );
+        }
+    }
+}
+
+fn interrupt_covering_journal(blocked_name: &str) {
+    let store = sandbox();
+    let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+    let (enriched, omitted) = pending_optional_pair(&store, &[b"names", NAMES]);
+    let mut restored = omitted.clone();
+    restored.artifacts[1] = enriched.artifacts[1].clone();
+    let key = restored.generation_key();
+    let live = store.manifest_path(restored.k1, key);
+    let journal = live.with_extension("enrich");
+    let blocked = journal.join(blocked_name);
+    {
+        let EnrichmentRecovery::Pending(pending) = store
+            .recover_enrichment(restored.k1, key, Some(&restored))
+            .unwrap()
+        else {
+            panic!("expected a pending enrichment");
+        };
+        let mut staged = stage(&store);
+        staged.stage_blob_bytes(b"names").unwrap();
+        let tmp = staged.staging_dir.join("manifest.tmp");
+        fs::write(&tmp, restored.to_bytes().unwrap()).unwrap();
+        fs::set_permissions(&tmp, fs::Permissions::from_mode(0o444)).unwrap();
+        let (_, incoming) = load_manifest(&tmp, restored.k1, key, None)
+            .unwrap()
+            .into_stored()
+            .unwrap();
+        let (_, current) = load_manifest(&live, restored.k1, key, None)
+            .unwrap()
+            .into_stored()
+            .unwrap();
+        fs::create_dir(&blocked).unwrap();
+        assert!(
+            pending
+                .install_covering(&staged, &live, &current, &incoming)
+                .is_err()
+        );
+        assert_eq!(fs::read(&live).unwrap(), omitted.to_bytes().unwrap());
+        if blocked_name == "covering" {
+            assert!(current.current(&journal.join("omission")).unwrap());
+        }
+        fs::remove_dir(blocked).unwrap();
+    }
+    let reopened = GenerationStore::open(store.root().to_owned()).unwrap();
+    assert_eq!(reopened.gc_unreferenced(|_| true).unwrap().removed_blobs, 0);
+    assert_eq!(
+        lookup(&reopened).outcome.into_stored().unwrap().manifest(),
+        &omitted
+    );
+    let mut staged = stage(&reopened);
+    staged.stage_blob_bytes(b"names").unwrap();
+    assert!(matches!(
+        staged.commit(&restored, || Ok(true)),
+        Ok(PublishOutcome::Published { .. })
+    ));
+    assert_covering_collection(&reopened, &restored, 1);
+}
+
+#[test]
+fn third_failed_omission_write_leaves_no_orphan_covering() {
+    interrupt_covering_journal("omission");
+}
+
+#[test]
+fn third_failed_covering_write_keeps_the_live_omission_witness() {
+    interrupt_covering_journal("covering");
+}
+
+#[test]
+fn third_interrupted_same_byte_covering_retry_recovers_the_installed_inode() {
+    let store = sandbox();
+    let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+    let (enriched, mut restored) = pending_optional_pair(&store, &[b"names", NAMES]);
+    restored.artifacts[1] = enriched.artifacts[1].clone();
+    let live = store.manifest_path(restored.k1, restored.generation_key());
+    let backup = store.root().join("saved.omission");
+    fs::hard_link(&live, &backup).unwrap();
+    let bytes = restored.to_bytes().unwrap();
+    let blocked = live.with_extension(format!("{}.lease", hash(&bytes)));
+    fs::create_dir(&blocked).unwrap();
+    let interrupt_transfer = || {
+        let mut staged = stage(&store);
+        staged.stage_blob_bytes(b"names").unwrap();
+        assert!(matches!(
+            staged.commit(&restored, || Ok(true)),
+            Err(CrabinaryError::Io { .. })
+        ));
+        assert_eq!(fs::read(&live).unwrap(), bytes);
+    };
+    interrupt_transfer();
+    fs::rename(backup, &live).unwrap();
+    interrupt_transfer();
+    fs::remove_dir(blocked).unwrap();
+    assert_covering_collection(&store, &restored, 1);
+}
+
+#[test]
+fn third_interrupted_covering_replacement_keeps_the_pending_omission_installed() {
+    let store = sandbox();
+    let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+    let enriched = interrupted_enrichment(&store, archived_child_parent(&store));
+    let mut omitted = enriched.clone();
+    for entry in &mut omitted.artifacts[1..] {
+        fs::remove_file(store.blob_path(entry.blob_digest)).unwrap();
+        entry.optional_omitted = true;
+        entry.blob_digest = SnapshotHash::ZERO;
+        entry.byte_len = 0;
+    }
+    assert!(matches!(
+        publish(&store, &omitted),
+        Ok(PublishOutcome::Published { .. })
+    ));
+    let current = lookup(&store).outcome.into_stored().unwrap();
+    assert_eq!(current.manifest(), &omitted);
+    drop(current);
+    let mut restored = omitted.clone();
+    restored.artifacts[1] = enriched.artifacts[1].clone();
+    let live = store.manifest_path(restored.k1, restored.generation_key());
+    let bytes = omitted.to_bytes().unwrap();
+    let mut staged = stage(&store);
+    staged.stage_blob_bytes(b"names").unwrap();
+    let incoming_path = staged.staging_dir.join("incoming.manifest");
+    fs::write(&incoming_path, restored.to_bytes().unwrap()).unwrap();
+    fs::set_permissions(&incoming_path, fs::Permissions::from_mode(0o444)).unwrap();
+    let (_, incoming) = load_manifest(&incoming_path, restored.k1, restored.generation_key(), None)
+        .unwrap()
+        .into_stored()
+        .unwrap();
+    let (_, current) = load_manifest(&live, restored.k1, restored.generation_key(), None)
+        .unwrap()
+        .into_stored()
+        .unwrap();
+    fs::create_dir(staged.staging_dir.join("manifest.tmp")).unwrap();
+    let EnrichmentRecovery::Pending(pending) = store
+        .recover_enrichment(restored.k1, restored.generation_key(), Some(&restored))
+        .unwrap()
+    else {
+        panic!("expected a pending enrichment");
+    };
+    assert!(
+        pending
+            .install_covering(&staged, &live, &current, &incoming)
+            .is_err()
+    );
+    assert_eq!(fs::read(&live).unwrap(), bytes);
+    drop(staged);
+    let reopened = GenerationStore::open(store.root().to_owned()).unwrap();
+    let intact = lookup(&reopened).outcome.into_stored().unwrap();
+    assert_eq!(intact.manifest(), &omitted);
+    assert_eq!(
+        intact.read_optional_artifact(&omitted.artifacts[1]),
+        ReadOutcome::IntentionallyOmitted
+    );
+    drop(intact);
+    let mut staged = stage(&reopened);
+    staged.stage_blob_bytes(b"names").unwrap();
+    assert!(matches!(
+        staged.commit(&restored, || Ok(true)),
+        Ok(PublishOutcome::Published { .. })
+    ));
+    let obsolete = reopened.blob_path(hash(b"obsolete"));
+    for removed in [1, 0] {
+        let report = reopened.gc_unreferenced(|_| true).unwrap();
+        assert_eq!(report.removed_blobs, removed);
+        assert!(!obsolete.try_exists().unwrap());
+        for bytes in [PAYLOAD, b"names", b"conflict", b"children", b"diverged"] {
+            assert_eq!(fs::read(reopened.blob_path(hash(bytes))).unwrap(), bytes);
+        }
+        let current = lookup(&reopened).outcome.into_stored().unwrap();
+        assert_eq!(current.manifest(), &restored);
+    }
+}
+
+#[test]
+fn third_interrupted_covering_transfer_reconciles_recorded_witnesses_on_reopen() {
+    let store = sandbox();
+    let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+    let enriched = interrupted_enrichment(&store, archived_child_parent(&store));
+    let mut omitted = enriched.clone();
+    for entry in &mut omitted.artifacts[1..] {
+        fs::remove_file(store.blob_path(entry.blob_digest)).unwrap();
+        entry.optional_omitted = true;
+        entry.blob_digest = SnapshotHash::ZERO;
+        entry.byte_len = 0;
+    }
+    assert!(matches!(
+        publish(&store, &omitted),
+        Ok(PublishOutcome::Published { .. })
+    ));
+    let current = lookup(&store).outcome.into_stored().unwrap();
+    assert_eq!(current.manifest(), &omitted);
+    for entry in &omitted.artifacts[1..] {
+        assert_eq!(
+            current.read_optional_artifact(entry),
+            ReadOutcome::IntentionallyOmitted
+        );
+    }
+    drop(current);
+    let mut restored = omitted.clone();
+    restored.artifacts[1] = enriched.artifacts[1].clone();
+    let live = store.manifest_path(restored.k1, restored.generation_key());
+    let bytes = restored.to_bytes().unwrap();
+    let blocked = live.with_extension(format!("{}.lease", hash(&bytes)));
+    fs::create_dir(&blocked).unwrap();
+    let mut staged = stage(&store);
+    staged.stage_blob_bytes(b"names").unwrap();
+    assert!(matches!(
+        staged.commit(&restored, || Ok(true)),
+        Err(CrabinaryError::Io { .. })
+    ));
+    assert_eq!(fs::read(&live).unwrap(), bytes);
+    fs::remove_dir(&blocked).unwrap();
+    substitute(&store, &restored, "same-bytes");
+    let mut retry = stage(&store);
+    retry.stage_blob_bytes(b"names").unwrap();
+    assert!(retry.commit(&restored, || Ok(true)).is_err());
+    assert!(live.with_extension("enrich").join("covering").is_file());
+    fs::remove_file(&live).unwrap();
+    fs::hard_link(store.root().join("prior"), &live).unwrap();
+    let reopened = GenerationStore::open(store.root().to_owned()).unwrap();
+    let obsolete = reopened.blob_path(hash(b"obsolete"));
+    for removed in [1, 0] {
+        let report = reopened.gc_unreferenced(|_| true).unwrap();
+        assert_eq!(report.removed_blobs, removed);
+        assert!(!obsolete.try_exists().unwrap());
+        for bytes in [PAYLOAD, b"names", b"conflict", b"children", b"diverged"] {
+            assert_eq!(fs::read(reopened.blob_path(hash(bytes))).unwrap(), bytes);
+        }
+        let current = lookup(&reopened).outcome.into_stored().unwrap();
+        assert_eq!(current.manifest(), &restored);
+        assert_eq!(
+            current.read_optional_artifact(&restored.artifacts[1]),
+            ReadOutcome::Stored(b"names".to_vec())
+        );
+        assert_eq!(
+            current.read_optional_artifact(&restored.artifacts[2]),
+            ReadOutcome::IntentionallyOmitted
+        );
+    }
+}
+
+#[test]
+fn third_interrupted_restore_retires_only_the_recorded_omission_lease() {
+    let store = sandbox();
+    let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+    let enriched = interrupted_enrichment(&store, archived_child_parent(&store));
+    let mut omitted = enriched.clone();
+    let names = &mut omitted.artifacts[1];
+    fs::remove_file(store.blob_path(names.blob_digest)).unwrap();
+    names.optional_omitted = true;
+    names.blob_digest = SnapshotHash::ZERO;
+    names.byte_len = 0;
+    assert!(matches!(
+        publish(&store, &omitted),
+        Ok(PublishOutcome::Published { .. })
+    ));
+    let omission = lookup(&store).outcome.into_stored().unwrap();
+    assert_eq!(omission.manifest(), &omitted);
+    drop(omission);
+    let live = store.manifest_path(enriched.k1, enriched.generation_key());
+    let bytes = enriched.to_bytes().unwrap();
+    let blocked = live.with_extension(format!("{}.lease", hash(&bytes)));
+    fs::create_dir(&blocked).unwrap();
+    let mut staged = stage(&store);
+    staged.stage_blob_bytes(b"names").unwrap();
+    assert!(matches!(
+        staged.commit(&enriched, || Ok(true)),
+        Err(CrabinaryError::Io { .. })
+    ));
+    assert_eq!(fs::read(&live).unwrap(), bytes);
+    fs::remove_dir(&blocked).unwrap();
+    let reopened = GenerationStore::open(store.root().to_owned()).unwrap();
+    let obsolete = reopened.blob_path(hash(b"obsolete"));
+    for removed in [1, 0] {
+        let report = reopened.gc_unreferenced(|_| true).unwrap();
+        assert_eq!(report.removed_blobs, removed);
+        assert!(!obsolete.try_exists().unwrap());
+        for bytes in [
+            PAYLOAD,
+            b"names",
+            NAMES,
+            b"conflict",
+            b"children",
+            b"diverged",
+        ] {
+            assert_eq!(fs::read(reopened.blob_path(hash(bytes))).unwrap(), bytes);
+        }
+        let current = lookup(&reopened).outcome.into_stored().unwrap();
+        assert_eq!(current.manifest(), &enriched);
+    }
+}
+
+#[test]
+fn third_collection_finishes_interrupted_enrichment_with_or_without_a_new_reader() {
+    for read_first in [false, true] {
+        let store = sandbox();
+        let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+        let enriched = interrupted_enrichment(&store, archived_child_parent(&store));
+        let reopened = GenerationStore::open(store.root().to_owned()).unwrap();
+        let reader = read_first.then(|| lookup(&store).outcome.into_stored().unwrap());
+        for removed in [1, 0] {
+            let report = reopened.gc_unreferenced(|_| true).unwrap();
+            assert_eq!(report.removed_blobs, removed);
+            assert!(!store.blob_path(hash(b"obsolete")).try_exists().unwrap());
+            for bytes in [PAYLOAD, b"conflict", b"children", b"diverged"] {
+                assert_eq!(fs::read(store.blob_path(hash(bytes))).unwrap(), bytes);
+            }
+            let current = lookup(&reopened).outcome.into_stored().unwrap();
+            let retained = reader.as_ref().unwrap_or(&current);
+            assert_eq!(retained.manifest(), &enriched);
+            for (entry, bytes) in enriched.artifacts.iter().zip([PAYLOAD, b"names", NAMES]) {
+                assert_eq!(
+                    retained.read_optional_artifact(entry),
+                    ReadOutcome::Stored(bytes.to_vec())
+                );
+            }
         }
     }
 }

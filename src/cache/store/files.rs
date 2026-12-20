@@ -1,6 +1,7 @@
 use std::fs::{self, DirBuilder, File};
 use std::io::{self, Read, Write};
-use std::os::fd::AsRawFd;
+use std::ops::Deref;
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -98,7 +99,31 @@ pub(super) fn valid_lock(meta: &fs::Metadata) -> bool {
     meta.is_file() && owned_mode(meta, LOCK_MODE) && meta.nlink() == 1
 }
 
-pub(super) fn open_lock_file(path: &Path) -> Result<File, CrabinaryError> {
+#[derive(Debug)]
+#[must_use]
+pub(super) struct StoreLock(File);
+
+impl Drop for StoreLock {
+    fn drop(&mut self) {
+        let _ = rustix::fs::flock(&self.0, FlockOperation::Unlock);
+    }
+}
+
+impl Deref for StoreLock {
+    type Target = File;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
+impl AsFd for StoreLock {
+    fn as_fd(&self) -> BorrowedFd<'_> {
+        self.0.as_fd()
+    }
+}
+
+pub(super) fn open_lock_file(path: &Path) -> Result<StoreLock, CrabinaryError> {
     ensure_private_dir(parent(path))?;
     let file = File::options()
         .read(true)
@@ -119,10 +144,10 @@ pub(super) fn open_lock_file(path: &Path) -> Result<File, CrabinaryError> {
             io::ErrorKind::PermissionDenied.into(),
         ));
     }
-    Ok(file)
+    Ok(StoreLock(file))
 }
 
-pub(super) fn lock(path: &Path, operation: FlockOperation) -> Result<File, CrabinaryError> {
+pub(super) fn lock(path: &Path, operation: FlockOperation) -> Result<StoreLock, CrabinaryError> {
     let file = open_lock_file(path)?;
     rustix::fs::flock(&file, operation)
         .map_err(|err| CrabinaryError::io_path("lock generation store", path, err.into()))?;
