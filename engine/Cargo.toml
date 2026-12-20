@@ -1,0 +1,18 @@
+[package]
+name = "crabinary-engine"
+version = "0.1.0"
+license = "Apache-2.0"
+publish = false
+edition = "2024"
+rust-version = "1.100.1"
+
+[lib]
+path = "../src/engine.rs"
+
+[dependencies]
+blake3.workspace = true
+rustix.workspace = true
+thiserror = "2.0.21"
+
+[lints]
+workspace = true

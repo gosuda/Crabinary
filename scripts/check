@@ -1,15 +1,16 @@
 #!/bin/sh
 set -eu
 
-unset RUSTUP_TOOLCHAIN
+unset RUSTUP_TOOLCHAIN CRABINARY_ADAPTER_BIN
+export RUSTUP_AUTO_INSTALL=0 RUSTUP_NO_UPDATE_CHECK=1 CARGO_NET_OFFLINE=true
 export PATH="$HOME/.local/bin:$PATH"
 cargo_home="${CARGO_HOME:-$HOME/.cargo}"
 if [ -x "$cargo_home/bin/rustup" ]; then
     export PATH="$cargo_home/bin:$PATH"
 fi
 
-rustup toolchain install --no-update --no-self-update
-compiler=$(rustup which rustc)
+channel=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
+compiler=$(rustup which --toolchain "$channel" rustc)
 sysroot="${compiler%/bin/rustc}"
 export PATH="${compiler%/*}:$PATH"
 export LD_LIBRARY_PATH="$sysroot/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
@@ -20,12 +21,12 @@ if [ ! -f .cargo/config.toml ] || grep -Eq 'RUSTC_BOOTSTRAP[[:space:]]*=[[:space
     exit 1
 fi
 
-cargo fmt --all -- --check
-cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
-cargo test --locked --workspace --lib --bins --all-features
-cargo test --locked --workspace --doc --all-features
-cargo test --locked -p crabinary-rustc-1-100 --all-targets
-cargo test --locked -p crabinary --tests --no-run
+cargo --offline fmt --all -- --check
+cargo clippy --locked --offline --workspace --all-targets --all-features -- -D warnings
+cargo test --locked --offline --workspace --lib --bins --all-features
+cargo test --locked --offline --workspace --doc --all-features
+cargo test --locked --offline -p crabinary-rustc-1-100 --all-targets
+cargo test --locked --offline -p crabinary --tests --no-run
 
 if ! command -v sloplint >/dev/null 2>&1; then
     echo "error: sloplint is required on PATH" >&2
@@ -42,34 +43,15 @@ with open(sys.argv[1], "r", encoding="utf-8") as handle:
     report = json.load(handle)
 findings = report.get("findings", [])
 summary_count = report.get("summary", {}).get("findings", len(findings))
-if findings or summary_count != 0:
-    print(f"error: sloplint reported {summary_count} finding(s):", file=sys.stderr)
+skipped = report["summary"]["skipped"]
+if findings or summary_count != 0 or skipped != 0:
+    print(f"error: sloplint reported {summary_count} finding(s) and skipped {skipped} file(s):", file=sys.stderr)
     for item in findings:
         print(f"  {item}", file=sys.stderr)
     sys.exit(1)
 PY
 
-CRABINARY_BOUNDARY_ADAPTER=$(python3 - crabinary-rustc-1-100 <<'PY'
-import json
-import subprocess
-import sys
-from pathlib import Path
-
-name = sys.argv[1]
-build = subprocess.run(
-    ["cargo", "build", "--locked", "-p", name, "--bin", name, "--message-format=json-render-diagnostics"],
-    stdout=subprocess.PIPE, check=True,
-)
-binaries = [
-    message["executable"] for message in map(json.loads, build.stdout.splitlines())
-    if message["reason"] == "compiler-artifact" and message["target"]["name"] == name
-    and message["target"]["kind"] == ["bin"] and message["executable"]
-]
-if len(binaries) != 1 or not Path(binaries[0]).is_absolute():
-    sys.exit("error: expected exactly one absolute boundary adapter executable from Cargo")
-print(binaries[0])
-PY
-)
+CRABINARY_BOUNDARY_ADAPTER=$(python3 adapters/rustc-1-100/test_binary.py cargo)
 export CRABINARY_BOUNDARY_ADAPTER
 
 python3 - <<'PY'
@@ -712,7 +694,7 @@ def file_module_path(rel_path: str) -> list[str]:
     parts = list(Path(rel_path).with_suffix("").parts)
     if parts and parts[0] == "src":
         parts = parts[1:]
-    if parts in (["lib"], ["main"]):
+    if parts in (["lib"], ["engine"], ["main"]):
         return []
     if parts and parts[-1] == "mod":
         parts = parts[:-1]
@@ -723,7 +705,7 @@ def resolve_path(segs: list[str], cur_mod: list[str], is_use: bool, in_core_src:
     if not segs:
         return None
     head = segs[0]
-    if head == "crabinary":
+    if head in ("crabinary", "crabinary_engine"):
         return segs[1:]
     if head == "crate":
         return segs[1:] if in_core_src else None
@@ -837,7 +819,7 @@ def check_module_boundaries(
                 i += 1
             continue
         tok = tok.removeprefix("r#")
-        if tok in ("crate", "crabinary", "self", "super", "serde", "sonic_rs") and i + 2 < n and tokens[i + 1][0] == "::":
+        if tok in ("crate", "crabinary", "crabinary_engine", "self", "super", "serde", "sonic_rs") and i + 2 < n and tokens[i + 1][0] == "::":
             segs = [tok]
             j = i + 1
             while j + 1 < n and tokens[j][0] == "::" and is_ident_start(tokens[j + 1][0][0]):
@@ -1147,11 +1129,32 @@ def contract_macro_child_imports(errors: list[str], parser: subprocess.Popen[byt
                 errors.append(f"{source}: {consumer} expected deny={deny}, got {findings}")
 
 
+def check_engine_imports(private: dict[str, set[str]], errors: list[str]) -> None:
+    for path, prefix in (
+        ("src/engine.rs", ""),
+        ("src/lib.rs", ""),
+        ("src/engine.rs", "crate::"),
+        ("tests/client.rs", "crabinary::"),
+        ("adapters/rustc-1-100/src/lib.rs", "crabinary_engine::"),
+    ):
+        imports = f"use {prefix}plan::{{manifest::Target, BuildPlan}};"
+        if prefix:
+            imports += f" fn f() {{ {prefix}plan::manifest::f(); {prefix}plan::BuildPlan::new(); }}"
+        findings: list[str] = []
+        check_module_boundaries(tokenize_rust(imports, path, errors), path, private, findings)
+        if len(findings) != (2 if prefix else 1) or any(
+            not finding.endswith("deep import into private submodule `crate::plan::manifest`")
+            for finding in findings
+        ):
+            errors.append(f"{path}: expected rejection of only plan::manifest, got {findings}")
+
+
 def main(parser: subprocess.Popen[bytes]) -> int:
     errors: list[str] = []
     check_direct_module_visibility(errors, parser)
     contract_macro_child_imports(errors, parser)
     private_subs = collect_private_submodules(parser)
+    check_engine_imports(private_subs, errors)
     for scan_dir in SCAN_DIRS:
         if not scan_dir.is_dir():
             continue
@@ -1209,10 +1212,11 @@ if [ -d models ]; then
         fi
         name=$(basename "$spec" .tla)
         cfg="models/$name.cfg"
+        meta=$(mktemp -d "${TMPDIR:-/tmp}/crabinary-tlc-$name.XXXXXXXX")
         if [ -f "$cfg" ]; then
-            tlc -cleanup -metadir "/tmp/tlc-$name" -config "$cfg" "$spec"
+            tlc -cleanup -metadir "$meta" -config "$cfg" "$spec"
         else
-            tlc -cleanup -metadir "/tmp/tlc-$name" "$spec"
+            tlc -cleanup -metadir "$meta" "$spec"
         fi
     done
 fi

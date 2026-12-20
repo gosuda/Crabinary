@@ -88,10 +88,18 @@ dependencies = [
 name = "crabinary"
 version = "0.1.0"
 dependencies = [
- "blake3",
+ "crabinary-engine",
  "rustix",
  "serde",
  "sonic-rs",
+]
+
+[[package]]
+name = "crabinary-engine"
+version = "0.1.0"
+dependencies = [
+ "blake3",
+ "rustix",
  "thiserror",
 ]
 
