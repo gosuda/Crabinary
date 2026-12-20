@@ -23,12 +23,15 @@ impl SemanticIndex {
         overlays: &HashMap<PathBuf, Arc<str>>,
     ) -> Result<AdapterResponse, CrabinaryError> {
         let req = query.request;
-        let norm_doc = query.document;
-        let doc_str = norm_doc.display().to_string();
-        let complete = !self.has_errors
+        let doc = query.document;
+        let doc_str = doc.display().to_string();
+        let analysis_ready = !self.has_errors
             && !self.unknown_target
             && !self.untrusted_macro_seen
-            && self.inputs.sources.get(norm_doc) == Some(&req.overlay_hash);
+            && self.inputs.sources.get(doc) == Some(&req.overlay_hash);
+        let sources_verified = self.inputs.unverified_sources.is_empty();
+        let complete = analysis_ready
+            && (sources_verified || matches!(req.query, OverlayQuery::Rename { .. }));
 
         let payload = match req.query {
             OverlayQuery::SemanticDiagnostics
@@ -67,24 +70,24 @@ impl SemanticIndex {
             OverlayQuery::Rename { .. } if !complete => {
                 refusal("analysis is incomplete").to_payload_bytes()?
             }
+            OverlayQuery::Rename { .. } if !sources_verified => {
+                refusal("source scope is unverified").to_payload_bytes()?
+            }
             OverlayQuery::Rename {
                 byte_offset,
                 new_name,
-            } => {
-                let target = find_target_at(self, &doc_str, byte_offset);
-                let rename = match target {
-                    _ if !is_valid_rust_ident(new_name, query.edition) => {
-                        refusal("invalid Rust identifier")
-                    }
-                    None => refusal("no symbol found at cursor"),
-                    Some(target) => self
-                        .verified_rename(query, overlays, target, new_name)
-                        .unwrap_or_else(|| {
-                            refusal("source changed or the rename would not preserve resolution")
-                        }),
-                };
-                rename.to_payload_bytes()?
+            } => match find_target_at(self, &doc_str, byte_offset) {
+                _ if !is_valid_rust_ident(new_name, query.edition) => {
+                    refusal("invalid Rust identifier")
+                }
+                None => refusal("no symbol found at cursor"),
+                Some(target) => self
+                    .verified_rename(query, overlays, target, new_name)
+                    .unwrap_or_else(|| {
+                        refusal("source changed or the rename would not preserve resolution")
+                    }),
             }
+            .to_payload_bytes()?,
             OverlayQuery::WorkspaceSymbols { query } => {
                 build_workspace_symbols_payload(self, query)?
             }
@@ -100,11 +103,7 @@ impl SemanticIndex {
                 SemanticTokensPayload(tokens).to_payload_bytes()?
             }
             OverlayQuery::InlayHints => {
-                let hints = self
-                    .hints_by_file
-                    .get(norm_doc)
-                    .cloned()
-                    .unwrap_or_default();
+                let hints = self.hints_by_file.get(doc).cloned().unwrap_or_default();
                 InlayHintsPayload(hints).to_payload_bytes()?
             }
         };
@@ -336,6 +335,7 @@ impl SemanticIndex {
         if checked.has_errors
             || checked.unknown_target
             || checked.untrusted_macro_seen
+            || !checked.inputs.unverified_sources.is_empty()
             || !self.inputs.matches_proposal(&checked.inputs, &edited)
         {
             return None;

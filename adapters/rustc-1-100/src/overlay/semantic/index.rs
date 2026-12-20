@@ -1,4 +1,6 @@
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 use crabinary::adapter::{InlayHintItem, OverlaySpan, SEMANTIC_TOKEN_TYPES, SemanticTokenSpan};
 use rustc_hir as hir;
@@ -10,7 +12,10 @@ use rustc_middle::ty::{self, TyCtxt};
 use rustc_span::source_map::SourceMap;
 use rustc_span::{FileName, Span};
 
-use super::{BodyScope, CallSite, DefTargetKey, HoverEntry, ResolvedDefInfo, SemanticIndex};
+use super::{
+    BodyScope, CallSite, DefTargetKey, HoverEntry, Inputs, ResolvedDefInfo, SemanticIndex,
+    SemanticQuery,
+};
 use crate::overlay::normalize_overlay_path;
 
 mod scopes;
@@ -23,11 +28,30 @@ fn def_key(tcx: TyCtxt<'_>, id: DefId) -> DefTargetKey {
     DefTargetKey::Def(def_hash(tcx, id))
 }
 
+struct WorkspaceRoot<'a> {
+    path: &'a Path,
+    unverified: HashSet<PathBuf>,
+    external_aliases: HashMap<PathBuf, PathBuf>,
+}
+
 pub(super) fn extract_semantic_index_from_tcx(
     tcx: TyCtxt<'_>,
-    ws_root: &Path,
-    local_document: Option<&Path>,
-) -> SemanticIndex {
+    query: &SemanticQuery<'_>,
+    inputs: &Mutex<Inputs>,
+) -> Option<SemanticIndex> {
+    let _ = tcx.resolver_for_lowering();
+    let local_document = query.key.local_document.as_deref();
+    if local_document.is_none() {
+        tcx.ensure_ok().analysis(());
+    }
+    let ws_root = &{
+        let inputs = inputs.lock().ok()?;
+        WorkspaceRoot {
+            path: query.workspace,
+            unverified: inputs.unverified_sources.clone(),
+            external_aliases: inputs.external_aliases.clone(),
+        }
+    };
     let mut index = SemanticIndex {
         has_errors: tcx.dcx().has_errors().is_some(),
         ..SemanticIndex::default()
@@ -98,7 +122,7 @@ pub(super) fn extract_semantic_index_from_tcx(
         hints.dedup();
     }
 
-    index
+    Some(index)
 }
 
 fn reconcile_sites(index: &mut SemanticIndex) {
@@ -200,7 +224,11 @@ fn describe_def(
     }
 }
 
-fn span_to_overlay_span(sm: &SourceMap, ws_root: &Path, span: Span) -> Option<OverlaySpan> {
+fn span_to_overlay_span(
+    sm: &SourceMap,
+    ws_root: &WorkspaceRoot<'_>,
+    span: Span,
+) -> Option<OverlaySpan> {
     if span.is_dummy() || span.from_expansion() {
         return None;
     }
@@ -209,16 +237,27 @@ fn span_to_overlay_span(sm: &SourceMap, ws_root: &Path, span: Span) -> Option<Ov
     if lo.sf.stable_id != hi.sf.stable_id || hi.pos.0 < lo.pos.0 {
         return None;
     }
-    let file = match &lo.sf.name {
-        FileName::Real(real) => real.local_path().map(|p| {
-            normalize_overlay_path(Some(ws_root), &p.display().to_string())
-                .display()
-                .to_string()
-        })?,
-        _ => return None,
+    let FileName::Real(real) = &lo.sf.name else {
+        return None;
     };
+    let path = real.local_path()?;
+    let absolute;
+    let spelling = if path.is_relative() && !ws_root.external_aliases.is_empty() {
+        absolute = ws_root.path.join(path);
+        absolute.as_path()
+    } else {
+        path
+    };
+    let projected = ws_root
+        .external_aliases
+        .get(spelling)
+        .map_or(path, PathBuf::as_path);
+    let file = normalize_overlay_path(Some(ws_root.path), projected.to_str()?);
+    if ws_root.unverified.contains(&file) {
+        return None;
+    }
     Some(OverlaySpan {
-        file,
+        file: file.into_os_string().into_string().ok()?,
         byte_start: lo.sf.original_relative_byte_pos(span.lo()).0,
         byte_end: hi.sf.original_relative_byte_pos(span.hi()).0,
     })
@@ -265,7 +304,7 @@ fn semantic_token_type(res: Res) -> Option<u32> {
 struct HirSemanticVisitor<'a, 'tcx> {
     local_document: Option<&'a Path>,
     tcx: TyCtxt<'tcx>,
-    ws_root: &'a Path,
+    ws_root: &'a WorkspaceRoot<'a>,
     index: &'a mut SemanticIndex,
     current_typeck: Option<&'tcx ty::TypeckResults<'tcx>>,
     body_scope: Option<usize>,

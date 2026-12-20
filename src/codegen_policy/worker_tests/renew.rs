@@ -1184,6 +1184,261 @@ fn routed_rename<'a>(ws: &'a Workspace, destination: &str) -> InspectOverlayRequ
     )
 }
 
+#[test]
+fn admission_navigation_never_attributes_routed_definitions_to_an_unrelated_overlay() {
+    let ws = Workspace::new("navigation-routed-definition");
+    let routed = routed_rename(&ws, "sub/dir");
+    let mut client = worker("semantic");
+    client
+        .sync_overlay(&crate::adapter::UnsavedOverlay::new(
+            routed.base,
+            routed.session_id,
+            routed.document_generation,
+            ws.0.join("helper.rs"),
+            routed.document_version,
+            "pub fn unrelated() {}".to_owned(),
+        ))
+        .unwrap();
+
+    let physical = ws.0.join("sub/helper.rs").canonicalize().unwrap();
+    let assert_original = |span: &crate::adapter::OverlaySpan| {
+        assert_eq!(fs::canonicalize(&span.file).unwrap(), physical, "{span:?}");
+        assert_eq!((span.byte_start, span.byte_end), (7, 15), "{span:?}");
+        let source = fs::read_to_string(&span.file).unwrap();
+        assert_eq!(&source[7..15], "original");
+    };
+    let corrected = routed.document_text.replace("link/..", "sub");
+    for (request_id, text, recovery) in [
+        (10, routed.document_text, false),
+        (12, routed.document_text, false),
+        (14, corrected.as_str(), true),
+    ] {
+        let query = OverlayQuery::Definition {
+            byte_offset: u32::try_from(text.find("original").unwrap()).unwrap(),
+        };
+        let req = InspectOverlayRequest {
+            request_id,
+            document_version: routed.document_version + i32::from(recovery),
+            ..overlay(&ws, text, query)
+        };
+        let reply = client.inspect_overlay(&req).unwrap();
+        assert!(!recovery || reply.complete, "{reply:?}");
+        let locations = if reply.payload.is_empty() {
+            LocationsPayload::default()
+        } else {
+            LocationsPayload::from_payload_bytes(&reply.payload).unwrap()
+        };
+        if reply.complete || !locations.0.is_empty() {
+            assert_eq!(locations.0.len(), 1, "{reply:?}");
+            assert_original(&locations.0[0]);
+        }
+
+        let reply = client
+            .inspect_overlay(&InspectOverlayRequest {
+                request_id: request_id + 1,
+                query: OverlayQuery::WorkspaceSymbols { query: "original" },
+                ..req
+            })
+            .unwrap();
+        assert!(!recovery || reply.complete, "{reply:?}");
+        let symbols = if reply.payload.is_empty() {
+            crate::adapter::WorkspaceSymbolsPayload::default()
+        } else {
+            crate::adapter::WorkspaceSymbolsPayload::from_payload_bytes(&reply.payload).unwrap()
+        };
+        if reply.complete || !symbols.0.is_empty() {
+            assert_eq!(symbols.0.len(), 1, "{reply:?}");
+            assert_eq!(symbols.0[0].name, "original");
+            assert_original(&symbols.0[0].span);
+        }
+    }
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn external_navigation_requires_the_physical_module_identity() {
+    use crate::adapter::{OverlaySpan, UnsavedOverlay, WorkspaceSymbolsPayload};
+
+    let ws = Workspace::new("external-navigation");
+    let project = ws.0.join("project");
+    fs::create_dir(&project).unwrap();
+    fs::create_dir_all(ws.0.join("sub/dir")).unwrap();
+    std::os::unix::fs::symlink("sub/dir", ws.0.join("link")).unwrap();
+    let decoy = ws.0.join("helper.rs");
+    fs::write(&decoy, "pub fn unrelated() {}").unwrap();
+    let physical = ws.0.join("sub/helper.rs");
+    fs::write(&physical, ROUTED_HELPER).unwrap();
+    let physical = physical.canonicalize().unwrap();
+    let source = fs::read_to_string(&physical).unwrap();
+    let assert_original = |span: &OverlaySpan| {
+        assert_eq!(fs::canonicalize(&span.file).unwrap(), physical, "{span:?}");
+        let start = usize::try_from(span.byte_start).unwrap();
+        let end = usize::try_from(span.byte_end).unwrap();
+        assert_eq!(source.get(start..end), Some("original"), "{span:?}");
+    };
+
+    let text = r#"#[path="../link/../helper.rs"] mod helper; pub fn run() { helper::original() }"#;
+    let corrected = text.replace("link/..", "sub");
+    let [routed, mut direct] = [text, corrected.as_str()].map(|text| {
+        let query = OverlayQuery::Definition {
+            byte_offset: u32::try_from(text.find("original").unwrap()).unwrap(),
+        };
+        InspectOverlayRequest {
+            workspace_root: project.to_str().unwrap(),
+            ..overlay(&ws, text, query)
+        }
+    });
+    direct.document_version += 1;
+
+    let check = |client: &mut AdapterClient, root: &InspectOverlayRequest<'_>, request_id| {
+        let req = InspectOverlayRequest {
+            request_id,
+            ..*root
+        };
+        let definition = client.inspect_overlay(&req).unwrap();
+        let locations = if definition.payload.is_empty() {
+            LocationsPayload::default()
+        } else {
+            LocationsPayload::from_payload_bytes(&definition.payload).unwrap()
+        };
+        if definition.complete || !locations.0.is_empty() {
+            assert_eq!(locations.0.len(), 1, "{definition:?}");
+            assert_original(&locations.0[0]);
+        }
+
+        let search = client
+            .inspect_overlay(&InspectOverlayRequest {
+                request_id: request_id + 1,
+                query: OverlayQuery::WorkspaceSymbols { query: "original" },
+                ..req
+            })
+            .unwrap();
+        let symbols = if search.payload.is_empty() {
+            WorkspaceSymbolsPayload::default()
+        } else {
+            WorkspaceSymbolsPayload::from_payload_bytes(&search.payload).unwrap()
+        };
+        if search.complete || !symbols.0.is_empty() {
+            assert_eq!(symbols.0.len(), 1, "{search:?}");
+            assert_eq!(symbols.0[0].name, "original");
+            assert_original(&symbols.0[0].span);
+        }
+        (definition.complete, search.complete)
+    };
+
+    let unsaved = UnsavedOverlay::new(
+        routed.base,
+        routed.session_id,
+        routed.document_generation,
+        decoy,
+        routed.document_version,
+        "pub fn unsaved() {}".to_owned(),
+    );
+    for open in [true, false] {
+        let mut client = worker("semantic");
+        if open {
+            client.sync_overlay(&unsaved).unwrap();
+        }
+        check(&mut client, &routed, 10);
+        check(&mut client, &routed, 12);
+        assert_eq!(check(&mut client, &direct, 14), (true, true), "open={open}");
+        client.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn admission_navigation_requires_the_module_to_still_resolve_to_the_routed_overlay() {
+    use std::os::unix::fs::symlink;
+
+    use crate::adapter::HoverPayload;
+
+    let ws = Workspace::new("navigation-routed-overlay");
+    let helper = ws.0.join("helper.rs");
+    fs::create_dir_all(ws.0.join("sub/dir")).unwrap();
+    symlink("sub/dir", ws.0.join("link")).unwrap();
+    fs::write(ws.0.join("lib.rs"), "mod helper;").unwrap();
+    fs::write(&helper, "pub fn on_disk() {}").unwrap();
+    fs::write(ws.0.join("sub/helper.rs"), "pub fn saved() {}").unwrap();
+
+    let mut args = Vec::new();
+    let req = InspectOverlayRequest {
+        document_path: "link/../helper.rs",
+        rustc_args: list(&["--crate-type=lib", "lib.rs"], &mut args),
+        ..overlay(
+            &ws,
+            "pub fn unsaved() {}",
+            OverlayQuery::Hover { byte_offset: 8 },
+        )
+    };
+    let physical = ws.0.join("sub/helper.rs").canonicalize().unwrap();
+    assert_eq!(
+        ws.0.join(req.document_path).canonicalize().unwrap(),
+        physical
+    );
+    let assert_unsaved = |span: &crate::adapter::OverlaySpan| {
+        assert_eq!(fs::canonicalize(&span.file).unwrap(), physical, "{span:?}");
+        let start = usize::try_from(span.byte_start).unwrap();
+        let end = usize::try_from(span.byte_end).unwrap();
+        assert_eq!(
+            req.document_text.get(start..end),
+            Some("unsaved"),
+            "{span:?}"
+        );
+    };
+    let mut client = worker("semantic");
+    let mut check = |first_id: u64, expected_module: &Path| {
+        let module = helper.canonicalize().unwrap();
+        assert_eq!(module, expected_module);
+        for request_id in [first_id, first_id + 2] {
+            let hover_reply = client
+                .inspect_overlay(&InspectOverlayRequest { request_id, ..req })
+                .unwrap();
+            let hover = if hover_reply.payload.is_empty() {
+                HoverPayload::default()
+            } else {
+                HoverPayload::from_payload_bytes(&hover_reply.payload).unwrap()
+            };
+            let definition_reply = client
+                .inspect_overlay(&InspectOverlayRequest {
+                    request_id: request_id + 1,
+                    query: OverlayQuery::Definition { byte_offset: 8 },
+                    ..req
+                })
+                .unwrap();
+            let locations = if definition_reply.payload.is_empty() {
+                LocationsPayload::default()
+            } else {
+                LocationsPayload::from_payload_bytes(&definition_reply.payload).unwrap()
+            };
+
+            if module != physical {
+                assert!(!hover_reply.complete && !definition_reply.complete);
+                assert_eq!(hover, HoverPayload::default(), "request {request_id}");
+                assert!(locations.0.is_empty(), "{locations:?}");
+                continue;
+            }
+            assert!(hover_reply.complete, "{hover_reply:?}");
+            let contents = hover.contents.as_deref().unwrap();
+            assert!(contents.contains("unsaved"), "{hover:?}");
+            assert_unsaved(hover.span.as_ref().unwrap());
+            assert!(definition_reply.complete, "{definition_reply:?}");
+            assert_eq!(locations.0.len(), 1, "{locations:?}");
+            assert_unsaved(&locations.0[0]);
+        }
+    };
+
+    let ordinary = helper.canonicalize().unwrap();
+    assert_ne!(ordinary, physical);
+    check(10, &ordinary);
+    fs::remove_file(&helper).unwrap();
+    symlink("sub/helper.rs", &helper).unwrap();
+    check(14, &physical);
+    fs::remove_file(&helper).unwrap();
+    fs::write(&helper, req.document_text).unwrap();
+    check(18, &ordinary);
+    client.shutdown().unwrap();
+}
+
 fn assert_routed_files_untouched(ws: &Workspace) {
     for file in ["helper.rs", "sub/helper.rs"] {
         assert_eq!(fs::read_to_string(ws.0.join(file)).unwrap(), ROUTED_HELPER);

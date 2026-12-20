@@ -27,8 +27,9 @@ mod tests;
 struct Inputs {
     spellings: Arc<BTreeMap<PathBuf, PathBuf>>,
     physical_root: Option<PathBuf>,
-    unverified_scope: bool,
+    unverified_sources: HashSet<PathBuf>,
     source_aliases: Vec<(PathBuf, PathBuf)>,
+    external_aliases: HashMap<PathBuf, PathBuf>,
     sources: HashMap<PathBuf, SnapshotHash>,
     dependencies: HashMap<PathBuf, SnapshotHash>,
     lookups: HashMap<PathBuf, bool>,
@@ -78,6 +79,29 @@ pub(super) fn same_overlay_entry(read: &Path, opened: &Path) -> bool {
             && overlay_parent(read).is_some_and(|parent| overlay_parent(opened) == Some(parent)))
 }
 
+enum Source<'a> {
+    Overlay(&'a str),
+    Disk,
+    Mismatch,
+}
+
+fn source_at<'a>(
+    overlays: &'a HashMap<PathBuf, Arc<str>>,
+    spellings: &BTreeMap<PathBuf, PathBuf>,
+    path: &Path,
+    key: &Path,
+) -> Source<'a> {
+    let Some(text) = overlays.get(key) else {
+        return Source::Disk;
+    };
+    let opened = spellings.get(key).map_or(key, PathBuf::as_path);
+    if same_overlay_entry(path, opened) {
+        Source::Overlay(text)
+    } else {
+        Source::Mismatch
+    }
+}
+
 fn overlay_at<'a>(
     overlays: &'a HashMap<PathBuf, Arc<str>>,
     spellings: &BTreeMap<PathBuf, PathBuf>,
@@ -93,9 +117,10 @@ fn overlay_at<'a>(
     } else {
         path
     };
-    let text = overlays.get(key)?;
-    let opened = spellings.get(key).map_or(key, PathBuf::as_path);
-    same_overlay_entry(path, opened).then_some(text.as_ref())
+    match source_at(overlays, spellings, path, key) {
+        Source::Overlay(text) => Some(text),
+        Source::Disk | Source::Mismatch => None,
+    }
 }
 
 impl Inputs {
@@ -115,19 +140,6 @@ impl Inputs {
         };
         target.is_some_and(|path| path.starts_with(root))
     }
-}
-
-fn input_is_current(
-    overlays: &HashMap<PathBuf, Arc<str>>,
-    spellings: &BTreeMap<PathBuf, PathBuf>,
-    path: &Path,
-    expected: SnapshotHash,
-) -> bool {
-    if let Some(text) = overlay_at(overlays, spellings, path) {
-        return (overlays.contains_key(path) && !spellings.contains_key(path))
-            || SnapshotHash::hash_bytes(text.as_bytes()) == expected;
-    }
-    std::fs::read(path).is_ok_and(|bytes| SnapshotHash::hash_bytes(&bytes) == expected)
 }
 
 struct OverlayFileLoader {
@@ -155,19 +167,39 @@ impl FileLoader for OverlayFileLoader {
         } else {
             std::borrow::Cow::Owned(self.ws_root.join(path))
         };
-        let text = match overlay_at(&self.overlays, &self.spellings, &spelling) {
-            Some(text) => text.to_owned(),
-            None => self.real.read_file(&spelling)?,
+        let norm = normalize_lexically(&spelling);
+        let source = source_at(&self.overlays, &self.spellings, &spelling, &norm);
+        let text = match source {
+            Source::Overlay(text) => text.to_owned(),
+            Source::Disk | Source::Mismatch => self.real.read_file(&spelling)?,
         };
         let hash = SnapshotHash::hash_bytes(text.as_bytes());
         let mut inputs = self
             .inputs
             .lock()
             .map_err(|_| io::Error::other("source tracking failed"))?;
-        let norm = normalize_lexically(&spelling);
         if !norm.starts_with(&self.ws_root) {
+            if spelling.as_ref() != norm || self.spellings.contains_key(&norm) {
+                let projected = match source {
+                    Source::Disk => spelling
+                        .canonicalize()
+                        .ok()
+                        .filter(|path| !self.overlays.contains_key(path)),
+                    Source::Overlay(_) => {
+                        same_overlay_entry(&spelling, &norm).then(|| norm.clone())
+                    }
+                    Source::Mismatch => None,
+                };
+                if let Some(path) = projected {
+                    inputs.external_aliases.insert(spelling.to_path_buf(), path);
+                } else {
+                    inputs.unverified_sources.insert(norm);
+                }
+            }
             inputs.dependencies.insert(spelling.into_owned(), hash);
-        } else if inputs.local_source(&spelling, &norm, &self.overlays) {
+        } else if !matches!(source, Source::Mismatch)
+            && inputs.local_source(&spelling, &norm, &self.overlays)
+        {
             if spelling.as_ref() != norm {
                 inputs
                     .source_aliases
@@ -175,7 +207,7 @@ impl FileLoader for OverlayFileLoader {
             }
             inputs.sources.insert(norm, hash);
         } else {
-            inputs.unverified_scope = true;
+            inputs.unverified_sources.insert(norm);
             inputs.dependencies.insert(spelling.into_owned(), hash);
         }
         Ok(text)
@@ -268,8 +300,15 @@ pub(super) struct SemanticIndex {
 
 impl SemanticIndex {
     pub(super) fn current(&self, overlays: &HashMap<PathBuf, Arc<str>>) -> bool {
+        let input_is_current = |path: &Path, expected: SnapshotHash, overlay: Option<&str>| {
+            if let Some(text) = overlay {
+                return (overlays.contains_key(path) && !self.inputs.spellings.contains_key(path))
+                    || SnapshotHash::hash_bytes(text.as_bytes()) == expected;
+            }
+            std::fs::read(path).is_ok_and(|bytes| SnapshotHash::hash_bytes(&bytes) == expected)
+        };
         !self.has_errors
-            && !self.inputs.unverified_scope
+            && self.inputs.unverified_sources.is_empty()
             && self.inputs.lookups.iter().all(|(path, existed)| {
                 if overlay_at(overlays, &self.inputs.spellings, path).is_some() {
                     *existed
@@ -277,14 +316,24 @@ impl SemanticIndex {
                     path.try_exists().is_ok_and(|exists| exists == *existed)
                 }
             })
-            && self
-                .inputs
-                .sources
-                .iter()
-                .chain(&self.inputs.dependencies)
-                .all(|(path, expected)| {
-                    input_is_current(overlays, &self.inputs.spellings, path, *expected)
-                })
+            && self.inputs.sources.iter().all(|(path, expected)| {
+                match source_at(overlays, &self.inputs.spellings, path, path) {
+                    Source::Overlay(text) => input_is_current(path, *expected, Some(text)),
+                    Source::Disk => input_is_current(path, *expected, None),
+                    Source::Mismatch => false,
+                }
+            })
+            && self.inputs.external_aliases.iter().all(|(read, file)| {
+                same_overlay_entry(read, file)
+                    && !matches!(
+                        source_at(overlays, &self.inputs.spellings, read, file),
+                        Source::Mismatch
+                    )
+            })
+            && self.inputs.dependencies.iter().all(|(path, expected)| {
+                let overlay = overlay_at(overlays, &self.inputs.spellings, path);
+                input_is_current(path, *expected, overlay)
+            })
             && self
                 .inputs
                 .source_aliases
@@ -436,17 +485,9 @@ pub(super) fn build_semantic_index(
             }
             let krate = passes::parse(&compiler.sess);
             let (built, _) = create_and_enter_global_ctxt(compiler, krate, |tcx| {
-                let _ = tcx.resolver_for_lowering();
-                if context.local_document.is_none() {
-                    tcx.ensure_ok().analysis(());
-                }
-                index::extract_semantic_index_from_tcx(
-                    tcx,
-                    ws_root,
-                    context.local_document.as_deref(),
-                )
+                index::extract_semantic_index_from_tcx(tcx, query, &inputs)
             });
-            extracted = Some(built);
+            extracted = built;
         });
     });
 
