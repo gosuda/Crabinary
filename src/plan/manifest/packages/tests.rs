@@ -496,6 +496,109 @@ fn third_root_path_dependency_distinguishes_reentry_from_sibling_and_registry()
     Ok(())
 }
 
+const LOCKED_TOOL_LEAF: &str = "version=4\n\
+    [[package]]\nname='leaf'\nversion='1.0.0'\n\
+    [[package]]\nname='tool'\nversion='1.0.0'\ndependencies=['leaf']";
+
+const LEAF: &str = "[package]\nname='leaf'\nversion='1.0.0'";
+const RELATIVE_LEAF: &str = "../leaf";
+const ABSOLUTE_LEAF: &str = "/home/me/leaf";
+
+fn leaf_manifest(path: &str) -> DependencyManifest<'_> {
+    DependencyManifest {
+        path,
+        text: LEAF,
+        source: None,
+    }
+}
+
+fn root_path_leaf_plan(
+    dependency: &str,
+    manifests: &[DependencyManifest<'_>],
+) -> Result<BuildPlan, CrabinaryError> {
+    let root = format!(
+        "[package]\nname='tool'\nversion='1.0.0'\n[dependencies]\nleaf={{path='{dependency}'}}"
+    );
+    let mut file_paths = vec!["src/main.rs".to_owned()];
+    for manifest in manifests {
+        let dir = manifest.path.trim_end_matches("/Cargo.toml");
+        file_paths.push(format!("{dir}/src/lib.rs"));
+    }
+    let files: Vec<&str> = file_paths.iter().map(String::as_str).collect();
+    plan_from_saved_disk(&WorkspacePlanInput {
+        workspace_root: "/home/me/project",
+        dependency_manifests: manifests,
+        files: &files,
+        ..input(&root, LOCKED_TOOL_LEAF)
+    })
+}
+
+#[test]
+fn third_root_path_library_identity_matches_relative_and_absolute_spellings()
+-> Result<(), Box<dyn std::error::Error>> {
+    let decoy = leaf_manifest("../leaf-copy/Cargo.toml");
+    for dependency in [RELATIVE_LEAF, ABSOLUTE_LEAF] {
+        assert_matches!(
+            root_path_leaf_plan(dependency, &[decoy]),
+            Err(CrabinaryError::Lockfile { .. }),
+            "{dependency}"
+        );
+    }
+    for (dependency, saved) in [
+        (RELATIVE_LEAF, RELATIVE_LEAF),
+        (ABSOLUTE_LEAF, ABSOLUTE_LEAF),
+        (RELATIVE_LEAF, ABSOLUTE_LEAF),
+        (ABSOLUTE_LEAF, RELATIVE_LEAF),
+    ] {
+        let manifest = format!("{saved}/Cargo.toml");
+        let saved_leaf = leaf_manifest(&manifest);
+        let source = Path::new(saved).join("src/lib.rs");
+        for manifests in [[saved_leaf, decoy], [decoy, saved_leaf]] {
+            let plan = root_path_leaf_plan(dependency, &manifests)?;
+            let [leaf_unit, tool_unit] = plan.units.as_slice() else {
+                return Err("expected the leaf library and tool consumer".into());
+            };
+            assert_eq!(plan.roots, [tool_unit.unit_id]);
+            assert_eq!(leaf_unit.package_name, "leaf");
+            assert_eq!(leaf_unit.source, None);
+            assert_eq!(leaf_unit.manifest_dir, Path::new(saved));
+            assert_eq!(leaf_unit.crate_root, source);
+            assert_eq!(tool_unit.deps, [leaf_unit.unit_id]);
+            let [edge] = tool_unit.externs.as_slice() else {
+                return Err("expected one leaf extern input to tool".into());
+            };
+            assert_eq!(edge.name, "leaf");
+            assert_eq!(edge.unit_id, leaf_unit.unit_id);
+            assert_eq!(edge.crate_root, source);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn third_root_path_library_rejects_duplicate_relative_and_absolute_declarations() {
+    for (first, second) in [
+        (RELATIVE_LEAF, ABSOLUTE_LEAF),
+        (ABSOLUTE_LEAF, RELATIVE_LEAF),
+    ] {
+        let first_manifest = format!("{first}/Cargo.toml");
+        let second_manifest = format!("{second}/Cargo.toml");
+        let manifests = [
+            leaf_manifest(&first_manifest),
+            leaf_manifest(&second_manifest),
+        ];
+        for dependency in [RELATIVE_LEAF, ABSOLUTE_LEAF] {
+            assert_matches!(
+                root_path_leaf_plan(dependency, &manifests),
+                Err(CrabinaryError::Manifest { path, message, .. })
+                    if path == Path::new(&second_manifest)
+                        && message.contains("duplicate package"),
+                "{first}, {second}, {dependency}"
+            );
+        }
+    }
+}
+
 #[test]
 fn resolve_member_exclusions_distinguish_reentry_from_an_external_exact_key()
 -> Result<(), CrabinaryError> {

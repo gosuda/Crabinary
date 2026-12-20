@@ -543,7 +543,7 @@ impl<'a> Packages<'a> {
         let identity = |p: &Package| {
             p.source == pkg.source
                 && p.version == pkg.version
-                && (p.source.is_some() || member_key(root, &p.dir) == member_key(root, &pkg.dir))
+                && (p.source.is_some() || same_package_dir(root, &p.dir, &pkg.dir))
         };
         if ids
             .iter()
@@ -815,7 +815,41 @@ fn member_key<'a>(root: &Path, dir: &'a Path) -> &'a Path {
     workspace_dir(root, dir).unwrap_or(dir)
 }
 
-fn workspace_dir<'a>(root: &Path, mut dir: &'a Path) -> Option<&'a Path> {
+fn same_package_dir(root: &Path, left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    if !left.starts_with("..") && !right.starts_with("..") {
+        return left.is_absolute() != right.is_absolute()
+            && member_key(root, left) == member_key(root, right);
+    }
+    let (Some((left_base, left)), Some((right_base, right))) =
+        (anchored_dir(root, left), anchored_dir(root, right))
+    else {
+        return false;
+    };
+    left_base
+        .components()
+        .chain(left.components())
+        .eq(right_base.components().chain(right.components()))
+}
+
+fn anchored_dir<'r, 'd>(mut base: &'r Path, mut dir: &'d Path) -> Option<(&'r Path, &'d Path)> {
+    if dir.is_absolute() {
+        return Some((Path::new(""), dir));
+    }
+    while let Ok(rest) = dir.strip_prefix("..") {
+        if base.file_name().is_some() {
+            base = base.parent()?;
+        } else if base.is_relative() {
+            return None;
+        }
+        dir = rest;
+    }
+    Some((base, dir))
+}
+
+fn workspace_dir<'a>(root: &Path, dir: &'a Path) -> Option<&'a Path> {
     if dir.is_absolute() {
         return dir
             .strip_prefix(root)
@@ -825,15 +859,7 @@ fn workspace_dir<'a>(root: &Path, mut dir: &'a Path) -> Option<&'a Path> {
     if !dir.starts_with("..") {
         return Some(dir);
     }
-    let mut base = root;
-    while let Ok(rest) = dir.strip_prefix("..") {
-        if base.file_name().is_some() {
-            base = base.parent()?;
-        } else if base.is_relative() {
-            return None;
-        }
-        dir = rest;
-    }
+    let (base, dir) = anchored_dir(root, dir)?;
     let reentry = root.strip_prefix(base).ok()?;
     dir.strip_prefix(reentry).ok()
 }
@@ -964,7 +990,7 @@ impl Dependency {
     fn matches_source(&self, pkg: &Package, packages: &Packages<'_>) -> bool {
         if let Some(path) = &self.path {
             let root = &packages.workspace_root;
-            return pkg.source.is_none() && member_key(root, &pkg.dir) == member_key(root, path);
+            return pkg.source.is_none() && same_package_dir(root, &pkg.dir, path);
         }
         let Some(source) = &pkg.source else {
             return false;
