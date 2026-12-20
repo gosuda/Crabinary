@@ -25,6 +25,7 @@ mod tests;
 
 #[derive(Default)]
 struct Inputs {
+    spellings: Arc<BTreeMap<PathBuf, PathBuf>>,
     physical_root: Option<PathBuf>,
     unverified_scope: bool,
     source_aliases: Vec<(PathBuf, PathBuf)>,
@@ -33,36 +34,104 @@ struct Inputs {
     lookups: HashMap<PathBuf, bool>,
 }
 
+fn disk_target(read: &Path, edit: &Path) -> Option<PathBuf> {
+    let target = edit.canonicalize().ok()?;
+    (read == edit || read.canonicalize().is_ok_and(|actual| actual == target)).then_some(target)
+}
+
+fn overlay_target(mut read: &Path, mut edit: &Path) -> Option<PathBuf> {
+    while edit
+        .symlink_metadata()
+        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    {
+        if read.file_name() != edit.file_name() {
+            return None;
+        }
+        read = read.parent()?;
+        edit = edit.parent()?;
+    }
+    disk_target(read, edit)
+}
+
+fn overlay_parent(path: &Path) -> Option<PathBuf> {
+    let parent = path.parent()?;
+    let mut existing = parent;
+    while existing
+        .symlink_metadata()
+        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+    {
+        existing = existing.parent()?;
+    }
+    let physical = existing.canonicalize().ok()?;
+    if existing == parent {
+        return Some(physical);
+    }
+    Some(normalize_lexically(
+        &physical.join(parent.strip_prefix(existing).ok()?),
+    ))
+}
+
+pub(super) fn same_overlay_entry(read: &Path, opened: &Path) -> bool {
+    read == opened
+        || disk_target(read, opened).is_some()
+        || (read.file_name() == opened.file_name()
+            && overlay_parent(read).is_some_and(|parent| overlay_parent(opened) == Some(parent)))
+}
+
+fn overlay_at<'a>(
+    overlays: &'a HashMap<PathBuf, Arc<str>>,
+    spellings: &BTreeMap<PathBuf, PathBuf>,
+    path: &Path,
+) -> Option<&'a str> {
+    let normalized;
+    let key = if path
+        .components()
+        .any(|c| c == std::path::Component::ParentDir)
+    {
+        normalized = normalize_lexically(path);
+        normalized.as_path()
+    } else {
+        path
+    };
+    let text = overlays.get(key)?;
+    let opened = spellings.get(key).map_or(key, PathBuf::as_path);
+    same_overlay_entry(path, opened).then_some(text.as_ref())
+}
+
 impl Inputs {
-    fn contains_disk_path(&self, read: &Path, edit: &Path) -> bool {
+    fn local_source(
+        &self,
+        read: &Path,
+        edit: &Path,
+        overlays: &HashMap<PathBuf, Arc<str>>,
+    ) -> bool {
         let Some(root) = &self.physical_root else {
             return false;
         };
-        edit.canonicalize().is_ok_and(|target| {
-            target.starts_with(root)
-                && (read == edit || read.canonicalize().is_ok_and(|actual| actual == target))
-        })
-    }
-
-    fn contains_overlay_path(&self, mut read: &Path, mut edit: &Path) -> bool {
-        while edit
-            .symlink_metadata()
-            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-        {
-            if read.file_name() != edit.file_name() {
-                return false;
-            }
-            let (Some(read_parent), Some(edit_parent)) = (read.parent(), edit.parent()) else {
-                return false;
-            };
-            read = read_parent;
-            edit = edit_parent;
-        }
-        self.contains_disk_path(read, edit)
+        let target = if overlays.contains_key(edit) {
+            overlay_target(read, edit)
+        } else {
+            disk_target(read, edit)
+        };
+        target.is_some_and(|path| path.starts_with(root))
     }
 }
 
+fn input_is_current(
+    overlays: &HashMap<PathBuf, Arc<str>>,
+    spellings: &BTreeMap<PathBuf, PathBuf>,
+    path: &Path,
+    expected: SnapshotHash,
+) -> bool {
+    if let Some(text) = overlay_at(overlays, spellings, path) {
+        return (overlays.contains_key(path) && !spellings.contains_key(path))
+            || SnapshotHash::hash_bytes(text.as_bytes()) == expected;
+    }
+    std::fs::read(path).is_ok_and(|bytes| SnapshotHash::hash_bytes(&bytes) == expected)
+}
+
 struct OverlayFileLoader {
+    spellings: Arc<BTreeMap<PathBuf, PathBuf>>,
     inputs: Arc<Mutex<Inputs>>,
     ws_root: PathBuf,
     overlays: Arc<HashMap<PathBuf, Arc<str>>>,
@@ -71,13 +140,11 @@ struct OverlayFileLoader {
 
 impl FileLoader for OverlayFileLoader {
     fn file_exists(&self, path: &Path) -> bool {
-        let norm = normalize_lexically(&self.ws_root.join(path));
-        if self.overlays.contains_key(&norm) {
-            return true;
-        }
-        let exists = self.real.file_exists(path);
+        let spelling = self.ws_root.join(path);
+        let exists = overlay_at(&self.overlays, &self.spellings, &spelling).is_some()
+            || self.real.file_exists(&spelling);
         if let Ok(mut inputs) = self.inputs.lock() {
-            inputs.lookups.insert(norm, exists);
+            inputs.lookups.insert(spelling, exists);
         }
         exists
     }
@@ -88,54 +155,44 @@ impl FileLoader for OverlayFileLoader {
         } else {
             std::borrow::Cow::Owned(self.ws_root.join(path))
         };
-        let norm = normalize_lexically(&spelling);
-        let overlay = self.overlays.get(&norm);
-        let (text, read) = match overlay {
-            Some(text) => (text.to_string(), spelling.as_ref()),
-            None => (self.real.read_file(path)?, path),
+        let text = match overlay_at(&self.overlays, &self.spellings, &spelling) {
+            Some(text) => text.to_owned(),
+            None => self.real.read_file(&spelling)?,
         };
         let hash = SnapshotHash::hash_bytes(text.as_bytes());
         let mut inputs = self
             .inputs
             .lock()
             .map_err(|_| io::Error::other("source tracking failed"))?;
-        if !norm.starts_with(normalize_lexically(&self.ws_root))
-            || norm
-                .components()
-                .any(|c| c == std::path::Component::ParentDir)
-        {
-            inputs.dependencies.insert(norm, hash);
-            return Ok(text);
-        }
-        let local = if overlay.is_some() {
-            inputs.contains_overlay_path(read, &norm)
-        } else {
-            inputs.contains_disk_path(read, &norm)
-        };
-        if local {
-            if read != norm {
-                inputs.source_aliases.push((read.to_owned(), norm.clone()));
+        let norm = normalize_lexically(&spelling);
+        if !norm.starts_with(&self.ws_root) {
+            inputs.dependencies.insert(spelling.into_owned(), hash);
+        } else if inputs.local_source(&spelling, &norm, &self.overlays) {
+            if spelling.as_ref() != norm {
+                inputs
+                    .source_aliases
+                    .push((spelling.into_owned(), norm.clone()));
             }
             inputs.sources.insert(norm, hash);
         } else {
             inputs.unverified_scope = true;
-            inputs.dependencies.insert(norm, hash);
+            inputs.dependencies.insert(spelling.into_owned(), hash);
         }
         Ok(text)
     }
 
     fn read_binary_file(&self, path: &Path) -> io::Result<Arc<[u8]>> {
-        let norm = normalize_lexically(&self.ws_root.join(path));
-        if let Some(text) = self.overlays.get(&norm) {
-            return Ok(Arc::from(text.as_bytes()));
-        }
-        let bytes = self.real.read_binary_file(path)?;
+        let spelling = self.ws_root.join(path);
+        let bytes = match overlay_at(&self.overlays, &self.spellings, &spelling) {
+            Some(text) => Arc::from(text.as_bytes()),
+            None => self.real.read_binary_file(&spelling)?,
+        };
         let hash = SnapshotHash::hash_bytes(&bytes);
         self.inputs
             .lock()
             .map_err(|_| io::Error::other("input tracking failed"))?
             .dependencies
-            .insert(norm, hash);
+            .insert(spelling, hash);
         Ok(bytes)
     }
 
@@ -211,36 +268,33 @@ pub(super) struct SemanticIndex {
 
 impl SemanticIndex {
     pub(super) fn current(&self, overlays: &HashMap<PathBuf, Arc<str>>) -> bool {
-        let local = |read: &Path, edit: &Path| {
-            if overlays.contains_key(edit) {
-                self.inputs.contains_overlay_path(read, edit)
-            } else {
-                self.inputs.contains_disk_path(read, edit)
-            }
-        };
         !self.has_errors
             && !self.inputs.unverified_scope
-            && self
-                .inputs
-                .lookups
-                .iter()
-                .all(|(path, existed)| path.try_exists().is_ok_and(|exists| exists == *existed))
+            && self.inputs.lookups.iter().all(|(path, existed)| {
+                if overlay_at(overlays, &self.inputs.spellings, path).is_some() {
+                    *existed
+                } else {
+                    path.try_exists().is_ok_and(|exists| exists == *existed)
+                }
+            })
             && self
                 .inputs
                 .sources
                 .iter()
                 .chain(&self.inputs.dependencies)
                 .all(|(path, expected)| {
-                    overlays.contains_key(path)
-                        || std::fs::read(path)
-                            .is_ok_and(|bytes| SnapshotHash::hash_bytes(&bytes) == *expected)
+                    input_is_current(overlays, &self.inputs.spellings, path, *expected)
                 })
             && self
                 .inputs
                 .source_aliases
                 .iter()
-                .all(|(read, edit)| local(read, edit))
-            && self.inputs.sources.keys().all(|path| local(path, path))
+                .all(|(read, edit)| self.inputs.local_source(read, edit, overlays))
+            && self
+                .inputs
+                .sources
+                .keys()
+                .all(|path| self.inputs.local_source(path, path, overlays))
     }
 
     fn record_occurrence(&mut self, span: &OverlaySpan, target: DefTargetKey, shorthand: bool) {
@@ -293,10 +347,8 @@ fn semantic_arguments(query: &SemanticQuery<'_>) -> (Vec<String>, bool) {
     }
     let mut unknown_target = false;
     if !has_crate_type {
-        let relative = crate_root
-            .strip_prefix(normalize_lexically(ws_root))
-            .ok()
-            .and_then(Path::to_str);
+        let normalized = normalize_lexically(crate_root);
+        let relative = normalized.strip_prefix(ws_root).ok().and_then(Path::to_str);
         let crate_type = match relative {
             Some("main.rs" | "src/main.rs") => "bin",
             Some("lib.rs" | "src/lib.rs") => "lib",
@@ -326,10 +378,12 @@ pub(super) fn build_semantic_index(
     let diag_sink = Arc::new(Mutex::new(CapturedDiagnostics::default()));
     let diags_for_psess = Arc::clone(&diag_sink);
     let inputs = Arc::new(Mutex::new(Inputs {
+        spellings: Arc::clone(&context.overlay_spellings),
         physical_root: ws_root.canonicalize().ok(),
         ..Inputs::default()
     }));
     let loader = OverlayFileLoader {
+        spellings: Arc::clone(&context.overlay_spellings),
         inputs: Arc::clone(&inputs),
         ws_root: ws_root.to_path_buf(),
         overlays,

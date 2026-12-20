@@ -1263,6 +1263,213 @@ fn resolve_rename_refuses_a_cold_internal_path_mismatch_on_disk_or_under_an_over
     client.shutdown().unwrap();
 }
 
+const ROUTED_ROOT: &str = "link/../lib.rs";
+
+fn root_rename<'a>(ws: &'a Workspace, destination: &str) -> InspectOverlayRequest<'a> {
+    fs::create_dir(ws.0.join("dir")).unwrap();
+    fs::create_dir_all(ws.0.join("sub/dir")).unwrap();
+    for file in ["lib.rs", "sub/lib.rs"] {
+        fs::write(ws.0.join(file), ROUTED_HELPER).unwrap();
+    }
+    std::os::unix::fs::symlink(destination, ws.0.join("link")).unwrap();
+    overlay(
+        ws,
+        ROUTED_HELPER,
+        OverlayQuery::Rename {
+            byte_offset: 7,
+            new_name: "replacement",
+        },
+    )
+}
+
+fn assert_bound_root(client: &mut AdapterClient, req: &InspectOverlayRequest<'_>, file: &Path) {
+    let reply = client.inspect_overlay(req).unwrap();
+    let rename = RenamePayload::from_payload_bytes(&reply.payload).unwrap();
+    assert!(
+        reply.complete && rename.refusal_reason.is_none(),
+        "{rename:?}"
+    );
+    assert_eq!(rename.edits.len(), 1, "{rename:?}");
+    let edit = &rename.edits[0];
+    assert_eq!(Path::new(&edit.file), file);
+    assert_eq!(edit.expected_file_hash, Some(req.overlay_hash));
+    let mut proposed = req.document_text.to_owned();
+    proposed.replace_range(
+        usize::try_from(edit.byte_start).unwrap()..usize::try_from(edit.byte_end).unwrap(),
+        &edit.new_text,
+    );
+    assert_eq!(proposed, "pub fn replacement() {}");
+}
+
+fn retarget_root(ws: &Workspace) {
+    let link = ws.0.join("link");
+    fs::remove_file(&link).unwrap();
+    std::os::unix::fs::symlink("sub/dir", link).unwrap();
+}
+
+fn assert_root_refused(client: &mut AdapterClient, req: &InspectOverlayRequest<'_>) {
+    let root = Path::new(req.workspace_root);
+    assert_eq!(
+        root.join(ROUTED_ROOT).canonicalize().unwrap(),
+        root.join("sub/lib.rs").canonicalize().unwrap()
+    );
+    let reply = client.inspect_overlay(req).unwrap();
+    let rename = RenamePayload::from_payload_bytes(&reply.payload).unwrap();
+    assert!(
+        !reply.complete && rename.refusal_reason.is_some() && rename.edits.is_empty(),
+        "{rename:?}"
+    );
+    for file in ["lib.rs", "sub/lib.rs"] {
+        assert_eq!(fs::read_to_string(root.join(file)).unwrap(), ROUTED_HELPER);
+    }
+}
+
+#[test]
+fn third_diagnostics_use_the_unsaved_routed_root_instead_of_a_clean_disk_alias() {
+    let ws = Workspace::new("diagnostic-root-route");
+    let text = "pub fn f() { let _: bool = 1; }";
+    let req = InspectOverlayRequest {
+        document_path: ROUTED_ROOT,
+        document_text: text,
+        overlay_hash: SnapshotHash::hash_bytes(text.as_bytes()),
+        query: OverlayQuery::SemanticDiagnostics,
+        ..root_rename(&ws, "sub/dir")
+    };
+    let mut client = worker("semantic");
+    let reply = client.inspect_overlay(&req).unwrap();
+    assert!(
+        !reply.complete
+            && reply
+                .diagnostics
+                .iter()
+                .any(|diag| diag.code.as_deref() == Some("E0308") && diag.file.ends_with("lib.rs")),
+        "{reply:?}"
+    );
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn third_rename_rechecks_the_requested_document_even_when_the_open_path_is_normalized() {
+    let ws = Workspace::new("document-route");
+    let mut args = Vec::new();
+    let req = InspectOverlayRequest {
+        rustc_args: list(&["lib.rs"], &mut args),
+        ..root_rename(&ws, "dir")
+    };
+    let mut client = worker("semantic");
+    assert_bound_root(&mut client, &req, &ws.0.join("lib.rs"));
+    let routed = InspectOverlayRequest {
+        document_path: ROUTED_ROOT,
+        ..req
+    };
+    assert_bound_root(&mut client, &routed, &ws.0.join("lib.rs"));
+    retarget_root(&ws);
+    assert_root_refused(&mut client, &routed);
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn third_rename_rechecks_the_explicit_absolute_root_on_warm_reuse() {
+    let ws = Workspace::new("explicit-root-route");
+    let absolute = ws.0.join(ROUTED_ROOT);
+    let mut args = Vec::new();
+    let req = InspectOverlayRequest {
+        rustc_args: list(&[absolute.to_str().unwrap()], &mut args),
+        ..root_rename(&ws, "dir")
+    };
+    let mut client = worker("semantic");
+    assert_bound_root(&mut client, &req, &ws.0.join("lib.rs"));
+    retarget_root(&ws);
+    assert_root_refused(&mut client, &req);
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn third_rename_preserves_the_synced_spelling_until_close_and_reopen() {
+    let ws = Workspace::new("synced-root-route");
+    assert_synced_root_lifetime(&ws, [(ws.0.join(ROUTED_ROOT), 3)]);
+    for history in [
+        [("./lib.rs", 2), (ROUTED_ROOT, 3)],
+        [("./lib.rs", 3), (ROUTED_ROOT, 3)],
+        [(ROUTED_ROOT, 2), ("./lib.rs", 3)],
+    ] {
+        let ws = Workspace::new("multiple-synced-root-routes");
+        assert_synced_root_lifetime(
+            &ws,
+            history.map(|(path, version)| (PathBuf::from(path), version)),
+        );
+    }
+}
+
+fn assert_synced_root_lifetime(ws: &Workspace, history: impl IntoIterator<Item = (PathBuf, i32)>) {
+    let req = root_rename(ws, "dir");
+    let mut client = worker("semantic");
+    for (path, version) in history {
+        client
+            .sync_overlay(&crate::adapter::UnsavedOverlay::new(
+                req.base,
+                req.session_id,
+                req.document_generation,
+                path,
+                version,
+                req.document_text.to_owned(),
+            ))
+            .unwrap();
+    }
+    assert_bound_root(&mut client, &req, &ws.0.join("lib.rs"));
+    retarget_root(ws);
+    assert_root_refused(&mut client, &req);
+    client
+        .close_overlay(req.session_id, req.document_path)
+        .unwrap();
+    assert!(client.inspect_overlay(&req).is_err());
+    let reopened = InspectOverlayRequest {
+        document_generation: req.document_generation + 1,
+        document_version: 1,
+        ..req
+    };
+    assert_bound_root(&mut client, &reopened, &ws.0.join("lib.rs"));
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn third_rename_refuses_cold_document_and_root_mismatches_independently() {
+    let ws = Workspace::new("cold-root-route");
+    let req = root_rename(&ws, "sub/dir");
+    let absolute = ws.0.join(ROUTED_ROOT);
+    let mut args = Vec::new();
+    for request in [
+        InspectOverlayRequest {
+            document_path: absolute.to_str().unwrap(),
+            ..req
+        },
+        InspectOverlayRequest {
+            rustc_args: list(&[ROUTED_ROOT], &mut args),
+            ..req
+        },
+    ] {
+        let mut client = worker("semantic");
+        assert_root_refused(&mut client, &request);
+        client.shutdown().unwrap();
+    }
+}
+
+#[test]
+fn third_rename_accepts_only_matching_virtual_suffixes_without_creating_them() {
+    let ws = Workspace::new("virtual-root-route");
+    let req = InspectOverlayRequest {
+        document_path: "link/../src/lib.rs",
+        ..root_rename(&ws, "dir")
+    };
+    let mut client = worker("semantic");
+    assert_bound_root(&mut client, &req, &ws.0.join("src/lib.rs"));
+    retarget_root(&ws);
+    assert_root_refused(&mut client, &req);
+    assert!(!ws.0.join("src").exists());
+    assert!(!ws.0.join("sub/src").exists());
+    client.shutdown().unwrap();
+}
+
 #[test]
 fn pinned_rename_does_not_treat_a_dangling_link_as_a_new_document() {
     let ws = Workspace::new("rename-dangling");

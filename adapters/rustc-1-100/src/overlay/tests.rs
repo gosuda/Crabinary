@@ -133,6 +133,341 @@ fn sync_revision(
     )
 }
 
+fn assert_dependency_diagnostics(
+    state: &mut OverlaySessionState,
+    workspace: &Path,
+    source: &str,
+    expected: Option<&str>,
+) {
+    let request = inspect_req(
+        1,
+        1,
+        workspace.to_str().unwrap(),
+        source,
+        true,
+        empty_str_list(),
+        OverlayQuery::SemanticDiagnostics,
+    );
+    let AdapterResponse::OverlayResult {
+        complete,
+        diagnostics,
+        ..
+    } = state.inspect_overlay(&request).unwrap()
+    else {
+        panic!("expected semantic diagnostics");
+    };
+    assert_eq!(complete, expected.is_none(), "{diagnostics:?}");
+    if let Some(code) = expected {
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| d.severity == 1 && d.code.as_deref() == Some(code)),
+            "expected {code}: {diagnostics:?}"
+        );
+    } else {
+        assert_eq!(diagnostics, []);
+    }
+}
+
+#[test]
+fn third_warm_include_bytes_follows_changes_and_restoration_beyond_link_parent() {
+    let _guard = TEST_COMPILER_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tmp = TempTestDir::new("include-link-parent");
+    let source = r#"pub const DATA: &[u8; 3] = include_bytes!("link/../data");"#;
+    tmp.write("src/data", "abc");
+    std::fs::create_dir_all(tmp.path().join("src/other/sub")).unwrap();
+    std::os::unix::fs::symlink("other/sub", tmp.path().join("src/link")).unwrap();
+    let mut state = OverlaySessionState::default();
+    for (contents, expected) in [("abc", None), ("abcd", Some("E0308")), ("abc", None)] {
+        tmp.write("src/other/data", contents);
+        assert_dependency_diagnostics(&mut state, tmp.path(), source, expected);
+    }
+}
+
+#[test]
+fn third_warm_include_bytes_rechecks_link_target_despite_unrelated_overlay() {
+    let _guard = TEST_COMPILER_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tmp = TempTestDir::new("include-link-overlay");
+    let source = r#"pub const DATA: &[u8; 3] = include_bytes!("link/../data");"#;
+    tmp.write("src/data", "disk");
+    tmp.write("src/other/data", "longer");
+    std::fs::create_dir_all(tmp.path().join("src/other/sub")).unwrap();
+    std::fs::create_dir(tmp.path().join("src/sub")).unwrap();
+    let link = tmp.path().join("src/link");
+    let mut state = OverlaySessionState::default();
+    let overlay = InspectOverlayRequest {
+        document_path: "src/data",
+        ..inspect_req(
+            2,
+            1,
+            tmp.path().to_str().unwrap(),
+            "abc",
+            true,
+            empty_str_list(),
+            OverlayQuery::SyntaxDiagnostics,
+        )
+    };
+    sync_revision(&mut state, &overlay).unwrap();
+    for (target, expected) in [("sub", None), ("other/sub", Some("E0308")), ("sub", None)] {
+        std::os::unix::fs::symlink(target, &link).unwrap();
+        assert_dependency_diagnostics(&mut state, tmp.path(), source, expected);
+        std::fs::remove_file(&link).unwrap();
+    }
+}
+
+#[test]
+fn third_warm_include_bytes_uses_the_exact_open_spelling_beyond_link_parent() {
+    let _guard = TEST_COMPILER_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tmp = TempTestDir::new("include-open-link-parent");
+    let source = r#"pub const DATA: &[u8; 3] = include_bytes!("link/../data");"#;
+    tmp.write("src/data", "disk");
+    tmp.write("src/other/data", "abc");
+    std::fs::create_dir_all(tmp.path().join("src/other/sub")).unwrap();
+    std::os::unix::fs::symlink("other/sub", tmp.path().join("src/link")).unwrap();
+    let mut state = OverlaySessionState::default();
+    let path = "src/link/../data";
+    state
+        .sync_overlay(9, (1, 1), SnapshotHash::hash_bytes(b"abcd"), path, "abcd")
+        .unwrap();
+    for _ in 0..2 {
+        assert_dependency_diagnostics(&mut state, tmp.path(), source, Some("E0308"));
+    }
+    state.close_overlay(9, path).unwrap();
+    assert_dependency_diagnostics(&mut state, tmp.path(), source, None);
+}
+
+#[test]
+fn third_warm_include_bytes_keeps_the_open_entry_when_its_leaf_link_dangles() {
+    let _guard = TEST_COMPILER_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tmp = TempTestDir::new("include-dangling-leaf");
+    let source = r#"pub const DATA: &[u8; 3] = include_bytes!("sub/../data");"#;
+    tmp.write("src/payload", "disk");
+    std::fs::create_dir(tmp.path().join("src/sub")).unwrap();
+    std::os::unix::fs::symlink("payload", tmp.path().join("src/data")).unwrap();
+    let mut state = OverlaySessionState::default();
+    state
+        .sync_overlay(
+            9,
+            (1, 1),
+            SnapshotHash::hash_bytes(b"abc"),
+            "src/data",
+            "abc",
+        )
+        .unwrap();
+    assert_dependency_diagnostics(&mut state, tmp.path(), source, None);
+    std::fs::remove_file(tmp.path().join("src/payload")).unwrap();
+    assert_dependency_diagnostics(&mut state, tmp.path(), source, None);
+    state.close_overlay(9, "src/data").unwrap();
+    let request = inspect_req(
+        1,
+        1,
+        tmp.path().to_str().unwrap(),
+        source,
+        true,
+        empty_str_list(),
+        OverlayQuery::SemanticDiagnostics,
+    );
+    let AdapterResponse::OverlayResult {
+        complete,
+        diagnostics,
+        ..
+    } = state.inspect_overlay(&request).unwrap()
+    else {
+        panic!("expected semantic diagnostics");
+    };
+    assert!(
+        !complete
+            && diagnostics.iter().any(|diagnostic| diagnostic.severity == 1
+                && diagnostic.message.contains("couldn't read")
+                && diagnostic.message.contains("data")),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn third_warm_include_bytes_reports_incomplete_when_open_spellings_diverge() {
+    let _guard = TEST_COMPILER_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tmp = TempTestDir::new("include-divergent-spellings");
+    tmp.write("src/data", "disk");
+    tmp.write("src/other/data", "abc");
+    std::fs::create_dir_all(tmp.path().join("src/other/sub")).unwrap();
+    std::os::unix::fs::symlink("other/sub", tmp.path().join("src/link")).unwrap();
+    let request = inspect_req(
+        1,
+        1,
+        tmp.path().to_str().unwrap(),
+        r#"pub const DATA: &[u8; 3] = include_bytes!("link/../data");"#,
+        true,
+        empty_str_list(),
+        OverlayQuery::SemanticDiagnostics,
+    );
+    for paths in [
+        ["src/data", "src/link/../data"],
+        ["src/link/../data", "src/data"],
+    ] {
+        let mut state = OverlaySessionState::default();
+        for path in paths {
+            state
+                .sync_overlay(
+                    request.session_id,
+                    (1, 1),
+                    SnapshotHash::hash_bytes(b"abcd"),
+                    path,
+                    "abcd",
+                )
+                .unwrap();
+        }
+        assert!(
+            matches!(state.inspect_overlay(&request).unwrap(), AdapterResponse::OverlayResult { complete: false, diagnostics, .. } if diagnostics.is_empty())
+        );
+    }
+}
+
+#[test]
+fn third_diagnostics_read_the_open_spelling_of_explicit_and_inferred_crate_roots() {
+    let _guard = TEST_COMPILER_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tmp = TempTestDir::new("routed-crate-root");
+    tmp.write("src/lib.rs", "pub const N: u8 = 1;");
+    tmp.write("src/other/lib.rs", "pub const N: u8 = 2;");
+    std::fs::create_dir_all(tmp.path().join("src/other/sub")).unwrap();
+    std::os::unix::fs::symlink("other/sub", tmp.path().join("src/link")).unwrap();
+    let path = "src/link/../lib.rs";
+    for args in [&["--crate-type=lib", path][..], &["--crate-type=lib"][..]] {
+        let mut buf = Vec::new();
+        let request = InspectOverlayRequest {
+            document_path: path,
+            ..inspect_req(
+                1,
+                1,
+                tmp.path().to_str().unwrap(),
+                "pub const N: u8 = false;",
+                true,
+                str_list_view(args, &mut buf),
+                OverlayQuery::SemanticDiagnostics,
+            )
+        };
+        let AdapterResponse::OverlayResult {
+            complete,
+            diagnostics,
+            ..
+        } = OverlaySessionState::default()
+            .inspect_overlay(&request)
+            .unwrap()
+        else {
+            panic!("expected semantic diagnostics");
+        };
+        assert!(
+            !complete
+                && diagnostics.iter().any(|d| d.severity == 1
+                    && d.code.as_deref() == Some("E0308")
+                    && d.file.ends_with("lib.rs")),
+            "{args:?}: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn third_same_revision_inspect_refuses_divergent_include_bytes_spellings() {
+    let _guard = TEST_COMPILER_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tmp = TempTestDir::new("include-divergent-inspect");
+    tmp.write(
+        "src/lib.rs",
+        r#"pub const DATA: &[u8; 3] = include_bytes!("link/../data");"#,
+    );
+    tmp.write("src/data", "disk");
+    std::fs::create_dir_all(tmp.path().join("src/other/sub")).unwrap();
+    std::os::unix::fs::symlink("other/sub", tmp.path().join("src/link")).unwrap();
+    let mut buf = Vec::new();
+    let request = InspectOverlayRequest {
+        document_path: "src/link/../data",
+        ..inspect_req(
+            1,
+            1,
+            tmp.path().to_str().unwrap(),
+            "abcd",
+            true,
+            str_list_view(&["--crate-type=lib", "src/lib.rs"], &mut buf),
+            OverlayQuery::SemanticDiagnostics,
+        )
+    };
+    let mut state = OverlaySessionState::default();
+    sync_revision(
+        &mut state,
+        &InspectOverlayRequest {
+            document_path: "src/data",
+            ..request
+        },
+    )
+    .unwrap();
+    for contents in ["abc", "ab"] {
+        tmp.write("src/other/data", contents);
+        let AdapterResponse::OverlayResult {
+            complete,
+            diagnostics,
+            ..
+        } = state.inspect_overlay(&request).unwrap()
+        else {
+            panic!("expected semantic diagnostics");
+        };
+        assert!(
+            !complete && diagnostics.is_empty(),
+            "{contents}: {diagnostics:?}"
+        );
+    }
+}
+
+#[test]
+fn third_warm_module_lookup_observes_second_candidate_beyond_link_parent() {
+    let _guard = TEST_COMPILER_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tmp = TempTestDir::new("module-link-parent");
+    let source = r#"#[path = "link/.."] pub mod group { pub mod choice; }"#;
+    std::fs::create_dir_all(tmp.path().join("src/other/sub")).unwrap();
+    std::os::unix::fs::symlink("other/sub", tmp.path().join("src/link")).unwrap();
+    tmp.write("src/other/choice.rs", "pub const VALUE: u8 = 1;");
+    std::os::unix::fs::symlink("other/choice.rs", tmp.path().join("src/choice.rs")).unwrap();
+    let mut state = OverlaySessionState::default();
+    assert_dependency_diagnostics(&mut state, tmp.path(), source, None);
+    let second = tmp.write("src/other/choice/mod.rs", "pub const VALUE: u8 = 2;");
+    assert_dependency_diagnostics(&mut state, tmp.path(), source, Some("E0761"));
+    std::fs::remove_file(second).unwrap();
+    assert_dependency_diagnostics(&mut state, tmp.path(), source, None);
+}
+
+#[test]
+fn third_warm_external_include_rechecks_text_beyond_link_parent() {
+    let _guard = TEST_COMPILER_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let tmp = TempTestDir::new("external-include-link-parent");
+    let workspace = tmp.path().join("workspace");
+    std::fs::create_dir_all(workspace.join("src")).unwrap();
+    let source = r#"pub const VALUE: u8 = include!("../../link/../value.rs");"#;
+    tmp.write("value.rs", "42");
+    std::fs::create_dir_all(tmp.path().join("other/sub")).unwrap();
+    std::os::unix::fs::symlink("other/sub", tmp.path().join("link")).unwrap();
+    let mut state = OverlaySessionState::default();
+    for (contents, expected) in [("42", None), ("false", Some("E0308")), ("42", None)] {
+        tmp.write("other/value.rs", contents);
+        assert_dependency_diagnostics(&mut state, &workspace, source, expected);
+    }
+}
+
 fn alias_fixture(tmp: &TempTestDir) -> (InspectOverlayRequest<'_>, InspectOverlayRequest<'_>) {
     let ws = tmp.path().to_str().unwrap();
     let lib = "mod helper;\npub fn caller() -> i32 { helper::value() }\n";
