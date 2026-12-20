@@ -184,25 +184,14 @@ impl PackageSources<'_> {
         invocation: &Path,
         fetch_if_missing: bool,
     ) -> Result<Vec<DependencyManifestPath>, CrabinaryError> {
-        let manifest = self.config.workspace.join("Cargo.toml");
         let path = self.config.workspace.join("Cargo.lock");
-        let can_fetch = fetch_if_missing && manifest.is_file();
         if !path.is_file() {
-            if !fetch_if_missing {
-                return Ok(Vec::new());
-            }
-            if !can_fetch {
+            if fetch_if_missing {
                 return Err(invalid(
-                    "cannot generate a missing Cargo.lock without Cargo.toml",
+                    "complete Cargo layout requires an existing Cargo.lock",
                 ));
             }
-            run_cargo_subcommand(
-                &["generate-lockfile", "--manifest-path"],
-                &manifest,
-                self.home.selected,
-                invocation,
-            )?;
-            self.check_home()?;
+            return Ok(Vec::new());
         }
         let text = fs::read_to_string(&path)
             .map_err(|err| CrabinaryError::io_path("read Cargo.lock", &path, err))?;
@@ -211,7 +200,8 @@ impl PackageSources<'_> {
         if !fetch_if_missing || !inventory.needs_fetch()? {
             return Ok(inventory.manifests);
         }
-        if !can_fetch {
+        let manifest = self.config.workspace.join("Cargo.toml");
+        if !manifest.is_file() {
             return Err(invalid(
                 "cannot fetch a missing registry package without Cargo.toml",
             ));
@@ -221,12 +211,7 @@ impl PackageSources<'_> {
                 locked_checksum(package)?;
             }
         }
-        run_cargo_subcommand(
-            &["fetch", "--locked", "--manifest-path"],
-            &manifest,
-            self.home.selected,
-            invocation,
-        )?;
+        fetch_locked(&manifest, self.home.selected, invocation)?;
         self.check_home()?;
         let inventory = self.resolve(&lock)?;
         if inventory.needs_fetch()? {
@@ -423,20 +408,20 @@ fn matching_manifest(
     Ok((name_matches && version == package.version.as_str()).then_some(path))
 }
 
-fn run_cargo_subcommand(
-    args_prefix: &[&str],
+fn fetch_locked(
     manifest_path: &Path,
     cargo_home: &Path,
     invocation: &Path,
 ) -> Result<(), CrabinaryError> {
     let output = Command::new("cargo")
         .current_dir(invocation)
-        .args(args_prefix)
+        .args(["fetch", "--locked", "--offline", "--manifest-path"])
         .arg(
             fs::canonicalize(manifest_path)
                 .map_err(|err| CrabinaryError::io_path("resolve manifest", manifest_path, err))?,
         )
         .env("CARGO_HOME", cargo_home)
+        .env("CARGO_NET_OFFLINE", "true")
         .output()
         .map_err(|err| CrabinaryError::io_path("run cargo", manifest_path, err))?;
     if !output.status.success() {
@@ -523,6 +508,35 @@ mod tests {
         ));
         assert!(!tmp.path().join("Cargo.lock").try_exists().unwrap());
         assert!(!tmp.path().join("home").try_exists().unwrap());
+    }
+
+    #[test]
+    fn discovery_never_generates_a_missing_lock_for_a_valid_project() {
+        let tmp = TempTestDir::new("missing-project-lock");
+        tmp.write(
+            "Cargo.toml",
+            "[workspace]\n[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n",
+        );
+        tmp.write("src/lib.rs", "pub fn run() {}\n");
+        fs::create_dir(tmp.path().join("home")).unwrap();
+        let lock = tmp.path().join("Cargo.lock");
+        let probe = |fetch| probe_cargo_layout(tmp.path().to_str().unwrap(), Some("home"), fetch);
+
+        let AdapterResponse::CargoLayout { manifests, .. } = probe(false).unwrap() else {
+            panic!("expected inventory")
+        };
+        assert_eq!(manifests, []);
+        assert!(!lock.try_exists().unwrap());
+
+        let required = probe(true);
+        assert!(!lock.try_exists().unwrap());
+        assert!(matches!(
+            required,
+            Err(CrabinaryError::InvalidInput {
+                context: "Cargo source",
+                detail,
+            }) if detail.contains("Cargo.lock")
+        ));
     }
 
     fn marked_registry(tmp: &TempTestDir) -> PathBuf {
@@ -1276,6 +1290,7 @@ mod tests {
         let vendored = Command::new(env!("CARGO"))
             .current_dir(ws)
             .env("CARGO_HOME", &home)
+            .env("CARGO_NET_OFFLINE", "true")
             .args(["vendor", "--offline", "--respect-source-config"])
             .output()
             .unwrap();
