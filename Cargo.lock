@@ -102,7 +102,6 @@ dependencies = [
  "blake3",
  "crabinary",
  "rustix",
- "thiserror",
 ]
 
 [[package]]
