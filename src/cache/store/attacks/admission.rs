@@ -665,6 +665,159 @@ fn interrupt_staged_enrichment(
 }
 
 #[test]
+fn admission_journal_rejects_substituted_successors_before_resolving_reads() {
+    let mut failures = Vec::new();
+    for (fault, matching) in [
+        ("same-key", true),
+        ("same-key", false),
+        ("same-bytes", true),
+        ("same-bytes", false),
+    ] {
+        let store = sandbox();
+        let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+        publish(&store, &sample()).unwrap();
+        drop(lookup(&store).outcome.into_stored().unwrap());
+        let enriched = interrupted_enrichment(&store, sample());
+        let healthy = lookup(&store).outcome.into_stored().unwrap();
+        assert_eq!(healthy.manifest(), &enriched);
+        assert_eq!(
+            healthy.read_optional_artifact(&enriched.artifacts[0]),
+            ReadOutcome::Stored(PAYLOAD.to_vec())
+        );
+        drop(healthy);
+
+        let live = store.manifest_path(enriched.k1, enriched.generation_key());
+        let journal = live.with_extension("enrich");
+        substitute(&store, &enriched, fault);
+        let evidence = snapshot_journal(&journal);
+        let reopened = GenerationStore::open(store.root().to_owned()).unwrap();
+        let mut resolved = false;
+        let result = reopened.lookup_k1(request(), &mut |entry: &DepReadEntry<'_>| {
+            resolved = true;
+            Some(if matching { entry.value_hash } else { None })
+        });
+        let (hit, comparison) = match result {
+            Ok(found) => (found.outcome.is_stored(), found.comparison.is_some()),
+            Err(CrabinaryError::CacheCorrupt { .. }) => (false, false),
+            Err(error) => panic!("{error:?}"),
+        };
+        assert_eq!(snapshot_journal(&journal), evidence);
+        if resolved || hit || comparison {
+            failures.push((fault, matching, resolved, hit, comparison));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "unsafe (fault, matched, resolved, hit, comparison): {failures:?}"
+    );
+}
+
+#[test]
+fn journal_requires_published_evidence_for_an_optional_omission() {
+    let mut failures = Vec::new();
+    for (published, matching) in [(false, true), (false, false), (true, true), (true, false)] {
+        let store = sandbox();
+        let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+        let omitted = if published {
+            pending_optional_pair(&store, &[NAMES]).1
+        } else {
+            let original = sample();
+            publish(&store, &original).unwrap();
+            drop(lookup(&store).outcome.into_stored().unwrap());
+            let mut enriched = interrupted_enrichment(&store, original);
+            let intact = lookup(&store).outcome.into_stored().unwrap();
+            assert_eq!(intact.manifest(), &enriched);
+            assert_eq!(
+                intact.read_optional_artifact(&enriched.artifacts[1]),
+                ReadOutcome::Stored(NAMES.to_vec())
+            );
+            drop(intact);
+
+            let names = &mut enriched.artifacts[1];
+            fs::remove_file(store.blob_path(names.blob_digest)).unwrap();
+            names.optional_omitted = true;
+            names.blob_digest = SnapshotHash::ZERO;
+            names.byte_len = 0;
+            enriched
+        };
+        substitute(&store, &omitted, "same-bytes");
+        let reopened = GenerationStore::open(store.root().to_owned()).unwrap();
+        let mut resolved = false;
+        let result = reopened.lookup_k1(request(), &mut |entry: &DepReadEntry<'_>| {
+            resolved = true;
+            Some(if matching { entry.value_hash } else { None })
+        });
+        let (hit, comparison) = match result {
+            Ok(found) => (found.outcome.is_stored(), found.comparison.is_some()),
+            Err(CrabinaryError::CacheCorrupt { .. }) => (false, false),
+            Err(error) => panic!("{error:?}"),
+        };
+        if resolved || hit || comparison {
+            failures.push((published, matching, resolved, hit, comparison));
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "unsafe (published, matched, resolved, hit, comparison): {failures:?}"
+    );
+}
+
+#[test]
+fn admission_journal_rechecks_pinned_parent_after_resolving_child_reads() {
+    let store = sandbox();
+    let _cleanup = std::mem::DropGuard::new(store.root(), |p| fs::remove_dir_all(p).unwrap());
+    publish(&store, &sample()).unwrap();
+    drop(lookup(&store).outcome.into_stored().unwrap());
+    let enriched = interrupted_enrichment(&store, sample());
+    let parent = lookup(&store).outcome.into_stored().unwrap();
+    let parents = [&parent];
+    let (plan, record) = child(&parents);
+    publish_child(&store, plan, &record);
+
+    let live = store.manifest_path(enriched.k1, enriched.generation_key());
+    let inode = fs::metadata(&live).unwrap().ino();
+    let bytes = enriched.to_bytes().unwrap();
+    let journal = live.with_extension("enrich");
+    let evidence = snapshot_journal(&journal);
+    let (name, _) = evidence.iter().find(|(_, data)| *data == bytes).unwrap();
+    let successor = journal.join(name);
+    let forged = journal.join(hash(b"unrelated").to_string());
+    let mut admitted = Vec::new();
+    for matching in [true, false] {
+        let result = store.lookup_k1(plan, &mut |entry: &DepReadEntry<'_>| {
+            fs::rename(&successor, &forged).unwrap();
+            Some(if matching { entry.value_hash } else { None })
+        });
+        assert_eq!(fs::metadata(&live).unwrap().ino(), inode);
+        assert_eq!(fs::read(&live).unwrap(), bytes);
+        fs::rename(&forged, &successor).unwrap();
+        assert_eq!(snapshot_journal(&journal), evidence);
+        match result {
+            Ok(found) => {
+                if found.outcome.is_stored() || found.comparison.is_some() {
+                    admitted.push(matching);
+                }
+            }
+            Err(CrabinaryError::CacheCorrupt { .. }) => {}
+            Err(error) => panic!("{error:?}"),
+        }
+        let restored = lookup(&store).outcome.into_stored().unwrap();
+        assert_eq!(restored.manifest(), &enriched);
+        let child = store
+            .lookup_k1(plan, &mut |entry: &DepReadEntry<'_>| Some(entry.value_hash))
+            .unwrap()
+            .outcome
+            .into_stored()
+            .unwrap();
+        assert_eq!(
+            child.read_optional_artifact(&record.artifacts[0]),
+            ReadOutcome::Stored(b"children".to_vec())
+        );
+    }
+    assert!(admitted.is_empty(), "granted (matched): {admitted:?}");
+}
+
+#[test]
 fn third_exact_retry_retires_only_the_interrupted_enrichments_predecessor() {
     for missing in [true, false] {
         let store = sandbox();

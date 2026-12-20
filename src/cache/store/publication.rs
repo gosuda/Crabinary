@@ -24,11 +24,27 @@ pub(super) struct PendingEnrichment {
     pub(super) successor: GenerationManifest,
     pin: ManifestPin,
     proposed: PathBuf,
-    prior: SnapshotHash,
-    intermediate: Option<(SnapshotHash, bool)>,
+    prior: ManifestPin,
+    intermediate: Option<(ManifestPin, bool)>,
     covered: bool,
     omission: Option<(GenerationManifest, ManifestPin)>,
-    covering: Option<(GenerationManifest, ManifestPin, bool)>,
+    covering: Option<OmissionTarget>,
+}
+
+struct OmissionTarget {
+    record: GenerationManifest,
+    pin: ManifestPin,
+    path: PathBuf,
+    covers_previous: bool,
+}
+
+fn first_omission(
+    journal: &Path,
+    successor: &ManifestPin,
+    incoming: &ManifestPin,
+) -> Result<PathBuf, CrabinaryError> {
+    let stamp = conflict::fingerprint(successor, incoming)?;
+    Ok(journal.join(format!("{stamp}.published")))
 }
 
 pub(super) enum PublishError {
@@ -408,7 +424,7 @@ impl PendingEnrichment {
                 || self
                     .covering
                     .as_ref()
-                    .is_some_and(|(record, _, _)| !covers_outputs(record, manifest))
+                    .is_some_and(|target| !covers_outputs(&target.record, manifest))
             {
                 return Err(invalid("replacement omits recorded covering outputs").into());
             }
@@ -419,8 +435,8 @@ impl PendingEnrichment {
                 }
                 .into());
             }
-            self.install_omission(staged, dst, pin)?;
-            (pin, PublishOutcome::Published { k1, gen_key })
+            let installed = self.install_omission(staged, dst, pin)?;
+            (installed, PublishOutcome::Published { k1, gen_key })
         };
         if !installed.current(dst)? {
             return Err(invalid("replacement changed during enrichment recovery").into());
@@ -430,8 +446,12 @@ impl PendingEnrichment {
                 || self
                     .omission
                     .as_ref()
-                    .is_none_or(|(_, current)| current.digest != self.prior);
-            self.transfer_witnesses(dst, installed.digest, transfer_prior.then_some(self.prior))?;
+                    .is_none_or(|(_, current)| current.digest != self.prior.digest);
+            self.transfer_witnesses(
+                dst,
+                installed.digest,
+                transfer_prior.then_some(self.prior.digest),
+            )?;
             store
                 .retire_enrichment(dst, gen_key)
                 .map_err(PublishError::Write)?;
@@ -451,8 +471,8 @@ impl PendingEnrichment {
         let gen_key = manifest.generation_key();
         let dst = staged.store.manifest_path(k1, gen_key);
         if current.digest == pin.digest {
-            if let Some((_, recorded, _)) = &self.covering
-                && (recorded.digest != pin.digest || !recorded.current(&dst)?)
+            if let Some(target) = &self.covering
+                && (target.pin.digest != pin.digest || !target.pin.current(&dst)?)
             {
                 return Err(invalid("covering replacement changed during repair").into());
             }
@@ -462,9 +482,10 @@ impl PendingEnrichment {
         if !covers_outputs(omitted, manifest) || !omission_of(manifest.clone(), &self.successor) {
             return Err(invalid("replacement differs from pending omission").into());
         }
-        if let Some((_, recorded, _)) = &self.covering
-            && recorded.digest != pin.digest
-            && (!self.covered || !recorded.current(&dst)?)
+        if self.intermediate.is_some()
+            && let Some(target) = &self.covering
+            && target.pin.digest != pin.digest
+            && (!self.covered || !target.pin.current(&dst)?)
         {
             return Err(invalid("covering replacement changed during repair").into());
         }
@@ -480,10 +501,11 @@ impl PendingEnrichment {
         if same_file(&self.pin.file, dst)? {
             return Ok(Some((&self.successor, &self.pin)));
         }
-        if let Some((record, pin, true)) = &self.covering
-            && pin.current(dst)?
+        if let Some(target) = &self.covering
+            && target.covers_previous
+            && target.pin.current(dst)?
         {
-            return Ok(Some((record, pin)));
+            return Ok(Some((&target.record, &target.pin)));
         }
         Ok(None)
     }
@@ -496,31 +518,13 @@ impl PendingEnrichment {
     ) -> Result<[Option<SnapshotHash>; 3], CrabinaryError> {
         let witnesses = [
             prior,
-            self.intermediate.map(|(digest, _)| digest),
-            self.covering.as_ref().map(|(_, pin, _)| pin.digest),
+            self.intermediate.as_ref().map(|(pin, _)| pin.digest),
+            self.covering.as_ref().map(|target| target.pin.digest),
         ];
         for digest in witnesses.into_iter().flatten() {
             transfer_idle_reader(dst, digest, next)?;
         }
         Ok(witnesses)
-    }
-
-    fn reconcile_omission(&self, dst: &Path, current: &ManifestPin) -> Result<(), CrabinaryError> {
-        let Some((mid, _)) = self
-            .intermediate
-            .filter(|(digest, _)| *digest != current.digest)
-        else {
-            return Ok(());
-        };
-        if !current.current(dst)? {
-            return Err(invalid("omission changed during enrichment recovery"));
-        }
-        if let Some((_, recorded, _)) = &self.covering
-            && (recorded.digest != current.digest || !recorded.current(dst)?)
-        {
-            return Err(invalid("covering replacement changed during repair"));
-        }
-        transfer_idle_reader(dst, mid, current.digest)
     }
 
     fn restore(&self, staged: &StagedGeneration<'_>, dst: &Path) -> Result<(), PublishError> {
@@ -530,7 +534,7 @@ impl PendingEnrichment {
                 .map_err(PublishError::Write)
         };
         if let Some((_, current)) = &self.omission {
-            self.reconcile_omission(dst, current)?;
+            self.pin_omission_witness(staged, dst, current)?;
             let prior = reader_path(dst, current.digest);
             let reader = idle_reader(&prior)?;
             let restored = staged.staging_dir.join("restored.manifest");
@@ -538,12 +542,6 @@ impl PendingEnrichment {
             if !current.current(dst)? {
                 return Err(invalid("omission changed during enrichment recovery").into());
             }
-            let witness = staged.staging_dir.join("omission.witness");
-            fs::hard_link(dst, &witness)
-                .map_err(|err| CrabinaryError::io_path("pin omission witness", dst, err))
-                .map_err(PublishError::Write)?;
-            replace(&witness, &dst.with_extension("enrich").join("omission"))
-                .map_err(PublishError::Write)?;
             replace(&restored, dst).map_err(PublishError::Write)?;
             if !self.pin.current(dst)? {
                 return Err(invalid("restored enrichment changed during transfer").into());
@@ -555,21 +553,20 @@ impl PendingEnrichment {
         }
     }
 
-    fn install_omission(
-        &self,
+    fn install_omission<'a>(
+        &'a self,
         staged: &StagedGeneration<'_>,
         dst: &Path,
-        incoming: &ManifestPin,
-    ) -> Result<(), PublishError> {
+        incoming: &'a ManifestPin,
+    ) -> Result<&'a ManifestPin, PublishError> {
         let store = staged.store;
         let k1 = self.successor.k1;
         let key = self.successor.generation_key();
         let _reader = idle_reader(&reader_path(dst, self.pin.digest))?;
-        if let Some((_, recorded, _)) = &self.covering {
-            if recorded.digest != incoming.digest {
-                return Err(invalid("covering replacement changed during repair").into());
-            }
-            self.pin_covering_target(staged, dst, incoming)?;
+        if let Some(target) = &self.covering
+            && target.pin.digest != incoming.digest
+        {
+            return Err(invalid("covering replacement changed during repair").into());
         }
         if manifest_metadata(dst)?.is_some() {
             if !self.pin.current(dst)? {
@@ -586,11 +583,30 @@ impl PendingEnrichment {
             };
             artifact_failure(error)?;
         }
-        let tmp = staged.staging_dir.join("manifest.tmp");
-        rustix::fs::renameat_with(CWD, &tmp, CWD, dst, RenameFlags::NOREPLACE)
-            .map_err(|err| CrabinaryError::io_path("publish generation", dst, err.into()))
+        let prepared;
+        let (path, installed) = if let Some(target) = &self.covering {
+            (&target.path, &target.pin)
+        } else {
+            let journal = dst.with_extension("enrich");
+            prepared = if self.intermediate.is_some() {
+                journal.join("covering")
+            } else {
+                first_omission(&journal, &self.pin, incoming)?
+            };
+            fs::hard_link(staged.staging_dir.join("manifest.tmp"), &prepared)
+                .map_err(|err| CrabinaryError::io_path("pin pending omission", &prepared, err))
+                .map_err(PublishError::Write)?;
+            (&prepared, incoming)
+        };
+        sync_parent(path).map_err(PublishError::Write)?;
+        if !installed.current(path)? {
+            return Err(invalid("pending omission changed during repair").into());
+        }
+        fs::hard_link(path, dst)
+            .map_err(|err| CrabinaryError::io_path("publish generation", dst, err))
             .map_err(PublishError::Write)?;
-        sync_parent(dst).map_err(PublishError::Write)
+        sync_parent(dst).map_err(PublishError::Write)?;
+        Ok(installed)
     }
 
     pub(super) fn install_covering(
@@ -652,18 +668,27 @@ impl PendingEnrichment {
         current: &ManifestPin,
     ) -> Result<(), PublishError> {
         let witness_path = dst.with_extension("enrich").join("omission");
-        if manifest_metadata(&witness_path)?.is_some() {
+        if !current.current(dst)? {
+            return Err(invalid("omission changed during enrichment recovery").into());
+        }
+        if let Some((mid, _)) = &self.intermediate {
             if current.current(&witness_path)? {
                 return sync_parent(&witness_path).map_err(PublishError::Write);
             }
-            let Some((_, recorded, _)) = &self.covering else {
-                return Err(invalid("pending omission witness changed during repair").into());
-            };
-            if !recorded.current(dst)? {
+            if !mid.current(&witness_path)? {
                 return Err(invalid("pending omission witness changed during repair").into());
             }
-            self.reconcile_omission(dst, current)?;
         }
+        let Some(target) = &self.covering else {
+            return Err(invalid("missing pending omission witness").into());
+        };
+        if target.pin.digest != current.digest || !current.current(&target.path)? {
+            return Err(invalid("covering replacement changed during repair").into());
+        }
+        let Some((mid, _)) = &self.intermediate else {
+            return replace(&target.path, &witness_path).map_err(PublishError::Write);
+        };
+        transfer_idle_reader(dst, mid.digest, current.digest)?;
         let witness = staged.staging_dir.join("omission.witness");
         fs::hard_link(dst, &witness)
             .map_err(|err| CrabinaryError::io_path("pin omission witness", dst, err))
@@ -726,20 +751,26 @@ impl PendingEnrichment {
         k1: SnapshotHash,
         key: SnapshotHash,
         replacement: Option<&GenerationManifest>,
-    ) -> Result<(Self, ManifestPin), CrabinaryError> {
+    ) -> Result<Self, CrabinaryError> {
         check_private_dir(pending)?;
         let corrupt = || untraceable_enrichment(key);
         let previous = pending.join("previous");
         let witness_path = pending.join("omission");
         let covering_path = pending.join("covering");
         let mut proposed = None;
+        let mut target = None;
         for entry in entries(pending)? {
             let path = entry?.path();
-            if path != previous
-                && path != witness_path
-                && path != covering_path
-                && proposed.replace(path).is_some()
-            {
+            if path == previous || path == witness_path {
+                continue;
+            }
+            let published = path.extension().is_some_and(|ext| ext == "published");
+            let slot = if path == covering_path || published {
+                &mut target
+            } else {
+                &mut proposed
+            };
+            if slot.replace(path).is_some() {
                 return Err(corrupt());
             }
         }
@@ -761,20 +792,31 @@ impl PendingEnrichment {
             }
             let covered = replacement.is_some_and(|candidate| covers_outputs(&former, candidate));
             witness = Some(former);
-            Some((pin.digest, covered))
+            Some((pin, covered))
         } else {
             None
         };
-        let covering = if manifest_metadata(&covering_path)?.is_some() {
-            let former = witness.ok_or_else(corrupt)?;
-            let (record, pin) = load_manifest(&covering_path, k1, key, None)?
+        let covering = if let Some(path) = target {
+            let (record, pin) = load_manifest(&path, k1, key, None)?
                 .into_stored()
                 .ok_or_else(corrupt)?;
-            if !omission_of(record.clone(), &new) || !covers_outputs(&former, &record) {
+            if !omission_of(record.clone(), &new) {
+                return Err(corrupt());
+            }
+            if let Some(former) = witness {
+                if path != covering_path || !covers_outputs(&former, &record) {
+                    return Err(corrupt());
+                }
+            } else if path != first_omission(pending, &next, &pin)? {
                 return Err(corrupt());
             }
             let covers_previous = covers_outputs(&old, &record);
-            Some((record, pin, covers_previous))
+            Some(OmissionTarget {
+                record,
+                pin,
+                path,
+                covers_previous,
+            })
         } else {
             None
         };
@@ -784,17 +826,57 @@ impl PendingEnrichment {
         {
             return Err(corrupt());
         }
-        let enrichment = Self {
+        Ok(Self {
             successor: new,
             pin: next,
             proposed,
-            prior: original.digest,
+            prior: original,
             intermediate,
             covered,
             omission: None,
             covering,
+        })
+    }
+
+    fn matches_publication(
+        &self,
+        dst: &Path,
+        digest: SnapshotHash,
+    ) -> Result<bool, CrabinaryError> {
+        for pin in [
+            Some(&self.prior),
+            Some(&self.pin),
+            self.intermediate.as_ref().map(|(pin, _)| pin),
+            self.covering.as_ref().map(|target| &target.pin),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if pin.digest == digest && same_file(&pin.file, dst)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+}
+
+impl ManifestPin {
+    pub(super) fn matches_enrichment(
+        &self,
+        dst: &Path,
+        k1: SnapshotHash,
+        key: SnapshotHash,
+    ) -> Result<bool, CrabinaryError> {
+        let journal = dst.with_extension("enrich");
+        if manifest_metadata(&journal)?.is_none() {
+            return Ok(true);
+        }
+        let pending = match PendingEnrichment::load(&journal, k1, key, None) {
+            Ok(proof) => proof,
+            Err(CrabinaryError::CacheCorrupt { .. }) => return Ok(false),
+            Err(error) => return Err(error),
         };
-        Ok((enrichment, original))
+        Ok(same_file(&self.file, dst)? && pending.matches_publication(dst, self.digest)?)
     }
 }
 
@@ -806,22 +888,25 @@ impl GenerationStore {
         digest: SnapshotHash,
     ) -> Result<(), CrabinaryError> {
         let key = publication.generation_key();
-        let (pending, _) = PendingEnrichment::load(
+        let pending = PendingEnrichment::load(
             &dst.with_extension("enrich"),
             publication.k1,
             key,
             Some(publication),
         )?;
+        if !pending.matches_publication(dst, digest)? {
+            return Err(untraceable_enrichment(key));
+        }
         if pending.covered {
-            transfer_idle_reader(dst, pending.prior, digest)?;
+            transfer_idle_reader(dst, pending.prior.digest, digest)?;
         }
         if let Some((mid, true)) = pending.intermediate {
-            transfer_idle_reader(dst, mid, digest)?;
+            transfer_idle_reader(dst, mid.digest, digest)?;
         }
-        if let Some((record, pin, _)) = pending.covering
-            && covers_outputs(&record, publication)
+        if let Some(target) = pending.covering
+            && covers_outputs(&target.record, publication)
         {
-            transfer_idle_reader(dst, pin.digest, digest)?;
+            transfer_idle_reader(dst, target.pin.digest, digest)?;
         }
         self.retire_enrichment(dst, key)
     }
@@ -835,9 +920,9 @@ impl GenerationStore {
         replacement: Option<&GenerationManifest>,
     ) -> Result<EnrichmentRecovery, CrabinaryError> {
         let dst = self.manifest_path(k1, key);
-        let (mut pending, original) =
+        let mut pending =
             PendingEnrichment::load(&dst.with_extension("enrich"), k1, key, replacement)?;
-        if same_file(&original.file, &dst)? {
+        if same_file(&pending.prior.file, &dst)? {
             self.retire_enrichment(&dst, key)?;
             return Ok(EnrichmentRecovery::Original);
         }
@@ -846,7 +931,8 @@ impl GenerationStore {
                 artifact_failure(error)?;
             } else {
                 let digest = installed.digest;
-                let witnesses = pending.transfer_witnesses(&dst, digest, Some(original.digest))?;
+                let witnesses =
+                    pending.transfer_witnesses(&dst, digest, Some(pending.prior.digest))?;
                 self.retire_enrichment(&dst, key)?;
                 return Ok(EnrichmentRecovery::Transferred(digest, witnesses));
             }
@@ -854,7 +940,7 @@ impl GenerationStore {
             let (current, pin) = load_manifest(&dst, k1, key, None)?
                 .into_stored()
                 .ok_or_else(|| untraceable_enrichment(key))?;
-            if !omission_of(current.clone(), &pending.successor) {
+            if !pending.matches_publication(&dst, pin.digest)? {
                 return Err(untraceable_enrichment(key));
             }
             pending.omission = Some((current, pin));

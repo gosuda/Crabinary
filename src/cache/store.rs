@@ -312,9 +312,11 @@ impl LeasePins {
         disputes: &mut Disputes,
     ) -> Result<(), CrabinaryError> {
         let k1 = self.k1;
+        let path = store.manifest_path(k1, self.gen_key);
         if !lock_current(&self.lock, &store.lock_path(k1, self.gen_key))?
-            || !self.pin.current(&store.manifest_path(k1, self.gen_key))?
+            || !self.pin.current(&path)?
             || disputes.disputed(store, k1, self.gen_key)?
+            || !self.pin.matches_enrichment(&path, k1, self.gen_key)?
         {
             return Err(invalid(
                 "generation no longer matches the pinned publication",
@@ -756,7 +758,10 @@ impl GenerationStore {
                 }
             };
         let mut disputes = Disputes::default();
-        if !request.matches_outputs(&manifest) || disputes.disputed(self, k1, gen_key)? {
+        if !request.matches_outputs(&manifest)
+            || disputes.disputed(self, k1, gen_key)?
+            || !pin.matches_enrichment(path, k1, gen_key)?
+        {
             return Ok(Eligibility::Unrelated);
         }
         if !request.parents_available(&mut disputes)? {
