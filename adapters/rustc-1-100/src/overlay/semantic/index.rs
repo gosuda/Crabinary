@@ -33,7 +33,7 @@ fn def_key(tcx: TyCtxt<'_>, id: DefId) -> DefTargetKey {
 struct WorkspaceRoot<'a> {
     path: &'a Path,
     unverified: HashSet<PathBuf>,
-    external_aliases: HashMap<PathBuf, PathBuf>,
+    span_aliases: HashMap<PathBuf, PathBuf>,
 }
 
 pub(super) fn extract_semantic_index_from_tcx(
@@ -48,10 +48,12 @@ pub(super) fn extract_semantic_index_from_tcx(
     }
     let ws_root = &{
         let inputs = inputs.lock().ok()?;
+        let mut span_aliases = inputs.external_aliases.clone();
+        span_aliases.extend(inputs.source_aliases.iter().cloned());
         WorkspaceRoot {
             path: query.workspace,
             unverified: inputs.unverified_sources.clone(),
-            external_aliases: inputs.external_aliases.clone(),
+            span_aliases,
         }
     };
     let mut index = SemanticIndex {
@@ -244,14 +246,14 @@ fn span_to_overlay_span(
     };
     let path = real.local_path()?;
     let absolute;
-    let spelling = if path.is_relative() && !ws_root.external_aliases.is_empty() {
+    let spelling = if path.is_relative() && !ws_root.span_aliases.is_empty() {
         absolute = ws_root.path.join(path);
         absolute.as_path()
     } else {
         path
     };
     let projected = ws_root
-        .external_aliases
+        .span_aliases
         .get(spelling)
         .map_or(path, PathBuf::as_path);
     let file = normalize_overlay_path(Some(ws_root.path), projected.to_str()?);

@@ -1094,6 +1094,95 @@ fn pinned_rename_refuses_every_edit_for_a_linked_external_definition() {
 }
 
 #[test]
+fn linked_module_equal_open_aliases_block_rename_until_close() {
+    let ws = Workspace::new("linked-open-equal-conflict");
+    fs::create_dir(ws.0.join("helper")).unwrap();
+    fs::write(ws.0.join("helper/mod.rs"), "pub fn old() {}").unwrap();
+    std::os::unix::fs::symlink("helper", ws.0.join("inside")).unwrap();
+    let byte_offset = u32::try_from(LINKED_CALL.find("live").unwrap()).unwrap();
+    let req = overlay(&ws, LINKED_CALL, OverlayQuery::Definition { byte_offset });
+    let opened = crate::adapter::UnsavedOverlay::new(
+        req.base,
+        req.session_id,
+        req.document_generation + 1,
+        ws.0.join("helper/mod.rs"),
+        2,
+        "#[inline]\npub fn live() {}".to_owned(),
+    );
+    let alias = crate::adapter::UnsavedOverlay::new(
+        req.base,
+        req.session_id,
+        opened.document_generation() + 1,
+        ws.0.join("inside/mod.rs"),
+        1,
+        "#[inline]\npub fn live() {}".to_owned(),
+    );
+    let mut client = worker("semantic");
+    client.sync_overlay(&opened).unwrap();
+    client.sync_overlay(&alias).unwrap();
+    let reply = client
+        .inspect_overlay(&InspectOverlayRequest {
+            request_id: 10,
+            query: OverlayQuery::Rename {
+                byte_offset,
+                new_name: "replacement",
+            },
+            ..req
+        })
+        .unwrap();
+    let rename = RenamePayload::from_payload_bytes(&reply.payload).unwrap();
+    assert!(
+        !reply.complete && rename.refusal_reason.is_some() && rename.edits.is_empty(),
+        "{rename:?}"
+    );
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn dangling_link_open_alias_blocks_rename() {
+    let ws = Workspace::new("dangling-link-open-alias");
+    std::os::unix::fs::symlink("payload.rs", ws.0.join("link.rs")).unwrap();
+    let text = "mod payload; pub fn run() { payload::live(); }";
+    let byte_offset = u32::try_from(text.find("live").unwrap()).unwrap();
+    let req = overlay(&ws, text, OverlayQuery::Definition { byte_offset });
+    let link = crate::adapter::UnsavedOverlay::new(
+        req.base,
+        req.session_id,
+        req.document_generation + 1,
+        ws.0.join("link.rs"),
+        2,
+        "#[inline]\npub fn live() {}".to_owned(),
+    );
+    let payload = crate::adapter::UnsavedOverlay::new(
+        req.base,
+        req.session_id,
+        link.document_generation() + 1,
+        ws.0.join("payload.rs"),
+        1,
+        "#[inline]\npub fn live() {}".to_owned(),
+    );
+    let mut client = worker("semantic");
+    client.sync_overlay(&link).unwrap();
+    client.sync_overlay(&payload).unwrap();
+    let reply = client
+        .inspect_overlay(&InspectOverlayRequest {
+            request_id: 10,
+            query: OverlayQuery::Rename {
+                byte_offset,
+                new_name: "replacement",
+            },
+            ..req
+        })
+        .unwrap();
+    let rename = RenamePayload::from_payload_bytes(&reply.payload).unwrap();
+    assert!(
+        !reply.complete && rename.refusal_reason.is_some() && rename.edits.is_empty(),
+        "{rename:?}"
+    );
+    client.shutdown().unwrap();
+}
+
+#[test]
 fn pinned_rename_revalidates_a_warm_directory_link_with_identical_bytes() {
     use std::os::unix::fs::symlink;
 
@@ -1165,6 +1254,267 @@ fn pinned_rename_revalidates_a_warm_directory_link_with_identical_bytes() {
 }
 
 const ROUTED_HELPER: &str = "pub fn original() {}";
+
+#[test]
+fn pinned_rename_refuses_a_same_byte_local_link_retarget_until_refresh() {
+    use std::os::unix::fs::symlink;
+
+    let ws = Workspace::new("rename-warm-local-link");
+    let targets = [ws.0.join("inside-a"), ws.0.join("inside-b")];
+    for target in &targets {
+        fs::create_dir(target).unwrap();
+        fs::write(target.join("mod.rs"), ROUTED_HELPER).unwrap();
+    }
+    let link = ws.0.join("helper");
+    symlink(&targets[0], &link).unwrap();
+    let text = "mod helper; pub fn run() { helper::original(); }";
+    let req = overlay(
+        &ws,
+        text,
+        OverlayQuery::Rename {
+            byte_offset: u32::try_from(text.find("original").unwrap()).unwrap(),
+            new_name: "replacement",
+        },
+    );
+    let assert_valid = |client: &mut AdapterClient, request: &InspectOverlayRequest<'_>| {
+        let reply = client.inspect_overlay(request).unwrap();
+        let rename = RenamePayload::from_payload_bytes(&reply.payload).unwrap();
+        assert!(
+            reply.complete && rename.refusal_reason.is_none(),
+            "{rename:?}"
+        );
+        assert_eq!(rename.edits.len(), 2);
+        for (path, source, span) in [
+            (ws.0.join("lib.rs"), text, (35, 43)),
+            (link.join("mod.rs"), ROUTED_HELPER, (7, 15)),
+        ] {
+            let edit = rename
+                .edits
+                .iter()
+                .find(|edit| Path::new(&edit.file) == path)
+                .unwrap();
+            assert_eq!((edit.byte_start, edit.byte_end), span);
+            assert_eq!(edit.new_text, "replacement");
+            assert_eq!(
+                edit.expected_file_hash,
+                Some(SnapshotHash::hash_bytes(source.as_bytes()))
+            );
+        }
+    };
+    let mut client = worker("semantic");
+    assert_valid(&mut client, &req);
+
+    fs::remove_file(&link).unwrap();
+    symlink(&targets[1], &link).unwrap();
+    let stale = client.inspect_overlay(&req).unwrap();
+    let refused = RenamePayload::from_payload_bytes(&stale.payload).unwrap();
+    assert!(
+        !stale.complete && refused.refusal_reason.is_some() && refused.edits.is_empty(),
+        "{refused:?}"
+    );
+
+    let refreshed = InspectOverlayRequest {
+        request_id: req.request_id + 1,
+        base: SavedDisk(SnapshotHash::hash_bytes(b"helper -> inside-b")),
+        ..req
+    };
+    assert_valid(&mut client, &refreshed);
+    for target in targets {
+        assert_eq!(
+            fs::read_to_string(target.join("mod.rs")).unwrap(),
+            ROUTED_HELPER
+        );
+    }
+    assert!(!ws.0.join("lib.rs").exists());
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn pinned_rename_refuses_when_a_directory_link_is_replaced_by_a_regular_file() {
+    use std::os::unix::fs::symlink;
+
+    let ws = Workspace::new("rename-dir-link-file");
+    let saved = "pub fn original() {}";
+    let unsaved = "#[inline] pub fn original() {}";
+    let realdir = ws.0.join("src/realdir");
+    fs::create_dir_all(&realdir).unwrap();
+    fs::write(realdir.join("helper.rs"), saved).unwrap();
+    let linkdir = ws.0.join("src/linkdir");
+    symlink("realdir", &linkdir).unwrap();
+
+    let text = r#"#[path = "realdir/helper.rs"] mod helper; pub fn run() { helper::original(); }"#;
+    let req = InspectOverlayRequest {
+        document_path: "src/lib.rs",
+        ..overlay(
+            &ws,
+            text,
+            OverlayQuery::Rename {
+                byte_offset: u32::try_from(text.find("original").unwrap()).unwrap(),
+                new_name: "replacement",
+            },
+        )
+    };
+    let mut client = worker("semantic");
+    client
+        .sync_overlay(&crate::adapter::UnsavedOverlay::new(
+            req.base,
+            req.session_id,
+            req.document_generation,
+            ws.0.join("src/linkdir/helper.rs"),
+            req.document_version,
+            unsaved.to_owned(),
+        ))
+        .unwrap();
+
+    fs::remove_file(&linkdir).unwrap();
+    fs::write(&linkdir, "not a directory\n").unwrap();
+
+    let reply = client.inspect_overlay(&req).unwrap();
+    let refused = RenamePayload::from_payload_bytes(&reply.payload).unwrap();
+    assert!(
+        refused.refusal_reason.is_some() && refused.edits.is_empty(),
+        "{refused:?}"
+    );
+    assert_eq!(
+        fs::read_to_string(realdir.join("helper.rs")).unwrap(),
+        saved
+    );
+    assert_eq!(fs::read_to_string(&linkdir).unwrap(), "not a directory\n");
+    assert!(!ws.0.join("src/lib.rs").exists());
+    client.shutdown().unwrap();
+}
+
+const RETARGET_UNSAVED: &str = "#[inline] pub fn original() {}";
+const RETARGET_LIB: &str = "mod helper; pub fn run() { helper::original(); }";
+
+fn assert_retargeted_rename_applies(
+    client: &mut AdapterClient,
+    request: &InspectOverlayRequest<'_>,
+    ws: &Workspace,
+) {
+    let reply = client.inspect_overlay(request).unwrap();
+    let rename = RenamePayload::from_payload_bytes(&reply.payload).unwrap();
+    assert!(
+        reply.complete && rename.refusal_reason.is_none(),
+        "{rename:?}"
+    );
+    assert_eq!(rename.edits.len(), 2, "{rename:?}");
+    for (path, original, expected) in [
+        (
+            ws.0.join("helper/mod.rs"),
+            RETARGET_UNSAVED,
+            "#[inline] pub fn replacement() {}",
+        ),
+        (
+            ws.0.join("lib.rs"),
+            RETARGET_LIB,
+            "mod helper; pub fn run() { helper::replacement(); }",
+        ),
+    ] {
+        let edit = rename
+            .edits
+            .iter()
+            .find(|edit| Path::new(&edit.file) == path)
+            .unwrap();
+        assert_eq!(
+            edit.expected_file_hash,
+            Some(SnapshotHash::hash_bytes(original.as_bytes()))
+        );
+        let mut proposed = original.to_owned();
+        let start = usize::try_from(edit.byte_start).unwrap();
+        let end = usize::try_from(edit.byte_end).unwrap();
+        proposed.replace_range(start..end, &edit.new_text);
+        assert_eq!(proposed, expected);
+    }
+}
+
+#[test]
+fn pinned_rename_refuses_a_same_byte_link_retarget_when_rustc_args_disable_the_warm_cache() {
+    use std::os::unix::fs::symlink;
+
+    let ws = Workspace::new("rename-retarget-link-args");
+    let saved = "pub fn original() {}";
+    let unsaved = RETARGET_UNSAVED;
+    let lib_text = RETARGET_LIB;
+    let targets = [ws.0.join("inside-a"), ws.0.join("inside-b")];
+    for target in &targets {
+        fs::create_dir(target).unwrap();
+        fs::write(target.join("mod.rs"), saved).unwrap();
+    }
+    fs::write(ws.0.join("lib.rs"), lib_text).unwrap();
+    let deps = ws.0.join("deps");
+    fs::create_dir(&deps).unwrap();
+    let link = ws.0.join("helper");
+    symlink(&targets[0], &link).unwrap();
+
+    let mut args = Vec::new();
+    let req = InspectOverlayRequest {
+        document_path: "helper/mod.rs",
+        trusted: true,
+        rustc_args: list(&["lib.rs"], &mut args),
+        ..overlay(
+            &ws,
+            unsaved,
+            OverlayQuery::Rename {
+                byte_offset: u32::try_from(unsaved.find("original").unwrap()).unwrap(),
+                new_name: "replacement",
+            },
+        )
+    };
+    let assert_refused = |client: &mut AdapterClient, request: &InspectOverlayRequest<'_>| {
+        let reply = client.inspect_overlay(request).unwrap();
+        let refused = RenamePayload::from_payload_bytes(&reply.payload).unwrap();
+        assert!(
+            refused.refusal_reason.is_some() && refused.edits.is_empty(),
+            "{refused:?}"
+        );
+    };
+    let mut client = worker("semantic");
+    client
+        .sync_overlay(&crate::adapter::UnsavedOverlay::new(
+            req.base,
+            req.session_id,
+            req.document_generation,
+            ws.0.join("helper/mod.rs"),
+            req.document_version,
+            unsaved.to_owned(),
+        ))
+        .unwrap();
+    assert_retargeted_rename_applies(&mut client, &req, &ws);
+
+    fs::remove_file(&link).unwrap();
+    symlink(&targets[1], &link).unwrap();
+    let dependency = format!("dependency={}", deps.to_str().unwrap());
+    let mut linked_args = Vec::new();
+    let with_dependency = InspectOverlayRequest {
+        request_id: req.request_id + 1,
+        rustc_args: list(&["-L", dependency.as_str(), "lib.rs"], &mut linked_args),
+        ..req
+    };
+    assert_refused(&mut client, &with_dependency);
+
+    let resynced = crate::adapter::UnsavedOverlay::new(
+        req.base,
+        req.session_id,
+        req.document_generation,
+        ws.0.join("helper/mod.rs"),
+        req.document_version + 1,
+        unsaved.to_owned(),
+    );
+    client.sync_overlay(&resynced).unwrap();
+    let refreshed = InspectOverlayRequest {
+        request_id: req.request_id + 2,
+        document_version: req.document_version + 1,
+        base: SavedDisk(SnapshotHash::hash_bytes(b"helper -> inside-b")),
+        ..with_dependency
+    };
+    assert_retargeted_rename_applies(&mut client, &refreshed, &ws);
+    for target in &targets {
+        assert_eq!(fs::read_to_string(target.join("mod.rs")).unwrap(), saved);
+    }
+    assert_eq!(fs::read_to_string(ws.0.join("lib.rs")).unwrap(), lib_text);
+    client.shutdown().unwrap();
+}
 
 fn routed_rename<'a>(ws: &'a Workspace, destination: &str) -> InspectOverlayRequest<'a> {
     fs::create_dir(ws.0.join("dir")).unwrap();

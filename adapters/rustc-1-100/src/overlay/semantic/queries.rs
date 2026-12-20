@@ -331,7 +331,7 @@ impl SemanticIndex {
             edited.insert(path, Arc::from(text));
         }
         let edited = Arc::new(edited);
-        let checked = build_semantic_index(query, Arc::clone(&edited));
+        let checked = build_semantic_index(query, Arc::clone(&edited))?;
         if checked.has_errors
             || checked.unknown_target
             || checked.untrusted_macro_seen
@@ -358,7 +358,6 @@ impl SemanticIndex {
             || checked.uneditable(resolved)
             || !positions.matches(anchor, &renamed.def_span)
             || !self.preserves_bindings(&checked, &positions, (target, resolved))
-            || !self.current(overlays)
         {
             return None;
         }
@@ -372,7 +371,7 @@ impl SemanticIndex {
                 new_text: new_name.to_owned(),
             })
             .collect();
-        Some(RenamePayload {
+        self.current(overlays).then_some(RenamePayload {
             edits,
             refusal_reason: None,
         })
@@ -415,6 +414,7 @@ impl SemanticIndex {
 impl super::Inputs {
     fn matches_proposal(&self, checked: &Self, edited: &HashMap<PathBuf, Arc<str>>) -> bool {
         self.dependencies == checked.dependencies
+            && self.local_destinations == checked.local_destinations
             && self.sources.len() == checked.sources.len()
             && self.sources.iter().all(|(path, original)| {
                 let expected = edited

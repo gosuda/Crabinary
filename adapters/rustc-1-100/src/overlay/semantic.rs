@@ -1,6 +1,7 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use crabinary_engine::adapter::{
@@ -26,7 +27,8 @@ mod tests;
 #[derive(Default)]
 struct Inputs {
     spellings: Arc<BTreeMap<PathBuf, PathBuf>>,
-    physical_root: Option<PathBuf>,
+    workspace: PathBuf,
+    local_destinations: HashMap<PathBuf, PathBuf>,
     unverified_sources: HashSet<PathBuf>,
     source_aliases: Vec<(PathBuf, PathBuf)>,
     external_aliases: HashMap<PathBuf, PathBuf>,
@@ -35,48 +37,110 @@ struct Inputs {
     lookups: HashMap<PathBuf, bool>,
 }
 
-fn disk_target(read: &Path, edit: &Path) -> Option<PathBuf> {
-    let target = edit.canonicalize().ok()?;
-    (read == edit || read.canonicalize().is_ok_and(|actual| actual == target)).then_some(target)
+const MAX_TARGET_HOPS: usize = 40;
+
+enum TargetResolution {
+    Resolved(PathBuf),
+    Retry(PathBuf),
 }
 
-fn overlay_target(mut read: &Path, mut edit: &Path) -> Option<PathBuf> {
-    while edit
-        .symlink_metadata()
-        .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
-    {
-        if read.file_name() != edit.file_name() {
-            return None;
+fn overlay_target(path: &Path) -> Option<PathBuf> {
+    let mut current = path.to_path_buf();
+    for _ in 0..MAX_TARGET_HOPS {
+        match resolve_existing(&current)? {
+            TargetResolution::Resolved(target) => return Some(target),
+            TargetResolution::Retry(next) => current = next,
         }
-        read = read.parent()?;
-        edit = edit.parent()?;
     }
-    disk_target(read, edit)
+    None
 }
 
-fn overlay_parent(path: &Path) -> Option<PathBuf> {
-    let parent = path.parent()?;
-    let mut existing = parent;
+fn resolve_existing(path: &Path) -> Option<TargetResolution> {
+    match path.canonicalize() {
+        Ok(target) => return Some(TargetResolution::Resolved(target)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(_) => return None,
+    }
+    let mut existing = path;
     while existing
         .symlink_metadata()
         .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
     {
         existing = existing.parent()?;
     }
-    let physical = existing.canonicalize().ok()?;
-    if existing == parent {
-        return Some(physical);
+    let mut target = loop {
+        if let Ok(target) = existing.canonicalize() {
+            break target;
+        }
+        if !existing
+            .symlink_metadata()
+            .is_ok_and(|metadata| metadata.is_symlink())
+        {
+            return None;
+        }
+        existing = existing.parent()?;
+    };
+    let suffix: Vec<Component<'_>> = path.strip_prefix(existing).ok()?.components().collect();
+    let mut missing = 0_usize;
+    for (index, component) in suffix.iter().enumerate() {
+        if missing == 0 && !target.is_dir() {
+            return None;
+        }
+        if component == &Component::ParentDir {
+            target.pop();
+            missing = missing.saturating_sub(1);
+            continue;
+        }
+        target.push(component.as_os_str());
+        if missing > 0 {
+            missing += 1;
+            continue;
+        }
+        match target.symlink_metadata() {
+            Ok(metadata) if metadata.is_symlink() => match target.canonicalize() {
+                Ok(canonical) => target = canonical,
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    return Some(TargetResolution::Retry(link_hop(
+                        &target,
+                        &suffix[index + 1..],
+                    )?));
+                }
+                Err(_) => return None,
+            },
+            Ok(_) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => missing = 1,
+            Err(_) => return None,
+        }
     }
-    Some(normalize_lexically(
-        &physical.join(parent.strip_prefix(existing).ok()?),
-    ))
+    Some(TargetResolution::Resolved(target))
+}
+
+fn link_hop(link: &Path, remaining: &[Component<'_>]) -> Option<PathBuf> {
+    let target = link.read_link().ok()?;
+    let mut resolved = if target.is_absolute() {
+        target
+    } else {
+        link.parent()?.join(target)
+    };
+    for component in remaining {
+        resolved.push(component.as_os_str());
+    }
+    Some(resolved)
 }
 
 pub(super) fn same_overlay_entry(read: &Path, opened: &Path) -> bool {
     read == opened
-        || disk_target(read, opened).is_some()
+        || overlay_target(read).is_some_and(|target| overlay_target(opened) == Some(target))
         || (read.file_name() == opened.file_name()
-            && overlay_parent(read).is_some_and(|parent| overlay_parent(opened) == Some(parent)))
+            && read
+                .parent()
+                .and_then(overlay_target)
+                .is_some_and(|parent| opened.parent().and_then(overlay_target) == Some(parent)))
+}
+
+pub(super) fn workspace_destination(workspace: &Path, opened: &Path) -> Option<PathBuf> {
+    let root = workspace.canonicalize().ok()?;
+    overlay_target(opened).filter(|target| target.starts_with(&root))
 }
 
 enum Source<'a> {
@@ -102,59 +166,118 @@ fn source_at<'a>(
     }
 }
 
-fn overlay_at<'a>(
-    overlays: &'a HashMap<PathBuf, Arc<str>>,
-    spellings: &BTreeMap<PathBuf, PathBuf>,
-    path: &Path,
-) -> Option<&'a str> {
-    let normalized;
-    let key = if path
-        .components()
-        .any(|c| c == std::path::Component::ParentDir)
-    {
-        normalized = normalize_lexically(path);
-        normalized.as_path()
-    } else {
-        path
-    };
-    match source_at(overlays, spellings, path, key) {
-        Source::Overlay(text) => Some(text),
-        Source::Disk | Source::Mismatch => None,
-    }
+struct OpenDocuments {
+    workspace: PathBuf,
+    physical_root: Option<PathBuf>,
+    by_destination: HashMap<PathBuf, PathBuf>,
 }
 
-impl Inputs {
-    fn local_source(
-        &self,
-        read: &Path,
-        edit: &Path,
+struct SourceRead<'a> {
+    key: Cow<'a, Path>,
+    source: Source<'a>,
+    destination: Option<PathBuf>,
+}
+
+impl OpenDocuments {
+    fn capture(
+        workspace: &Path,
         overlays: &HashMap<PathBuf, Arc<str>>,
-    ) -> bool {
-        let Some(root) = &self.physical_root else {
-            return false;
+        spellings: &BTreeMap<PathBuf, PathBuf>,
+    ) -> Option<Self> {
+        use std::collections::hash_map::Entry;
+
+        let mut documents = Self {
+            workspace: workspace.to_path_buf(),
+            physical_root: workspace.canonicalize().ok(),
+            by_destination: HashMap::new(),
         };
-        let target = if overlays.contains_key(edit) {
-            overlay_target(read, edit)
+        for key in overlays.keys() {
+            let opened = spellings.get(key).map_or(key.as_path(), PathBuf::as_path);
+            let Some(destination) = documents.destination(opened) else {
+                if overlay_target(opened).is_none()
+                    && normalize_lexically(opened).starts_with(&documents.workspace)
+                {
+                    return None;
+                }
+                continue;
+            };
+            match documents.by_destination.entry(destination) {
+                Entry::Vacant(entry) => {
+                    entry.insert(key.clone());
+                }
+                Entry::Occupied(_) => return None,
+            }
+        }
+        Some(documents)
+    }
+
+    fn destination(&self, path: &Path) -> Option<PathBuf> {
+        let root = self.physical_root.as_ref()?;
+        overlay_target(path).filter(|target| target.starts_with(root))
+    }
+
+    fn resolve<'a>(
+        &self,
+        overlays: &'a HashMap<PathBuf, Arc<str>>,
+        spellings: &BTreeMap<PathBuf, PathBuf>,
+        path: &'a Path,
+    ) -> SourceRead<'a> {
+        let mut key = if path.components().any(|c| c == Component::ParentDir) {
+            Cow::Owned(normalize_lexically(path))
         } else {
-            disk_target(read, edit)
+            Cow::Borrowed(path)
         };
-        target.is_some_and(|path| path.starts_with(root))
+        let destination = self.destination(path);
+        let mut source = source_at(overlays, spellings, path, &key);
+        if !matches!(source, Source::Overlay(_))
+            && let Some(target) = &destination
+            && let Some(opened) = self.by_destination.get(target)
+            && let Some((document, text)) = overlays.get_key_value(opened)
+        {
+            key = Cow::Borrowed(document);
+            source = Source::Overlay(text);
+        }
+        SourceRead {
+            key,
+            source,
+            destination,
+        }
     }
 }
 
 struct OverlayFileLoader {
     spellings: Arc<BTreeMap<PathBuf, PathBuf>>,
     inputs: Arc<Mutex<Inputs>>,
-    ws_root: PathBuf,
+    documents: OpenDocuments,
     overlays: Arc<HashMap<PathBuf, Arc<str>>>,
     real: RealFileLoader,
 }
 
+impl OverlayFileLoader {
+    fn external_projection(
+        &self,
+        spelling: &Path,
+        key: &Path,
+        source: &Source<'_>,
+    ) -> Option<PathBuf> {
+        match source {
+            Source::Disk => spelling
+                .canonicalize()
+                .ok()
+                .filter(|path| !self.overlays.contains_key(path)),
+            Source::Overlay(_) => same_overlay_entry(spelling, key).then(|| key.to_path_buf()),
+            Source::Mismatch => None,
+        }
+    }
+}
+
 impl FileLoader for OverlayFileLoader {
     fn file_exists(&self, path: &Path) -> bool {
-        let spelling = self.ws_root.join(path);
-        let exists = overlay_at(&self.overlays, &self.spellings, &spelling).is_some()
-            || self.real.file_exists(&spelling);
+        let spelling = self.documents.workspace.join(path);
+        let read = self
+            .documents
+            .resolve(&self.overlays, &self.spellings, &spelling);
+        let exists = matches!(read.source, Source::Overlay(_)) || self.real.file_exists(&spelling);
         if let Ok(mut inputs) = self.inputs.lock() {
             inputs.lookups.insert(spelling, exists);
         }
@@ -163,73 +286,96 @@ impl FileLoader for OverlayFileLoader {
 
     fn read_file(&self, path: &Path) -> io::Result<String> {
         let spelling = if path.is_absolute() {
-            std::borrow::Cow::Borrowed(path)
+            Cow::Borrowed(path)
         } else {
-            std::borrow::Cow::Owned(self.ws_root.join(path))
+            Cow::Owned(self.documents.workspace.join(path))
         };
-        let norm = normalize_lexically(&spelling);
-        let source = source_at(&self.overlays, &self.spellings, &spelling, &norm);
+        let SourceRead {
+            key,
+            source,
+            destination,
+        } = self
+            .documents
+            .resolve(&self.overlays, &self.spellings, &spelling);
         let text = match source {
-            Source::Overlay(text) => text.to_owned(),
-            Source::Disk | Source::Mismatch => self.real.read_file(&spelling)?,
+            Source::Overlay(text) if destination.is_some() => text.to_owned(),
+            Source::Overlay(_) | Source::Disk | Source::Mismatch => {
+                self.real.read_file(&spelling)?
+            }
         };
         let hash = SnapshotHash::hash_bytes(text.as_bytes());
         let mut inputs = self
             .inputs
             .lock()
             .map_err(|_| io::Error::other("source tracking failed"))?;
-        if !norm.starts_with(&self.ws_root) {
-            if spelling.as_ref() != norm || self.spellings.contains_key(&norm) {
-                let projected = match source {
-                    Source::Disk => spelling
-                        .canonicalize()
-                        .ok()
-                        .filter(|path| !self.overlays.contains_key(path)),
-                    Source::Overlay(_) => {
-                        same_overlay_entry(&spelling, &norm).then(|| norm.clone())
-                    }
-                    Source::Mismatch => None,
-                };
-                if let Some(path) = projected {
+        if destination.is_none() {
+            if matches!(source, Source::Overlay(_)) {
+                inputs.unverified_sources.insert(key.into_owned());
+            } else if spelling != key || self.spellings.contains_key(key.as_ref()) {
+                if let Some(path) = self.external_projection(&spelling, &key, &source) {
                     inputs.external_aliases.insert(spelling.to_path_buf(), path);
                 } else {
-                    inputs.unverified_sources.insert(norm);
+                    inputs.unverified_sources.insert(key.into_owned());
                 }
             }
             inputs.dependencies.insert(spelling.into_owned(), hash);
         } else if !matches!(source, Source::Mismatch)
-            && inputs.local_source(&spelling, &norm, &self.overlays)
+            && let Some(target) = destination
+            && (spelling == key || overlay_target(&key).as_ref() == Some(&target))
         {
-            if spelling.as_ref() != norm {
+            let edit = match key {
+                Cow::Borrowed(path) => normalize_lexically(path),
+                Cow::Owned(path) => path,
+            };
+            if spelling.as_os_str() != edit.as_os_str() {
                 inputs
                     .source_aliases
-                    .push((spelling.into_owned(), norm.clone()));
+                    .push((spelling.to_path_buf(), edit.clone()));
             }
-            inputs.sources.insert(norm, hash);
+            inputs.sources.insert(edit, hash);
+            inputs
+                .local_destinations
+                .insert(spelling.into_owned(), target);
         } else {
-            inputs.unverified_sources.insert(norm);
+            inputs
+                .unverified_sources
+                .insert(normalize_lexically(&spelling));
             inputs.dependencies.insert(spelling.into_owned(), hash);
         }
         Ok(text)
     }
 
     fn read_binary_file(&self, path: &Path) -> io::Result<Arc<[u8]>> {
-        let spelling = self.ws_root.join(path);
-        let bytes = match overlay_at(&self.overlays, &self.spellings, &spelling) {
-            Some(text) => Arc::from(text.as_bytes()),
-            None => self.real.read_binary_file(&spelling)?,
+        let spelling = self.documents.workspace.join(path);
+        let read = self
+            .documents
+            .resolve(&self.overlays, &self.spellings, &spelling);
+        let unverified = read.destination.is_none() && matches!(read.source, Source::Overlay(_));
+        let bytes = match read.source {
+            Source::Overlay(text) if read.destination.is_some() => Arc::from(text.as_bytes()),
+            Source::Overlay(_) | Source::Disk | Source::Mismatch => {
+                self.real.read_binary_file(&spelling)?
+            }
         };
         let hash = SnapshotHash::hash_bytes(&bytes);
-        self.inputs
+        let mut inputs = self
+            .inputs
             .lock()
-            .map_err(|_| io::Error::other("input tracking failed"))?
-            .dependencies
-            .insert(spelling, hash);
+            .map_err(|_| io::Error::other("input tracking failed"))?;
+        if unverified {
+            inputs
+                .unverified_sources
+                .insert(normalize_lexically(&spelling));
+        }
+        if let Some(target) = read.destination {
+            inputs.local_destinations.insert(spelling.clone(), target);
+        }
+        inputs.dependencies.insert(spelling, hash);
         Ok(bytes)
     }
 
     fn current_directory(&self) -> io::Result<PathBuf> {
-        Ok(self.ws_root.clone())
+        Ok(self.documents.workspace.clone())
     }
 }
 
@@ -299,51 +445,62 @@ pub(super) struct SemanticIndex {
 }
 
 impl SemanticIndex {
+    pub(super) fn destinations_current(&self) -> bool {
+        let pins = &self.inputs.local_destinations;
+        pins.iter()
+            .all(|(read, target)| overlay_target(read).as_ref() == Some(target))
+            && self.inputs.source_aliases.iter().all(|(read, edit)| {
+                pins.get(read)
+                    .is_some_and(|target| overlay_target(edit).as_ref() == Some(target))
+            })
+    }
+
+    pub(super) fn sources_verified(&self) -> bool {
+        self.inputs.unverified_sources.is_empty()
+    }
+
     pub(super) fn current(&self, overlays: &HashMap<PathBuf, Arc<str>>) -> bool {
-        let input_is_current = |path: &Path, expected: SnapshotHash, overlay: Option<&str>| {
-            if let Some(text) = overlay {
+        if self.has_errors || !self.inputs.unverified_sources.is_empty() {
+            return false;
+        }
+        let Some(documents) =
+            OpenDocuments::capture(&self.inputs.workspace, overlays, &self.inputs.spellings)
+        else {
+            return false;
+        };
+        let input_is_current = |path: &Path, expected: SnapshotHash, source: Source<'_>| {
+            if let Source::Overlay(text) = source {
                 return (overlays.contains_key(path) && !self.inputs.spellings.contains_key(path))
                     || SnapshotHash::hash_bytes(text.as_bytes()) == expected;
             }
             std::fs::read(path).is_ok_and(|bytes| SnapshotHash::hash_bytes(&bytes) == expected)
         };
-        !self.has_errors
-            && self.inputs.unverified_sources.is_empty()
-            && self.inputs.lookups.iter().all(|(path, existed)| {
-                if overlay_at(overlays, &self.inputs.spellings, path).is_some() {
-                    *existed
-                } else {
-                    path.try_exists().is_ok_and(|exists| exists == *existed)
-                }
-            })
-            && self.inputs.sources.iter().all(|(path, expected)| {
-                match source_at(overlays, &self.inputs.spellings, path, path) {
-                    Source::Overlay(text) => input_is_current(path, *expected, Some(text)),
-                    Source::Disk => input_is_current(path, *expected, None),
-                    Source::Mismatch => false,
-                }
-            })
-            && self.inputs.external_aliases.iter().all(|(read, file)| {
-                same_overlay_entry(read, file)
-                    && !matches!(
-                        source_at(overlays, &self.inputs.spellings, read, file),
-                        Source::Mismatch
-                    )
-            })
-            && self.inputs.dependencies.iter().all(|(path, expected)| {
-                let overlay = overlay_at(overlays, &self.inputs.spellings, path);
-                input_is_current(path, *expected, overlay)
-            })
-            && self
-                .inputs
-                .source_aliases
-                .iter()
-                .all(|(read, edit)| self.inputs.local_source(read, edit, overlays))
-            && self
-                .inputs
-                .sources
-                .keys()
-                .all(|path| self.inputs.local_source(path, path, overlays))
+        self.inputs.lookups.iter().all(|(path, existed)| {
+            let read = documents.resolve(overlays, &self.inputs.spellings, path);
+            if matches!(read.source, Source::Overlay(_)) {
+                *existed
+            } else {
+                path.try_exists().is_ok_and(|exists| exists == *existed)
+            }
+        }) && self.inputs.sources.iter().all(|(path, expected)| {
+            let read = documents.resolve(overlays, &self.inputs.spellings, path);
+            read.key.as_ref() == path
+                && read.destination.is_some()
+                && !matches!(read.source, Source::Mismatch)
+                && input_is_current(path, *expected, read.source)
+        }) && self.inputs.source_aliases.iter().all(|(spelling, edit)| {
+            let read = documents.resolve(overlays, &self.inputs.spellings, spelling);
+            read.key.as_ref() == edit && !matches!(read.source, Source::Mismatch)
+        }) && self.inputs.external_aliases.iter().all(|(read, file)| {
+            same_overlay_entry(read, file)
+                && !matches!(
+                    source_at(overlays, &self.inputs.spellings, read, file),
+                    Source::Mismatch
+                )
+        }) && self.inputs.dependencies.iter().all(|(path, expected)| {
+            let read = documents.resolve(overlays, &self.inputs.spellings, path);
+            input_is_current(path, *expected, read.source)
+        }) && self.destinations_current()
     }
 
     fn record_occurrence(&mut self, span: &OverlaySpan, target: DefTargetKey, shorthand: bool) {
@@ -416,10 +573,11 @@ fn semantic_arguments(query: &SemanticQuery<'_>) -> (Vec<String>, bool) {
 pub(super) fn build_semantic_index(
     query: &SemanticQuery<'_>,
     overlays: Arc<HashMap<PathBuf, Arc<str>>>,
-) -> SemanticIndex {
+) -> Option<SemanticIndex> {
     let ws_root = query.workspace;
     let context = query.key;
     let crate_root = &context.crate_root;
+    let documents = OpenDocuments::capture(ws_root, &overlays, &context.overlay_spellings)?;
     let untrusted_macro = !context.trusted && overlays_contain_macros(&overlays);
 
     let (argv, unknown_target) = semantic_arguments(query);
@@ -428,13 +586,13 @@ pub(super) fn build_semantic_index(
     let diags_for_psess = Arc::clone(&diag_sink);
     let inputs = Arc::new(Mutex::new(Inputs {
         spellings: Arc::clone(&context.overlay_spellings),
-        physical_root: ws_root.canonicalize().ok(),
+        workspace: ws_root.to_path_buf(),
         ..Inputs::default()
     }));
     let loader = OverlayFileLoader {
         spellings: Arc::clone(&context.overlay_spellings),
         inputs: Arc::clone(&inputs),
-        ws_root: ws_root.to_path_buf(),
+        documents,
         overlays,
         real: RealFileLoader,
     };
@@ -508,7 +666,7 @@ pub(super) fn build_semantic_index(
         index.has_errors |= guard.has_errors || guard.diagnostics.iter().any(|d| d.severity == 1);
         index.diagnostics.clone_from(&guard.diagnostics);
     }
-    index
+    Some(index)
 }
 
 fn overlays_contain_macros(overlays: &HashMap<PathBuf, Arc<str>>) -> bool {

@@ -231,6 +231,262 @@ fn semantic_worker_limits_arguments_and_serves_only_current_in_memory_text() {
     worker.shutdown().unwrap();
 }
 
+fn linked_module_overlay(req: &InspectOverlayRequest<'_>) -> crate::adapter::UnsavedOverlay {
+    let root = Path::new(req.workspace_root);
+    fs::create_dir(root.join("inside")).unwrap();
+    let target = root.join("inside/mod.rs");
+    fs::write(&target, "pub fn old() {}").unwrap();
+    std::os::unix::fs::symlink("inside", root.join("helper")).unwrap();
+    crate::adapter::UnsavedOverlay::new(
+        req.base,
+        req.session_id,
+        req.document_generation + 1,
+        target,
+        2,
+        "#[inline]\npub fn live() {}".to_owned(),
+    )
+}
+
+const LINKED_CALL: &str = "mod helper; pub fn run() { helper::live(); }";
+
+fn assert_live_definition(
+    client: &mut AdapterClient,
+    req: &InspectOverlayRequest<'_>,
+    target: &Path,
+) {
+    let reply = client.inspect_overlay(req).unwrap();
+    assert!(reply.complete, "request {}: {reply:?}", req.request_id);
+    let locations = LocationsPayload::from_payload_bytes(&reply.payload).unwrap();
+    assert_eq!(locations.0.len(), 1, "{locations:?}");
+    let span = &locations.0[0];
+    assert_eq!(Path::new(&span.file), target);
+    assert_eq!((span.byte_start, span.byte_end), (17, 21));
+}
+
+#[test]
+fn linked_module_definition_uses_the_open_target_path_and_bytes_on_repeat() {
+    let ws = Workspace::new("linked-open-definition");
+    let req = overlay(
+        &ws,
+        LINKED_CALL,
+        OverlayQuery::Definition {
+            byte_offset: u32::try_from(LINKED_CALL.find("live").unwrap()).unwrap(),
+        },
+    );
+    let opened = linked_module_overlay(&req);
+    let mut client = worker("semantic");
+    client.sync_overlay(&opened).unwrap();
+    for request_id in [10, 11] {
+        assert_live_definition(
+            &mut client,
+            &InspectOverlayRequest { request_id, ..req },
+            opened.path(),
+        );
+    }
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn linked_module_symbols_follow_close_and_reopen_with_an_unchanged_root() {
+    use crate::adapter::{UnsavedOverlay, WorkspaceSymbolsPayload};
+
+    let ws = Workspace::new("linked-open-symbols");
+    let req = overlay(&ws, "mod helper;", OverlayQuery::SemanticDiagnostics);
+    let opened = linked_module_overlay(&req);
+    let mut client = worker("semantic");
+    let check = |client: &mut AdapterClient, first_id: u64, expected: &str, bounds: (u32, u32)| {
+        for (delta, query) in [(0, "old"), (1, "live"), (2, "renewed")] {
+            let reply = client
+                .inspect_overlay(&InspectOverlayRequest {
+                    request_id: first_id + delta,
+                    query: OverlayQuery::WorkspaceSymbols { query },
+                    ..req
+                })
+                .unwrap();
+            assert!(reply.complete, "request {first_id}, {query}: {reply:?}");
+            let symbols = WorkspaceSymbolsPayload::from_payload_bytes(&reply.payload).unwrap();
+            if query != expected {
+                assert!(
+                    symbols.0.is_empty(),
+                    "expected only {expected}: {symbols:?}"
+                );
+                continue;
+            }
+            assert_eq!(symbols.0.len(), 1, "expected {expected}: {symbols:?}");
+            let symbol = &symbols.0[0];
+            assert_eq!(symbol.name, expected);
+            let span = &symbol.span;
+            if expected == "old" {
+                assert_eq!(
+                    fs::canonicalize(&span.file).unwrap(),
+                    opened.path().canonicalize().unwrap()
+                );
+            } else {
+                assert_eq!(Path::new(&span.file), opened.path());
+            }
+            assert_eq!((span.byte_start, span.byte_end), bounds, "{symbol:?}");
+        }
+    };
+    client.sync_overlay(&opened).unwrap();
+    check(&mut client, 10, "live", (17, 21));
+    check(&mut client, 13, "live", (17, 21));
+    client
+        .close_overlay(req.session_id, opened.path().to_str().unwrap())
+        .unwrap();
+    check(&mut client, 16, "old", (7, 10));
+    client
+        .sync_overlay(&UnsavedOverlay::new(
+            req.base,
+            req.session_id,
+            opened.document_generation() + 1,
+            opened.path().to_owned(),
+            1,
+            "pub fn renewed() {}".to_owned(),
+        ))
+        .unwrap();
+    check(&mut client, 19, "renewed", (7, 14));
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn linked_module_conflicting_open_aliases_block_definition_and_rename_until_close() {
+    use crate::adapter::{RenamePayload, UnsavedOverlay};
+
+    let ws = Workspace::new("linked-open-conflict");
+    let byte_offset = u32::try_from(LINKED_CALL.find("live").unwrap()).unwrap();
+    let req = overlay(&ws, LINKED_CALL, OverlayQuery::Definition { byte_offset });
+    let opened = linked_module_overlay(&req);
+    let alias = UnsavedOverlay::new(
+        req.base,
+        req.session_id,
+        opened.document_generation() + 1,
+        ws.0.join("helper/mod.rs"),
+        1,
+        "pub fn live() {}".to_owned(),
+    );
+    let mut client = worker("semantic");
+    client.sync_overlay(&opened).unwrap();
+    client.sync_overlay(&alias).unwrap();
+    let definition = client.inspect_overlay(&req).unwrap();
+    assert!(!definition.complete, "{definition:?}");
+    if !definition.payload.is_empty() {
+        let locations = LocationsPayload::from_payload_bytes(&definition.payload).unwrap();
+        assert!(locations.0.is_empty(), "{locations:?}");
+    }
+    let reply = client
+        .inspect_overlay(&InspectOverlayRequest {
+            request_id: 10,
+            query: OverlayQuery::Rename {
+                byte_offset,
+                new_name: "replacement",
+            },
+            ..req
+        })
+        .unwrap();
+    let rename = RenamePayload::from_payload_bytes(&reply.payload).unwrap();
+    assert!(
+        rename.refusal_reason.is_some() && rename.edits.is_empty(),
+        "{rename:?}"
+    );
+
+    client
+        .close_overlay(req.session_id, alias.path().to_str().unwrap())
+        .unwrap();
+    assert_live_definition(
+        &mut client,
+        &InspectOverlayRequest {
+            request_id: 11,
+            ..req
+        },
+        opened.path(),
+    );
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn path_attribute_through_escaped_symlink_uses_open_unsaved_helper() {
+    use crate::adapter::UnsavedOverlay;
+
+    let ws = Workspace::new("routed-symlink-unsaved-helper");
+    fs::create_dir(ws.0.join("src")).unwrap();
+    fs::create_dir_all(ws.0.join("deep/a/b")).unwrap();
+    std::os::unix::fs::symlink("../deep/a/b", ws.0.join("src/link")).unwrap();
+    fs::write(ws.0.join("src/lib.rs"), "pub fn stale() {}").unwrap();
+    fs::write(ws.0.join("helper.rs"), "pub fn old() {}").unwrap();
+    let text = "#[path = \"link/../../../helper.rs\"] mod helper; pub fn run() { helper::live(); }";
+    let byte_offset = u32::try_from(text.rfind("live").unwrap()).unwrap();
+    let req = overlay(&ws, text, OverlayQuery::Definition { byte_offset });
+    let opened = UnsavedOverlay::new(
+        req.base,
+        req.session_id,
+        req.document_generation + 1,
+        ws.0.join("helper.rs"),
+        2,
+        "pub fn live() {}".to_owned(),
+    );
+    let mut client = worker("semantic");
+    client.sync_overlay(&opened).unwrap();
+    let reply = client
+        .inspect_overlay(&InspectOverlayRequest {
+            document_path: "src/lib.rs",
+            ..req
+        })
+        .unwrap();
+    assert!(reply.complete, "{reply:?}");
+    let locations = LocationsPayload::from_payload_bytes(&reply.payload).unwrap();
+    assert_eq!(locations.0.len(), 1, "{locations:?}");
+    let span = &locations.0[0];
+    assert_eq!(
+        fs::canonicalize(&span.file).unwrap(),
+        fs::canonicalize(ws.0.join("helper.rs")).unwrap()
+    );
+    assert_eq!((span.byte_start, span.byte_end), (7, 11));
+    client.shutdown().unwrap();
+}
+
+#[test]
+fn path_attribute_through_escaped_symlink_outside_workspace_is_not_served_from_overlay() {
+    use crate::adapter::UnsavedOverlay;
+
+    let ws = Workspace::new("escaped-symlink-outside-workspace");
+    let outside = Workspace::new("escaped-symlink-outside-target");
+    std::os::unix::fs::symlink(&outside.0, ws.0.join("escape")).unwrap();
+    fs::write(outside.0.join("helper.rs"), "pub fn old() {}").unwrap();
+    fs::write(ws.0.join("lib.rs"), "pub fn stale() {}").unwrap();
+    let text = "#[path = \"escape/helper.rs\"] mod helper; pub fn run() { helper::live(); }";
+    let byte_offset = u32::try_from(text.rfind("live").unwrap()).unwrap();
+    let req = overlay(&ws, text, OverlayQuery::Definition { byte_offset });
+    let opened = UnsavedOverlay::new(
+        req.base,
+        req.session_id,
+        req.document_generation + 1,
+        ws.0.join("escape/helper.rs"),
+        2,
+        "pub fn live() {}".to_owned(),
+    );
+    let mut client = worker("semantic");
+    client.sync_overlay(&opened).unwrap();
+    let reply = client
+        .inspect_overlay(&InspectOverlayRequest {
+            document_path: "lib.rs",
+            ..req
+        })
+        .unwrap();
+    assert!(!reply.complete, "{reply:?}");
+    let outside_root = fs::canonicalize(&outside.0).unwrap();
+    if !reply.payload.is_empty() {
+        let locations = LocationsPayload::from_payload_bytes(&reply.payload).unwrap();
+        assert!(
+            locations.0.iter().all(|span| {
+                fs::canonicalize(&span.file).is_ok_and(|file| !file.starts_with(&outside_root))
+                    && !span.file.ends_with("escape/helper.rs")
+            }),
+            "{locations:?}"
+        );
+    }
+    client.shutdown().unwrap();
+}
+
 #[test]
 fn damaged_frame_exits_nonzero_instead_of_claiming_success() {
     let mut child = Command::new(adapter_binary())
