@@ -235,6 +235,95 @@ fn resolve_link_preserves_complete_pie_and_non_pie_executables_over_ipc() {
     client.shutdown().unwrap();
 }
 
+#[test]
+fn third_link_rejects_a_dynamic_offset_distinct_from_the_load_mapping_over_ipc() {
+    use std::os::unix::fs::FileExt;
+
+    let ws = Workspace::new("third-dynamic-offset");
+    let src = ws.0.join("lib.rs");
+    fs::write(&src, "pub fn answer() -> u32 { 42 }").unwrap();
+    let out = ws.0.join("out");
+    let flag = linker_after(
+        &ws,
+        "if [ -f altered ]; then mv altered out/libprobe.so; fi",
+    );
+    let mut args = Vec::new();
+    let request = CompileUnitRequest {
+        out_dir: out.to_str().unwrap(),
+        ..compile(&ws, &src, list(&["--crate-type=cdylib", &flag], &mut args))
+    };
+    let mut client = AdapterClient::spawn_binary(adapter_binary()).unwrap();
+    let built = client.compile_unit(&request).unwrap();
+    let path = out.join("libprobe.so");
+    assert!(built.success, "{}", built.stderr);
+    assert!(
+        built.artifacts.iter().any(|a| {
+            a.mandatory && a.kind == ArtifactKind::Other && Path::new(&a.path) == path
+        })
+    );
+
+    let altered = ws.0.join("altered");
+    fs::rename(&path, &altered).unwrap();
+    let file = fs::File::options()
+        .read(true)
+        .write(true)
+        .open(altered)
+        .unwrap();
+    let word = |offset| {
+        let mut bytes = [0; 8];
+        file.read_exact_at(&mut bytes, offset).unwrap();
+        u64::from_le_bytes(bytes)
+    };
+    let mut header = [0; 64];
+    file.read_exact_at(&mut header, 0).unwrap();
+    assert_eq!(&header[..7], b"\x7fELF\x02\x01\x01");
+    assert_eq!(&header[54..56], &56_u16.to_le_bytes());
+    let start = word(32);
+    let count = u64::from(u16::from_le_bytes([header[56], header[57]]));
+    let mut programs = (0..count).map(|i| start + i * 56);
+    let dynamic = programs
+        .clone()
+        .find(|&p| word(p) & 0xffff_ffff == 2)
+        .unwrap();
+    let offset = word(dynamic + 8);
+    let address = word(dynamic + 16);
+    let size = word(dynamic + 32);
+    let load = programs
+        .find(|&p| {
+            word(p) & 0xffff_ffff == 1
+                && word(p + 16) <= address
+                && address + size <= word(p + 16) + word(p + 32)
+        })
+        .unwrap();
+    let mapped = word(load + 8) + (address - word(load + 16));
+    assert_eq!(offset, mapped);
+    assert!((16..=65_536).contains(&size));
+    let mut table = vec![0; usize::try_from(size).unwrap()];
+    file.read_exact_at(&mut table, mapped).unwrap();
+    let displaced = if mapped >= word(load + 8) + 16 {
+        mapped - 16
+    } else {
+        mapped + 16
+    };
+    assert!(displaced + size <= word(load + 8) + word(load + 32));
+    file.write_all_at(&table, displaced).unwrap();
+    file.write_all_at(&displaced.to_le_bytes(), dynamic + 8)
+        .unwrap();
+
+    let reply = client
+        .request(&AdapterRequest::CompileUnit(request))
+        .unwrap();
+    assert_eq!(
+        fs::metadata(&path).unwrap().ino(),
+        file.metadata().unwrap().ino()
+    );
+    assert_eq!(word(dynamic + 8), displaced);
+    assert_eq!(word(dynamic + 16), address);
+    assert!((0..size / 8).any(|i| word(mapped + i * 8) != word(displaced + i * 8)));
+    assert_rejected_link(&mut client, &request, &reply);
+    client.shutdown().unwrap();
+}
+
 fn reject_pie_as_cdylib(name: &str, flags: &[&str]) {
     let ws = Workspace::new(name);
     let src = ws.0.join("lib.rs");

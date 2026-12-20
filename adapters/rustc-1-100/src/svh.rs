@@ -3,7 +3,6 @@
 use std::fmt::Write as _;
 use std::fs;
 use std::io;
-use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::process::Command;
 
@@ -17,7 +16,6 @@ use rustc_middle::mir::visit::Visitor;
 use rustc_middle::mono::MonoItem;
 use rustc_middle::ty::{self, TyCtxt, TypingEnv};
 use rustc_span::{BytePos, CachingSourceMapView, Span, char_width};
-use rustc_structures::CrateType;
 use rustc_trait_selection::infer::{InferCtxtExt, TyCtxtInferExt};
 
 /// Fixed byte offset of the 16-byte SVH `Fingerprint` after `METADATA_HEADER` + two `u64` positions.
@@ -32,209 +30,9 @@ const ELF_DATA_LE: u8 = 1;
 const ELF64_HEADER_LEN: usize = 64;
 const ELF64_SHDR_MIN_LEN: usize = 64;
 
-fn ar_decimal(field: &[u8]) -> Option<u64> {
-    let digits = std::str::from_utf8(field).ok()?.trim_end_matches(' ');
-    if !digits.as_bytes().iter().all(u8::is_ascii_digit) {
-        return None;
-    }
-    digits.parse().ok()
-}
+mod archive;
 
-fn ar_member_size(
-    file: &fs::File,
-    header: &[u8; 60],
-    at: u64,
-    len: u64,
-) -> io::Result<Option<u64>> {
-    let Some(size) = ar_decimal(&header[48..58]) else {
-        return Ok(None);
-    };
-    if &header[58..] != b"`\n" || size > len - at {
-        return Ok(None);
-    }
-    if !size.is_multiple_of(2) {
-        if size == len - at {
-            return Ok(None);
-        }
-        let mut padding = [0];
-        file.read_exact_at(&mut padding, at + size)?;
-        if padding != *b"\n" {
-            return Ok(None);
-        }
-    }
-    Ok(Some(size))
-}
-
-/// GNU archives use `/offset` for names in the `//` member. Only the two
-/// metadata names need to be distinguished from ordinary object names.
-fn archive_name<'a>(
-    file: &fs::File,
-    field: &'a [u8],
-    names: (u64, u64),
-    scratch: &'a mut [u8; 18],
-) -> io::Result<Option<&'a [u8]>> {
-    let Some(reference) = field.strip_prefix(b"/") else {
-        return Ok(field.strip_suffix(b"/").filter(|name| !name.is_empty()));
-    };
-    let Some(index) = ar_decimal(reference) else {
-        return Ok(None);
-    };
-    let (start, size) = names;
-    if index >= size {
-        return Ok(None);
-    }
-    let before = u64::from(index != 0);
-    let count =
-        usize::try_from((size - index + before).min(18)).map_err(|_| io::ErrorKind::InvalidData)?;
-    file.read_exact_at(&mut scratch[..count], start + index - before)?;
-    if index != 0 && scratch[0] != b'\n' {
-        return Ok(None);
-    }
-    let tail = &scratch[usize::from(index != 0)..count];
-    let name = match tail.windows(2).position(|end| end == b"/\n") {
-        Some(end) => &tail[..end],
-        None if size - index > 17 => tail,
-        None => return Ok(None),
-    };
-    Ok((!name.is_empty() && name[0] != b'\n').then_some(name))
-}
-
-/// Walk every member, including those after metadata, without advancing the
-/// file cursor used to hash the complete output.
-pub(crate) fn valid_native_archive(file: &fs::File, ty: CrateType) -> io::Result<bool> {
-    let len = file.metadata()?.len();
-    let mut magic = [0; 8];
-    if len < 8 {
-        return Ok(false);
-    }
-    file.read_exact_at(&mut magic, 0)?;
-    if &magic != b"!<arch>\n" {
-        return Ok(false);
-    }
-
-    let mut at = 8;
-    let mut names = (0, 0);
-    let mut metadata = false;
-    let mut payload = false;
-    let mut header = [0; 60];
-    while at < len {
-        if len - at < 60 {
-            return Ok(false);
-        }
-        file.read_exact_at(&mut header, at)?;
-        at += 60;
-        let Some(size) = ar_member_size(file, &header, at, len)? else {
-            return Ok(false);
-        };
-        let start = at;
-        at += size + size % 2;
-        let Some(last) = header[..16].iter().rposition(|&byte| byte != b' ') else {
-            return Ok(false);
-        };
-        let field = &header[..=last];
-        match field {
-            b"/" | b"/SYM64/" => continue,
-            b"//" => {
-                names = (start, size);
-                continue;
-            }
-            _ => {}
-        }
-        let mut scratch = [0; 18];
-        let Some(name) = archive_name(file, field, names, &mut scratch)? else {
-            return Ok(false);
-        };
-        match (ty, name) {
-            (CrateType::Rlib, b"lib.rmeta") => {
-                if metadata || !valid_archive_metadata(file, start, size)? {
-                    return Ok(false);
-                }
-                metadata = true;
-            }
-            (CrateType::StaticLib, _)
-                if !payload && !matches!(name, b"lib.rmeta" | b"lib.rmeta-link") =>
-            {
-                payload = native_object(file, start, size)?;
-            }
-            _ => {}
-        }
-    }
-    Ok(match ty {
-        CrateType::Rlib => metadata,
-        CrateType::StaticLib => payload,
-        _ => false,
-    })
-}
-
-fn native_object(file: &fs::File, start: u64, size: u64) -> io::Result<bool> {
-    if size < 64 {
-        return Ok(false);
-    }
-    let mut header = [0; ELF64_HEADER_LEN];
-    file.read_exact_at(&mut header, start)?;
-    if header.starts_with(b"BC\xc0\xde") || header.starts_with(b"\xde\xc0\x17\x0b") {
-        return Ok(true);
-    }
-    let table = le_word(&header, 40);
-    let count = u64::from(u16::from_le_bytes([header[60], header[61]]));
-    Ok(header.starts_with(b"\x7fELF\x02\x01\x01")
-        && header[16..18] == 1_u16.to_le_bytes()
-        && header[18..20] == 62_u16.to_le_bytes()
-        && header[58..60] == 64_u16.to_le_bytes()
-        && (64..=size).contains(&table)
-        && count.max(1) <= (size - table) / 64)
-}
-
-fn valid_archive_metadata(file: &fs::File, base: u64, size: u64) -> io::Result<bool> {
-    const END: &[u8] = b"rust-end-file";
-    const VERSION: usize = CRATE_HASH_OFFSET + CRATE_HASH_LEN;
-    let mut header = [0; ELF64_HEADER_LEN];
-    if size < 64 {
-        return Ok(false);
-    }
-    file.read_exact_at(&mut header, base)?;
-    let (offset, len) = if header.starts_with(&ELF_MAGIC) {
-        let Some(region) = elf_rmeta(&header, size, |at, bytes| {
-            file.read_exact_at(bytes, base + at)
-        })?
-        else {
-            return Ok(false);
-        };
-        region
-    } else {
-        (0, size)
-    };
-    if len < 64 {
-        return Ok(false);
-    }
-    let start = base + offset;
-    if offset != 0 {
-        file.read_exact_at(&mut header, start)?;
-    }
-    if validate_metadata_slice(&header).is_err() {
-        return Ok(false);
-    }
-    let root = le_word(&header, METADATA_HEADER.len());
-    let unhashed = le_word(&header, METADATA_HEADER.len() + 8);
-    let end = len - u64::try_from(END.len()).map_err(|_| io::ErrorKind::InvalidData)?;
-    let version_len = header[VERSION];
-    let sentinel = u64::try_from(VERSION + 1).map_err(|_| io::ErrorKind::InvalidData)?
-        + u64::from(version_len);
-    if !(6..128).contains(&version_len)
-        || !header[VERSION + 1..].starts_with(b"rustc ")
-        || root <= sentinel
-        || root >= end
-        || (unhashed == 0 && root != sentinel + 1)
-        || (unhashed != 0 && (unhashed <= root || unhashed >= end))
-    {
-        return Ok(false);
-    }
-    let mut marker = [0];
-    file.read_exact_at(&mut marker, start + sentinel)?;
-    let mut footer = [0; END.len()];
-    file.read_exact_at(&mut footer, start + end)?;
-    Ok(marker == [0xc1] && footer == END)
-}
+pub(crate) use archive::ArchiveEvidence;
 
 /// Reads the 16-byte SVH from an `.rmeta` file (ELF `.rmeta` section or raw `METADATA_HEADER`).
 ///

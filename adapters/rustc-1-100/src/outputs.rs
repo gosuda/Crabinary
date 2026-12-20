@@ -3,13 +3,14 @@
 extern crate rustc_codegen_ssa;
 extern crate rustc_target;
 
+mod elf;
+
 use std::any::Any;
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
-use std::io::{self, Write};
-use std::os::fd::AsRawFd;
-use std::os::unix::fs::{FileExt, MetadataExt};
+use std::io::{self, Seek};
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 use crabinary::adapter::{
@@ -27,13 +28,14 @@ use rustc_session::config::{DebugInfo, OutFileName, OutputFilenames, OutputType}
 use rustc_session::output::filename_for_input;
 use rustc_session::{IncrCompSession, Session};
 use rustc_structures::CrateType;
-use rustix::fs::{Access, AtFlags, CWD, accessat};
 
 use self::rustc_codegen_ssa::traits::CodegenBackend;
 use self::rustc_codegen_ssa::{CompiledModules, CrateInfo};
 use self::rustc_target::spec::SplitDebuginfo;
 
-use crate::svh::{CRATE_HASH_LEN, patch_rlib_svh, patch_rmeta_svh, read_rlib_svh, read_rmeta_svh};
+use crate::svh::{
+    ArchiveEvidence, CRATE_HASH_LEN, patch_rlib_svh, patch_rmeta_svh, read_rlib_svh, read_rmeta_svh,
+};
 
 type Identity = (u64, u64, i64, i64, u64);
 type UnitFiles = HashMap<PathBuf, (ArtifactKind, Identity)>;
@@ -49,6 +51,7 @@ pub(crate) struct Outputs {
     required: Vec<RequiredOutput>,
     before: UnitFiles,
     observed: UnitFiles,
+    archive: Option<ArchiveEvidence>,
     prior: Option<Prior>,
 }
 
@@ -57,6 +60,8 @@ pub(crate) struct Outputs {
 struct OutputObserver<'a> {
     backend: &'a dyn CodegenBackend,
     required: Cell<Option<Result<UnitFiles, CrabinaryError>>>,
+    capture_archive: bool,
+    archive: Cell<Option<io::Result<ArchiveEvidence>>>,
 }
 
 impl CodegenBackend for OutputObserver<'_> {
@@ -108,6 +113,13 @@ impl CodegenBackend for OutputObserver<'_> {
         metadata: EncodedMetadata,
         outputs: &OutputFilenames,
     ) {
+        if self.capture_archive {
+            self.archive.set(Some(ArchiveEvidence::capture(
+                &modules,
+                &metadata,
+                &info.crate_types,
+            )));
+        }
         self.backend.link(sess, modules, info, metadata, outputs);
     }
 }
@@ -414,6 +426,7 @@ impl Outputs {
             required: links,
             before,
             observed: UnitFiles::new(),
+            archive: None,
             prior,
         })
     }
@@ -426,8 +439,15 @@ impl Outputs {
     ) -> Result<(), CrabinaryError> {
         let sess = &compiler.sess;
         let backend = &*compiler.codegen_backend;
+        let capture_archive = self.required.iter().any(|output| {
+            matches!(
+                output.native_link,
+                Some(CrateType::Rlib | CrateType::StaticLib)
+            )
+        });
         if !sess.opts.output_types.should_codegen()
-            || (!split_debug_link(sess)
+            || (!capture_archive
+                && !split_debug_link(sess)
                 && !sess.opts.cg.save_temps
                 && sess
                     .opts
@@ -441,8 +461,15 @@ impl Outputs {
         let observer = OutputObserver {
             backend,
             required: Cell::new(None),
+            capture_archive,
+            archive: Cell::new(None),
         };
         linker.link(sess, incremental, &observer);
+        self.archive = observer
+            .archive
+            .into_inner()
+            .transpose()
+            .map_err(|err| CrabinaryError::io("capture native archive inputs", err))?;
         let required =
             observer
                 .required
@@ -481,6 +508,7 @@ impl Outputs {
                     detail: format!("stale, changed or conflicting output {}", path.display()),
                 });
             }
+            let native_link = native_link.map(|ty| (ty, self.archive.as_ref()));
             emitted.push(artifact(path, kind, native_link)?);
         }
         emitted.sort_unstable_by(|a, b| a.path.cmp(&b.path));
@@ -639,208 +667,32 @@ fn unit_files(
     Ok(files)
 }
 
-fn valid_native_link(file: &File, ty: CrateType) -> io::Result<bool> {
-    if matches!(ty, CrateType::Rlib | CrateType::StaticLib) {
-        return crate::svh::valid_native_archive(file, ty);
-    }
-    if ty == CrateType::Executable {
-        let mut path = [0; 32];
-        let mut tail = path.as_mut_slice();
-        write!(tail, "/proc/self/fd/{}", file.as_raw_fd())?;
-        let unused = tail.len();
-        let descriptor = &path[..path.len() - unused];
-        match accessat(CWD, descriptor, Access::EXEC_OK, AtFlags::EACCESS) {
-            Ok(()) => {}
-            Err(rustix::io::Errno::ACCESS) => return Ok(false),
-            Err(err) => return Err(err.into()),
-        }
-    }
-    let meta = file.metadata()?;
-    if meta.len() < 64 {
-        return Ok(false);
-    }
-    let mut header = [0; 64];
-    file.read_exact_at(&mut header, 0)?;
-    if !header.starts_with(b"\x7fELF\x02\x01\x01")
-        || header[18..20] != 62_u16.to_le_bytes()
-        || header[20..24] != 1_u32.to_le_bytes()
-        || header[52..54] != 64_u16.to_le_bytes()
-    {
-        return Ok(false);
-    }
-    if !elf_sections_fit(file, &header, meta.len())? {
-        return Ok(false);
-    }
-    let Some(image) = elf_programs(file, &header, meta.len())? else {
-        return Ok(false);
-    };
-    let file_type = u16::from_le_bytes([header[16], header[17]]);
-    image.matches_role(file, file_type, ty)
-}
-
-fn elf_word(bytes: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(std::array::from_fn(|i| bytes[at + i]))
-}
-
-fn elf_sections_fit(file: &File, header: &[u8; 64], len: u64) -> io::Result<bool> {
-    let sections = elf_word(header, 40);
-    let mut count = u64::from(u16::from_le_bytes([header[60], header[61]]));
-    if sections == 0 {
-        return Ok(count == 0);
-    }
-    if header[58..60] != 64_u16.to_le_bytes() || sections < 64 || sections > len - 64 {
-        return Ok(false);
-    }
-    if count == 0 {
-        let mut extended = [0; 8];
-        file.read_exact_at(&mut extended, sections + 32)?;
-        count = u64::from_le_bytes(extended);
-    }
-    Ok(count <= (len - sections) / 64)
-}
-
-/// Read complete ELF64 dynamic entries through `DT_NULL`. A missing or malformed table
-/// cannot distinguish a shared library from an executable with the same ELF type.
-fn elf_dynamic_pie(file: &File, mut offset: u64, size: u64) -> io::Result<Option<bool>> {
-    const DT_STRTAB: u64 = 5;
-    const DT_SYMTAB: u64 = 6;
-    const DT_FLAGS_1: u64 = 0x6fff_fffb;
-    const DF_1_PIE: u64 = 0x0800_0000;
-    let Ok(mut remaining) = usize::try_from(size) else {
-        return Ok(None);
-    };
-    if !remaining.is_multiple_of(16) || remaining > 65_536 {
-        return Ok(None);
-    }
-    let mut block = [0; 512];
-    let mut pie = false;
-    let mut strings = false;
-    let mut symbols = false;
-    while remaining > 0 {
-        let n = remaining.min(block.len());
-        file.read_exact_at(&mut block[..n], offset)?;
-        for entry in block[..n].as_chunks::<16>().0 {
-            match elf_word(entry, 0) {
-                0 => return Ok((strings && symbols).then_some(pie)),
-                DT_STRTAB => strings = elf_word(entry, 8) != 0,
-                DT_SYMTAB => symbols = elf_word(entry, 8) != 0,
-                DT_FLAGS_1 => pie |= elf_word(entry, 8) & DF_1_PIE != 0,
-                _ => {}
-            }
-        }
-        offset += n as u64;
-        remaining -= n;
-    }
-    Ok(None)
-}
-
-#[derive(Default)]
-struct ElfPrograms {
-    load: bool,
-    executable_entry: bool,
-    interpreter: Option<(u64, u64)>,
-    dynamic: Option<(u64, u64)>,
-}
-
-impl ElfPrograms {
-    fn matches_role(&self, file: &File, file_type: u16, ty: CrateType) -> io::Result<bool> {
-        const ET_EXEC: u16 = 2;
-        const ET_DYN: u16 = 3;
-        if ty == CrateType::Executable && !self.executable_entry {
-            return Ok(false);
-        }
-        let Some((offset, size)) = self.dynamic else {
-            return Ok(file_type == ET_EXEC
-                && ty == CrateType::Executable
-                && self.interpreter.is_none());
-        };
-        let Some(pie) = elf_dynamic_pie(file, offset, size)? else {
-            return Ok(false);
-        };
-        if let Some((start, len)) = self.interpreter {
-            let Ok(n @ 2..=4096) = usize::try_from(len) else {
-                return Ok(false);
-            };
-            if ty != CrateType::Executable {
-                return Ok(false);
-            }
-            let mut path = [0; 4096];
-            file.read_exact_at(&mut path[..n], start)?;
-            if std::ffi::CStr::from_bytes_with_nul(&path[..n]).is_err() {
-                return Ok(false);
-            }
-        }
-        Ok(match (file_type, ty) {
-            (ET_EXEC, CrateType::Executable) => !pie,
-            (ET_DYN, CrateType::Executable) => pie || self.interpreter.is_some(),
-            (ET_DYN, _) => self.load && !pie,
-            _ => false,
-        })
-    }
-}
-
-/// Linux loads at most 64 KiB of program headers. Only file-backed executable
-/// bytes can supply the entry point; zero-filled memory does not qualify.
-fn elf_programs(file: &File, header: &[u8; 64], len: u64) -> io::Result<Option<ElfPrograms>> {
-    const PT_LOAD: u32 = 1;
-    const PT_DYNAMIC: u32 = 2;
-    const PT_INTERP: u32 = 3;
-    let programs = elf_word(header, 32);
-    let count = u64::from(u16::from_le_bytes([header[56], header[57]]));
-    if header[54..56] != 56_u16.to_le_bytes()
-        || programs < 64
-        || count * 56 > 65_536
-        || programs.checked_add(count * 56).is_none_or(|end| end > len)
-    {
-        return Ok(None);
-    }
-    let entry = elf_word(header, 24);
-    let mut image = ElfPrograms::default();
-    let mut program = [0; 56];
-    for index in 0..count {
-        file.read_exact_at(&mut program, programs + index * 56)?;
-        let kind = u32::from_le_bytes([program[0], program[1], program[2], program[3]]);
-        let offset = elf_word(&program, 8);
-        let size = elf_word(&program, 32);
-        if (size != 0 && offset.checked_add(size).is_none_or(|end| end > len))
-            || (matches!(kind, PT_LOAD | PT_DYNAMIC) && size > elf_word(&program, 40))
-        {
-            return Ok(None);
-        }
-        let segment = match kind {
-            PT_DYNAMIC => &mut image.dynamic,
-            PT_INTERP => &mut image.interpreter,
-            PT_LOAD => {
-                let address = elf_word(&program, 16);
-                image.load |= size != 0;
-                image.executable_entry |= entry != 0
-                    && program[4] & 1 != 0
-                    && entry.checked_sub(address).is_some_and(|delta| delta < size);
-                continue;
-            }
-            _ => continue,
-        };
-        if segment.replace((offset, size)).is_some() {
-            return Ok(None);
-        }
-    }
-    Ok(Some(image))
-}
-
 fn digest(
     path: &Path,
-    native_link: Option<CrateType>,
+    native_link: Option<(CrateType, Option<&ArchiveEvidence>)>,
 ) -> Result<(SnapshotHash, u64), CrabinaryError> {
     let mut file =
         File::open(path).map_err(|err| CrabinaryError::io_path("open output", path, err))?;
-    if let Some(ty) = native_link
-        && !valid_native_link(&file, ty)
-            .map_err(|err| CrabinaryError::io_path("read native output", path, err))?
-    {
-        return Err(CrabinaryError::InvalidInput {
-            context: "native outputs",
-            detail: format!("invalid {ty:?} output {}", path.display()),
-        });
+    if let Some((ty, archive)) = native_link {
+        let valid = match ty {
+            CrateType::Rlib | CrateType::StaticLib => {
+                let evidence = archive.ok_or_else(|| CrabinaryError::InvalidInput {
+                    context: "native outputs",
+                    detail: format!("missing archive inputs for {}", path.display()),
+                })?;
+                evidence.matches(&file, ty)
+            }
+            _ => elf::valid_native_image(&file, ty),
+        }
+        .map_err(|err| CrabinaryError::io_path("read native output", path, err))?;
+        if !valid {
+            return Err(CrabinaryError::InvalidInput {
+                context: "native outputs",
+                detail: format!("invalid {ty:?} output {}", path.display()),
+            });
+        }
+        file.rewind()
+            .map_err(|err| CrabinaryError::io_path("rewind native output", path, err))?;
     }
     digest_file(&mut file, path)
 }
@@ -855,7 +707,7 @@ fn digest_file(file: &mut File, path: &Path) -> Result<(SnapshotHash, u64), Crab
 fn artifact(
     path: &Path,
     kind: ArtifactKind,
-    native_link: Option<CrateType>,
+    native_link: Option<(CrateType, Option<&ArchiveEvidence>)>,
 ) -> Result<ProducedArtifact, CrabinaryError> {
     let (digest, byte_len) = digest(path, native_link)?;
     Ok(ProducedArtifact {
