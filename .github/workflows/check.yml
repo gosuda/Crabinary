@@ -10,6 +10,7 @@ permissions:
 jobs:
   rust:
     runs-on: "ubuntu-latest"
+    timeout-minutes: 10
     steps:
       - uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
         with:
@@ -32,7 +33,15 @@ jobs:
           printf '%s  %s\n' \
             "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88" \
             "$HOME/.local/share/tlaplus/tla2tools.jar" | sha256sum -c -
-          printf '#!/bin/sh\nexec java -XX:+UseParallelGC -cp "$HOME/.local/share/tlaplus/tla2tools.jar" tlc2.TLC "$@"\n' \
-            >"$HOME/.local/bin/tlc"
+          cat >"$HOME/.local/bin/tlc" <<'EOF'
+          #!/bin/sh
+          exec java -XX:+UseParallelGC -cp "$HOME/.local/share/tlaplus/tla2tools.jar" tlc2.TLC "$@"
+          EOF
           chmod 0755 "$HOME/.local/bin/tlc"
+      - name: "Prepare pinned Rust and locked dependencies for offline checks"
+        run: |
+          unset RUSTUP_TOOLCHAIN
+          rustup toolchain install --no-update --no-self-update
+          host=$(rustc --print host-tuple)
+          cargo fetch --locked --target "$host"
       - run: "./scripts/check"
