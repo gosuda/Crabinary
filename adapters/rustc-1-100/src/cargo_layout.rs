@@ -184,7 +184,8 @@ impl PackageSources<'_> {
         invocation: &Path,
         fetch_if_missing: bool,
     ) -> Result<Vec<DependencyManifestPath>, CrabinaryError> {
-        let path = self.config.workspace.join("Cargo.lock");
+        let workspace = self.config.workspace.as_path();
+        let path = workspace.join("Cargo.lock");
         if !path.is_file() {
             if fetch_if_missing {
                 return Err(invalid(
@@ -196,11 +197,20 @@ impl PackageSources<'_> {
         let text = fs::read_to_string(&path)
             .map_err(|err| CrabinaryError::io_path("read Cargo.lock", &path, err))?;
         let lock = Lockfile::parse_for_path(&path, &text)?;
+        if fetch_if_missing
+            && lock.packages.is_empty()
+            && (declares_package(invocation)?
+                || (workspace != invocation && declares_package(workspace)?))
+        {
+            return Err(invalid(
+                "Cargo.lock contains no packages for a declared package",
+            ));
+        }
         let inventory = self.resolve(&lock)?;
         if !fetch_if_missing || !inventory.needs_fetch()? {
             return Ok(inventory.manifests);
         }
-        let manifest = self.config.workspace.join("Cargo.toml");
+        let manifest = workspace.join("Cargo.toml");
         if !manifest.is_file() {
             return Err(invalid(
                 "cannot fetch a missing registry package without Cargo.toml",
@@ -332,6 +342,18 @@ impl PackageSources<'_> {
         }
         Ok(unpacked)
     }
+}
+
+fn declares_package(dir: &Path) -> Result<bool, CrabinaryError> {
+    let path = dir.join("Cargo.toml");
+    if !path.is_file() {
+        return Ok(false);
+    }
+    let text = fs::read_to_string(&path)
+        .map_err(|err| CrabinaryError::io_path("read Cargo manifest", &path, err))?;
+    let mut arena = TomlArena::new();
+    let doc = TomlDoc::parse_into(&text, TomlLimits::CARGO, &mut arena)?;
+    Ok(doc.root().get("package").is_some())
 }
 
 fn registry_file(path: &Path, flags: OFlags) -> Result<Option<fs::File>, CrabinaryError> {
@@ -1516,5 +1538,91 @@ mod tests {
             Path::new(&target_dir),
             expected_target_dir(tmp.path(), "out")
         );
+    }
+
+    fn assert_empty_cargo_inventory(result: Result<AdapterResponse, CrabinaryError>) {
+        let Ok(AdapterResponse::CargoLayout { manifests, .. }) = result else {
+            panic!("expected a successful Cargo layout, got {result:?}");
+        };
+        assert_eq!(manifests, []);
+    }
+
+    #[test]
+    fn complete_discovery_rejects_zero_package_lock_for_a_standalone_package() {
+        let tmp = TempTestDir::new("zero-package-standalone");
+        let home = tmp.path().join("home");
+        fs::create_dir(&home).unwrap();
+        tmp.write("src/lib.rs", "");
+        tmp.write(".cargo/config.toml", "[net]\noffline=true\n");
+        tmp.write(
+            "Cargo.toml",
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n",
+        );
+        let valid_lock = "version = 4\n\n[[package]]\nname = \"app\"\nversion = \"0.1.0\"\n";
+        let lock_path = tmp.write("Cargo.lock", valid_lock);
+        let package = tmp.path().to_str().unwrap();
+        let home = Some(home.to_str().unwrap());
+        assert_empty_cargo_inventory(probe_cargo_layout(package, home, true));
+        assert_eq!(fs::read(&lock_path).unwrap(), valid_lock.as_bytes());
+
+        tmp.write(
+            "Cargo.toml",
+            "[package]\nname='app'\nversion='0.1.0'\nedition='2024'\n[dependencies]\ndemo-dep='=0.1.0'\n",
+        );
+        for lock in ["", "version = 4\n"] {
+            tmp.write("Cargo.lock", lock);
+            assert_empty_cargo_inventory(probe_cargo_layout(package, home, false));
+            std::assert_matches!(
+                probe_cargo_layout(package, home, true),
+                Err(CrabinaryError::InvalidInput {
+                    context: "Cargo source",
+                    detail,
+                }) if detail.contains("Cargo.lock")
+            );
+            assert_eq!(fs::read(&lock_path).unwrap(), lock.as_bytes());
+            assert_empty_cargo_inventory(probe_cargo_layout(package, home, false));
+        }
+    }
+
+    #[test]
+    fn complete_discovery_rejects_zero_package_lock_at_a_virtual_workspace_member() {
+        let tmp = TempTestDir::new("zero-package-virtual");
+        tmp.write(
+            "ws/Cargo.toml",
+            "[workspace]\nmembers = [\"member\"]\nresolver = \"2\"\n",
+        );
+        tmp.write(
+            "ws/member/Cargo.toml",
+            "[package]\nname = \"member\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[dependencies]\ndemo-dep = \"=0.1.0\"\n",
+        );
+        tmp.write("ws/member/src/lib.rs", "");
+        tmp.write("ws/.cargo/config.toml", "[net]\noffline=true\n");
+        let ws = tmp.path().join("ws");
+        let member = ws.join("member");
+        let home = ws.join("home");
+        fs::create_dir(&home).unwrap();
+        let root_lock = ws.join("Cargo.lock");
+        let member_lock = member.join("Cargo.lock");
+        let root = ws.to_str().unwrap();
+        let member = member.to_str().unwrap();
+        let home = Some(home.to_str().unwrap());
+
+        for lock in ["", "version = 4\n"] {
+            fs::write(&root_lock, lock).unwrap();
+            assert_empty_cargo_inventory(probe_cargo_layout(member, home, false));
+            assert_empty_cargo_inventory(probe_cargo_layout(root, home, false));
+            assert_empty_cargo_inventory(probe_cargo_layout(root, home, true));
+            std::assert_matches!(
+                probe_cargo_layout(member, home, true),
+                Err(CrabinaryError::InvalidInput {
+                    context: "Cargo source",
+                    detail,
+                }) if detail.contains("Cargo.lock")
+            );
+            assert_eq!(fs::read(&root_lock).unwrap(), lock.as_bytes());
+            assert!(!member_lock.try_exists().unwrap());
+            assert_empty_cargo_inventory(probe_cargo_layout(member, home, false));
+            assert_empty_cargo_inventory(probe_cargo_layout(root, home, false));
+        }
     }
 }
