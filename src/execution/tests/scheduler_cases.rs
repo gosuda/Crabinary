@@ -549,15 +549,25 @@ fn warm_cli_run_executes_dag_without_cargo_subprocess() -> TestResult {
     let p = Project::new()?;
     let temp = PermitDir::new()?;
     let store = temp.base.join("store");
-    fs::write(p.0.join("src/main.rs"), "fn main() {}\n")?;
+    fs::write(
+        p.0.join("src/main.rs"),
+        r#"fn main() -> std::io::Result<()> {
+    let public = std::env::current_dir()?.join("target/debug/probe");
+    assert_eq!(std::env::args_os().next().as_deref(), Some(public.as_os_str()));
+    assert_eq!(std::env::current_exe()?, public.canonicalize()?);
+    std::fs::write("ran", b"probe")
+}
+"#,
+    )?;
     run_cli(&p.0, &store, &["run", "--locked", "--target-dir=target"])?;
+    fs::remove_file(p.0.join("ran"))?;
     let trace = temp.base.join("exec.trace");
     let cli = cli_binary()?;
     let adapter = adapter_binary()?;
     let explain = temp.base.join("warm-explain.jsonl");
     let explain_arg = format!("--explain-file={}", explain.display());
     let status = fixture_command(Path::new("strace"), &p.0)
-        .args(["-f", "-e", "trace=execve,execveat", "-o"])
+        .args(["-f", "-s", "4096", "-e", "trace=execve,execveat", "-o"])
         .arg(&trace)
         .arg(&cli)
         .args(["run", "--locked", "--target-dir=target", &explain_arg])
@@ -568,17 +578,17 @@ fn warm_cli_run_executes_dag_without_cargo_subprocess() -> TestResult {
     assert!(status.success());
     let log = fs::read_to_string(&trace)?;
     let entries = exec_entries(&log);
-    let paths: Vec<&str> = entries.iter().map(|(path, _)| path.as_str()).collect();
-    assert!(
-        paths
-            .iter()
-            .any(|path| path.ends_with("target/debug/probe"))
-    );
+    assert_eq!(fs::read(p.0.join("ran"))?, b"probe");
+    let mut launches = 0;
     for (path, rest) in &entries {
         let name = Path::new(path)
             .file_name()
             .and_then(|value| value.to_str())
             .unwrap_or_default();
+        if name == "probe" {
+            assert!(rest.contains("target/debug/probe\""), "{path} {rest}");
+            launches += 1;
+        }
         assert_ne!(name, "cargo", "warm run spawned cargo: {path}");
         if name == "rustc" {
             assert!(
@@ -587,6 +597,7 @@ fn warm_cli_run_executes_dag_without_cargo_subprocess() -> TestResult {
             );
         }
     }
+    assert_eq!(launches, 1, "{entries:?}");
     let records = parse_json_lines(&fs::read_to_string(&explain)?)?;
     let decision = |stage: &str| -> Option<String> {
         records
