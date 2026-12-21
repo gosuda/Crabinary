@@ -230,6 +230,7 @@ enum OwnedEntry {
 }
 
 pub(super) struct RunnerPath {
+    launch: Launch,
     executable: PathBuf,
     directory: fs::File,
     owned: Vec<OwnedEntry>,
@@ -299,6 +300,7 @@ impl RunnerPath {
             Launch::Wrapped => PathBuf::from(format!("/proc/{pid}/fd/{fd}")),
         };
         let mut view = Self {
+            launch,
             executable: dir.join(name),
             directory,
             owned: Vec::new(),
@@ -1003,6 +1005,7 @@ fn execute(
     }
     let execution = Execution::start(build, unit, invoked)?;
     let mut child = permit.spawn(&mut cmd)?;
+    let view = view.filter(|v| matches!(v.launch, Launch::Wrapped));
     let mut slot = Some(permit);
     let result = match child.stdout.take() {
         Some(pipe) => TestEvidence::stream(&mut child, pipe, || drop(slot.take())),
