@@ -963,7 +963,7 @@ MOD = 1_000_000_007
 I64_MAX = (1 << 63) - 1
 I64_MIN = -(1 << 63)
 
-def main():
+def main() -> None:
     text = open(sys.argv[1], "r", encoding="utf-8").read() if len(sys.argv) > 1 else sys.stdin.read()
     values = [int(line.strip()) for line in text.splitlines() if line.strip()]
     t0 = time.perf_counter_ns()
@@ -972,9 +972,11 @@ def main():
     checksum = 0
     for x in values:
         if x % 3 != 0 and x >= -500_000:
-            v = (x + 17) * 2 - 5
-            if v > I64_MAX or v < I64_MIN:
+            # The filter rules out underflow. Subtraction can hide an overflowing product.
+            product = (x + 17) * 2
+            if product > I64_MAX:
                 raise OverflowError("i64 transform overflow")
+            v = product - 5
             count += 1
             total += v
             if total > I64_MAX or total < I64_MIN:
@@ -990,29 +992,39 @@ if __name__ == "__main__":
 #[cfg(test)]
 mod tests {
     use std::io::Write;
-    use std::process::{Command, Stdio};
+    use std::process::{Command, Output, Stdio};
 
     use super::*;
 
-    fn run_python_oracle(source: &str, stdin_bytes: &[u8]) -> String {
-        let mut child = Command::new("python3")
-            .args(["-c", source])
+    fn workload_output(command: &mut Command, stdin_bytes: &[u8]) -> Output {
+        let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
         child.stdin.take().unwrap().write_all(stdin_bytes).unwrap();
-        let output = child.wait_with_output().unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    fn python_output(source: &str, stdin_bytes: &[u8]) -> Output {
+        workload_output(Command::new("python3").args(["-c", source]), stdin_bytes)
+    }
+
+    fn oracle_payload(name: &str, output: Output) -> String {
         assert!(
             output.status.success(),
-            "python3 failed: {}",
+            "{name} failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
         let line = String::from_utf8(output.stdout).unwrap();
         let trimmed = line.trim();
         let (payload, _elapsed) = trimmed.rsplit_once('|').unwrap();
         payload.to_owned()
+    }
+
+    fn run_python_oracle(source: &str, stdin_bytes: &[u8]) -> String {
+        oracle_payload("python3", python_output(source, stdin_bytes))
     }
 
     /// Property: 25-level order book produces identical level quantities and checksum to `CPython` and rejects `i64` overflow.
@@ -1091,7 +1103,38 @@ mod tests {
         assert!(run_iterator_pipeline(&[i64::MAX]).is_err());
     }
 
-    fn run_standalone_rust_oracle(source: &str, stdin_bytes: &[u8]) -> String {
+    #[test]
+    fn iterator_pipeline_checks_the_product_before_subtraction() {
+        let first_overflow = (1_i64 << 62) - 17;
+        let valid = [first_overflow - 1, first_overflow + 1];
+        let expected = "1|9223372036854775801|582343994";
+        let source = ITERATOR_PIPELINE_PYTHON_SOURCE;
+        let input = format_iterator_input(&valid);
+        let result = run_iterator_pipeline(&valid).unwrap();
+        assert_eq!(format_iterator_outcome(&result), expected);
+        assert_eq!(run_python_oracle(source, input.as_bytes()), expected);
+
+        for (values, reason) in [
+            (&[first_overflow][..], "transform"),
+            (&[i64::MAX][..], "transform"),
+            (&[first_overflow - 1, 1][..], "sum"),
+        ] {
+            assert!(run_iterator_pipeline(values).is_err());
+            let output = python_output(source, format_iterator_input(values).as_bytes());
+            assert!(!output.status.success());
+            assert_eq!(output.stdout, [] as [u8; 0]);
+            let error = String::from_utf8_lossy(&output.stderr);
+            let suffix = format!("OverflowError: i64 {reason} overflow");
+            assert!(error.trim_end().ends_with(&suffix), "{error}");
+        }
+
+        let input = format_iterator_input(&[first_overflow]);
+        let output = standalone_rust_output(ITERATOR_PIPELINE_RUST_SOURCE, input.as_bytes());
+        assert!(!output.status.success());
+        assert!(String::from_utf8_lossy(&output.stderr).contains("overflow"));
+    }
+
+    fn standalone_rust_output(source: &str, stdin_bytes: &[u8]) -> Output {
         static COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let id = COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let dir =
@@ -1112,24 +1155,14 @@ mod tests {
             "rustc failed: {}",
             String::from_utf8_lossy(&compile.stderr)
         );
-        let mut child = Command::new(&bin_path)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child.stdin.take().unwrap().write_all(stdin_bytes).unwrap();
-        let output = child.wait_with_output().unwrap();
+        let output = workload_output(&mut Command::new(&bin_path), stdin_bytes);
         let _ = std::fs::remove_dir_all(&dir);
-        assert!(
-            output.status.success(),
-            "standalone rust workload failed: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let line = String::from_utf8(output.stdout).unwrap();
-        let trimmed = line.trim();
-        let (payload, _elapsed) = trimmed.rsplit_once('|').unwrap();
-        payload.to_owned()
+        output
+    }
+
+    fn run_standalone_rust_oracle(source: &str, stdin_bytes: &[u8]) -> String {
+        let output = standalone_rust_output(source, stdin_bytes);
+        oracle_payload("standalone rust workload", output)
     }
 
     /// Property: reopened price levels preserve their fixed level index and checksum across zero-quantity updates.

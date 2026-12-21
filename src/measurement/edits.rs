@@ -56,6 +56,7 @@ pub enum EditRequestKind {
 }
 
 const SAVE_TEST: &[EditRequestKind] = &[EditRequestKind::Save, EditRequestKind::Test];
+const SAVE_BUILD: &[EditRequestKind] = &[EditRequestKind::Save, EditRequestKind::Build];
 const SAVE_CHECK: &[EditRequestKind] = &[EditRequestKind::Save, EditRequestKind::Check];
 const SAVE_BUILD_TEST: &[EditRequestKind] = &[
     EditRequestKind::Save,
@@ -78,6 +79,29 @@ pub struct ScheduledEdit {
     pub feature_flag: Option<&'static str>,
     /// Ordered save, check, build, and test operations required after applying this edit.
     pub requests: &'static [EditRequestKind],
+}
+
+impl ScheduledEdit {
+    /// Returns the first-test (B1) and development-build (B2) trials for a private edit.
+    ///
+    /// Restore the same pre-edit state before each trial. Running one trial on the
+    /// other's outputs warms its cache. Keep the original mixed sequence for total costs.
+    #[must_use]
+    pub const fn private_latency_trials(self) -> Option<[Self; 2]> {
+        if !matches!(self.kind, EditKind::PrivateBody) {
+            return None;
+        }
+        Some([
+            Self {
+                requests: SAVE_TEST,
+                ..self
+            },
+            Self {
+                requests: SAVE_BUILD,
+                ..self
+            },
+        ])
+    }
 }
 
 /// Five synthetic project archetypes matching `SPEC.md` Section 9.4.
@@ -489,6 +513,34 @@ mod tests {
                 assert_ne!(prev, &kinds);
             }
             prev_kinds = Some(kinds);
+        }
+    }
+
+    #[test]
+    fn private_trials_share_the_edit_and_start_each_operation_from_save() {
+        use EditRequestKind::{Build, Save, Test};
+
+        for project in ProjectArchetype::ALL {
+            let mut total = 0;
+            for seed in [1, 2, 3] {
+                let mut count = 0;
+                for edit in generate_edit_sequence(project, seed) {
+                    if edit.kind != EditKind::PrivateBody {
+                        assert_eq!(edit.private_latency_trials(), None);
+                        continue;
+                    }
+                    let [test, build] = edit.private_latency_trials().unwrap();
+                    assert_eq!(test, edit);
+                    assert_eq!(test.requests, [Save, Test]);
+                    assert_eq!(build.requests, [Save, Build]);
+                    let requests = test.requests;
+                    assert_eq!(ScheduledEdit { requests, ..build }, test);
+                    count += 1;
+                }
+                assert_eq!(count, 45);
+                total += count;
+            }
+            assert_eq!(total, 135);
         }
     }
 
