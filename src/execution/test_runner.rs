@@ -1,4 +1,4 @@
-use super::dag::{Build, Products, allocated_bytes, try_build_locks};
+use super::dag::{Build, Products, allocated_bytes};
 use super::{CliOutcome, Result, invalid, io};
 use crate::adapter::{ReuseDecision, WorkExplanationRecord};
 use crate::measurement::{CpuTime, self_cpu_time};
@@ -230,6 +230,7 @@ enum OwnedEntry {
 }
 
 pub(super) struct RunnerPath {
+    launch: Launch,
     executable: PathBuf,
     directory: fs::File,
     owned: Vec<OwnedEntry>,
@@ -239,6 +240,12 @@ pub(super) struct RunnerPath {
 pub(super) struct PreparedRunner {
     command: Command,
     view: RunnerPath,
+}
+
+#[derive(Clone, Copy)]
+enum Launch {
+    Direct,
+    Wrapped,
 }
 
 fn create_view_directory(base: &Path, base_name: &str) -> std::io::Result<(PathBuf, fs::File)> {
@@ -263,39 +270,58 @@ fn create_view_directory(base: &Path, base_name: &str) -> std::io::Result<(PathB
 }
 
 impl RunnerPath {
-    fn new(path: &Path, file: &fs::File, request: u64) -> Result<Self> {
+    fn held_dir(&self) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}", self.directory.as_raw_fd()))
+    }
+
+    fn new(path: &Path, file: &fs::File, request: u64, launch: Launch) -> Result<Self> {
         let name = path
             .file_name()
             .ok_or_else(|| invalid("missing executable name"))?;
         let parent = path
             .parent()
             .ok_or_else(|| invalid("missing output directory"))?;
-        let view_base = parent
-            .parent()
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .unwrap_or(parent);
         let pid = std::process::id();
         let fd = file.as_raw_fd();
         let base_name = format!(".crabinary-run-{pid}-{request}-{fd}");
-        let (dir, directory) = match create_view_directory(view_base, &base_name) {
-            Ok(pair) => pair,
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                create_view_directory(&env::temp_dir(), &base_name).map_err(io)?
-            }
-            Err(error) => return Err(io(error)),
+        let temporary = env::temp_dir();
+        let view_base = match launch {
+            Launch::Direct => temporary.as_path(),
+            Launch::Wrapped => parent
+                .parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .unwrap_or(parent),
         };
-        let target = PathBuf::from(format!("/proc/{pid}/fd/{fd}"));
+        let (dir, directory) = match create_view_directory(view_base, &base_name) {
+            Err(error) if error.kind() == ErrorKind::NotFound && view_base != temporary => {
+                create_view_directory(&temporary, &base_name).map_err(io)?
+            }
+            result => result.map_err(io)?,
+        };
+        let target = match launch {
+            Launch::Direct => PathBuf::from(format!("/proc/self/fd/{fd}")),
+            Launch::Wrapped => PathBuf::from(format!("/proc/{pid}/fd/{fd}")),
+        };
         let mut view = Self {
+            launch,
             executable: dir.join(name),
             directory,
             owned: Vec::new(),
             parent_pin: None,
         };
-        view.populate(parent, name, &target)?;
+        let base = view.held_dir();
+        symlink(&target, base.join(name)).map_err(io)?;
+        view.owned.push(OwnedEntry::Link {
+            name: name.to_owned(),
+            target,
+        });
+        if matches!(launch, Launch::Wrapped) {
+            view.populate(parent, name, &base)?;
+        }
         Ok(view)
     }
 
-    fn populate(&mut self, parent: &Path, name: &OsStr, target: &Path) -> Result<()> {
+    fn populate(&mut self, parent: &Path, name: &OsStr, base: &Path) -> Result<()> {
         let view_dir = self
             .executable
             .parent()
@@ -305,12 +331,6 @@ impl RunnerPath {
             .file_name()
             .ok_or_else(|| invalid("missing runner view directory"))?
             .to_owned();
-        let base = PathBuf::from(format!("/proc/self/fd/{}", self.directory.as_raw_fd()));
-        symlink(target, base.join(name)).map_err(io)?;
-        self.owned.push(OwnedEntry::Link {
-            name: name.to_owned(),
-            target: target.to_owned(),
-        });
         let entries = match fs::read_dir(parent) {
             Ok(entries) => entries,
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
@@ -321,7 +341,7 @@ impl RunnerPath {
             if sibling.as_os_str() == name || sibling == own_dir_name {
                 continue;
             }
-            self.populate_sibling(parent, &view_dir, &base, &sibling)?;
+            self.populate_sibling(parent, &view_dir, base, &sibling)?;
         }
         Ok(())
     }
@@ -410,7 +430,7 @@ impl Drop for RunnerPath {
         let Some(dir) = self.executable.parent() else {
             return;
         };
-        let base = PathBuf::from(format!("/proc/self/fd/{}", self.directory.as_raw_fd()));
+        let base = self.held_dir();
         for owned in &self.owned {
             match owned {
                 OwnedEntry::Link { name, target } => {
@@ -440,18 +460,16 @@ impl Drop for RunnerPath {
     }
 }
 
-fn direct_command(path: &Path, file: &fs::File, locks: Option<&[fs::File]>) -> Result<Command> {
-    if locks.is_some()
-        && let Ok(current) = path.metadata()
-    {
-        let selected = file.metadata().map_err(io)?;
-        if (current.dev(), current.ino()) == (selected.dev(), selected.ino()) {
-            return Ok(Command::new(path));
-        }
-    }
-    let mut cmd = Command::new(format!("/proc/self/fd/{}", file.as_raw_fd()));
-    cmd.arg0(path);
-    Ok(cmd)
+/// The child can run before spawn returns. Keep the selected file and its
+/// basename stable without reacquiring an output lock across that boundary.
+fn direct_command(path: &Path, file: &fs::File, request: u64) -> Result<PreparedRunner> {
+    let view = RunnerPath::new(path, file, request, Launch::Direct)?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| invalid("missing executable name"))?;
+    let mut command = Command::new(view.held_dir().join(name));
+    command.arg0(path);
+    Ok(PreparedRunner { command, view })
 }
 
 const MAX_EVIDENCE_PREFIX: usize = 8192;
@@ -935,7 +953,7 @@ pub(super) fn prepare(build: &Build<'_>, products: &mut Products) -> Result<()> 
             .pinned
             .as_ref()
             .ok_or_else(|| invalid("missing executable pin"))?;
-        let view = RunnerPath::new(&product.path, file, build.request_id)?;
+        let view = RunnerPath::new(&product.path, file, build.request_id, Launch::Wrapped)?;
         runner.arg(&view.executable);
         product.runner = Some(PreparedRunner {
             command: runner,
@@ -952,7 +970,6 @@ fn execute(
     outcome: &mut CliOutcome,
 ) -> Result<ExitStatus> {
     let mut permit = build.permits.acquire()?;
-    let mut locks = None;
     let mut view: Option<RunnerPath> = None;
     let mut invoked: Option<&Path> = None;
     let mut cmd = if unit.mode == UnitMode::DocTest {
@@ -966,17 +983,12 @@ fn execute(
             .pinned
             .as_ref()
             .ok_or_else(|| invalid("missing executable pin"))?;
-        let mut cmd = if let Some(prepared) = product.runner.take() {
-            let PreparedRunner {
-                command,
-                view: prepared_view,
-            } = prepared;
-            view = Some(prepared_view);
-            command
-        } else {
-            locks = try_build_locks(build)?;
-            direct_command(&product.path, file, locks.as_deref())?
+        let prepared = match product.runner.take() {
+            Some(runner) => runner,
+            None => direct_command(&product.path, file, build.request_id)?,
         };
+        let mut cmd = prepared.command;
+        view = Some(prepared.view);
         invoked = Some(&product.path);
         cmd.envs(env);
         if unit.mode == UnitMode::Normal {
@@ -996,8 +1008,8 @@ fn execute(
     }
     let execution = Execution::start(build, unit, invoked)?;
     let mut child = permit.spawn(&mut cmd)?;
+    let view = view.filter(|v| matches!(v.launch, Launch::Wrapped));
     let mut slot = Some(permit);
-    drop(locks);
     let result = match child.stdout.take() {
         Some(pipe) => TestEvidence::stream(&mut child, pipe, || drop(slot.take())),
         None => child.wait().map(|status| (status, TestEvidence::default())),
@@ -1095,6 +1107,7 @@ pub(super) fn finish(
 
 #[cfg(test)]
 mod tests {
+    use super::Launch;
     use crate::execution::inputs::binary;
     use crate::lsp::{Json, parse_json};
     use std::os::unix::fs::{DirBuilderExt, symlink};
@@ -1302,6 +1315,36 @@ mod tests {
     }
 
     #[test]
+    fn direct_launch_keeps_the_selected_file_and_name_after_replacement() -> Test {
+        let root = env::temp_dir().join(format!("crabinary-direct-{}", std::process::id()));
+        fs::DirBuilder::new().mode(0o700).create(&root)?;
+        let _cleanup = std::mem::DropGuard::new(&root, |path| {
+            let _ = fs::remove_dir_all(path);
+        });
+        let bin = root.join("bin");
+        fs::create_dir(&bin)?;
+        let path = bin.join("probe");
+        symlink("/bin/sh", &path)?;
+        fs::write(bin.join("unrelated"), b"data")?;
+        let file = fs::File::open(&path)?;
+        let mut launch = super::direct_command(&path, &file, 1)?;
+        let dir = launch.view.executable.parent().ok_or("no view")?.to_owned();
+        assert_eq!(dir.parent(), Some(env::temp_dir().as_path()));
+        assert!(!dir.starts_with(&root));
+        assert_eq!(fs::read_dir(&dir)?.count(), 1);
+        fs::remove_file(&path)?;
+        symlink("/bin/false", &path)?;
+        let script = r#"read -r name < /proc/self/comm && printf '%s\n%s' "$name" "$0""#;
+        let output = launch.command.args(["-c", script]).output()?;
+        assert!(output.status.success(), "{output:?}");
+        let expected = format!("probe\n{}", path.display());
+        assert_eq!(output.stdout, expected.as_bytes());
+        drop(launch);
+        assert!(!dir.try_exists()?);
+        Ok(())
+    }
+
+    #[test]
     fn runner_path_retries_view_name_and_exposes_prefix_siblings() -> Test {
         use std::os::fd::AsRawFd;
 
@@ -1320,8 +1363,8 @@ mod tests {
             std::process::id(),
             file.as_raw_fd()
         ));
-        let first = super::RunnerPath::new(&exe, &file, 7)?;
-        let second = super::RunnerPath::new(&exe, &file, 7)?;
+        let first = super::RunnerPath::new(&exe, &file, 7, Launch::Wrapped)?;
+        let second = super::RunnerPath::new(&exe, &file, 7, Launch::Wrapped)?;
         assert_eq!(fs::read_link(&first.executable)?, expected);
         assert_eq!(fs::read_link(&second.executable)?, expected);
         let first_dir = first
@@ -1366,7 +1409,7 @@ mod tests {
         fs::write(&exe, "probe")?;
         fs::write(root.join("data.bin"), "data")?;
         let file = fs::File::open(&exe)?;
-        let view = super::RunnerPath::new(&exe, &file, 7)?;
+        let view = super::RunnerPath::new(&exe, &file, 7, Launch::Wrapped)?;
         let dir = view
             .executable
             .parent()
@@ -1535,7 +1578,7 @@ mod tests {
             }
             let file = fs::File::open(&exe)?;
             let before = fixture_fd_count(&root)?;
-            let view = super::RunnerPath::new(&exe, &file, request)?;
+            let view = super::RunnerPath::new(&exe, &file, request, Launch::Wrapped)?;
             let after = fixture_fd_count(&root)?;
             measured.push((sibling_count, before, after));
             assert_eq!(fs::read_to_string(&view.executable)?, "probe");
@@ -1576,7 +1619,7 @@ mod tests {
         let file = fs::File::open(&exe)?;
         let moved = root.join("moved");
         fs::rename(&presentation, &moved)?;
-        let view = super::RunnerPath::new(&exe, &file, 13)?;
+        let view = super::RunnerPath::new(&exe, &file, 13, Launch::Wrapped)?;
         assert_eq!(fs::read_to_string(&view.executable)?, "probe");
         Ok(())
     }
@@ -1656,7 +1699,7 @@ mod tests {
             "lexical-resource"
         );
         let file = fs::File::open(&exe)?;
-        let view = super::RunnerPath::new(&exe, &file, 23)?;
+        let view = super::RunnerPath::new(&exe, &file, 23, Launch::Wrapped)?;
         let view_dir = view
             .executable
             .parent()

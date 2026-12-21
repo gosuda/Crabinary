@@ -2117,10 +2117,6 @@ fn output_roots(build: &Build<'_>) -> Result<Vec<PathBuf>> {
     Ok(roots)
 }
 
-pub(super) fn try_build_locks(build: &Build<'_>) -> Result<Option<Vec<File>>> {
-    try_output_locks(&output_roots(build)?)
-}
-
 fn admit_outputs(build: &Build<'_>) -> Result<(permit::PermitGuard, Vec<File>)> {
     let roots = output_roots(build)?;
     loop {
