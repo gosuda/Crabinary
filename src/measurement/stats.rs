@@ -12,7 +12,7 @@ pub const MIN_CORE_RUNS: usize = 30;
 /// Minimum observations per condition required for a `p95` comparison (`SPEC.md` 9.4).
 pub const MIN_P95_OBSERVATIONS: usize = 100;
 
-/// Fixed bootstrap resample count for [`paired_ratio_ci95`].
+/// Fixed resample count for the paired bootstrap intervals.
 pub const BOOTSTRAP_RESAMPLES: usize = 10_000;
 
 /// Deterministic `SplitMix64` generator shared across measurement submodules.
@@ -74,10 +74,10 @@ pub struct ConfidenceInterval {
 }
 
 impl ConfidenceInterval {
-    /// Returns `true` when the interval spans `limit`, rendering the result inconclusive (`SPEC.md` 9.4).
+    /// Returns `true` if some values pass an inclusive upper limit and others fail it.
     #[must_use]
     pub fn crosses(&self, limit: f64) -> bool {
-        self.low <= limit && limit <= self.high
+        self.low <= limit && limit < self.high
     }
 
     /// Returns `true` when the entire 95% interval lies at or below `limit`.
@@ -85,6 +85,15 @@ impl ConfidenceInterval {
     pub fn passes_upper_bound(&self, limit: f64) -> bool {
         self.high <= limit
     }
+}
+
+/// Observed ratio of the two p95 latencies and its paired bootstrap interval.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct P95Ratio {
+    /// Candidate p95 divided by baseline p95 on the original observations.
+    pub observed: f64,
+    /// Uncertainty of the ratio under resampling of whole sequences.
+    pub interval: ConfidenceInterval,
 }
 
 /// Compile and per-run durations supplied to [`break_even_runs`].
@@ -183,7 +192,7 @@ pub fn paired_ratio_ci95(pairs: &[PairedObservation], seed: u64) -> Option<Confi
         if pair.baseline.is_zero() {
             return None;
         }
-        let ratio = pair.candidate.as_secs_f64() / pair.baseline.as_secs_f64();
+        let ratio = pair.candidate.div_duration_f64(pair.baseline);
         if !ratio.is_finite() {
             return None;
         }
@@ -192,16 +201,71 @@ pub fn paired_ratio_ci95(pairs: &[PairedObservation], seed: u64) -> Option<Confi
 
     let mut rng = SplitMix64::new(seed);
     let mut scratch = vec![0.0_f64; count];
-    let mut estimates = Vec::with_capacity(BOOTSTRAP_RESAMPLES);
-    for _ in 0..BOOTSTRAP_RESAMPLES {
+    bootstrap_ci95(|| {
         for slot in &mut scratch {
             let pick = rng.next_usize(count);
             *slot = ratios[pick];
         }
-        estimates.push(median_f64_in_place(&mut scratch));
+        Some(median_f64_in_place(&mut scratch))
+    })
+}
+
+/// Compares the p95 latencies of matched runs for one operation and cache state.
+///
+/// Supply one block per independent sequence of `N` correct pairs. Use `N = 1`
+/// only for independent observations. Resample each sequence as a unit so the
+/// two configurations always see the same edits in the same order.
+///
+/// Returns `None` for fewer than two blocks, fewer than 100 pairs, or a zero
+/// duration. Group operations below timer resolution before comparing them.
+#[must_use]
+pub fn paired_p95_ratio_ci95<const N: usize>(
+    blocks: &[[PairedObservation; N]],
+    seed: u64,
+) -> Option<P95Ratio> {
+    let pairs = blocks.as_flattened();
+    if blocks.len() < 2 || pairs.len() < MIN_P95_OBSERVATIONS {
+        return None;
+    }
+    if pairs
+        .iter()
+        .any(|p| p.candidate.is_zero() || p.baseline.is_zero())
+    {
+        return None;
     }
 
-    estimates.sort_by(|a, b| a.partial_cmp(b).unwrap_or(Ordering::Equal));
+    let mut candidate = Vec::with_capacity(pairs.len());
+    let mut baseline = Vec::with_capacity(pairs.len());
+    let observed = p95_ratio(pairs.iter(), &mut candidate, &mut baseline)?;
+    let mut rng = SplitMix64::new(seed);
+    let interval = bootstrap_ci95(|| {
+        let sample = (0..blocks.len()).flat_map(|_| &blocks[rng.next_usize(blocks.len())]);
+        p95_ratio(sample, &mut candidate, &mut baseline)
+    })?;
+    Some(P95Ratio { observed, interval })
+}
+
+fn p95_ratio<'a>(
+    pairs: impl Iterator<Item = &'a PairedObservation>,
+    candidate: &mut Vec<Duration>,
+    baseline: &mut Vec<Duration>,
+) -> Option<f64> {
+    candidate.clear();
+    baseline.clear();
+    for pair in pairs {
+        candidate.push(pair.candidate);
+        baseline.push(pair.baseline);
+    }
+    Some(p95(candidate)?.div_duration_f64(p95(baseline)?))
+}
+
+fn bootstrap_ci95(mut resample: impl FnMut() -> Option<f64>) -> Option<ConfidenceInterval> {
+    let mut estimates = Vec::with_capacity(BOOTSTRAP_RESAMPLES);
+    for _ in 0..BOOTSTRAP_RESAMPLES {
+        estimates.push(resample()?);
+    }
+
+    estimates.sort_unstable_by(f64::total_cmp);
     let low_idx = 249;
     let high_idx = 9_750;
     let med = f64::midpoint(estimates[4_999], estimates[5_000]);
@@ -367,6 +431,55 @@ mod tests {
         assert!(!first.passes_upper_bound(first.low - 0.01));
         assert!(first.crosses(first.median));
         assert!(!first.crosses(first.high + 0.01));
+    }
+
+    fn pair(candidate: u64, baseline: u64) -> PairedObservation {
+        PairedObservation {
+            candidate: Duration::from_nanos(candidate),
+            baseline: Duration::from_nanos(baseline),
+        }
+    }
+
+    #[test]
+    fn p95_ratio_uses_both_original_percentiles_and_reports_the_interval_separately() {
+        let mut blocks = [[pair(1, 1)]; 100];
+        blocks[..6].fill([pair(1, 2)]);
+        blocks[6..11].fill([pair(2, 1)]);
+        let original = blocks;
+        let result = paired_p95_ratio_ci95(&blocks, 1).unwrap();
+        assert_eq!(blocks, original);
+        assert!((result.observed - 0.5).abs() < f64::EPSILON);
+        assert!((result.interval.median - 1.0).abs() < f64::EPSILON);
+        assert!(result.interval.crosses(0.80));
+    }
+
+    #[test]
+    fn p95_resampling_keeps_entire_sequences_and_matched_pairs_together() {
+        let blocks = [[pair(1, 1); 50], [pair(2, 1); 50]];
+        let result = paired_p95_ratio_ci95(&blocks, 7).unwrap();
+        assert!((result.interval.low - 1.0).abs() < f64::EPSILON);
+        assert!((result.interval.high - 2.0).abs() < f64::EPSILON);
+        assert!(result.interval.crosses(1.0));
+        assert!(!result.interval.crosses(2.0));
+        assert!(result.interval.passes_upper_bound(2.0));
+
+        let scaled = [[pair(116, 145); 50], [pair(4, 5); 50]];
+        let limit = paired_p95_ratio_ci95(&scaled, 7).unwrap().interval;
+        assert!((limit.low - 0.80).abs() < f64::EPSILON);
+        assert!(limit.passes_upper_bound(0.80));
+        assert!(!limit.crosses(0.80));
+    }
+
+    #[test]
+    fn p95_ratio_requires_independent_sequences_and_resolved_timings() {
+        let valid = pair(1, 1);
+        assert_eq!(paired_p95_ratio_ci95(&[[valid; 33]; 3], 0), None);
+        assert_eq!(paired_p95_ratio_ci95(&[[valid; 100]], 0), None);
+        for invalid in [pair(0, 1), pair(1, 0)] {
+            let mut blocks = [[valid; 45]; 3];
+            blocks[2][44] = invalid;
+            assert_eq!(paired_p95_ratio_ci95(&blocks, 0), None);
+        }
     }
 
     /// Property: for all positive `(extra, saved)`, `runs * saved >= extra` and `(runs - 1) * saved < extra`; non-savings yield `None`.

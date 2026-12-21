@@ -16,8 +16,8 @@ pub use resources::{
 };
 pub use stats::{
     BOOTSTRAP_RESAMPLES, BreakEvenInput, ConfidenceInterval, MIN_CLEAN_BUILDS, MIN_CORE_RUNS,
-    MIN_P95_OBSERVATIONS, PairedObservation, break_even_runs, geometric_mean_ratios, median, p95,
-    paired_ratio_ci95,
+    MIN_P95_OBSERVATIONS, P95Ratio, PairedObservation, break_even_runs, geometric_mean_ratios,
+    median, p95, paired_p95_ratio_ci95, paired_ratio_ci95,
 };
 pub use workloads::{
     BYTE_PARSER_PYTHON_SOURCE, BYTE_PARSER_RUST_SOURCE, ByteParserOutcome,
