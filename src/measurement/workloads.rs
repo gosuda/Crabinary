@@ -1122,7 +1122,7 @@ mod tests {
             assert!(run_iterator_pipeline(values).is_err());
             let output = python_output(source, format_iterator_input(values).as_bytes());
             assert!(!output.status.success());
-            assert!(output.stdout.is_empty());
+            assert_eq!(output.stdout, [] as [u8; 0]);
             let error = String::from_utf8_lossy(&output.stderr);
             let suffix = format!("OverflowError: i64 {reason} overflow");
             assert!(error.trim_end().ends_with(&suffix), "{error}");
