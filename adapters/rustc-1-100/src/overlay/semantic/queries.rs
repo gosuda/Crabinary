@@ -25,10 +25,11 @@ impl SemanticIndex {
         let req = query.request;
         let doc = query.document;
         let doc_str = doc.display().to_string();
+        let consumer = self.consumer_target(query);
         let analysis_ready = !self.has_errors
             && !self.unknown_target
             && !self.untrusted_macro_seen
-            && self.inputs.sources.get(doc) == Some(&req.overlay_hash);
+            && (self.inputs.sources.get(doc) == Some(&req.overlay_hash) || consumer.is_some());
         let sources_verified = self.inputs.unverified_sources.is_empty();
         let complete = analysis_ready
             && (sources_verified || matches!(req.query, OverlayQuery::Rename { .. }));
@@ -54,13 +55,17 @@ impl SemanticIndex {
                         "references require complete semantic analysis",
                     ));
                 }
-                let spans = find_target_at(self, &doc_str, byte_offset)
-                    .and_then(|target| checked_occurrences(self, overlays, target, None))
-                    .ok_or_else(|| {
-                        invalid_overlay(
-                            "reference search is incomplete; retry after refreshing analysis",
-                        )
-                    })?;
+                let spans = if let Some(target) = consumer {
+                    verified_occurrences(self, overlays, target, None)
+                } else {
+                    find_target_at(self, &doc_str, byte_offset)
+                        .and_then(|target| checked_occurrences(self, overlays, target, None))
+                }
+                .ok_or_else(|| {
+                    invalid_overlay(
+                        "reference search is incomplete; retry after refreshing analysis",
+                    )
+                })?;
                 LocationsPayload(spans).to_payload_bytes()?
             }
             OverlayQuery::Completion { byte_offset } => {
@@ -304,6 +309,36 @@ fn refusal(reason: &str) -> RenamePayload {
 }
 
 impl SemanticIndex {
+    fn consumer_target(&self, query: &SemanticQuery<'_>) -> Option<&DefTargetKey> {
+        let req = query.request;
+        let OverlayQuery::References { byte_offset } = req.query else {
+            return None;
+        };
+        if !req.trusted
+            || self.inputs.sources.contains_key(query.document)
+            || !req
+                .rustc_args
+                .iter()
+                .any(|arg| arg.starts_with("--extern="))
+            || fs::read(query.document).ok()? != req.document_text.as_bytes()
+        {
+            return None;
+        }
+        let start = usize::try_from(byte_offset).ok()?;
+        let mut matches = self.defs.iter().filter(|(_, def)| {
+            let span = &def.def_span;
+            !def.is_workspace_local
+                && Path::new(&span.file) == query.document
+                && span.byte_start == byte_offset
+                && usize::try_from(span.byte_end)
+                    .ok()
+                    .and_then(|end| req.document_text.get(start..end))
+                    == Some(def.name.as_str())
+        });
+        let (key, _) = matches.next()?;
+        matches.next().is_none().then_some(key)
+    }
+
     fn uneditable(&self, target: &DefTargetKey) -> bool {
         self.unmapped.contains(target) || self.shorthand.contains(target)
     }
@@ -558,10 +593,24 @@ fn checked_occurrences(
     target: &DefTargetKey,
     rename_edition: Option<rustc_span::edition::Edition>,
 ) -> Option<Vec<OverlaySpan>> {
+    let def = index.defs.get(target)?;
+    if !def.is_workspace_local {
+        return None;
+    }
+    let sites = verified_occurrences(index, overlays, target, rename_edition)?;
+    sites.contains(&def.def_span).then_some(sites)
+}
+
+fn verified_occurrences(
+    index: &SemanticIndex,
+    overlays: &HashMap<PathBuf, Arc<str>>,
+    target: &DefTargetKey,
+    rename_edition: Option<rustc_span::edition::Edition>,
+) -> Option<Vec<OverlaySpan>> {
     use rustc_lexer::{FrontmatterAllowed, TokenKind, tokenize};
 
     let def = index.defs.get(target)?;
-    if !def.is_workspace_local || index.uneditable(target) {
+    if index.uneditable(target) {
         return None;
     }
     let mut result = Vec::new();
@@ -576,9 +625,6 @@ fn checked_occurrences(
                 });
             }
         }
-    }
-    if !result.contains(&def.def_span) {
-        return None;
     }
     let local = matches!(target, DefTargetKey::Local(_));
     let mut verified = 0;

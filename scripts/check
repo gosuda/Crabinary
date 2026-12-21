@@ -23,6 +23,7 @@ fi
 
 cargo --offline fmt --all -- --check
 cargo clippy --locked --offline --workspace --all-targets --all-features -- -D warnings
+cargo build --locked --offline --workspace --bins --all-features
 cargo test --locked --offline --workspace --lib --bins --all-features
 cargo test --locked --offline --workspace --doc --all-features
 cargo test --locked --offline -p crabinary-rustc-1-100 --all-targets

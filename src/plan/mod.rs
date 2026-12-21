@@ -11,7 +11,7 @@ pub use lock::{LockDep, LockPackage, Lockfile};
 pub use manifest::{
     BuildPlan, BuildScriptEnv, CargoConfigInputs, DependencyManifest, LtoMode, PanicStrategy,
     PlanCommand, PlanOptions, PlannedExtern, PlannedUnit, ProfileSettings, TargetKind,
-    TargetSelection, UnitMode, WorkspacePlanInput, plan_from_saved_disk,
+    TargetSelection, UnitMode, WorkspacePlanInput, matches_platform, plan_from_saved_disk,
 };
 pub use settings::{
     CacheKeyEffect, SettingAuditEntry, SettingClassification, SettingOwner, classify_env,

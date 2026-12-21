@@ -30,6 +30,339 @@ fn input<'a>(root_manifest_toml: &'a str, lockfile_toml: &'a str) -> WorkspacePl
     }
 }
 
+#[test]
+fn workspace_linker_overrides_home_only_for_the_configured_target()
+-> Result<(), Box<dyn std::error::Error>> {
+    let home = "[target.x86_64-unknown-linux-gnu]\nlinker='tools/home-cc'";
+    for (workspace, expected) in [
+        (
+            "[target.x86_64-unknown-linux-gnu]\nlinker='tools/workspace-cc'",
+            "-Clinker=/workspace/tools/workspace-cc",
+        ),
+        (
+            "[target.aarch64-unknown-linux-gnu]\nlinker='tools/other-cc'",
+            "-Clinker=/home/me/tools/home-cc",
+        ),
+    ] {
+        let plan = plan_from_saved_disk(&WorkspacePlanInput {
+            config: CargoConfigInputs {
+                config_tomls: &[
+                    ("/home/me/.cargo/config.toml", home),
+                    ("/workspace/.cargo/config.toml", workspace),
+                ],
+                ..CargoConfigInputs::default()
+            },
+            files: &["src/main.rs"],
+            ..input("[package]\nname='app'\nversion='1.0.0'", "")
+        })?;
+        let app = plan.units.first().ok_or("missing app")?;
+        let mut linkers = app
+            .rustflags
+            .iter()
+            .map(String::as_str)
+            .filter(|flag| flag.starts_with("-Clinker="));
+        assert_eq!(linkers.next(), Some(expected));
+        assert_eq!(linkers.next(), None);
+    }
+    Ok(())
+}
+
+fn linker_plan(home: &str, workspace: &str, cfg: &[&str]) -> Result<BuildPlan, CrabinaryError> {
+    plan_from_saved_disk(&WorkspacePlanInput {
+        config: CargoConfigInputs {
+            config_tomls: &[
+                ("/home/me/.cargo/config.toml", home),
+                ("/workspace/.cargo/config.toml", workspace),
+            ],
+            ..CargoConfigInputs::default()
+        },
+        options: PlanOptions {
+            target_cfg: cfg,
+            host_cfg: &["unix"],
+            ..PlanOptions::default()
+        },
+        files: &["src/main.rs"],
+        ..input("[package]\nname='app'\nversion='1.0.0'", "")
+    })
+}
+
+fn assert_linker(rustflags: &[String], expected: Option<&str>) {
+    let mut linkers = rustflags
+        .iter()
+        .map(String::as_str)
+        .filter(|flag| flag.starts_with("-Clinker="));
+    assert_eq!(linkers.next(), expected);
+    assert_eq!(linkers.next(), None);
+}
+
+#[test]
+fn conditional_linker_follows_effective_target_cfg_and_config_origin()
+-> Result<(), Box<dyn std::error::Error>> {
+    let unix = "[target.'cfg(unix)']\nlinker='/bin/false'";
+    let feature = "[target.'cfg(all(unix, target_feature = \"avx2\"))']\nlinker='tools/cc'";
+    let native = &["unix"][..];
+    let avx2 = &["unix", "target_feature=\"avx2\""][..];
+    for (home, workspace, cfg, expected) in [
+        ("", unix, native, Some("-Clinker=/bin/false")),
+        ("", unix, &["windows"][..], None),
+        (unix, feature, native, Some("-Clinker=/bin/false")),
+        (feature, "", avx2, Some("-Clinker=/home/me/tools/cc")),
+        (feature, feature, avx2, Some("-Clinker=/workspace/tools/cc")),
+    ] {
+        let plan = linker_plan(home, workspace, cfg)?;
+        let app = plan.units.first().ok_or("missing app")?;
+        assert_linker(&app.rustflags, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn conditional_linker_rejects_distinct_matches_unless_triple_wins()
+-> Result<(), Box<dyn std::error::Error>> {
+    let unix = "[target.'cfg(unix)']\nlinker='unix-cc'";
+    let linux = "[target.'cfg(target_os = \"linux\")']\nlinker='linux-cc'";
+    let exact = "[target.x86_64-unknown-linux-gnu]\nlinker='exact-cc'";
+    let cfg = &["unix", "target_os=\"linux\""];
+    for (home, workspace) in [(unix, linux), (linux, unix)] {
+        assert_matches!(
+            linker_plan(home, workspace, cfg),
+            Err(CrabinaryError::InvalidInput { .. })
+        );
+    }
+    let both = format!("{unix}\n{linux}");
+    for (home, workspace) in [(exact, both.as_str()), (both.as_str(), exact)] {
+        let plan = linker_plan(home, workspace, cfg)?;
+        let app = plan.units.first().ok_or("missing app")?;
+        assert_linker(&app.rustflags, Some("-Clinker=exact-cc"));
+    }
+    Ok(())
+}
+
+#[test]
+fn configured_linker_precedes_explicit_rustflags_linker() -> Result<(), Box<dyn std::error::Error>>
+{
+    let unix = "[target.'cfg(unix)']\nlinker='cc'";
+    let plan = plan_from_saved_disk(&WorkspacePlanInput {
+        config: CargoConfigInputs {
+            config_tomls: &[
+                ("/home/me/.cargo/config.toml", ""),
+                ("/workspace/.cargo/config.toml", unix),
+            ],
+            env_rustflags: Some("-Clinker=/bin/false"),
+            ..CargoConfigInputs::default()
+        },
+        options: PlanOptions {
+            target_cfg: &["unix"],
+            host_cfg: &["unix"],
+            ..PlanOptions::default()
+        },
+        files: &["src/main.rs"],
+        ..input("[package]\nname='app'\nversion='1.0.0'", "")
+    })?;
+    let app = plan.units.first().ok_or("missing app")?;
+    let linkers: Vec<&str> = app
+        .rustflags
+        .iter()
+        .map(String::as_str)
+        .filter(|flag| flag.starts_with("-Clinker="))
+        .collect();
+    assert_eq!(linkers, vec!["-Clinker=cc", "-Clinker=/bin/false"]);
+    Ok(())
+}
+
+#[test]
+fn build_script_env_keeps_configured_linker_out_of_encoded_rustflags()
+-> Result<(), Box<dyn std::error::Error>> {
+    let unix = "[target.'cfg(unix)']\nlinker='cc'";
+    let plan = plan_from_saved_disk(&WorkspacePlanInput {
+        config: CargoConfigInputs {
+            config_tomls: &[
+                ("/home/me/.cargo/config.toml", ""),
+                ("/workspace/.cargo/config.toml", unix),
+            ],
+            ..CargoConfigInputs::default()
+        },
+        options: PlanOptions {
+            target_cfg: &["unix"],
+            host_cfg: &["unix"],
+            ..PlanOptions::default()
+        },
+        files: &["build.rs", "src/lib.rs"],
+        ..input("[package]\nname='app'\nversion='1.0.0'", "")
+    })?;
+    let script = plan
+        .units
+        .iter()
+        .find(|unit| unit.script_env.is_some())
+        .ok_or("missing build script unit")?;
+    let script_env = script.script_env.as_ref().ok_or("missing script env")?;
+    assert_eq!(script_env.rustflags, [] as [String; 0]);
+    assert!(script.rustflags.iter().any(|flag| flag == "-Clinker=cc"));
+    Ok(())
+}
+
+#[test]
+fn preselected_raw_flags_keep_final_cfg_dependency_linker_and_script_env()
+-> Result<(), Box<dyn std::error::Error>> {
+    let config = "[target.'cfg(fast)']\nlinker='cc'\n\
+                  [target.'cfg(not(fast))']\nlinker='/bin/false'";
+    let plan = plan_from_saved_disk(&WorkspacePlanInput {
+        workspace_root: "/home/me/project",
+        dependency_manifests: &[leaf_manifest("../leaf/Cargo.toml")],
+        files: &["build.rs", "src/main.rs", "../leaf/src/lib.rs"],
+        config: CargoConfigInputs {
+            config_tomls: &[("/workspace/.cargo/config.toml", config)],
+            env_cargo_encoded_rustflags: Some("--cfg=fast"),
+            ..CargoConfigInputs::default()
+        },
+        options: PlanOptions {
+            target_cfg: &["unix", "fast"],
+            host_cfg: &["unix", "fast"],
+            ..PlanOptions::default()
+        },
+        ..input(
+            "[package]\nname='tool'\nversion='1.0.0'\n\
+             [target.'cfg(fast)'.dependencies]\nleaf={path='../leaf'}",
+            LOCKED_TOOL_LEAF,
+        )
+    })?;
+    assert!(
+        plan.units.iter().any(|unit| unit.package_name == "leaf"),
+        "dependency gated by the final cfg(fast) is missing"
+    );
+    let tool = plan
+        .units
+        .iter()
+        .find(|unit| unit.package_name == "tool" && unit.script_env.is_none())
+        .ok_or("missing tool unit")?;
+    let tool_rustflags: Vec<&str> = tool.rustflags.iter().map(String::as_str).collect();
+    assert!(
+        tool_rustflags.ends_with(&["-Clinker=cc", "--cfg=fast"]),
+        "{tool_rustflags:?}"
+    );
+    assert!(!tool_rustflags.contains(&"-Cdebuginfo=1"));
+    let script = plan
+        .units
+        .iter()
+        .find(|unit| unit.script_env.is_some())
+        .ok_or("missing build script unit")?;
+    assert_eq!(
+        script
+            .script_env
+            .as_ref()
+            .ok_or("missing script env")?
+            .rustflags
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["--cfg=fast"]
+    );
+    Ok(())
+}
+
+#[test]
+fn cfg_probe_flags_seed_without_conditional_selectors() -> Result<(), Box<dyn std::error::Error>> {
+    let seeded = |config: &str| {
+        WorkspacePlanInput {
+            config: CargoConfigInputs {
+                config_tomls: &[("/workspace/.cargo/config.toml", config)],
+                ..CargoConfigInputs::default()
+            },
+            options: PlanOptions {
+                target_cfg: &["unix", "target_os=\"linux\""],
+                host_cfg: &["unix"],
+                ..PlanOptions::default()
+            },
+            ..input("[package]\nname='app'\nversion='1.0.0'", "")
+        }
+        .rustflags_for_cfg()
+    };
+    let build_and_conditional = "[build]\nrustflags=['--cfg=fast']\n\
+         [target.'cfg(not(fast))']\nrustflags=['--cfg=portable']\n\
+         [target.'cfg(unix)']\nlinker='cc'\n\
+         [target.'cfg(not(portable))']\nlinker='other-cc'";
+    assert_eq!(seeded(build_and_conditional)?, ["--cfg=fast"]);
+    let exact_and_conditional = "[target.x86_64-unknown-linux-gnu]\nrustflags=['--cfg=exact']\n\
+         [target.'cfg(not(fast))']\nrustflags=['--cfg=portable']";
+    assert_eq!(seeded(exact_and_conditional)?, ["--cfg=exact"]);
+    Ok(())
+}
+
+#[test]
+fn explicit_target_script_identity_hashes_the_run_linker_separately()
+-> Result<(), Box<dyn std::error::Error>> {
+    fn script_of(plan: &BuildPlan) -> Result<&crate::plan::PlannedUnit, &'static str> {
+        plan.units
+            .iter()
+            .find(|unit| unit.script_env.is_some())
+            .ok_or("missing build script unit")
+    }
+    let script_plan = |linker: &str| {
+        let config = format!("[target.'cfg(unix)']\nlinker='{linker}'");
+        plan_from_saved_disk(&WorkspacePlanInput {
+            config: CargoConfigInputs {
+                config_tomls: &[("/workspace/.cargo/config.toml", config.as_str())],
+                ..CargoConfigInputs::default()
+            },
+            options: PlanOptions {
+                target_cfg: &["unix"],
+                host_cfg: &["unix"],
+                explicit_target: true,
+                ..PlanOptions::default()
+            },
+            files: &["build.rs", "src/lib.rs"],
+            ..input("[package]\nname='app'\nversion='1.0.0'", "")
+        })
+    };
+    let cc_plan = script_plan("cc")?;
+    let clang_plan = script_plan("clang")?;
+    let cc_again_plan = script_plan("cc")?;
+    let cc = script_of(&cc_plan)?;
+    let clang = script_of(&clang_plan)?;
+    let cc_again = script_of(&cc_again_plan)?;
+    assert_ne!(cc.config_id, clang.config_id);
+    assert_ne!(cc.unit_id, clang.unit_id);
+    assert_ne!(cc.out_dir_rel, clang.out_dir_rel);
+    assert_eq!(cc.config_id, cc_again.config_id);
+    assert_eq!(cc.unit_id, cc_again.unit_id);
+    assert_eq!(cc.out_dir_rel, cc_again.out_dir_rel);
+    assert_eq!(
+        cc.script_env
+            .as_ref()
+            .ok_or("missing script env")?
+            .rustflags,
+        [] as [String; 0]
+    );
+    assert!(!cc.rustflags.iter().any(|flag| flag == "-Clinker=cc"));
+    Ok(())
+}
+
+#[test]
+fn conditional_linker_cannot_silently_default_when_selection_fails()
+-> Result<(), Box<dyn std::error::Error>> {
+    let unix = "[target.'cfg(unix)']\nlinker='unix-cc'";
+    for (config, cfg) in [
+        (unix, &[][..]),
+        (
+            "[target.'cfg(not(unix, windows))']\nlinker='cc'",
+            &["unix"][..],
+        ),
+        ("[target.'cfg(unix)']\nlinker=false", &["unix"][..]),
+    ] {
+        assert_matches!(
+            linker_plan("", config, cfg),
+            Err(CrabinaryError::InvalidInput { .. })
+        );
+    }
+    let exact = "[target.x86_64-unknown-linux-gnu]\nlinker='exact-cc'";
+    for (home, workspace) in [(unix, exact), (exact, unix)] {
+        let plan = linker_plan(home, workspace, &[])?;
+        let app = plan.units.first().ok_or("missing app")?;
+        assert_linker(&app.rustflags, Some("-Clinker=exact-cc"));
+    }
+    Ok(())
+}
+
 const CODEC: &str = "[package]\nname='codec'\nversion='1.0.0'";
 const SHA: &str = "0123456789abcdef0123456789abcdef01234567";
 

@@ -368,6 +368,17 @@ impl HirSemanticVisitor<'_, '_> {
             });
     }
 
+    fn definition_span(&self, id: DefId) -> Span {
+        if self.local_document.is_none()
+            && !id.is_local()
+            && self.tcx.def_kind(id) == DefKind::Fn
+            && let Some(span) = self.tcx.def_ident_span(id)
+        {
+            return span;
+        }
+        self.tcx.def_span(id)
+    }
+
     fn record_res(&mut self, res: Res, use_span: OverlaySpan) {
         self.record_token(&use_span, res);
         let Some(key) = self.target(res) else { return };
@@ -376,7 +387,7 @@ impl HirSemanticVisitor<'_, '_> {
         if let Res::Def(_, def_id) = res
             && !self.index.defs.contains_key(&key)
             && let Some(def_span) =
-                span_to_overlay_span(self.sm(), self.ws_root, self.tcx.def_span(def_id))
+                span_to_overlay_span(self.sm(), self.ws_root, self.definition_span(def_id))
             && let Some(item_name) = self.tcx.opt_item_name(def_id)
         {
             let name = item_name.as_str().to_owned();

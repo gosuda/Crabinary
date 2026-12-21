@@ -18,7 +18,7 @@ mod semantic;
 mod syntax;
 
 const MAX_OVERLAY_BYTES: usize = 16 * 1024 * 1024;
-const MAX_AST_DEPTH: usize = 256;
+const MAX_AST_DEPTH: usize = 128;
 const MAX_WARM_CACHE_ENTRIES: usize = 16;
 
 #[derive(Clone)]
@@ -69,10 +69,18 @@ struct WarmCacheKey {
     trusted: bool,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AnalysisOutput {
+    Standard,
+    Inputs,
+    Actions,
+}
+
 #[derive(Clone, Copy)]
 struct AnalysisOptions<'a> {
     edition: Edition,
     explicit_root: Option<&'a str>,
+    output: AnalysisOutput,
 }
 
 struct SemanticQuery<'a> {
@@ -81,6 +89,7 @@ struct SemanticQuery<'a> {
     workspace: &'a Path,
     document: &'a Path,
     edition: Edition,
+    output: AnalysisOutput,
 }
 
 struct WarmSemanticEntry {
@@ -534,6 +543,7 @@ impl OverlaySessionState {
             key: &cache_key,
             workspace: ws_root,
             document: norm_doc,
+            output: options.output,
             edition: options.edition,
         };
         let paths_match = || {
@@ -545,10 +555,11 @@ impl OverlaySessionState {
         if !paths_match() {
             return stale_rename(req);
         }
-        let cacheable = !req
-            .rustc_args
-            .iter()
-            .any(|arg| arg.starts_with("--extern") || arg.starts_with("-L"));
+        let cacheable = options.output != AnalysisOutput::Actions
+            && !req
+                .rustc_args
+                .iter()
+                .any(|arg| arg.starts_with("--extern") || arg.starts_with("-L"));
         if cacheable && let Some(pos) = self.warm_cache.iter().position(|e| e.key == cache_key) {
             let entry = self.warm_cache.remove(pos);
             if entry.index.current(&session_overlays) {
@@ -572,7 +583,7 @@ impl OverlaySessionState {
             };
         };
         let result = self.answer_with_guards(&query, options, &index, &session_overlays);
-        if cacheable {
+        if cacheable && index.cacheable() {
             if self.warm_cache.len() >= MAX_WARM_CACHE_ENTRIES {
                 self.warm_cache.remove(0);
             }
@@ -607,17 +618,21 @@ impl OverlaySessionState {
         if (rename || !index.sources_verified()) && !destinations_ok {
             return refusal();
         }
-        let response = index.answer(query, overlays)?;
+        let mut response = index.answer(query, overlays)?;
         let paths_match = !rename
             || self
                 .overlays
                 .get(&req.session_id)
                 .is_some_and(|session| session.rename_paths_match(query, options.explicit_root));
-        if paths_match && (!rename || index.destinations_current()) {
-            Ok(response)
-        } else {
-            refusal()
+        if !paths_match || rename && !index.destinations_current() {
+            return refusal();
         }
+        if options.output != AnalysisOutput::Standard
+            && let AdapterResponse::OverlayResult { payload, .. } = &mut response
+        {
+            *payload = index.with_compiler_inputs(payload)?;
+        }
+        Ok(response)
     }
 
     fn collect_session_overlays(
@@ -737,8 +752,66 @@ fn exceeds_depth(text: &str) -> bool {
     false
 }
 
+fn valid_target_name(name: &str) -> bool {
+    name != "help"
+        && !has_extension_ci(name, "rs")
+        && name
+            .split(['-', '_', '.'])
+            .all(|part| !part.is_empty() && part.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+}
+
+fn valid_semantic_codegen(option: &str) -> bool {
+    let Some((name, value)) = option.split_once('=') else {
+        return false;
+    };
+    match name {
+        "debug-assertions" | "overflow-checks" => matches!(
+            value,
+            "true" | "false" | "yes" | "no" | "on" | "off" | "y" | "n"
+        ),
+        "opt-level" | "opt_level" => matches!(value, "0" | "1" | "2" | "3" | "s" | "z"),
+        "panic" => matches!(value, "abort" | "unwind"),
+        "code-model" => matches!(value, "tiny" | "small" | "kernel" | "medium" | "large"),
+        "relocation-model" => matches!(
+            value,
+            "static" | "pic" | "pie" | "dynamic-no-pic" | "ropi" | "rwpi" | "ropi-rwpi"
+        ),
+        "target-cpu" => valid_target_name(value),
+        "target-feature" => value.split(',').all(|feature| {
+            feature
+                .strip_prefix(['+', '-'])
+                .is_some_and(valid_target_name)
+        }),
+        _ => false,
+    }
+}
+
+fn valid_lint(name: &str) -> bool {
+    name != "help"
+        && name.split("::").all(|part| {
+            part.starts_with(|ch: char| ch.is_ascii_alphabetic() || ch == '_')
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+        })
+}
+
+fn worker_environment_matches(pair: &str) -> bool {
+    let Some((name, digest)) = pair.split_once('=') else {
+        return false;
+    };
+    !name.is_empty()
+        && !name.contains('\0')
+        && digest.len() == 64
+        && std::env::var_os(name)
+            .is_some_and(|value| blake3::hash(value.as_encoded_bytes()).to_hex().as_str() == digest)
+}
+
 fn valid_overlay_arg(key: &str, value: &str, trusted: bool) -> bool {
     match key {
+        "-C" => valid_semantic_codegen(value),
+        "--allow" | "--warn" | "--deny" | "--forbid" | "--force-warn" => valid_lint(value),
+        "--cap-lints" => matches!(value, "allow" | "warn" | "deny" | "forbid"),
         "--edition" => matches!(value, "2015" | "2018" | "2021" | "2024"),
         "--crate-type" => matches!(value, "lib" | "rlib" | "bin"),
         "--crate-name" | "--cfg" | "--check-cfg" => !value.is_empty() && !value.starts_with('-'),
@@ -772,15 +845,38 @@ fn validate_query<'a>(
     let mut args = req.rustc_args.iter();
     let mut explicit_root = None;
     let mut edition = None;
+    let mut inputs = false;
+    let mut actions = false;
     while let Some(arg) = args.next() {
-        if arg == "--test" {
+        match arg {
+            "--test" => continue,
+            "--crabinary-inputs" if !inputs && !is_syntax_only_query(&req.query) => {
+                inputs = true;
+                continue;
+            }
+            "--crabinary-actions"
+                if !actions && req.trusted && req.query == OverlayQuery::SemanticDiagnostics =>
+            {
+                actions = true;
+                continue;
+            }
+            _ => {}
+        }
+        if let Some(pair) = arg.strip_prefix("--crabinary-env=") {
+            if !req.trusted || !worker_environment_matches(pair) {
+                return Err(invalid_overlay(
+                    "compiler environment does not match the target",
+                ));
+            }
             continue;
         }
         if !arg.starts_with(['-', '@']) && has_extension_ci(arg, "rs") && explicit_root.is_none() {
             explicit_root = Some(arg);
             continue;
         }
-        let (key, value) = if let Some(path) = arg.strip_prefix("-Ldependency=") {
+        let (key, value) = if let Some(option) = arg.strip_prefix("-C") {
+            ("-C", option)
+        } else if let Some(path) = arg.strip_prefix("-Ldependency=") {
             if req.trusted && Path::new(path).is_absolute() {
                 continue;
             }
@@ -807,6 +903,12 @@ fn validate_query<'a>(
         }
     }
     Ok(AnalysisOptions {
+        output: match (inputs, actions) {
+            (false, false) => AnalysisOutput::Standard,
+            (true, false) => AnalysisOutput::Inputs,
+            (true, true) => AnalysisOutput::Actions,
+            (false, true) => return Err(invalid_overlay("actions require compiler inputs")),
+        },
         edition: edition.unwrap_or(Edition::Edition2024),
         explicit_root,
     })

@@ -1,5 +1,6 @@
 //! Reconcile the planner's route with the actual version-specific compiler arguments.
 
+use std::collections::BTreeSet;
 use std::ops::ControlFlow;
 use std::path::Path;
 
@@ -19,6 +20,27 @@ pub(crate) fn invalid(detail: &str) -> CrabinaryError {
         context: "compiler arguments",
         detail: detail.to_owned(),
     }
+}
+
+fn forbidden_compile_arg(key: &str) -> bool {
+    key.starts_with("-o")
+        || !key.starts_with('-')
+        || matches!(
+            key,
+            "--out-dir"
+                | "--emit"
+                | "--print"
+                | "--sysroot"
+                | "--crate-name"
+                | "--extern"
+                | "--help"
+                | "-h"
+                | "--version"
+                | "-V"
+                | "-vV"
+                | "--explain"
+                | "--"
+        )
 }
 
 pub(crate) fn resolve(req: &CompileUnitRequest<'_>) -> Result<CodegenPath, CrabinaryError> {
@@ -81,28 +103,13 @@ pub(crate) fn resolve(req: &CompileUnitRequest<'_>) -> Result<CodegenPath, Crabi
         } else {
             arg.split_once('=').unwrap_or((arg, ""))
         };
-        if key.starts_with("-o")
-            || !key.starts_with('-')
-            || matches!(
-                key,
-                "--out-dir"
-                    | "--emit"
-                    | "--print"
-                    | "--sysroot"
-                    | "--crate-name"
-                    | "--extern"
-                    | "--help"
-                    | "-h"
-                    | "--version"
-                    | "-V"
-                    | "-vV"
-                    | "--explain"
-                    | "--"
-            )
-        {
+        if forbidden_compile_arg(key) {
             return Err(invalid(
                 "input, outputs and externs must use typed fields; command modes are not compile requests",
             ));
+        }
+        if key == "-Ldependency" && !req.extern_rlibs.is_empty() && Path::new(value).is_absolute() {
+            continue;
         }
         if let Some(reason) = exclusion(key, value) {
             fallback.get_or_insert(reason);
@@ -124,6 +131,37 @@ pub(crate) fn resolve(req: &CompileUnitRequest<'_>) -> Result<CodegenPath, Crabi
     })
 }
 
+pub(crate) fn dependency_paths_verified(tcx: TyCtxt<'_>, req: &CompileUnitRequest<'_>) -> bool {
+    let mut dirs: BTreeSet<_> = req
+        .rustc_args
+        .iter()
+        .filter_map(|arg| arg.strip_prefix("-Ldependency="))
+        .map(Path::new)
+        .collect();
+    if dirs.is_empty() {
+        return true;
+    }
+    for path in req.extern_rlibs.iter().skip(1).step_by(2) {
+        if let Some(dir) = Path::new(path).parent() {
+            dirs.remove(dir);
+        }
+    }
+    if dirs.is_empty() {
+        return true;
+    }
+    for &id in tcx.crates(()) {
+        let source = tcx.used_crate_source(id);
+        for path in [&source.rmeta, &source.rlib].into_iter().flatten() {
+            if let Some(dir) = path.parent()
+                && !dir.starts_with(crate::DEFAULT_SYSROOT)
+            {
+                dirs.remove(dir);
+            }
+        }
+    }
+    dirs.is_empty()
+}
+
 fn exclusion(key: &str, value: &str) -> Option<FallbackReason> {
     use FallbackReason as Reason;
     match key {
@@ -132,6 +170,7 @@ fn exclusion(key: &str, value: &str) -> Option<FallbackReason> {
             Some(Reason::ExternalAbiBoundary)
         }
         "--target" if value != SUPPORTED_DEV_POLICY_TARGET => Some(Reason::UnsupportedTarget),
+        "--error-format" if value == "json" => None,
         "--target"
         | "--crate-type"
         | "--edition"

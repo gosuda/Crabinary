@@ -12,14 +12,18 @@ extern crate rustc_span;
 mod fragment;
 
 use std::env;
-use std::fs::File;
+use std::fs::{self, File};
 use std::io;
 use std::os::fd::{AsFd, AsRawFd, BorrowedFd};
-use std::process::ExitCode;
+use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+use std::os::unix::process::CommandExt;
+use std::path::Path;
+use std::process::{Command, ExitCode};
 
 use crabinary_rustc_1_100::{
     AdapterWorkerMode, DEFAULT_SYSROOT, run_compiler_worker, run_ipc_loop, run_under_driver_guard,
 };
+use rustix::fs::OFlags;
 
 fn main() -> ExitCode {
     let mut args = env::args().skip(1);
@@ -30,7 +34,22 @@ fn main() -> ExitCode {
         (Some("--boundary-fragments"), None, 0) => {
             rustc_driver::catch_with_exit_code(fragment::run)
         }
-        (Some("--ipc"), None, 0) => run_worker(AdapterWorkerMode::Full),
+        (Some("--ipc"), None, 0) => match env::var_os("CRABINARY_OBSERVE_FILE") {
+            None => run_worker(AdapterWorkerMode::Full),
+            Some(path) => start_observed_worker(Path::new(&path)).unwrap_or_else(|err| {
+                eprintln!("crabinary-rustc-1-100: cannot bind observation channel: {err}");
+                ExitCode::FAILURE
+            }),
+        },
+        (Some("--ipc-unit"), fd, 0) => {
+            if let Some(fd) = fd
+                && let Err(err) = isolate_observer(fd)
+            {
+                eprintln!("crabinary-rustc-1-100: invalid observation channel: {err}");
+                return ExitCode::FAILURE;
+            }
+            run_worker(AdapterWorkerMode::Full)
+        }
         (Some("--worker"), Some("syntax"), 0) => run_worker(AdapterWorkerMode::Syntax),
         (Some("--worker"), Some("semantic"), 0) => run_worker(AdapterWorkerMode::Semantic),
         _ => {
@@ -40,6 +59,48 @@ fn main() -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+fn start_observed_worker(path: &Path) -> io::Result<ExitCode> {
+    if !path.is_absolute() {
+        return Err(io::Error::other("observation path must be absolute"));
+    }
+    let file = File::options()
+        .create(true)
+        .append(true)
+        .custom_flags((OFlags::NONBLOCK | OFlags::NOCTTY).bits().cast_signed())
+        .open(path)?;
+    validate_observer(&file.metadata()?)?;
+    rustix::io::fcntl_setfd(&file, rustix::io::FdFlags::empty())?;
+    Err(Command::new(env::current_exe()?)
+        .arg("--ipc-unit")
+        .arg(file.as_raw_fd().to_string())
+        .env_remove("CRABINARY_OBSERVE_FILE")
+        .exec())
+}
+
+fn validate_observer(sink: &fs::Metadata) -> io::Result<()> {
+    if !sink.is_file() {
+        return Err(io::Error::other("observation requires a regular file"));
+    }
+    let protocol = fs::metadata("/proc/self/fd/1")?;
+    if (sink.dev(), sink.ino()) == (protocol.dev(), protocol.ino()) {
+        return Err(io::Error::other("observation aliases protocol stdout"));
+    }
+    Ok(())
+}
+
+fn isolate_observer(fd: &str) -> io::Result<()> {
+    let fd = fd
+        .parse::<i32>()
+        .ok()
+        .filter(|&fd| fd > 2)
+        .ok_or_else(|| io::Error::other("expected a dedicated descriptor"))?;
+    validate_observer(&fs::metadata(format!("/proc/self/fd/{fd}"))?)?;
+    // SAFETY: procfs confirmed this open descriptor; startup is single-threaded and no close intervenes.
+    let file = unsafe { BorrowedFd::borrow_raw(fd) };
+    rustix::io::fcntl_setfd(file, rustix::io::FdFlags::CLOEXEC)?;
+    Ok(())
 }
 
 fn redirect_stdio(source: BorrowedFd<'_>, destination: BorrowedFd<'_>) -> io::Result<()> {
@@ -90,4 +151,11 @@ fn run_worker(mode: AdapterWorkerMode) -> ExitCode {
             ExitCode::FAILURE
         }
     }
+}
+
+#[test]
+fn observation_rejects_protocol_stdout_before_isolation() -> io::Result<()> {
+    let alias = io::stdout().as_fd().try_clone_to_owned()?;
+    assert!(isolate_observer(&alias.as_raw_fd().to_string()).is_err());
+    Ok(())
 }

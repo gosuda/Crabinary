@@ -26,7 +26,7 @@ pub enum CacheKeyEffect {
     ConfigId,
     /// Affects only diagnostic rendering or output verbosity.
     DiagnosticsOnly,
-    /// Affects only execution scheduling or output directory placement.
+    /// Affects execution scheduling, output placement, or optional cache admission only.
     ExecutionOnly,
     /// Does not alter compiled outputs or diagnostics.
     None,
@@ -168,6 +168,19 @@ const FLAG_VERBOSE: SettingClassification = SettingClassification {
     regression_test: "plan::settings::tests::classifies_known_flags_and_rejects_unknown_flags",
 };
 
+const FLAG_EXPLAIN: SettingClassification = SettingClassification {
+    name: "--explain",
+    owner: SettingOwner::Execution,
+    cache_key_effect: CacheKeyEffect::DiagnosticsOnly,
+    validation_stages: &["diagnostics"],
+    regression_test: "execution::tests::inputs_cases::explain_presentation_flags_never_change_the_saved_key",
+};
+
+const FLAG_EXPLAIN_FILE: SettingClassification = SettingClassification {
+    name: "--explain-file",
+    ..FLAG_EXPLAIN
+};
+
 const FLAG_CG_OPT_LEVEL: SettingClassification = SettingClassification {
     name: "-Copt-level",
     owner: SettingOwner::CodegenPolicy,
@@ -272,6 +285,14 @@ const ENV_STORE_DIR: SettingClassification = SettingClassification {
     regression_test: "plan::settings::tests::classifies_known_envs_and_rejects_unknown_envs",
 };
 
+const ENV_STORAGE_POLICY: SettingClassification = SettingClassification {
+    name: "CRABINARY_STORAGE_POLICY",
+    owner: SettingOwner::Cache,
+    cache_key_effect: CacheKeyEffect::ExecutionOnly,
+    validation_stages: &["request-admission", "publication"],
+    regression_test: "store_policy_and_recovery",
+};
+
 const ENV_RUSTFLAGS: SettingClassification = SettingClassification {
     name: "RUSTFLAGS",
     owner: SettingOwner::Planner,
@@ -304,12 +325,32 @@ const ENV_EXEC_PATHS: SettingClassification = SettingClassification {
     regression_test: "plan::settings::tests::classifies_known_envs_and_rejects_unknown_envs",
 };
 
+const ENV_BUILD_JOBS: SettingClassification = SettingClassification {
+    name: "CARGO_BUILD_JOBS",
+    owner: SettingOwner::Execution,
+    cache_key_effect: CacheKeyEffect::ConfigId,
+    validation_stages: &["plan", "generated-inputs", "execution"],
+    regression_test: "plan::settings::tests::cargo_build_settings_affect_generated_inputs",
+};
+
+const ENV_BUILD_DIR: SettingClassification = SettingClassification {
+    name: "CARGO_BUILD_BUILD_DIR",
+    regression_test: "plan::settings::tests::cargo_build_settings_affect_generated_inputs",
+    ..ENV_EXEC_PATHS
+};
+
 const ENV_EXEC_DIAG: SettingClassification = SettingClassification {
     name: "EXECUTION_DIAG",
     owner: SettingOwner::Execution,
     cache_key_effect: CacheKeyEffect::DiagnosticsOnly,
     validation_stages: &["diagnostics"],
     regression_test: "plan::settings::tests::classifies_known_envs_and_rejects_unknown_envs",
+};
+
+const ENV_POLICY_LOG: SettingClassification = SettingClassification {
+    name: "CRABINARY_POLICY_LOG",
+    regression_test: "plan::settings::tests::reporting_controls_are_presentation_only",
+    ..ENV_EXEC_DIAG
 };
 
 const ENV_TOOLCHAIN: SettingClassification = SettingClassification {
@@ -320,7 +361,7 @@ const ENV_TOOLCHAIN: SettingClassification = SettingClassification {
     regression_test: "plan::settings::tests::classifies_known_envs_and_rejects_unknown_envs",
 };
 
-/// Classifies a single `rustc` or Cargo compiler flag, returning `None` on unknown flags.
+/// Classifies a single `rustc`, Cargo or Crabinary flag, returning `None` on unknown flags.
 ///
 /// Any `None` return triggers fail-closed [`crate::adapter::FallbackReason::UnclassifiedFlag`].
 #[must_use]
@@ -352,11 +393,15 @@ pub fn classify_env(key: &str) -> Option<&'static SettingClassification> {
         "CRABINARY_DEV_POLICY" => Some(&ENV_DEV_POLICY),
         "CRABINARY_PASS_MASK" => Some(&ENV_PASS_MASK),
         "CRABINARY_STORE_DIR" => Some(&ENV_STORE_DIR),
+        "CRABINARY_STORAGE_POLICY" => Some(&ENV_STORAGE_POLICY),
         "CARGO_ENCODED_RUSTFLAGS" | "RUSTFLAGS" | "CARGO_BUILD_RUSTFLAGS" => Some(&ENV_RUSTFLAGS),
         "OPT_LEVEL" | "DEBUG" | "PROFILE" | "OUT_DIR" | "TARGET" | "HOST" | "NUM_JOBS" => {
             Some(&ENV_CARGO_BUILD)
         }
+        "CARGO_BUILD_JOBS" => Some(&ENV_BUILD_JOBS),
+        "CARGO_BUILD_BUILD_DIR" => Some(&ENV_BUILD_DIR),
         "CARGO_HOME" | "CARGO_TARGET_DIR" | "CARGO_INCREMENTAL" => Some(&ENV_EXEC_PATHS),
+        "CRABINARY_POLICY_LOG" => Some(&ENV_POLICY_LOG),
         "RUST_BACKTRACE" | "RUST_LOG" | "CARGO_TERM_COLOR" => Some(&ENV_EXEC_DIAG),
         "RUSTC"
         | "RUSTC_WRAPPER"
@@ -444,6 +489,7 @@ fn classify_standard_flag(flag: &str) -> Option<&'static SettingClassification> 
         "-g" => Some(&FLAG_CG_DEBUG),
         "-v" | "--verbose" => Some(&FLAG_VERBOSE),
         "-o" => Some(&FLAG_EMIT_OR_OUT),
+        "--explain" | "--explain=full" => Some(&FLAG_EXPLAIN),
         _ if flag.starts_with("-L") || flag.starts_with("-l") => Some(&FLAG_SEARCH_OR_LIB),
         _ if flag.starts_with("-A")
             || flag.starts_with("-W")
@@ -453,6 +499,7 @@ fn classify_standard_flag(flag: &str) -> Option<&'static SettingClassification> 
             Some(&FLAG_LINT)
         }
         _ => match flag.split_once('=').map_or(flag, |(name, _)| name) {
+            "--explain-file" if flag != "--explain-file=" => Some(&FLAG_EXPLAIN_FILE),
             "--cfg" => Some(&FLAG_CFG),
             "--check-cfg" => Some(&FLAG_CHECK_CFG),
             "--edition" => Some(&FLAG_EDITION),
@@ -472,6 +519,64 @@ fn classify_standard_flag(flag: &str) -> Option<&'static SettingClassification> 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn storage_admission_is_execution_only_not_codegen_policy() {
+        let storage = classify_env("CRABINARY_STORAGE_POLICY");
+        assert!(storage.is_some_and(|record| {
+            record.owner == SettingOwner::Cache
+                && record.cache_key_effect == CacheKeyEffect::ExecutionOnly
+                && record.validation_stages == ["request-admission", "publication"]
+                && record.regression_test == "store_policy_and_recovery"
+        }));
+        assert_eq!(
+            classify_env("CRABINARY_DEV_POLICY").map(|record| record.cache_key_effect),
+            Some(CacheKeyEffect::ConfigId)
+        );
+        assert_eq!(classify_env("CRABINARY_STORAGE_POLICY_EXTRA"), None);
+    }
+
+    #[test]
+    fn reporting_controls_are_presentation_only() {
+        for (name, classification) in [
+            ("CRABINARY_POLICY_LOG", classify_env("CRABINARY_POLICY_LOG")),
+            ("--explain", classify_flag("--explain")),
+            ("--explain=full", classify_flag("--explain=full")),
+            ("--explain-file", classify_flag("--explain-file")),
+            ("--explain-file=log", classify_flag("--explain-file=log")),
+        ] {
+            assert_eq!(
+                classification.map(|record| (record.owner, record.cache_key_effect)),
+                Some((SettingOwner::Execution, CacheKeyEffect::DiagnosticsOnly)),
+                "{name}"
+            );
+        }
+        for flag in [
+            "--explain=",
+            "--explain=brief",
+            "--explain-files",
+            "--explain-file=",
+        ] {
+            assert_eq!(classify_flag(flag), None, "{flag}");
+        }
+        assert_eq!(classify_env("CRABINARY_POLICY_LOGGING"), None);
+    }
+
+    #[test]
+    fn cargo_build_settings_affect_generated_inputs() {
+        for key in ["CARGO_BUILD_JOBS", "CARGO_BUILD_BUILD_DIR"] {
+            assert!(
+                classify_env(key).is_some_and(|record| {
+                    record.owner == SettingOwner::Execution
+                        && record.cache_key_effect == CacheKeyEffect::ConfigId
+                        && record.validation_stages.contains(&"generated-inputs")
+                }),
+                "{key}"
+            );
+        }
+        assert_eq!(classify_env("CARGO_BUILD_JOB"), None);
+        assert_eq!(classify_env("CARGO_BUILD_BUILD_DIR_EXTRA"), None);
+    }
 
     #[test]
     fn compiler_inputs_are_not_mislabeled_as_verbosity() {

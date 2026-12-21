@@ -165,10 +165,6 @@ pub enum CrabinaryError {
         /// Specific construct that requires fallback.
         detail: String,
     },
-
-    /// Operation is staged for a later implementation wave.
-    #[error("not yet implemented: {0}")]
-    Unimplemented(&'static str),
 }
 
 impl CrabinaryError {

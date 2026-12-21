@@ -1,3 +1,5 @@
+extern crate rustc_expand;
+
 use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io;
@@ -7,14 +9,22 @@ use std::sync::{Arc, Mutex};
 use crabinary_engine::adapter::{
     AdapterDiagnostic, InlayHintItem, OverlaySpan, SemanticTokenSpan, SnapshotHash,
 };
+use crabinary_engine::error::CrabinaryError;
+use crabinary_engine::wire::{DEFAULT_MAX_FRAME_BYTES, WireWriter};
 use rustc_driver::catch_fatal_errors;
+use rustc_errors::DiagInner;
+use rustc_errors::emitter::{ColorConfig, DynEmitter, Emitter, HumanReadableErrorType};
+use rustc_errors::json::JsonEmitter;
 use rustc_interface::{create_and_enter_global_ctxt, interface, passes};
 use rustc_lexer::{FrontmatterAllowed, TokenKind, tokenize};
 use rustc_session::EarlyDiagCtxt;
 use rustc_session::config::{self, Input, OutputTypes};
-use rustc_span::source_map::{FileLoader, RealFileLoader};
+use rustc_span::source_map::{FileLoader, RealFileLoader, SourceMap};
 
-use super::{SemanticQuery, has_extension_ci, normalize_lexically};
+use super::{
+    AnalysisOutput, MAX_AST_DEPTH, SemanticQuery, exceeds_depth, has_extension_ci, invalid_overlay,
+    normalize_lexically,
+};
 use crate::DEFAULT_SYSROOT;
 use crate::compile::{CapturedDiagnostics, DiagCaptureEmitter};
 
@@ -35,6 +45,93 @@ struct Inputs {
     sources: HashMap<PathBuf, SnapshotHash>,
     dependencies: HashMap<PathBuf, SnapshotHash>,
     lookups: HashMap<PathBuf, bool>,
+    closed: Option<BTreeMap<PathBuf, ClosedInput>>,
+    actions: Vec<u8>,
+    limited: bool,
+}
+
+#[derive(PartialEq, Eq)]
+enum ClosedInput {
+    Lookup(bool),
+    File(SnapshotHash, SnapshotHash),
+    OverlayFile(SnapshotHash, SnapshotHash),
+    OverlayLookup(SnapshotHash),
+}
+
+impl Inputs {
+    fn closed_lookup(&mut self, path: &Path, exists: bool) {
+        let Some(closed) = &mut self.closed else {
+            return;
+        };
+        match closed.get(path) {
+            Some(ClosedInput::OverlayFile(..) | ClosedInput::OverlayLookup(_)) => {
+                self.limited = true;
+            }
+            Some(ClosedInput::File(..)) => self.limited |= !exists,
+            Some(ClosedInput::Lookup(previous)) => self.limited |= *previous != exists,
+            None => {
+                closed.insert(path.to_owned(), ClosedInput::Lookup(exists));
+            }
+        }
+    }
+
+    fn closed_read(&mut self, path: &Path, destination: Option<&Path>, hash: SnapshotHash) {
+        let Some(closed) = &mut self.closed else {
+            return;
+        };
+        let external;
+        let target = if let Some(target) = destination {
+            target
+        } else if let Ok(canonical) = path.canonicalize() {
+            external = canonical;
+            &external
+        } else {
+            self.limited = true;
+            return;
+        };
+        let identity = SnapshotHash::hash_bytes(target.as_os_str().as_encoded_bytes());
+        let input = ClosedInput::File(hash, identity);
+        if let Some(previous) = closed.get(path)
+            && *previous != ClosedInput::Lookup(true)
+            && *previous != input
+        {
+            self.limited = true;
+            return;
+        }
+        closed.insert(path.to_owned(), input);
+    }
+
+    fn closed_overlay_lookup(&mut self, path: &Path, destination: &Path) {
+        let Some(closed) = &mut self.closed else {
+            return;
+        };
+        let identity = SnapshotHash::hash_bytes(destination.as_os_str().as_encoded_bytes());
+        match closed.get(path) {
+            Some(ClosedInput::OverlayFile(_, previous) | ClosedInput::OverlayLookup(previous)) => {
+                self.limited |= *previous != identity;
+            }
+            Some(ClosedInput::File(..) | ClosedInput::Lookup(_)) => self.limited = true,
+            None => {
+                closed.insert(path.to_owned(), ClosedInput::OverlayLookup(identity));
+            }
+        }
+    }
+
+    fn closed_overlay_read(&mut self, path: &Path, destination: &Path, hash: SnapshotHash) {
+        let Some(closed) = &mut self.closed else {
+            return;
+        };
+        let identity = SnapshotHash::hash_bytes(destination.as_os_str().as_encoded_bytes());
+        let input = ClosedInput::OverlayFile(hash, identity);
+        if let Some(previous) = closed.get(path)
+            && *previous != ClosedInput::OverlayLookup(identity)
+            && *previous != input
+        {
+            self.limited = true;
+            return;
+        }
+        closed.insert(path.to_owned(), input);
+    }
 }
 
 const MAX_TARGET_HOPS: usize = 40;
@@ -254,6 +351,16 @@ struct OverlayFileLoader {
 }
 
 impl OverlayFileLoader {
+    fn failed_read(&self, path: &Path, error: &io::Error) {
+        if let Ok(mut inputs) = self.inputs.lock() {
+            if error.kind() == io::ErrorKind::NotFound {
+                inputs.closed_lookup(path, false);
+            } else if inputs.closed.is_some() {
+                inputs.limited = true;
+            }
+        }
+    }
+
     fn external_projection(
         &self,
         spelling: &Path,
@@ -279,6 +386,15 @@ impl FileLoader for OverlayFileLoader {
             .resolve(&self.overlays, &self.spellings, &spelling);
         let exists = matches!(read.source, Source::Overlay(_)) || self.real.file_exists(&spelling);
         if let Ok(mut inputs) = self.inputs.lock() {
+            if matches!(read.source, Source::Overlay(_)) {
+                if let Some(destination) = read.destination {
+                    inputs.closed_overlay_lookup(&spelling, &destination);
+                } else if inputs.closed.is_some() {
+                    inputs.limited = true;
+                }
+            } else {
+                inputs.closed_lookup(&spelling, exists);
+            }
             inputs.lookups.insert(spelling, exists);
         }
         exists
@@ -300,7 +416,19 @@ impl FileLoader for OverlayFileLoader {
         let text = match source {
             Source::Overlay(text) if destination.is_some() => text.to_owned(),
             Source::Overlay(_) | Source::Disk | Source::Mismatch => {
-                self.real.read_file(&spelling)?
+                let text = self
+                    .real
+                    .read_file(&spelling)
+                    .inspect_err(|error| self.failed_read(&spelling, error))?;
+                if exceeds_depth(&text) {
+                    if let Ok(mut inputs) = self.inputs.lock() {
+                        inputs.limited = true;
+                    }
+                    return Err(io::Error::other(
+                        "source exceeds the interactive depth limit",
+                    ));
+                }
+                text
             }
         };
         let hash = SnapshotHash::hash_bytes(text.as_bytes());
@@ -308,6 +436,13 @@ impl FileLoader for OverlayFileLoader {
             .inputs
             .lock()
             .map_err(|_| io::Error::other("source tracking failed"))?;
+        if matches!(source, Source::Overlay(_))
+            && let Some(dest) = &destination
+        {
+            inputs.closed_overlay_read(&spelling, dest, hash);
+        } else if destination.is_none() || !matches!(source, Source::Overlay(_)) {
+            inputs.closed_read(&spelling, destination.as_deref(), hash);
+        }
         if destination.is_none() {
             if matches!(source, Source::Overlay(_)) {
                 inputs.unverified_sources.insert(key.into_owned());
@@ -353,15 +488,23 @@ impl FileLoader for OverlayFileLoader {
         let unverified = read.destination.is_none() && matches!(read.source, Source::Overlay(_));
         let bytes = match read.source {
             Source::Overlay(text) if read.destination.is_some() => Arc::from(text.as_bytes()),
-            Source::Overlay(_) | Source::Disk | Source::Mismatch => {
-                self.real.read_binary_file(&spelling)?
-            }
+            Source::Overlay(_) | Source::Disk | Source::Mismatch => self
+                .real
+                .read_binary_file(&spelling)
+                .inspect_err(|error| self.failed_read(&spelling, error))?,
         };
         let hash = SnapshotHash::hash_bytes(&bytes);
         let mut inputs = self
             .inputs
             .lock()
             .map_err(|_| io::Error::other("input tracking failed"))?;
+        if matches!(read.source, Source::Overlay(_))
+            && let Some(dest) = &read.destination
+        {
+            inputs.closed_overlay_read(&spelling, dest, hash);
+        } else if read.destination.is_none() || !matches!(read.source, Source::Overlay(_)) {
+            inputs.closed_read(&spelling, read.destination.as_deref(), hash);
+        }
         if unverified {
             inputs
                 .unverified_sources
@@ -445,6 +588,72 @@ pub(super) struct SemanticIndex {
 }
 
 impl SemanticIndex {
+    pub(super) fn with_compiler_inputs(&self, payload: &[u8]) -> Result<Vec<u8>, CrabinaryError> {
+        let closed = self
+            .inputs
+            .closed
+            .as_ref()
+            .ok_or_else(|| invalid_overlay("compiler inputs unavailable"))?;
+        let mut count = 0;
+        let mut size = 12 + payload.len() + self.inputs.actions.len();
+        for (path, input) in closed {
+            let record = 5 + path.as_os_str().len();
+            match input {
+                ClosedInput::File(..) => {
+                    count += 2;
+                    size += 2 * (record + 32);
+                }
+                ClosedInput::OverlayFile(..) => {
+                    count += 1;
+                    size += record + 64;
+                }
+                ClosedInput::OverlayLookup(..) => {
+                    count += 1;
+                    size += record + 32;
+                }
+                ClosedInput::Lookup(_) => {
+                    count += 1;
+                    size += record;
+                }
+            }
+            if size > DEFAULT_MAX_FRAME_BYTES / 2 {
+                return Err(invalid_overlay(
+                    "compiler inputs exceed the response budget",
+                ));
+            }
+        }
+        let mut bytes = Vec::with_capacity(size);
+        let mut writer = WireWriter::new(&mut bytes);
+        writer.write_raw(b"CBINPUT1");
+        writer.write_count(count)?;
+        for (path, input) in closed {
+            let path = path.as_os_str().as_encoded_bytes();
+            writer.write_bytes(path)?;
+            match input {
+                ClosedInput::Lookup(found) => writer.write_bool(*found),
+                ClosedInput::File(hash, target) => {
+                    writer.write_u8(2);
+                    writer.write_raw(hash.as_bytes());
+                    writer.write_bytes(path)?;
+                    writer.write_u8(3);
+                    writer.write_raw(target.as_bytes());
+                }
+                ClosedInput::OverlayFile(hash, target) => {
+                    writer.write_u8(4);
+                    writer.write_raw(hash.as_bytes());
+                    writer.write_raw(target.as_bytes());
+                }
+                ClosedInput::OverlayLookup(target) => {
+                    writer.write_u8(5);
+                    writer.write_raw(target.as_bytes());
+                }
+            }
+        }
+        writer.write_raw(payload);
+        writer.write_raw(&self.inputs.actions);
+        Ok(bytes)
+    }
+
     pub(super) fn destinations_current(&self) -> bool {
         let pins = &self.inputs.local_destinations;
         pins.iter()
@@ -459,8 +668,12 @@ impl SemanticIndex {
         self.inputs.unverified_sources.is_empty()
     }
 
+    pub(super) fn cacheable(&self) -> bool {
+        !self.has_errors && self.sources_verified()
+    }
+
     pub(super) fn current(&self, overlays: &HashMap<PathBuf, Arc<str>>) -> bool {
-        if self.has_errors || !self.inputs.unverified_sources.is_empty() {
+        if !self.cacheable() {
             return false;
         }
         let Some(documents) =
@@ -542,9 +755,12 @@ fn semantic_arguments(query: &SemanticQuery<'_>) -> (Vec<String>, bool) {
     let mut has_edition = false;
     let mut has_crate_type = false;
     for arg in rustc_args.iter() {
+        if arg.starts_with("--crabinary-") {
+            continue;
+        }
         has_edition |= arg.starts_with("--edition");
         has_crate_type |= arg.starts_with("--crate-type") || arg == "--test";
-        if !has_extension_ci(arg, "rs") {
+        if arg.starts_with('-') || !has_extension_ci(arg, "rs") {
             argv.push(arg.to_owned());
         }
     }
@@ -570,6 +786,113 @@ fn semantic_arguments(query: &SemanticQuery<'_>) -> (Vec<String>, bool) {
     (argv, unknown_target)
 }
 
+struct ActionWriter(Arc<Mutex<Inputs>>);
+
+impl io::Write for ActionWriter {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        if let Ok(mut inputs) = self.0.lock() {
+            if bytes.len() > DEFAULT_MAX_FRAME_BYTES / 2 - inputs.actions.len() {
+                inputs.limited = true;
+            } else if !inputs.limited {
+                inputs.actions.extend_from_slice(bytes);
+            }
+        }
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+struct InteractiveEmitter {
+    inputs: Arc<Mutex<Inputs>>,
+    inner: Box<DynEmitter>,
+}
+
+impl InteractiveEmitter {
+    fn new(
+        output: AnalysisOutput,
+        sm: Arc<SourceMap>,
+        inputs: Arc<Mutex<Inputs>>,
+        diagnostics: Arc<Mutex<CapturedDiagnostics>>,
+    ) -> Self {
+        let inner: Box<DynEmitter> = match output {
+            AnalysisOutput::Actions => Box::new(JsonEmitter::new(
+                Box::new(ActionWriter(Arc::clone(&inputs))),
+                Some(sm),
+                false,
+                HumanReadableErrorType {
+                    short: false,
+                    unicode: false,
+                },
+                ColorConfig::Never,
+            )),
+            AnalysisOutput::Standard | AnalysisOutput::Inputs => {
+                Box::new(DiagCaptureEmitter::new(Some(sm), diagnostics))
+            }
+        };
+        Self { inputs, inner }
+    }
+}
+
+impl Emitter for InteractiveEmitter {
+    fn emit_diagnostic(&mut self, diag: DiagInner) {
+        if diag.args.contains_key("suggested_limit")
+            && diag.args.contains_key("descr")
+            && diag.args.contains_key("crate_name")
+            && let Ok(mut inputs) = self.inputs.lock()
+        {
+            inputs.limited = true;
+            return;
+        }
+        self.inner.emit_diagnostic(diag);
+    }
+
+    fn source_map(&self) -> Option<&SourceMap> {
+        self.inner.source_map()
+    }
+}
+
+fn conditional_limit(attr: &rustc_ast::Attribute) -> bool {
+    use rustc_span::sym;
+
+    if !attr.has_name(sym::cfg_attr) {
+        return false;
+    }
+    let Some(items) = attr.meta_item_list() else {
+        return true;
+    };
+    items
+        .iter()
+        .skip(1)
+        .any(|item| item.has_name(sym::recursion_limit) || item.has_name(sym::cfg_attr))
+}
+
+fn interactive_crate(sess: &rustc_session::Session) -> Option<rustc_ast::Crate> {
+    use rustc_ast::tokenstream::WithTokens;
+    use rustc_span::sym;
+
+    let mut krate = passes::parse(sess);
+    if krate.attrs.iter().any(conditional_limit) {
+        let config = rustc_expand::config::StripUnconfigured {
+            sess,
+            features: None,
+            config_tokens: false,
+            lint_node_id: rustc_ast::CRATE_NODE_ID,
+        };
+        krate = config.configure(WithTokens::new(krate))?.node;
+    }
+    krate.attrs.retain(|attr| {
+        !attr.has_name(sym::recursion_limit)
+            || attr
+                .value_str()
+                .and_then(|value| value.as_str().parse::<usize>().ok())
+                .is_none_or(|limit| limit <= MAX_AST_DEPTH)
+    });
+    Some(krate)
+}
+
 pub(super) fn build_semantic_index(
     query: &SemanticQuery<'_>,
     overlays: Arc<HashMap<PathBuf, Arc<str>>>,
@@ -587,6 +910,7 @@ pub(super) fn build_semantic_index(
     let inputs = Arc::new(Mutex::new(Inputs {
         spellings: Arc::clone(&context.overlay_spellings),
         workspace: ws_root.to_path_buf(),
+        closed: (query.output != AnalysisOutput::Standard).then(BTreeMap::new),
         ..Inputs::default()
     }));
     let loader = OverlayFileLoader {
@@ -597,6 +921,8 @@ pub(super) fn build_semantic_index(
         real: RealFileLoader,
     };
 
+    let emitter_inputs = Arc::clone(&inputs);
+    let output = query.output;
     let mut extracted: Option<SemanticIndex> = None;
     let _ = catch_fatal_errors(|| {
         let mut early_dcx = EarlyDiagCtxt::new(config::ErrorOutputType::default());
@@ -620,10 +946,13 @@ pub(super) fn build_semantic_index(
             file_loader: Some(Box::new(loader)),
             lint_caps: HashMap::default(),
             psess_created: Some(Box::new(move |psess| {
-                let sm = psess.clone_source_map();
-                psess
-                    .dcx()
-                    .set_emitter(Box::new(DiagCaptureEmitter::new(Some(sm), diags_for_psess)));
+                let emitter = InteractiveEmitter::new(
+                    output,
+                    psess.clone_source_map(),
+                    emitter_inputs,
+                    diags_for_psess,
+                );
+                psess.dcx().set_emitter(Box::new(emitter));
             })),
             track_state: None,
             register_lints: None,
@@ -641,7 +970,9 @@ pub(super) fn build_semantic_index(
             {
                 return;
             }
-            let krate = passes::parse(&compiler.sess);
+            let Some(krate) = interactive_crate(&compiler.sess) else {
+                return;
+            };
             let (built, _) = create_and_enter_global_ctxt(compiler, krate, |tcx| {
                 index::extract_semantic_index_from_tcx(tcx, query, &inputs)
             });
@@ -649,17 +980,14 @@ pub(super) fn build_semantic_index(
         });
     });
 
-    let mut index = if let Some(mut built) = extracted {
-        if let Ok(mut sources) = inputs.lock() {
-            built.inputs = std::mem::take(&mut *sources);
-        }
-        built
-    } else {
-        SemanticIndex {
-            has_errors: true,
-            ..SemanticIndex::default()
-        }
-    };
+    let mut index = extracted.unwrap_or_else(|| SemanticIndex {
+        has_errors: true,
+        ..SemanticIndex::default()
+    });
+    index.inputs = std::mem::take(&mut *inputs.lock().ok()?);
+    if index.inputs.limited {
+        return None;
+    }
     index.unknown_target = unknown_target;
     index.untrusted_macro_seen |= untrusted_macro;
     if let Ok(guard) = diag_sink.lock() {

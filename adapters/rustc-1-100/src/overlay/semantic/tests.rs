@@ -7,6 +7,201 @@ use crabinary_engine::error::CrabinaryError;
 use crate::overlay::OverlaySessionState;
 use crate::tests::{TEST_COMPILER_LOCK, TempTestDir, empty_str_list, saved_disk};
 
+fn diagnostics(
+    tmp: &TempTestDir,
+    state: &mut OverlaySessionState,
+    source: &str,
+    options: &[&str],
+) -> Result<AdapterResponse, CrabinaryError> {
+    let mut args = Vec::new();
+    state.inspect_overlay(&InspectOverlayRequest {
+        request_id: 1,
+        session_id: 1,
+        document_generation: 1,
+        document_version: 1,
+        workspace_root: tmp.path().to_str().unwrap(),
+        document_path: "src/lib.rs",
+        document_text: source,
+        overlay_hash: SnapshotHash::hash_bytes(source.as_bytes()),
+        base: saved_disk(1),
+        trusted: true,
+        rustc_args: crate::tests::str_list_view(options, &mut args),
+        query: OverlayQuery::SemanticDiagnostics,
+    })
+}
+
+#[test]
+fn diagnostics_apply_cargo_lints_and_check_cfg_to_the_same_overlay() -> Result<(), CrabinaryError> {
+    let _guard = TEST_COMPILER_LOCK.lock().unwrap();
+    let tmp = TempTestDir::new("overlay-lints");
+    let source = "#[cfg(special)] pub fn optional() {}\npub unsafe fn f() {}";
+    tmp.write("src/lib.rs", source);
+    let mut state = OverlaySessionState::default();
+    let allowed = [
+        "--check-cfg=cfg(special)",
+        "--deny=unexpected_cfgs",
+        "--allow=unsafe_code",
+    ];
+    assert!(matches!(
+        diagnostics(&tmp, &mut state, source, &allowed)?,
+        AdapterResponse::OverlayResult { complete: true, diagnostics, payload, .. }
+            if diagnostics.is_empty() && payload.is_empty()
+    ));
+    let denied = [
+        "--check-cfg=cfg(other)",
+        "--deny=unexpected_cfgs",
+        "--forbid=unsafe_code",
+    ];
+    let AdapterResponse::OverlayResult { diagnostics, .. } =
+        diagnostics(&tmp, &mut state, source, &denied)?
+    else {
+        panic!("expected compiler diagnostics");
+    };
+    for token in ["special", "unsafe"] {
+        let at = u32::try_from(source.find(token).unwrap()).unwrap();
+        assert!(
+            diagnostics
+                .iter()
+                .any(|d| { d.severity == 1 && d.byte_start <= at && at < d.byte_end }),
+            "{token}: {diagnostics:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn compiler_environment_is_pinned_to_the_worker_without_exposing_values()
+-> Result<(), CrabinaryError> {
+    let _guard = TEST_COMPILER_LOCK.lock().unwrap();
+    let tmp = TempTestDir::new("overlay-env");
+    let source = "pub const VALUE: &str = env!(\"PATH\");";
+    tmp.write("src/lib.rs", source);
+    let mut state = OverlaySessionState::default();
+    let path = std::env::var("PATH").unwrap();
+    let option = format!("--crabinary-env=PATH={}", blake3::hash(path.as_bytes()));
+    assert!(matches!(
+        diagnostics(&tmp, &mut state, source, &[&option])?,
+        AdapterResponse::OverlayResult { complete: true, diagnostics, .. } if diagnostics.is_empty()
+    ));
+    let mismatched_digest = format!("--crabinary-env=PATH={}", blake3::hash(b"wrong value"));
+    let error = diagnostics(&tmp, &mut state, source, &[&mismatched_digest]).unwrap_err();
+    assert!(matches!(error, CrabinaryError::InvalidInput { .. }));
+    assert!(!error.to_string().contains(&path));
+    Ok(())
+}
+
+#[test]
+fn interactive_expansion_caps_user_limits_without_publishing_a_rust_error()
+-> Result<(), CrabinaryError> {
+    let _guard = TEST_COMPILER_LOCK.lock().unwrap();
+    let tmp = TempTestDir::new("overlay-macro-depth");
+    for attr in [
+        "recursion_limit=\"512\"",
+        "cfg_attr(all(), recursion_limit=\"512\")",
+    ] {
+        for count in [4, 130] {
+            let source = format!(
+                "#![{attr}]\nmacro_rules! step {{ () => {{ 0 }}; (x $($t:tt)*) => {{ step!($($t)*) }} }}\npub const N: usize = step!({});",
+                "x ".repeat(count)
+            );
+            tmp.write("src/lib.rs", &source);
+            let AdapterResponse::OverlayResult {
+                complete,
+                diagnostics,
+                payload,
+                ..
+            } = diagnostics(&tmp, &mut OverlaySessionState::default(), &source, &[])?
+            else {
+                panic!("expected semantic result");
+            };
+            assert_eq!(complete, count == 4);
+            assert!(diagnostics.is_empty() && payload.is_empty());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn actions_include_actual_closed_text_and_binary_reads_with_rustc_suggestions()
+-> Result<(), CrabinaryError> {
+    use std::os::unix::ffi::OsStrExt;
+
+    use crabinary_engine::wire::WireReader;
+
+    let _guard = TEST_COMPILER_LOCK.lock().unwrap();
+    let tmp = TempTestDir::new("overlay-action-reads");
+    let source =
+        "#[path=\"helper.inc\"] mod helper;\npub fn f() { let mut n = helper::N; let _ = n; }";
+    tmp.write("src/lib.rs", source);
+    let helper = tmp.write(
+        "src/helper.inc",
+        "pub const N: &[u8] = include_bytes!(\"data.bin\");",
+    );
+    let binary = tmp.write("src/data.bin", "first");
+    let mut state = OverlaySessionState::default();
+    for contents in ["first", "other"] {
+        tmp.write("src/data.bin", contents);
+        let AdapterResponse::OverlayResult { payload, .. } = diagnostics(
+            &tmp,
+            &mut state,
+            source,
+            &[
+                "--crabinary-inputs",
+                "--crabinary-actions",
+                "--deny=unused_mut",
+            ],
+        )?
+        else {
+            panic!("expected action payload");
+        };
+        let mut reader = WireReader::new(&payload);
+        assert_eq!(reader.read_exact_slice(8)?, b"CBINPUT1");
+        let mut reads = std::collections::HashMap::new();
+        let mut overlay_reads = std::collections::HashMap::new();
+        for _ in 0..reader.read_u32()? {
+            let path = std::ffi::OsStr::from_bytes(reader.read_bytes()?);
+            let kind = reader.read_u8()?;
+            match kind {
+                2 | 3 | 5 => {
+                    reads.insert((path, kind), reader.read_array::<32>()?);
+                }
+                4 => {
+                    overlay_reads.insert(path, reader.read_array::<64>()?);
+                }
+                _ => {}
+            }
+        }
+        for path in [&helper, &binary] {
+            let bytes = std::fs::read(path).unwrap();
+            assert_eq!(
+                reads[&(path.as_os_str(), 2)],
+                *blake3::hash(&bytes).as_bytes()
+            );
+            let canonical = path.canonicalize().unwrap();
+            assert_eq!(
+                reads[&(path.as_os_str(), 3)],
+                *blake3::hash(canonical.as_os_str().as_bytes()).as_bytes()
+            );
+        }
+        assert!(!reads.contains_key(&(tmp.path().join("src/lib.rs").as_os_str(), 2)));
+        let lib_path = tmp.path().join("src/lib.rs");
+        assert!(overlay_reads.contains_key(lib_path.as_os_str()));
+        let overlay = overlay_reads[lib_path.as_os_str()];
+        assert_eq!(overlay[..32], *blake3::hash(source.as_bytes()).as_bytes());
+        let canonical_lib = lib_path.canonicalize().unwrap();
+        assert_eq!(
+            overlay[32..],
+            *blake3::hash(canonical_lib.as_os_str().as_bytes()).as_bytes()
+        );
+        let json = std::str::from_utf8(reader.remaining()).unwrap();
+        assert!(json.contains("\"code\":\"unused_mut\""));
+        assert!(json.contains("\"level\":\"error\""));
+        assert!(json.contains("\"suggestion_applicability\":\"MachineApplicable\""));
+        assert!(json.contains("\"suggested_replacement\":\"\""));
+    }
+    Ok(())
+}
+
 fn session(
     text: &'static str,
 ) -> impl FnMut(OverlayQuery<'static>) -> Result<Vec<u8>, CrabinaryError> {

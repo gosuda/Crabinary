@@ -1,8 +1,14 @@
 //! Framed IPC client communicating with the `crabinary-rustc-1-100` compiler adapter.
 
 use std::io::{BufReader, BufWriter};
+use std::os::unix::process::CommandExt as _;
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, sync_channel};
+use std::time::Duration;
+
+use rustix::process::{Pid, Signal, WaitId, WaitIdOptions, kill_process_group, waitid};
 
 use crate::adapter::{
     AdapterDiagnostic, AdapterRequest, AdapterResponse, CompileUnitRequest, CompiledResponse,
@@ -104,7 +110,11 @@ impl AdapterClient {
         )
     }
 
-    fn spawn_command(bin: &Path, command: &mut Command) -> Result<Self, CrabinaryError> {
+    /// Starts an adapter with explicit arguments and a per-unit environment.
+    ///
+    /// # Errors
+    /// Returns an error if the process or either IPC pipe cannot be opened.
+    pub fn spawn_command(bin: &Path, command: &mut Command) -> Result<Self, CrabinaryError> {
         let mut child = command
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -240,6 +250,55 @@ impl AdapterClient {
         }
     }
 
+    #[doc(hidden)]
+    #[doc = "Compiles one unit, samples the live adapter, and waits for shutdown."]
+    #[doc = "Only watched compilers get a private process group for cancellation."]
+    #[doc = "The adapter is reaped before returning `CrabinaryError::Cancelled`."]
+    #[doc = "\n# Errors\nReturns cancellation, launch, protocol, sampling or shutdown errors."]
+    pub fn compile_cancellable(
+        bin: &Path,
+        command: &mut Command,
+        req: &CompileUnitRequest<'_>,
+        cancellation: Option<&AtomicBool>,
+        sample: impl FnOnce(&Child) -> Result<Duration, CrabinaryError>,
+    ) -> Result<(CompiledResponse, Duration), CrabinaryError> {
+        if cancellation.is_some_and(|flag| flag.load(Ordering::Acquire)) {
+            return Err(CrabinaryError::Cancelled);
+        }
+        if cancellation.is_some() {
+            command.process_group(0);
+        }
+        let mut client = Self::spawn_command(bin, command)?;
+        let pid = Pid::from_child(&client.child);
+        let compile = || -> Result<_, CrabinaryError> {
+            let compiled = client.compile_unit(req)?;
+            let cpu = sample(&client.child)?;
+            client.request_shutdown()?;
+            Ok((compiled, cpu))
+        };
+        let result = if let Some(cancelled) = cancellation {
+            std::thread::scope(|scope| {
+                let (done, stop) = sync_channel::<()>(0);
+                let watcher = std::thread::Builder::new()
+                    .spawn_scoped(scope, move || watch_cancellation(pid, cancelled, &stop))
+                    .map_err(|err| CrabinaryError::io("watch compiler cancellation", err))?;
+                let result = compile().and_then(|response| {
+                    wait_for_unreaped_exit(pid)?;
+                    Ok(response)
+                });
+                drop(done);
+                watcher
+                    .join()
+                    .unwrap_or_else(|panic| std::panic::resume_unwind(panic))?;
+                result
+            })?
+        } else {
+            compile()?
+        };
+        client.wait_for_shutdown()?;
+        Ok(result)
+    }
+
     /// Synchronizes an unsaved editor overlay document into the worker.
     ///
     /// # Errors
@@ -337,12 +396,21 @@ impl AdapterClient {
     ///
     /// Returns an error if shutdown communication fails or the adapter exits non-zero.
     pub fn shutdown(mut self) -> Result<(), CrabinaryError> {
+        self.request_shutdown()?;
+        self.wait_for_shutdown()
+    }
+
+    fn request_shutdown(&mut self) -> Result<(), CrabinaryError> {
         let reply = self.request(&AdapterRequest::Shutdown)?;
         match reply {
             AdapterResponse::Pong { .. } => {}
             other => return Err(unexpected_response("Shutdown", &other)),
         }
         self.stdin.take();
+        Ok(())
+    }
+
+    fn wait_for_shutdown(mut self) -> Result<(), CrabinaryError> {
         self.finished = true;
         let status = self
             .child
@@ -370,6 +438,37 @@ impl Drop for AdapterClient {
         }
         let _ = self.child.kill();
         let _ = self.child.wait();
+    }
+}
+
+fn watch_cancellation(
+    pid: Pid,
+    cancelled: &AtomicBool,
+    stop: &Receiver<()>,
+) -> Result<(), CrabinaryError> {
+    while !cancelled.load(Ordering::Acquire) {
+        if !matches!(
+            stop.recv_timeout(Duration::from_millis(5)),
+            Err(RecvTimeoutError::Timeout)
+        ) {
+            return Ok(());
+        }
+    }
+    kill_process_group(pid, Signal::KILL)
+        .map_err(|err| CrabinaryError::io("kill compiler process group", err.into()))?;
+    Err(CrabinaryError::Cancelled)
+}
+
+fn wait_for_unreaped_exit(pid: Pid) -> Result<(), CrabinaryError> {
+    loop {
+        match waitid(
+            WaitId::Pid(pid),
+            WaitIdOptions::EXITED | WaitIdOptions::NOWAIT,
+        ) {
+            Ok(_) => return Ok(()),
+            Err(rustix::io::Errno::INTR) => {}
+            Err(err) => return Err(CrabinaryError::io("await compiler shutdown", err.into())),
+        }
     }
 }
 

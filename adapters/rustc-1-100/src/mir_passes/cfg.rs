@@ -73,7 +73,11 @@ pub(super) fn collect_predecessors(body: &Body<'_>) -> Vec<Vec<BasicBlock>> {
     preds
 }
 
-pub(super) fn run_pass_e_branch_cleanup(body: &mut Body<'_>) -> bool {
+pub(super) fn run_pass_e_branch_cleanup(
+    tcx: rustc_middle::ty::TyCtxt<'_>,
+    body: &mut Body<'_>,
+) -> bool {
+    super::observe::entry(tcx, body, "E");
     let mut changed = prune_unreachable_blocks(body);
     let block_count = body.basic_blocks.len();
     let preds = collect_predecessors(body);

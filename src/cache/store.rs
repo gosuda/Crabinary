@@ -688,7 +688,34 @@ impl GenerationStore {
         check_private_dir(&self.root)?;
         check_private_dir(&self.root.join("generations"))?;
         check_private_dir(&self.root.join("blobs"))?;
-        lock(&self.root.join("transaction.lock"), operation)
+        let guard = lock(&self.root.join("transaction.lock"), operation)?;
+        if matches!(operation, FlockOperation::LockExclusive) {
+            self.discard_reclaim_trace()?;
+        }
+        Ok(guard)
+    }
+
+    /// Returns the path where bounded reclamation passes save their progress.
+    #[must_use]
+    pub fn reclaim_trace_path(&self) -> PathBuf {
+        self.root.join("generation_reclaim.trace")
+    }
+
+    /// Removes saved reclamation progress, succeeding if it is already absent.
+    ///
+    /// # Errors
+    /// Reports failures to remove the trace or sync its parent directory.
+    pub fn discard_reclaim_trace(&self) -> Result<(), CrabinaryError> {
+        let path = self.reclaim_trace_path();
+        match fs::remove_file(&path) {
+            Ok(()) => sync_parent(&path),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(err) => Err(CrabinaryError::io_path(
+                "discard generation trace",
+                path,
+                err,
+            )),
+        }
     }
 
     fn checked_blob_path(&self, digest: SnapshotHash) -> Result<PathBuf, CrabinaryError> {
@@ -770,7 +797,11 @@ impl GenerationStore {
         if let Err(error) = self.verify_artifacts(&manifest) {
             return Ok(Eligibility::Rejected(artifact_failure(error)?));
         }
-        let reader = lock(&reader_path(path, pin.digest), FlockOperation::LockShared)?;
+        let reader_path = reader_path(path, pin.digest);
+        if manifest_metadata(&reader_path)?.is_none() {
+            self.discard_reclaim_trace()?;
+        }
+        let reader = lock(&reader_path, FlockOperation::LockShared)?;
         let pins = LeasePins {
             lock: file,
             _reader: reader,

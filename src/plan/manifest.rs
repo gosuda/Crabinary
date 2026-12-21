@@ -9,6 +9,8 @@ mod profiles;
 mod targets;
 mod versions;
 
+pub use targets::matches_platform;
+
 use std::path::{Path, PathBuf};
 
 use crate::adapter::{
@@ -419,39 +421,50 @@ pub struct BuildPlan {
 /// Returns a typed error on invalid input, incomplete discovery, unsupported options,
 /// ambiguous resolution, a missing selected target, or a dependency cycle.
 pub fn plan_from_saved_disk(input: &WorkspacePlanInput<'_>) -> Result<BuildPlan, CrabinaryError> {
-    let mut settings_audit = Vec::new();
-    let dev_policy = flags::resolve_dev_policy(input.config, &mut settings_audit)?;
-    let mut flags = flags::resolve_and_audit_flags(input, &mut settings_audit)?;
-    let lock = Lockfile::parse(input.lockfile_toml)?;
-    let mut arena = TomlArena::new();
-    let doc = TomlDoc::parse_into(input.root_manifest_toml, TomlLimits::CARGO, &mut arena)
-        .map_err(|err| manifest_err(Path::new("Cargo.toml"), 1, err.to_string()))?;
-    let profiles = profiles::Profiles::parse(input, doc, &mut flags, &mut settings_audit)?;
-    let packages = packages::Packages::parse(input, doc, &lock)?;
-    for package in &packages.entries {
-        if let Some(lints) = &package.lints {
-            flags::audit_flag_tokens(lints, &mut settings_audit, &mut flags);
+    input.plan_with_flag_cfg(input.options.target_cfg)
+}
+
+impl WorkspacePlanInput<'_> {
+    /// Select rustflags with the initial probe facts, keeping the final cfg for dependencies and linkers.
+    ///
+    /// # Errors
+    /// Returns the same planning errors as `plan_from_saved_disk`.
+    pub fn plan_with_flag_cfg(&self, flag_cfg: &[&str]) -> Result<BuildPlan, CrabinaryError> {
+        let input = self;
+        let mut settings_audit = Vec::new();
+        let dev_policy = flags::resolve_dev_policy(input.config, &mut settings_audit)?;
+        let mut flags = flags::resolve_and_audit_flags(input, flag_cfg, &mut settings_audit)?;
+        let lock = Lockfile::parse(input.lockfile_toml)?;
+        let mut arena = TomlArena::new();
+        let doc = TomlDoc::parse_into(input.root_manifest_toml, TomlLimits::CARGO, &mut arena)
+            .map_err(|err| manifest_err(Path::new("Cargo.toml"), 1, err.to_string()))?;
+        let profiles = profiles::Profiles::parse(input, doc, &mut flags, &mut settings_audit)?;
+        let packages = packages::Packages::parse(input, doc, &lock)?;
+        for package in &packages.entries {
+            if let Some(lints) = &package.lints {
+                flags::audit_flag_tokens(lints, &mut settings_audit, &mut flags);
+            }
+            flags::audit_flag_tokens(&package.check_cfg, &mut settings_audit, &mut flags);
         }
-        flags::audit_flag_tokens(&package.check_cfg, &mut settings_audit, &mut flags);
+        let (units, roots) = graph::resolve(input, &packages, &profiles, &flags, dev_policy)?;
+        Ok(BuildPlan {
+            command: input.command,
+            units,
+            roots,
+            test_args: input
+                .options
+                .test_args
+                .iter()
+                .map(|arg| (*arg).to_owned())
+                .collect(),
+            no_run: input.options.no_run,
+            no_fail_fast: input.options.no_fail_fast,
+            fallback_reason: flags::compute_workspace_fallback(input, &flags),
+            snapshot: input.snapshot,
+            dev_policy,
+            settings_audit,
+        })
     }
-    let (units, roots) = graph::resolve(input, &packages, &profiles, &flags, dev_policy)?;
-    Ok(BuildPlan {
-        command: input.command,
-        units,
-        roots,
-        test_args: input
-            .options
-            .test_args
-            .iter()
-            .map(|arg| (*arg).to_owned())
-            .collect(),
-        no_run: input.options.no_run,
-        no_fail_fast: input.options.no_fail_fast,
-        fallback_reason: flags::compute_workspace_fallback(input, &flags),
-        snapshot: input.snapshot,
-        dev_policy,
-        settings_audit,
-    })
 }
 
 fn hash_str(hasher: &mut blake3::Hasher, val: &str) {
