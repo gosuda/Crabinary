@@ -281,19 +281,22 @@ impl RunnerPath {
         let parent = path
             .parent()
             .ok_or_else(|| invalid("missing output directory"))?;
-        let view_base = parent
-            .parent()
-            .filter(|dir| !dir.as_os_str().is_empty())
-            .unwrap_or(parent);
         let pid = std::process::id();
         let fd = file.as_raw_fd();
         let base_name = format!(".crabinary-run-{pid}-{request}-{fd}");
+        let temporary = env::temp_dir();
+        let view_base = match launch {
+            Launch::Direct => temporary.as_path(),
+            Launch::Wrapped => parent
+                .parent()
+                .filter(|dir| !dir.as_os_str().is_empty())
+                .unwrap_or(parent),
+        };
         let (dir, directory) = match create_view_directory(view_base, &base_name) {
-            Ok(pair) => pair,
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                create_view_directory(&env::temp_dir(), &base_name).map_err(io)?
+            Err(error) if error.kind() == ErrorKind::NotFound && view_base != temporary => {
+                create_view_directory(&temporary, &base_name).map_err(io)?
             }
-            Err(error) => return Err(io(error)),
+            result => result.map_err(io)?,
         };
         let target = match launch {
             Launch::Direct => PathBuf::from(format!("/proc/self/fd/{fd}")),
@@ -1326,6 +1329,8 @@ mod tests {
         let file = fs::File::open(&path)?;
         let mut launch = super::direct_command(&path, &file, 1)?;
         let dir = launch.view.executable.parent().ok_or("no view")?.to_owned();
+        assert_eq!(dir.parent(), Some(env::temp_dir().as_path()));
+        assert!(!dir.starts_with(&root));
         assert_eq!(fs::read_dir(&dir)?.count(), 1);
         fs::remove_file(&path)?;
         symlink("/bin/false", &path)?;
