@@ -29,9 +29,9 @@ jobs:
           tar -xzf "$tmp_dir/sloplint.tar.gz" -C "$tmp_dir" sloplint
           install -m 0755 "$tmp_dir/sloplint" "$HOME/.local/bin/sloplint"
           curl -fsSL -o "$HOME/.local/share/tlaplus/tla2tools.jar" \
-            "https://github.com/tlaplus/tlaplus/releases/download/v1.7.4/tla2tools.jar"
+            "https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar"
           printf '%s  %s\n' \
-            "936a262061c914694dfd669a543be24573c45d5aa0ff20a8b96b23d01e050e88" \
+            "b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7" \
             "$HOME/.local/share/tlaplus/tla2tools.jar" | sha256sum -c -
           cat >"$HOME/.local/bin/tlc" <<'EOF'
           #!/bin/sh
