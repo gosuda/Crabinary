@@ -330,7 +330,11 @@ impl Discovery<'_> {
     }
 }
 
-pub(super) fn matches_platform(
+/// Matches a Cargo target triple or `cfg` condition against compiler facts.
+///
+/// # Errors
+/// Returns an error for invalid conditions or missing `cfg` facts.
+pub fn matches_platform(
     condition: &str,
     triple: &str,
     cfg: &[&str],

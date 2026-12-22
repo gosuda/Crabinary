@@ -408,6 +408,14 @@ impl Graph<'_> {
         Ok(edges)
     }
 
+    fn compiler_flags(&self, mode: UnitMode, host: bool) -> &[String] {
+        if mode == UnitMode::DocTest {
+            &[]
+        } else {
+            self.flags.for_host(self.input, host)
+        }
+    }
+
     fn compile(
         &self,
         key: Key,
@@ -419,7 +427,7 @@ impl Graph<'_> {
         let target = self.target(key);
         let script = target.kind == TargetKind::BuildScript;
         let host = key.domain.host || script;
-        let rustflags = self.flags.for_host(self.input, host);
+        let rustflags = self.compiler_flags(key.mode, host);
         let mut profile = self.profiles.for_package(pkg, host)?;
         if key.requires_unwind() {
             profile.panic = PanicStrategy::Unwind;
@@ -559,7 +567,11 @@ impl Graph<'_> {
                 "debug"
             },
             target: self.triple(domain.host).to_owned(),
-            rustflags: self.flags.for_host(self.input, domain.host).to_vec(),
+            rustflags: if domain.host && self.input.separate_target() {
+                Vec::new()
+            } else {
+                self.flags.rustflags[self.flags.user_flags_start..].to_vec()
+            },
         })
     }
 
@@ -588,6 +600,15 @@ impl Graph<'_> {
             h.update(&[u8::from(env.debug)]);
             hash_str(&mut h, &env.target);
             hash_list(&mut h, &env.rustflags);
+            match &self.flags.linker {
+                Some(linker) => {
+                    h.update(&[1]);
+                    hash_str(&mut h, linker);
+                }
+                None => {
+                    h.update(&[0]);
+                }
+            }
         }
         ConfigId(SnapshotHash::from_bytes(*h.finalize().as_bytes()))
     }

@@ -182,6 +182,7 @@ pub fn run_compiler_worker(
     output: impl Write,
     redirect_stderr: fn(BorrowedFd<'_>) -> io::Result<()>,
 ) -> Result<(), CrabinaryError> {
+    mir_passes::observe::init()?;
     let session = AdapterSession {
         redirect_stderr: Some(redirect_stderr),
         ..AdapterSession::new()

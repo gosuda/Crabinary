@@ -1,7 +1,8 @@
 use crabinary_engine::adapter::{
-    CompletionPayload, DocumentSymbolsPayload, FoldingRangesPayload, HoverPayload,
-    InlayHintsPayload, LocationsPayload, RenamePayload, SelectionRangesPayload, SemanticTokenSpan,
-    SemanticTokensPayload, SignatureHelpPayload, U32SliceView, WorkspaceSymbolsPayload,
+    AdapterDiagnostic, CompletionPayload, DocumentSymbolsPayload, FoldingRangesPayload,
+    HoverPayload, InlayHintsPayload, LocationsPayload, RenamePayload, SelectionRangesPayload,
+    SemanticTokenSpan, SemanticTokensPayload, SignatureHelpPayload, U32SliceView,
+    WorkspaceSymbolsPayload,
 };
 
 use super::*;
@@ -43,6 +44,200 @@ fn query_payload(
         panic!("expected OverlayResult");
     };
     (complete, payload)
+}
+
+#[test]
+fn syntax_stops_after_128_delimiters_without_counting_literals() -> Result<(), CrabinaryError> {
+    let mut state = OverlaySessionState::default();
+    for (generation, depth) in [(1, 128), (2, 129)] {
+        let source = format!(
+            "fn sample() {} let _ = \"{{{{\"; /* (( */ {}",
+            "{".repeat(depth),
+            "}".repeat(depth)
+        );
+        let request = inspect_req(
+            generation,
+            generation,
+            "",
+            &source,
+            false,
+            empty_str_list(),
+            OverlayQuery::DocumentSymbols,
+        );
+        let AdapterResponse::OverlayResult {
+            complete,
+            diagnostics,
+            payload,
+            ..
+        } = state.inspect_overlay(&request)?
+        else {
+            panic!("expected document symbols");
+        };
+        assert_eq!(diagnostics, Vec::<AdapterDiagnostic>::new());
+        assert_eq!(complete, depth == 128);
+        if complete {
+            let symbols = DocumentSymbolsPayload::from_payload_bytes(&payload)?;
+            assert!(symbols.0.iter().any(|symbol| symbol.name == "sample"));
+        } else {
+            assert_eq!(payload, Vec::<u8>::new());
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn overlay_rejects_unsafe_diagnostic_and_private_options() {
+    for (trusted, options) in [
+        (true, &["--warn=help"][..]),
+        (true, &["--allow=--emit=link"][..]),
+        (true, &["--cap-lints=anything"][..]),
+        (true, &["--force-warn=@flags"][..]),
+        (true, &["--crabinary-actions"][..]),
+        (false, &["--crabinary-inputs", "--crabinary-actions"][..]),
+        (true, &["--crabinary-env=NAME=not-a-digest"][..]),
+    ] {
+        let mut buf = Vec::new();
+        let request = inspect_req(
+            1,
+            1,
+            "",
+            "",
+            trusted,
+            str_list_view(options, &mut buf),
+            OverlayQuery::SemanticDiagnostics,
+        );
+        assert!(matches!(
+            validate_query(&request),
+            Err(CrabinaryError::InvalidInput { .. })
+        ));
+    }
+}
+
+#[test]
+fn overlay_accepts_only_inline_semantic_codegen_options() -> Result<(), CrabinaryError> {
+    let mut buf = Vec::new();
+    let mut validate = |args: &[&str], trusted| {
+        let req = inspect_req(
+            1,
+            1,
+            "",
+            "",
+            trusted,
+            str_list_view(args, &mut buf),
+            OverlayQuery::SemanticDiagnostics,
+        );
+        validate_query(&req).map(|options| options.edition)
+    };
+    for trusted in [false, true] {
+        for option in [
+            "-Cdebug-assertions=true",
+            "-Coverflow-checks=no",
+            "-Copt-level=0",
+            "-Copt_level=3",
+            "-Copt-level=s",
+            "-Copt-level=z",
+            "-Cpanic=abort",
+            "-Cpanic=unwind",
+            "-Ctarget-cpu=x86-64-v3",
+            "-Ctarget-feature=+sse4.1,-avx2",
+            "-Crelocation-model=pic",
+            "-Ccode-model=small",
+        ] {
+            assert_eq!(
+                validate(&[option, "--edition=2021"], trusted)?,
+                Edition::Edition2021
+            );
+        }
+        for option in [
+            "-Cdebug-assertions=maybe",
+            "-Coverflow-checks=",
+            "-Copt-level=4",
+            "-Copt-level=2=3",
+            "-Cpanic=unwind -Clinker=tool",
+            "-Ctarget-cpu=../../tool",
+            "-Ctarget-cpu=help",
+            "-Ctarget-feature=avx2",
+            "-Ctarget-feature=+avx2,",
+            "-Ctarget-feature=+avx2,-@flags",
+            "-Crelocation-model=other",
+            "-Ccode-model=other",
+            "-Cincremental=/tmp/cache",
+            "-Clinker=/tmp/tool",
+            "-Cprofile-use=/tmp/profile",
+            "-Cllvm-args=--help",
+            "--codegen=opt-level=2",
+            "--emit=metadata",
+            "@flags",
+        ] {
+            assert!(
+                matches!(
+                    validate(&[option], trusted),
+                    Err(CrabinaryError::InvalidInput { .. })
+                ),
+                "{option}"
+            );
+        }
+        for args in [["-C", "opt-level=2"], ["-Copt-level", "2"]] {
+            assert!(matches!(
+                validate(&args, trusted),
+                Err(CrabinaryError::InvalidInput { .. })
+            ));
+        }
+    }
+    for option in ["--extern=foo=/tmp/libfoo.rmeta", "-Ldependency=/tmp/deps"] {
+        assert_eq!(validate(&[option], true)?, Edition::Edition2024);
+        assert!(matches!(
+            validate(&[option], false),
+            Err(CrabinaryError::InvalidInput { .. })
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn references_follow_test_cfg_and_the_last_debug_assertion_setting() -> Result<(), CrabinaryError> {
+    let _guard = TEST_COMPILER_LOCK.lock().unwrap();
+    let tmp = TempTestDir::new("overlay-test-profile");
+    let source = "pub fn target() {}\n#[cfg(all(test, not(debug_assertions)))] mod child;\n";
+    tmp.write("src/lib.rs", source);
+    tmp.write("src/child.rs", "pub fn caller() { super::target(); }\n");
+    let workspace = tmp.path().display().to_string();
+    let child = tmp.path().join("src/child.rs");
+    let mut state = OverlaySessionState::default();
+    for (id, setting, included) in [(1, "no", true), (2, "yes", false)] {
+        let mut buf = Vec::new();
+        let args = str_list_view(
+            &[
+                "--test",
+                "--edition=2021",
+                "-Cdebug-assertions=true",
+                "-Coverflow-checks=false",
+                "-Copt-level=1",
+                &format!("-Cdebug-assertions={setting}"),
+            ],
+            &mut buf,
+        );
+        let req = inspect_req(
+            id,
+            1,
+            &workspace,
+            source,
+            false,
+            args,
+            OverlayQuery::References { byte_offset: 7 },
+        );
+        let (complete, payload) = query_payload(&mut state, &req);
+        assert!(complete);
+        let spans = LocationsPayload::from_payload_bytes(&payload)?.0;
+        assert!(spans.iter().any(|span| span.byte_start == 7));
+        assert_eq!(
+            spans
+                .iter()
+                .any(|span| Path::new(&span.file) == child && span.byte_start == 25),
+            included
+        );
+    }
+    Ok(())
 }
 
 #[test]
@@ -1096,6 +1291,145 @@ fn setup_semantic_fixture(tmp: &TempTestDir) -> (OverlaySessionState, String, St
         call_off,
         arg_off,
     )
+}
+
+#[test]
+fn rename_evidence_pins_symlinked_overlay_destination() {
+    let _guard = TEST_COMPILER_LOCK.lock().unwrap();
+    let tmp = TempTestDir::new("overlay-alias-rename");
+    let saved = "pub fn add() {}\n";
+    tmp.write("src/first.rs", saved);
+    tmp.write("src/second.rs", saved);
+    let helper = tmp.path().join("src/helper.rs");
+    std::os::unix::fs::symlink(tmp.path().join("src/first.rs"), &helper).unwrap();
+    let lib = "mod helper;\npub fn caller() { helper::add(); }\n";
+    tmp.write("src/lib.rs", lib);
+    let mut state = OverlaySessionState::default();
+    let unsaved_first = "pub fn add() {}\n// unsaved\n";
+    state
+        .sync_overlay(
+            9,
+            (1, 1),
+            SnapshotHash::hash_bytes(unsaved_first.as_bytes()),
+            &tmp.path().join("src/first.rs").display().to_string(),
+            unsaved_first,
+        )
+        .unwrap();
+    let mut args_buf = Vec::new();
+    let args = str_list_view(
+        &["--edition=2024", "--crate-type=lib", "--crabinary-inputs"],
+        &mut args_buf,
+    );
+    let offset = u32::try_from(lib.find("add()").unwrap()).unwrap();
+    let (complete, payload) = query_payload(
+        &mut state,
+        &inspect_req(
+            3,
+            1,
+            tmp.path().to_str().unwrap(),
+            lib,
+            true,
+            args,
+            OverlayQuery::Rename {
+                byte_offset: offset,
+                new_name: "sum",
+            },
+        ),
+    );
+    assert!(complete);
+    let records = overlay_evidence(&payload);
+    let evidence = records
+        .get(&(helper.as_os_str().to_owned(), 4))
+        .expect("symlinked overlay read evidence");
+    assert_eq!(
+        evidence[..32],
+        *blake3::hash(unsaved_first.as_bytes()).as_bytes()
+    );
+    let canonical_first = tmp.path().join("src/first.rs").canonicalize().unwrap();
+    assert_eq!(
+        evidence[32..],
+        *blake3::hash(canonical_first.as_os_str().as_encoded_bytes()).as_bytes()
+    );
+}
+
+#[test]
+fn rename_evidence_pins_path_attribute_overlay_destination() {
+    let _guard = TEST_COMPILER_LOCK.lock().unwrap();
+    let tmp = TempTestDir::new("overlay-path-rename");
+    let saved = "pub fn old() {}\n";
+    tmp.write("src/a.rs", saved);
+    tmp.write("src/b.rs", saved);
+    let route = tmp.path().join("src/route.rs");
+    std::os::unix::fs::symlink(tmp.path().join("src/a.rs"), &route).unwrap();
+    let lib = "#[path=\"route.rs\"] mod m;\npub fn caller() { m::old(); }\n";
+    tmp.write("src/lib.rs", lib);
+    let mut state = OverlaySessionState::default();
+    let unsaved_a = "pub fn old() {}\n// unsaved\n";
+    state
+        .sync_overlay(
+            9,
+            (1, 1),
+            SnapshotHash::hash_bytes(unsaved_a.as_bytes()),
+            &tmp.path().join("src/a.rs").display().to_string(),
+            unsaved_a,
+        )
+        .unwrap();
+    let mut args_buf = Vec::new();
+    let args = str_list_view(
+        &["--edition=2024", "--crate-type=lib", "--crabinary-inputs"],
+        &mut args_buf,
+    );
+    let offset = u32::try_from(lib.find("old()").unwrap()).unwrap();
+    let (complete, payload) = query_payload(
+        &mut state,
+        &inspect_req(
+            3,
+            1,
+            tmp.path().to_str().unwrap(),
+            lib,
+            true,
+            args,
+            OverlayQuery::Rename {
+                byte_offset: offset,
+                new_name: "new",
+            },
+        ),
+    );
+    assert!(complete);
+    let records = overlay_evidence(&payload);
+    let evidence = records
+        .get(&(route.as_os_str().to_owned(), 4))
+        .expect("path-attribute overlay read evidence");
+    assert_eq!(
+        evidence[..32],
+        *blake3::hash(unsaved_a.as_bytes()).as_bytes()
+    );
+    let canonical_a = tmp.path().join("src/a.rs").canonicalize().unwrap();
+    assert_eq!(
+        evidence[32..],
+        *blake3::hash(canonical_a.as_os_str().as_encoded_bytes()).as_bytes()
+    );
+}
+
+fn overlay_evidence(
+    payload: &[u8],
+) -> std::collections::HashMap<(std::ffi::OsString, u8), Vec<u8>> {
+    use crabinary_engine::wire::WireReader;
+    use std::os::unix::ffi::OsStrExt;
+    let mut reader = WireReader::new(payload);
+    assert_eq!(reader.read_exact_slice(8).unwrap(), b"CBINPUT1");
+    let mut records = std::collections::HashMap::new();
+    for _ in 0..reader.read_u32().unwrap() {
+        let path = std::ffi::OsStr::from_bytes(reader.read_bytes().unwrap()).to_owned();
+        let kind = reader.read_u8().unwrap();
+        let bytes = match kind {
+            2 | 3 | 5 => reader.read_array::<32>().unwrap().to_vec(),
+            4 => reader.read_array::<64>().unwrap().to_vec(),
+            _ => Vec::new(),
+        };
+        records.insert((path, kind), bytes);
+    }
+    records
 }
 
 #[test]

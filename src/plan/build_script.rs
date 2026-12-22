@@ -99,9 +99,12 @@ pub fn parse_build_script_directives<'a>(
 /// (`rerun-if-changed` and `rerun-if-env-changed`); either kind suppresses the scan.
 #[must_use]
 pub fn has_rerun_if_changed(directives: &[BuildDirective<'_>]) -> bool {
-    directives
-        .iter()
-        .any(|d| matches!(d, BuildDirective::RerunIfChanged(_)))
+    directives.iter().any(|d| {
+        matches!(
+            d,
+            BuildDirective::RerunIfChanged(_) | BuildDirective::RerunIfEnvChanged(_)
+        )
+    })
 }
 
 fn parse_directive(

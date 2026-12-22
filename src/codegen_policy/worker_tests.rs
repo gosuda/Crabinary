@@ -522,6 +522,134 @@ fn compile<'a>(ws: &'a Workspace, src: &'a Path, args: StrListView<'a>) -> Compi
     }
 }
 
+#[test]
+fn direct_compilation_receives_the_callers_group_interrupts() {
+    use rustix::process::{Pid, getpgid, getpgrp};
+
+    let ws = Workspace::new("direct-group");
+    let src = ws.0.join("main.rs");
+    fs::write(&src, "fn main() {}").unwrap();
+    let request = CompileUnitRequest {
+        emit_kind: "metadata",
+        check_only: true,
+        ..compile(&ws, &src, StrListView::EMPTY)
+    };
+    let bin = adapter_binary();
+    let (result, _) = AdapterClient::compile_cancellable(
+        bin,
+        Command::new(bin).arg("--ipc"),
+        &request,
+        None,
+        |child| {
+            assert_eq!(getpgid(Some(Pid::from_child(child))).unwrap(), getpgrp());
+            Ok(std::time::Duration::ZERO)
+        },
+    )
+    .unwrap();
+    assert!(result.success, "{}", result.stderr);
+}
+
+#[test]
+fn cancelling_expansion_reaps_only_the_blocked_compiler_and_stops_its_child() {
+    use std::io::Read;
+    use std::os::unix::net::UnixListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    let ws = Workspace::new("cancel-expansion");
+    let gate = ws.0.join("gate");
+    let listener = UnixListener::bind(&gate).unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let source = ws.0.join("block.rs");
+    let library = ws.0.join("libblock.so");
+    fs::write(
+        &source,
+        r#"
+extern crate proc_macro;
+use std::io::Write;
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
+use std::process::{Command, Stdio};
+
+#[proc_macro]
+pub fn enter(input: proc_macro::TokenStream) -> proc_macro::TokenStream {
+    let mut socket = UnixStream::connect(std::env::var_os("EXPANSION_GATE").unwrap()).unwrap();
+    let mut child = Command::new("/bin/cat")
+        .stdin(OwnedFd::from(socket.try_clone().unwrap()))
+        .stdout(Stdio::null())
+        .spawn().unwrap();
+    socket.write_all(&std::process::id().to_le_bytes()).unwrap();
+    child.wait().unwrap();
+    input
+}
+"#,
+    )
+    .unwrap();
+    let built = Command::new("rustc")
+        .args(["--edition=2024", "--crate-type=proc-macro"])
+        .arg(&source)
+        .arg("-o")
+        .arg(&library)
+        .status()
+        .unwrap();
+    assert!(built.success());
+    let src = ws.0.join("main.rs");
+    fs::write(&src, "fn main() { block::enter!(); }").unwrap();
+    let mut args = Vec::new();
+    let mut externs = Vec::new();
+    let req = CompileUnitRequest {
+        emit_kind: "metadata",
+        check_only: true,
+        extern_rlibs: list(&["block", library.to_str().unwrap()], &mut externs),
+        ..compile(&ws, &src, list(&["--edition=2024"], &mut args))
+    };
+    let bin = adapter_binary();
+    let mut sibling = AdapterClient::spawn_binary(bin).unwrap();
+    assert_eq!(sibling.ping(7).unwrap(), 7);
+    let cancelled = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let job = scope.spawn(|| {
+            AdapterClient::compile_cancellable(
+                bin,
+                Command::new(bin).arg("--ipc").env("EXPANSION_GATE", &gate),
+                &req,
+                Some(&cancelled),
+                |_| Ok(Duration::ZERO),
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut stream = loop {
+            match listener.accept() {
+                Ok((stream, _)) => break stream,
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    if job.is_finished() || Instant::now() >= deadline {
+                        cancelled.store(true, Ordering::Release);
+                        return Err(std::io::Error::other("compiler did not enter the macro"));
+                    }
+                    std::thread::park_timeout(Duration::from_millis(5));
+                }
+                Err(error) => return Err(error),
+            }
+        };
+        stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+        let mut pid = [0; 4];
+        stream.read_exact(&mut pid)?;
+        let process = PathBuf::from(format!("/proc/{}", u32::from_le_bytes(pid)));
+        assert!(process.exists());
+        cancelled.store(true, Ordering::Release);
+        assert_eq!(stream.read(&mut [0])?, 0);
+        assert!(matches!(
+            job.join().unwrap(),
+            Err(crate::error::CrabinaryError::Cancelled)
+        ));
+        assert!(!process.exists());
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(sibling.ping(8).unwrap(), 8);
+    sibling.shutdown().unwrap();
+}
+
 fn assert_rustc_diagnostics(name: &str, format: &str) {
     let ws = Workspace::new(name);
     let src = ws.0.join("main.rs");

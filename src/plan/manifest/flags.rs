@@ -28,6 +28,8 @@ impl FlagMask {
 #[derive(Clone, Debug)]
 pub(super) struct FlagAudit {
     pub(super) rustflags: Vec<String>,
+    pub(super) user_flags_start: usize,
+    pub(super) linker: Option<String>,
     pub(super) panic: Option<PanicStrategy>,
     pub(super) cfg: Vec<String>,
     flags: FlagMask,
@@ -94,6 +96,7 @@ fn parse_crabinary_toml(text: &str) -> Result<DevPolicyVersion, CrabinaryError> 
 
 pub(super) fn resolve_and_audit_flags(
     input: &WorkspacePlanInput<'_>,
+    flag_cfg: &[&str],
     audit: &mut Vec<SettingAuditEntry>,
 ) -> Result<FlagAudit, CrabinaryError> {
     if input.config.pass_mask.is_some() {
@@ -102,14 +105,17 @@ pub(super) fn resolve_and_audit_flags(
             classification: classify_env("CRABINARY_PASS_MASK"),
         });
     }
-    let flags = resolve_raw_rustflags(
-        input.config,
-        input.target_triple,
-        input.options.target_cfg,
-        audit,
-    )?;
+    let mut flags =
+        resolve_raw_rustflags(input.config, input.target_triple, Some(flag_cfg), audit)?;
+    let linker = config_linker(input.config, input.target_triple, input.options.target_cfg)?;
+    let user_flags_start = usize::from(linker.is_some());
+    if let Some(selected) = &linker {
+        flags.insert(0, format!("-Clinker={selected}"));
+    }
     let mut out = FlagAudit {
         rustflags: Vec::new(),
+        user_flags_start,
+        linker,
         panic: None,
         cfg: Vec::new(),
         flags: FlagMask::default(),
@@ -119,10 +125,87 @@ pub(super) fn resolve_and_audit_flags(
     Ok(out)
 }
 
-fn resolve_raw_rustflags(
+fn config_linker(
     config: CargoConfigInputs<'_>,
     target_triple: &str,
     cfg: &[&str],
+) -> Result<Option<String>, CrabinaryError> {
+    let mut arena = TomlArena::new();
+    let mut scratch = String::new();
+    let mut exact = None;
+    let mut conditional: Result<Option<(String, String)>, CrabinaryError> = Ok(None);
+    for &(raw_path, text) in config.config_tomls {
+        let path = Path::new(raw_path);
+        let doc = TomlDoc::parse_into(text, TomlLimits::CARGO, &mut arena)
+            .map_err(|err| manifest_err(path, 1, format!("{err}")))?;
+        if let Some(value) = doc.get_str(&["target", target_triple, "linker"], &mut scratch)? {
+            exact = Some(config_program(path, value));
+        }
+        if exact.is_some() || conditional.is_err() {
+            continue;
+        }
+        let Some(targets) = doc.root().get("target") else {
+            continue;
+        };
+        for target in targets.children() {
+            let Some(node) = target.get("linker") else {
+                continue;
+            };
+            let selector = target.key();
+            conditional = conditional.and_then(|selected| {
+                if !matches_platform(selector, target_triple, cfg)? {
+                    return Ok(selected);
+                }
+                if let Some((other, _)) = &selected
+                    && other != selector
+                {
+                    return Err(CrabinaryError::InvalidInput {
+                        context: "target linker",
+                        detail: format!("both {other} and {selector} match {target_triple}"),
+                    });
+                }
+                let program = config_program(path, node.as_str(&mut scratch)?);
+                Ok(Some((selector.to_owned(), program)))
+            });
+        }
+    }
+    if exact.is_some() {
+        return Ok(exact);
+    }
+    conditional.map(|selected| selected.map(|(_, program)| program))
+}
+
+impl WorkspacePlanInput<'_> {
+    /// Resolve the Cargo rustflags used to probe target cfg before selecting a linker.
+    /// Conditional `target.'cfg(..)'` sections are not consulted at this stage.
+    ///
+    /// # Errors
+    /// Returns an error if the selected configuration or flags are invalid.
+    pub fn rustflags_for_cfg(&self) -> Result<Vec<String>, CrabinaryError> {
+        resolve_raw_rustflags(self.config, self.target_triple, None, &mut Vec::new())
+    }
+
+    /// Resolve the Cargo rustflags for the given cfg selectors.
+    ///
+    /// # Errors
+    /// Returns an error if the selected configuration or flags are invalid.
+    pub fn rustflags_with_cfg(&self, cfg: &[&str]) -> Result<Vec<String>, CrabinaryError> {
+        resolve_raw_rustflags(self.config, self.target_triple, Some(cfg), &mut Vec::new())
+    }
+}
+
+fn config_program(config_path: &Path, value: &str) -> String {
+    let base = config_path.parent().and_then(Path::parent);
+    match base {
+        Some(base) if value.contains('/') => base.join(value).to_string_lossy().into_owned(),
+        _ => value.to_owned(),
+    }
+}
+
+fn resolve_raw_rustflags(
+    config: CargoConfigInputs<'_>,
+    target_triple: &str,
+    cfg: Option<&[&str]>,
     audit: &mut Vec<SettingAuditEntry>,
 ) -> Result<Vec<String>, CrabinaryError> {
     if let Some(encoded) = config.env_cargo_encoded_rustflags {
@@ -177,7 +260,7 @@ struct ConfigFlagsValue {
 fn resolve_config_toml_rustflags(
     config: CargoConfigInputs<'_>,
     target_triple: &str,
-    cfg: &[&str],
+    cfg: Option<&[&str]>,
 ) -> Result<Vec<String>, CrabinaryError> {
     let mut build_flags: Option<ConfigFlagsValue> = None;
     let mut target_flags: Option<ConfigFlagsValue> = None;
@@ -197,7 +280,10 @@ fn resolve_config_toml_rustflags(
         if let Some(targets) = root.get("target") {
             for target in targets.children() {
                 if let Some(node) = target.get("rustflags")
-                    && matches_platform(target.key(), target_triple, cfg)?
+                    && (match cfg {
+                        Some(cfg) => matches_platform(target.key(), target_triple, cfg)?,
+                        None => target.key() == target_triple,
+                    })
                 {
                     let slot = if target.key() == target_triple {
                         &mut target_flags

@@ -23,6 +23,7 @@ mod bounds;
 mod cfg;
 mod inlining;
 mod locals;
+pub(crate) mod observe;
 mod queries;
 pub(crate) use queries::QuerySession;
 
@@ -33,6 +34,8 @@ static DEV_POLICY_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ACTIVE_PASS_MASK: AtomicU8 = AtomicU8::new(0);
 #[cfg(test)]
 static FORCE_DEBUG_GUARD_FAILURE: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+static REJECTED_EDIT: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static ACTIVE_MIR_STACK: RefCell<Vec<DefId>> = const { RefCell::new(Vec::new()) };
@@ -103,11 +106,7 @@ pub fn apply_dev_policy_session_pins(opts: &mut Options, mask: PassMask) {
 }
 
 /// Installs the `Providers::optimized_mir` hook after capturing upstream `optimized_mir`.
-pub fn override_queries(sess: &Session, providers: &mut Providers) {
-    #[cfg(test)]
-    LAST_OBSERVED_MIR_OPT_LEVEL.store(sess.mir_opt_level(), Ordering::SeqCst);
-    #[cfg(not(test))]
-    let _ = sess;
+pub fn override_queries(_: &Session, providers: &mut Providers) {
     let current = providers.queries.optimized_mir;
     if current as usize != crabinary_optimized_mir as *const () as usize {
         let _ = UPSTREAM_OPTIMIZED_MIR.set(current);
@@ -116,7 +115,7 @@ pub fn override_queries(sess: &Session, providers: &mut Providers) {
 }
 
 #[cfg(test)]
-static LAST_OBSERVED_MIR_OPT_LEVEL: std::sync::atomic::AtomicUsize =
+pub(crate) static LAST_OBSERVED_MIR_OPT_LEVEL: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(usize::MAX);
 
 fn crabinary_optimized_mir(tcx: TyCtxt<'_>, did: LocalDefId) -> &Body<'_> {
@@ -155,50 +154,90 @@ fn crabinary_optimized_mir(tcx: TyCtxt<'_>, did: LocalDefId) -> &Body<'_> {
     };
 
     let mut body = base_body.clone();
-    let mut changed = false;
+    let changed = run_dev_passes(tcx, did, &mut body, passes);
 
+    #[cfg(test)]
+    let forced = force_debug_guard_failure(&mut body);
+    #[cfg(not(test))]
+    let forced = false;
+
+    if !changed && !forced {
+        return base_body;
+    }
+    if !valid_graph(&body) || !var_debug_info_is_complete(base_body, &body) {
+        #[cfg(test)]
+        if forced && changed {
+            REJECTED_EDIT.store(true, Ordering::SeqCst);
+        }
+        return base_body;
+    }
+
+    tcx.arena.alloc(body)
+}
+
+#[cfg(test)]
+fn force_debug_guard_failure(body: &mut Body<'_>) -> bool {
+    if FORCE_DEBUG_GUARD_FAILURE.load(Ordering::SeqCst) && !body.var_debug_info.is_empty() {
+        body.var_debug_info.clear();
+        return true;
+    }
+    false
+}
+
+fn run_dev_passes<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    did: LocalDefId,
+    body: &mut Body<'tcx>,
+    passes: PassMask,
+) -> bool {
+    let record = |letter: &'static str, edited: bool| {
+        observe::pass(
+            tcx,
+            did,
+            &observe::PassEvent {
+                letter,
+                mask: passes,
+                changed: edited,
+            },
+        );
+    };
+    let mut changed = false;
     if passes.contains(PassMask::PASS_B) {
-        changed |= inlining::run_pass_b_inlining(tcx, &mut body);
+        let edited = inlining::run_pass_b_inlining(tcx, body);
+        record("B", edited);
+        changed |= edited;
     }
     let mut uses = None;
     if passes.contains(PassMask::PASS_A) {
-        let facts = queries::local_uses(tcx, did, &body);
-        let edited = locals::run_pass_a_cleanup(&mut body, &facts);
+        let facts = queries::local_uses(tcx, did, body);
+        let edited = locals::run_pass_a_cleanup(tcx, body, &facts);
+        record("A", edited);
         changed |= edited;
         if !edited {
             uses = Some(facts);
         }
     }
     if passes.contains(PassMask::PASS_C) {
-        let facts = uses.get_or_insert_with(|| LocalUses::analyze(&body));
-        if locals::run_pass_c_scalar_promotion(tcx, &mut body, facts) {
+        let facts = uses.get_or_insert_with(|| LocalUses::analyze(body));
+        let edited = locals::run_pass_c_scalar_promotion(tcx, body, facts);
+        record("C", edited);
+        if edited {
             changed = true;
             uses = None;
         }
     }
     if passes.contains(PassMask::PASS_D) && body.basic_blocks.len() > 1 {
-        let facts = uses.get_or_insert_with(|| LocalUses::analyze(&body));
-        changed |= bounds::run_pass_d_duplicate_bounds_checks(&mut body, facts);
+        let facts = uses.get_or_insert_with(|| LocalUses::analyze(body));
+        let edited = bounds::run_pass_d_duplicate_bounds_checks(tcx, body, facts);
+        record("D", edited);
+        changed |= edited;
     }
     if passes.contains(PassMask::PASS_E) {
-        changed |= cfg::run_pass_e_branch_cleanup(&mut body);
+        let edited = cfg::run_pass_e_branch_cleanup(tcx, body);
+        record("E", edited);
+        changed |= edited;
     }
-
-    #[cfg(test)]
-    if FORCE_DEBUG_GUARD_FAILURE.load(Ordering::SeqCst) && !body.var_debug_info.is_empty() {
-        body.var_debug_info.pop();
-        changed = true;
-    }
-
-    if !changed {
-        return base_body;
-    }
-
-    if !valid_graph(&body) || !var_debug_info_is_complete(base_body, &body) {
-        return base_body;
-    }
-
-    tcx.arena.alloc(body)
+    changed
 }
 
 struct ValidGraph {

@@ -51,6 +51,7 @@ struct InlineCandidate<'tcx> {
 }
 
 pub(super) fn run_pass_b_inlining<'tcx>(tcx: TyCtxt<'tcx>, host_body: &mut Body<'tcx>) -> bool {
+    super::observe::entry(tcx, host_body, "B");
     let host_def_id = host_body.source.def_id();
     if !tcx.hir_body_owner_kind(host_def_id).is_fn_or_closure()
         || host_body

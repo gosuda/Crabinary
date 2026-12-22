@@ -15,6 +15,53 @@ use crate::tests::{
 };
 
 #[test]
+fn observation_rejects_redirected_stdio_and_non_regular_descriptors() -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::symlink;
+
+    const CHILD: &str = "CRABINARY_TEST_OBSERVATION_DIR";
+    if let Some(dir) = std::env::var_os(CHILD) {
+        let dir = Path::new(&dir);
+        for name in ["stdin", "stdout-link", "stderr-link", "device"] {
+            let file = fs::File::open(dir.join(name))?;
+            assert!(
+                observe::open_descriptor(file.as_raw_fd()).is_err(),
+                "{name}"
+            );
+        }
+        let (_reader, writer) = std::io::pipe()?;
+        assert!(observe::open_descriptor(writer.as_raw_fd()).is_err());
+        let sink = fs::File::open(dir.join("sink"))?;
+        observe::open_descriptor(sink.as_raw_fd())?.write_all(b"event")?;
+        return Ok(());
+    }
+
+    let tmp = TempTestDir::new("observation-stdio");
+    let dir = tmp.path();
+    let stdin = tmp.write("stdin", "");
+    let stdout = tmp.write("stdout", "");
+    let stderr = tmp.write("stderr", "");
+    let sink = tmp.write("sink", "prior");
+    symlink(&stdout, dir.join("stdout-link"))?;
+    fs::hard_link(&stderr, dir.join("stderr-link"))?;
+    symlink("/dev/null", dir.join("device"))?;
+    let status = Command::new(std::env::current_exe()?)
+        .args([
+            "--exact",
+            "mir_passes::tests::observation_rejects_redirected_stdio_and_non_regular_descriptors",
+        ])
+        .env(CHILD, dir)
+        .stdin(fs::File::open(stdin)?)
+        .stdout(fs::File::create(stdout)?)
+        .stderr(fs::File::create(stderr)?)
+        .status()?;
+    assert!(status.success());
+    assert_eq!(fs::read(sink)?, b"priorevent");
+    Ok(())
+}
+
+#[test]
 fn session_pins_enforce_opt_level_less_and_mir_opt_level_one() {
     let mut opts = Options {
         debuginfo: DebugInfo::Full,
@@ -184,6 +231,8 @@ fn passes_a_through_e_mutual_recursion_and_debug_guard_probe_compile_and_run() {
             "fn main() {\n",
             "    let l = caller_line();\n",
             "    assert_eq!(l, 25);\n",
+            "    #[inline] fn identity(x: u32) -> u32 { x }\n",
+            "    assert_eq!(identity(std::hint::black_box(7)), 7);\n",
             "    assert_eq!(ping(4), 4);\n",
             "    let x = std::hint::black_box(u32::MAX); assert!(std::panic::catch_unwind(|| leaf(x)).is_err());\n",
             "    let n = std::hint::black_box(1); let a = [1, 3]; let mut i = n; assert_eq!(a[i], 3); i += 1; assert!(std::panic::catch_unwind(|| a[i]).is_err());\n",
@@ -205,9 +254,11 @@ fn passes_a_through_e_mutual_recursion_and_debug_guard_probe_compile_and_run() {
     ] {
         compile_passes_bin(&src, &guard_out, PassMask::ALL.without(pass));
     }
+    REJECTED_EDIT.store(false, Ordering::SeqCst);
     FORCE_DEBUG_GUARD_FAILURE.store(true, Ordering::SeqCst);
     compile_passes_bin(&src, &guard_out, PassMask::ALL);
     FORCE_DEBUG_GUARD_FAILURE.store(false, Ordering::SeqCst);
+    assert!(REJECTED_EDIT.load(Ordering::SeqCst));
 }
 
 fn observe_mir_opt_level(

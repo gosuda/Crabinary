@@ -1,8 +1,32 @@
 //! Four-process LSP 3.18 session manager and worker entrypoints (`SPEC.md` 7).
 
+mod external;
+#[cfg(test)]
+mod json_view;
+#[cfg(test)]
+pub(crate) use json_view::{Json, parse as parse_json, to_string as json_to_string};
+mod lifecycle;
+mod protocol;
+mod responses;
+mod session;
+mod workers;
+use std::os::unix::process::CommandExt;
+
 use serde::Deserialize;
 
 use crate::error::CrabinaryError;
+
+pub(crate) fn rendered_diagnostic(line: &str) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Diagnostic<'a> {
+        #[serde(rename = "$message_type")]
+        kind: &'a str,
+        rendered: String,
+    }
+
+    let message: Diagnostic<'_> = sonic_rs::from_str(line).ok()?;
+    (message.kind == "diagnostic").then_some(message.rendered)
+}
 
 /// Minimal JSON-RPC 2.0 envelope header validated at the LSP framing boundary (`SPEC.md` 7.2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -62,19 +86,34 @@ impl WorkerRole {
 ///
 /// # Errors
 ///
-/// Returns [`CrabinaryError::Unimplemented`] until Wave 2 implements the LSP supervisor.
+/// Returns an error on protocol termination without shutdown or failed output.
 pub fn run_lsp_stdio() -> Result<(), CrabinaryError> {
-    Err(CrabinaryError::Unimplemented("lsp::run_lsp_stdio"))
+    session::run()
 }
 
 /// Runs a single isolated LSP worker process in the requested [`WorkerRole`].
 ///
 /// # Errors
 ///
-/// Returns [`CrabinaryError::Unimplemented`] until Wave 2 implements worker loops.
-pub fn run_worker(_role: WorkerRole) -> Result<(), CrabinaryError> {
-    Err(CrabinaryError::Unimplemented("lsp::run_worker"))
+/// Returns an error if the worker cannot start or its IPC stream fails.
+pub fn run_worker(role: WorkerRole) -> Result<(), CrabinaryError> {
+    if role == WorkerRole::External {
+        return external::run();
+    }
+    Err(CrabinaryError::io(
+        "execute compiler worker",
+        workers::command(role)?.exec(),
+    ))
 }
+
+#[cfg(test)]
+mod attacks;
+#[cfg(test)]
+mod client_cases;
+#[cfg(test)]
+mod session_cases;
+#[cfg(test)]
+mod workers_cases;
 
 #[cfg(test)]
 mod tests {

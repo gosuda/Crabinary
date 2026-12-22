@@ -52,7 +52,12 @@ struct ProvenCheck {
     pred: CmpPredicate,
 }
 
-pub(super) fn run_pass_d_duplicate_bounds_checks(body: &mut Body<'_>, uses: &LocalUses) -> bool {
+pub(super) fn run_pass_d_duplicate_bounds_checks(
+    tcx: rustc_middle::ty::TyCtxt<'_>,
+    body: &mut Body<'_>,
+    uses: &LocalUses,
+) -> bool {
+    super::observe::entry(tcx, body, "D");
     let block_count = body.basic_blocks.len();
     let escaping: HashSet<Local> = uses
         .0

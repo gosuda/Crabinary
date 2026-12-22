@@ -23,18 +23,20 @@ use rustc_errors::formatting::format_diag_message;
 use rustc_errors::json::JsonEmitter;
 use rustc_errors::{DiagInner, Level as DiagLevel};
 use rustc_interface::{Linker, create_and_enter_global_ctxt, interface, passes};
+use rustc_middle::util::Providers;
 use rustc_session::config::{self, ErrorOutputType, Input};
 use rustc_session::parse::ParseSess;
 use rustc_session::{EarlyDiagCtxt, Session};
 use rustc_span::FileName;
 use rustc_span::source_map::{FileLoader, RealFileLoader, SourceMap};
 
-use crate::mir_passes::{ActiveMirPolicyGuard, apply_dev_policy_session_pins, override_queries};
+use crate::mir_passes::{
+    ActiveMirPolicyGuard, apply_dev_policy_session_pins, observe, override_queries,
+};
 use crate::options;
 use crate::outputs::Outputs;
 use crate::svh::{compute_i09_summary, compute_i10_summary};
 use crate::{DEFAULT_SYSROOT, RedirectStderr};
-use crabinary_engine::codegen_policy::AdapterClient;
 use crabinary_engine::wire::{DEFAULT_MAX_FRAME_BYTES, StrListView};
 
 static COMPILE_LOCK: Mutex<()> = Mutex::new(());
@@ -344,7 +346,7 @@ pub(super) fn compile_with_stderr(
                 value_hash: Some(SnapshotHash::hash_bytes(value.as_bytes())),
             })
             .collect();
-        let mut worker = AdapterClient::spawn_with_env(&bin, &env)?;
+        let mut worker = observe::spawn_unit(&bin, &env)?;
         request.env_pairs = StrListView::EMPTY;
         let mut compiled = worker.compile_unit(&request)?;
         worker.shutdown()?;
@@ -515,6 +517,9 @@ fn execute_rustc_compile(
     diags: &RustcStderr,
     early: Option<impl Send + 'static>,
 ) -> Result<(Outputs, I09Summary, I10Summary), CompileFailure> {
+    let dev = matches!(req.codegen_path, CodegenPath::DevPolicy { .. });
+    let override_hook = dev.then_some(override_queries as fn(&Session, &mut Providers));
+    observe::begin_unit(req.unit_id);
     let _policy_guard = ActiveMirPolicyGuard::enter(req.codegen_path);
 
     let res = catch_fatal_errors(|| {
@@ -551,65 +556,15 @@ fn execute_rustc_compile(
             })),
             track_state: None,
             register_lints: None,
-            override_queries: Some(override_queries),
+            override_queries: override_hook,
             extra_symbols: Vec::new(),
             make_codegen_backend: None,
             using_internal_features: &rustc_driver::USING_INTERNAL_FEATURES,
         };
 
+        let observed = observe::config(&config, req.codegen_path);
         interface::run_compiler(config, |compiler| {
-            let dev = matches!(req.codegen_path, CodegenPath::DevPolicy { .. });
-            if dev && options::may_expand_proc_macros(compiler) {
-                return Err(CompileFailure::Fallback(
-                    FallbackReason::ExternalGeneratorUnverified,
-                ));
-            }
-            let sess = &compiler.sess;
-            let codegen_backend = &*compiler.codegen_backend;
-            let krate = passes::parse(sess);
-
-            let (tcx_out, incr_comp) = create_and_enter_global_ctxt(compiler, krate, |tcx| {
-                let _ = tcx.resolver_for_lowering();
-                tcx.ensure_ok().analysis(());
-                let has_errs = tcx.dcx().has_errors().is_some();
-                let macro_dependency = tcx
-                    .crates(())
-                    .iter()
-                    .any(|&id| tcx.crate_dep_kind(id).macros_only());
-                if dev && macro_dependency {
-                    tcx.dcx().fatal(
-                        "macro dependencies changed during analysis; refusing to replay expansion",
-                    );
-                }
-                if dev && !has_errs && options::external_abi(tcx) {
-                    return Err(CompileFailure::Fallback(
-                        FallbackReason::ExternalAbiBoundary,
-                    ));
-                }
-                let outputs = Outputs::from_compiler(req, tcx).map_err(CompileFailure::Output)?;
-                passes::write_dep_info(tcx);
-                collect_session_dep_reads(tcx, reads, macro_dependency);
-                if has_errs {
-                    return Ok((outputs, I09Summary::default(), I10Summary::default(), None));
-                }
-                emit_requested_mir(tcx)?;
-                let include_mono = !req.check_only && sess.opts.output_types.should_codegen();
-                let i10 = compute_i10_summary(tcx, include_mono);
-                let linker = Linker::codegen_and_build_linker(tcx, codegen_backend);
-                let i09 = compute_i09_summary(tcx);
-                Ok((outputs, i09, i10, Some(linker)))
-            });
-
-            let (mut outputs, i09, i10, linker_opt) = tcx_out?;
-            if let Some(linker) = linker_opt {
-                outputs
-                    .link(linker, compiler, incr_comp)
-                    .map_err(CompileFailure::Output)?;
-            }
-            if sess.dcx().has_errors().is_some() {
-                return Err(CompileFailure::Error(String::new()));
-            }
-            Ok((outputs, i09, i10))
+            compile_session(compiler, req, reads, observed)
         })
     });
     res.unwrap_or_else(|_| {
@@ -617,6 +572,83 @@ fn execute_rustc_compile(
             "rustc fatal compilation error".to_owned(),
         ))
     })
+}
+
+fn compile_session(
+    compiler: &interface::Compiler,
+    req: &CompileUnitRequest<'_>,
+    reads: &Arc<Mutex<Vec<RecordedRead>>>,
+    observed: Option<observe::ConfigRecord>,
+) -> Result<(Outputs, I09Summary, I10Summary), CompileFailure> {
+    let dev = matches!(req.codegen_path, CodegenPath::DevPolicy { .. });
+    if dev && options::may_expand_proc_macros(compiler) {
+        return Err(CompileFailure::Fallback(
+            FallbackReason::ExternalGeneratorUnverified,
+        ));
+    }
+    let sess = &compiler.sess;
+    let codegen_backend = &*compiler.codegen_backend;
+    let krate = passes::parse(sess);
+
+    let (tcx_out, incr_comp) = create_and_enter_global_ctxt(compiler, krate, |tcx| {
+        let _ = tcx.resolver_for_lowering();
+        if dev && !options::dependency_paths_verified(tcx, req) {
+            return Err(CompileFailure::Fallback(FallbackReason::UnclassifiedFlag));
+        }
+        tcx.ensure_ok().analysis(());
+        let has_errs = tcx.dcx().has_errors().is_some();
+        let macro_dependency = tcx
+            .crates(())
+            .iter()
+            .any(|&id| tcx.crate_dep_kind(id).macros_only());
+        if dev && macro_dependency {
+            tcx.dcx()
+                .fatal("macro dependencies changed during analysis; refusing to replay expansion");
+        }
+        if dev && !has_errs && options::external_abi(tcx) {
+            return Err(CompileFailure::Fallback(
+                FallbackReason::ExternalAbiBoundary,
+            ));
+        }
+        #[cfg(test)]
+        crate::mir_passes::LAST_OBSERVED_MIR_OPT_LEVEL.store(
+            tcx.sess.mir_opt_level(),
+            std::sync::atomic::Ordering::SeqCst,
+        );
+        if let Some(record) = observed {
+            let digest = reads
+                .lock()
+                .map_err(|_| CompileFailure::Error("lost source read log".into()))?
+                .iter()
+                .find(|read| read.kind == DepReadKind::SourceFile && read.key == record.input)
+                .and_then(|read| read.value_hash)
+                .ok_or_else(|| CompileFailure::Error("missing compiler input digest".into()))?;
+            record.session(tcx, compiler, digest);
+        }
+        let outputs = Outputs::from_compiler(req, tcx).map_err(CompileFailure::Output)?;
+        passes::write_dep_info(tcx);
+        collect_session_dep_reads(tcx, reads, macro_dependency);
+        if has_errs {
+            return Ok((outputs, I09Summary::default(), I10Summary::default(), None));
+        }
+        emit_requested_mir(tcx)?;
+        let include_mono = !req.check_only && sess.opts.output_types.should_codegen();
+        let i10 = compute_i10_summary(tcx, include_mono);
+        let linker = Linker::codegen_and_build_linker(tcx, codegen_backend);
+        let i09 = compute_i09_summary(tcx);
+        Ok((outputs, i09, i10, Some(linker)))
+    });
+
+    let (mut outputs, i09, i10, linker_opt) = tcx_out?;
+    if let Some(linker) = linker_opt {
+        outputs
+            .link(linker, compiler, incr_comp)
+            .map_err(CompileFailure::Output)?;
+    }
+    if sess.dcx().has_errors().is_some() {
+        return Err(CompileFailure::Error(String::new()));
+    }
+    Ok((outputs, i09, i10))
 }
 
 fn emit_requested_mir(tcx: rustc_middle::ty::TyCtxt<'_>) -> Result<(), CompileFailure> {
@@ -631,9 +663,11 @@ fn emit_requested_mir(tcx: rustc_middle::ty::TyCtxt<'_>) -> Result<(), CompileFa
 fn dep_file(log: &mut Vec<RecordedRead>, kind: DepReadKind, path: &Path) {
     let mut hash = blake3::Hasher::new();
     let digest = fs::File::open(path)
-        .and_then(|mut file| io::copy(&mut file, &mut hash))
-        .ok()
-        .map(|_| SnapshotHash::from_bytes(*hash.finalize().as_bytes()));
+        .and_then(|file| {
+            hash.update_reader(file)
+                .map(|h| SnapshotHash::from_bytes(*h.finalize().as_bytes()))
+        })
+        .ok();
     log.push(RecordedRead {
         kind,
         key: path.display().to_string(),

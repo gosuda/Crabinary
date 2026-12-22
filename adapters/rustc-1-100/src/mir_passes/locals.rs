@@ -9,7 +9,8 @@ use rustc_middle::ty::TyCtxt;
 
 use super::{LocalUses, cfg};
 
-pub(super) fn run_pass_a_cleanup(body: &mut Body<'_>, uses: &LocalUses) -> bool {
+pub(super) fn run_pass_a_cleanup(tcx: TyCtxt<'_>, body: &mut Body<'_>, uses: &LocalUses) -> bool {
+    super::observe::entry(tcx, body, "A");
     let mut changed = false;
     let order = body.basic_blocks.reverse_postorder().to_vec();
     for bb in order {
@@ -198,6 +199,7 @@ pub(super) fn run_pass_c_scalar_promotion<'tcx>(
     body: &mut Body<'tcx>,
     uses: &LocalUses,
 ) -> bool {
+    super::observe::entry(tcx, body, "C");
     let eligible = |local: Local| {
         let usage = &uses.0[local];
         local.index() > body.arg_count
