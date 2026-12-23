@@ -64,6 +64,7 @@ fn main() -> Result<(), String> {
         println!("cargo:rerun-if-changed={CORPUS}/{name}");
     }
     println!("cargo:rerun-if-env-changed=RUSTUP_HOME");
+    println!("cargo:rerun-if-env-changed=HOME");
     let pin = pin_digest()?;
     let inputs = binding_inputs::read(Path::new(CORPUS), Pin::new(pin))?;
     let source = source(pin, &inputs).map_err(|error| error.to_string())?;
