@@ -2,6 +2,8 @@
 
 pub mod loader;
 
+mod receipts;
+
 use std::ffi::{OsString, c_int, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -58,8 +60,8 @@ fn chosen_lane() -> u8 {
         return 1;
     }
     match std::env::var("CRABINARY_FORCE_LANE").as_deref() {
-        Ok("ReferenceCode") => 1,
-        _ => 0,
+        Ok("ProductCode") => 0,
+        _ => 1,
     }
 }
 
@@ -196,6 +198,16 @@ pub fn run(args: &[OsString]) -> u8 {
             .unwrap_or_default(),
     );
     full_args.extend(args.iter().cloned());
-    let code = adapter.invoke(&full_args, chosen_lane(), &table, report_fd);
-    u8::try_from(code).unwrap_or(101)
+    let lane = chosen_lane();
+    let start = std::time::Instant::now();
+    let code = adapter.invoke(&full_args, lane, &table, report_fd);
+    let elapsed_micros = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let status = u8::try_from(code).unwrap_or(101);
+    if status == 0
+        && let Err(error) = receipts::record(args, lane, elapsed_micros)
+    {
+        eprintln!("{}", receipts::diagnostic(&error));
+        return 101;
+    }
+    status
 }

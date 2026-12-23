@@ -50,10 +50,7 @@ fn run(args: &[OsString]) -> io::Result<u8> {
             Ok(0)
         }
         cli::Invocation::Doctor => doctor(pin),
-        cli::Invocation::Cargo => {
-            let policy = policy_snapshot(pin);
-            cargo::run(args, policy.as_deref())
-        }
+        cli::Invocation::Cargo => Ok(cargo::run(args, policy_snapshot(pin).as_deref(), pin)),
         cli::Invocation::Refuse(refusal) => {
             receipt_line(&refusal.command, &args[refusal.words..], pin).map(|line| {
                 eprint!("{}{line}", refusal.diagnostic());
@@ -80,10 +77,15 @@ fn expected_bindings(rows: &[(&str, &str, bool)]) -> io::Result<ExpectedBindings
     Ok(ExpectedBindings::new(explicit).with_prospective(prospective))
 }
 
+/// The shipped grants, parsed against the pin.
+pub(crate) fn live_grants(pin: Pin) -> io::Result<Vec<Grant>> {
+    let expected = expected_bindings(EXPECTED)?;
+    Grant::parse(GRANTS, &pin, &expected).map_err(io::Error::other)
+}
+
 /// The policy snapshot computed from the live grants, if they parse.
-fn policy_snapshot(pin: Pin) -> Option<String> {
-    let expected = expected_bindings(EXPECTED).ok()?;
-    let grants = Grant::parse(GRANTS, &pin, &expected).ok()?;
+pub(crate) fn policy_snapshot(pin: Pin) -> Option<String> {
+    let grants = live_grants(pin).ok()?;
     policy::compute(&grants).ok()
 }
 
