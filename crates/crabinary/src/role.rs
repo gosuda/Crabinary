@@ -9,6 +9,7 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
 use loader::{Adapter, CallbackTable, Reply};
+use receipt::lane::GenerationLane;
 
 extern "C" fn verify(
     _state: *mut c_void,
@@ -55,13 +56,18 @@ extern "C" fn report_miss(
     1
 }
 
-fn chosen_lane() -> u8 {
+fn chosen_lane() -> Option<u8> {
     if std::env::var_os("CRABINARY_RESTART").is_some_and(|value| !value.is_empty()) {
-        return 1;
+        return Some(1);
     }
-    match std::env::var("CRABINARY_FORCE_LANE").as_deref() {
-        Ok("ProductCode") => 0,
-        _ => 1,
+    match std::env::var_os("CRABINARY_FORCE_LANE") {
+        None => Some(1),
+        Some(value) if value.is_empty() => Some(1),
+        Some(value) => match value.to_str() {
+            Some("ReferenceCode") => Some(1),
+            Some("ProductCode") => Some(0),
+            _ => None,
+        },
     }
 }
 
@@ -172,6 +178,14 @@ pub fn run(args: &[OsString]) -> u8 {
         eprintln!("crab: EffectFailed: empty generator stage version: rebuild the workspace");
         return 101;
     }
+    let Some(lane) = chosen_lane() else {
+        eprintln!("crab: EffectFailed: effect failed: check the effect receipt");
+        return 101;
+    };
+    if lane == 0 && receipt::candidate::decode_candidate(&GenerationLane::ProductCode).is_err() {
+        eprintln!("crab: EffectFailed: effect failed: check the effect receipt");
+        return 101;
+    }
     let store_root = store::Store::resolve_dir();
     let adapter = match load_adapter(store_root.as_deref()) {
         Ok(adapter) => adapter,
@@ -198,7 +212,6 @@ pub fn run(args: &[OsString]) -> u8 {
             .unwrap_or_default(),
     );
     full_args.extend(args.iter().cloned());
-    let lane = chosen_lane();
     let start = std::time::Instant::now();
     let code = adapter.invoke(&full_args, lane, &table, report_fd);
     let elapsed_micros = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);

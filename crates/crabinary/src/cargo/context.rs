@@ -11,6 +11,8 @@ use receipt::request::{CommandRequest, RequestDigest};
 
 use super::message;
 
+const TOOLCHAIN: &str = "toolchains/1.100.1-x86_64-unknown-linux-gnu";
+
 const REMOVED_VARIABLES: [&str; 6] = [
     "CRABINARY_FORCE_LANE",
     "CRABINARY_CANDIDATE_FD",
@@ -163,16 +165,42 @@ pub(super) fn build_context(
     })
 }
 
+pub(super) fn pinned_cargo() -> io::Result<PathBuf> {
+    let rustup_home = std::env::var_os("RUSTUP_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|value| !value.is_empty())
+                .map(|home| PathBuf::from(home).join(".rustup"))
+        })
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::NotFound,
+                "pinned cargo: neither RUSTUP_HOME nor HOME is set",
+            )
+        })?;
+    let cargo = rustup_home.join(TOOLCHAIN).join("bin").join("cargo");
+    if cargo.is_file() {
+        return Ok(cargo);
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        format!("pinned cargo not found at {}", cargo.display()),
+    ))
+}
+
 pub(super) fn spawn_cargo(context: &Context) -> io::Result<Child> {
     let crab = std::env::current_exe()?;
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let mut command = Command::new(cargo);
+    let mut command = Command::new(pinned_cargo()?);
     command.args(&context.prepared.args);
     command.env("RUSTC", crab);
     command.env("CRABINARY_ROLE", "compiler");
     command.env("CARGO_CACHE_RUSTC_INFO", "0");
     command.env("RUSTC_WRAPPER", "");
     command.env("RUSTC_WORKSPACE_WRAPPER", "");
+    command.env_remove("CARGO_BUILD_RUSTC_WRAPPER");
+    command.env_remove("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER");
     for name in REMOVED_VARIABLES {
         command.env_remove(name);
     }

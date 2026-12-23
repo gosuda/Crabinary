@@ -282,9 +282,14 @@ pub(super) fn stdlib_rlibs() -> Vec<String> {
 }
 
 fn linker_arg(text: &str) -> Option<String> {
+    if let Some(linker) = text.strip_prefix("-fuse-ld=") {
+        return Some(linker.to_owned());
+    }
     let value = text
         .strip_prefix("-C")
         .or_else(|| text.strip_prefix("--codegen"))?;
+    let value = value.trim_start();
+    let value = value.strip_prefix('=').unwrap_or(value).trim_start();
     if let Some(linker) = value.strip_prefix("linker=") {
         return Some(linker.to_owned());
     }
@@ -295,22 +300,25 @@ fn linker_arg(text: &str) -> Option<String> {
 }
 
 pub(super) fn linker_of(args: &[OsString]) -> String {
+    let mut linker = None;
     let mut rest = args.iter();
     while let Some(arg) = rest.next() {
         let Some(text) = arg.to_str() else {
             continue;
         };
-        if matches!(text, "-C" | "--codegen")
-            && let Some(value) = rest.next().and_then(|value| value.to_str())
-            && let Some(linker) = linker_arg(&format!("-C{value}"))
-        {
-            return linker;
+        if matches!(text, "-C" | "--codegen") {
+            linker = rest
+                .next()
+                .and_then(|value| value.to_str())
+                .and_then(|value| linker_arg(&format!("-C{value}")).or_else(|| linker_arg(value)))
+                .or(linker);
+            continue;
         }
-        if let Some(linker) = linker_arg(text) {
-            return linker;
+        if let Some(found) = linker_arg(text) {
+            linker = Some(found);
         }
     }
-    "cc".to_owned()
+    linker.unwrap_or_else(|| "cc".to_owned())
 }
 
 pub(super) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), RecordError> {

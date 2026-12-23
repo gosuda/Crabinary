@@ -165,3 +165,81 @@ pub struct EntryContext {
     options: *const core::ffi::c_void,
     lane: u8,
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{CallbackTable, EntryContext, Reply, crabinary_adapter_v1, parse_context};
+    use std::ffi::{CString, c_char, c_int, c_void};
+
+    extern "C" fn stub_callback(
+        _state: *mut c_void,
+        _request: *const u8,
+        _request_len: usize,
+        _reply: *mut Reply,
+    ) -> c_int {
+        0
+    }
+
+    fn valid_context(context: &EntryContext) -> String {
+        let address = std::ptr::addr_of!(*context).addr();
+        format!("--crabinary-context=0x{address:016x}")
+    }
+
+    fn call_entry(arguments: &[&str]) -> c_int {
+        let c_strings: Vec<CString> = arguments
+            .iter()
+            .map(|argument| CString::new(*argument).expect("test argument contains a NUL byte"))
+            .collect();
+        let pointers: Vec<*const c_char> =
+            c_strings.iter().map(|argument| argument.as_ptr()).collect();
+        let argc = c_int::try_from(pointers.len()).expect("test argument count fits in c_int");
+        // SAFETY: pointers point to the CString values above, which outlive the call,
+        // and each CString is a valid nul-terminated string.
+        unsafe { crabinary_adapter_v1(argc, pointers.as_ptr(), -1) }
+    }
+
+    fn check_rejects_invalid_context_forms() {
+        let callbacks = CallbackTable {
+            state: std::ptr::null_mut(),
+            verify: Some(stub_callback),
+            generate: Some(stub_callback),
+            read_instance: Some(stub_callback),
+            publish_instance: Some(stub_callback),
+            report_miss: Some(stub_callback),
+        };
+        let context = EntryContext {
+            callbacks: std::ptr::addr_of!(callbacks),
+            options: std::ptr::null(),
+            lane: 0,
+        };
+        let address = std::ptr::addr_of!(context).addr();
+        let valid = valid_context(&context);
+        assert_eq!(parse_context(&valid), Some(address));
+        let misaligned = format!("--crabinary-context=0x{:016x}", address + 1);
+        let invalid_forms: Vec<String> = vec![
+            String::new(),
+            "adapter".to_owned(),
+            valid.trim_start_matches("--crabinary-context=").to_owned(),
+            "--crabinary-context=".to_owned(),
+            valid[..valid.len() - 1].to_owned(),
+            format!("{valid}0"),
+            "--crabinary-context=0x0000000000000000".to_owned(),
+            "--crabinary-context=0x000000000000000A".to_owned(),
+            "--crabinary-context=0x000000000000000g".to_owned(),
+            "--crabinary-context=0X0000000000000001".to_owned(),
+            misaligned,
+        ];
+        for invalid in &invalid_forms {
+            assert_eq!(
+                call_entry(&["adapter", invalid.as_str()]),
+                101,
+                "invalid context form should be rejected: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_invalid_context_forms() {
+        check_rejects_invalid_context_forms();
+    }
+}

@@ -98,10 +98,9 @@ fn format_at(
     args: &[OsString],
     index: usize,
 ) -> Result<Option<(Vec<Category>, usize)>, PrepareError> {
-    let arg = args
-        .get(index)
-        .and_then(|arg| arg.to_str())
-        .ok_or(PrepareError::InvalidFormat)?;
+    let Some(arg) = args.get(index).and_then(|arg| arg.to_str()) else {
+        return Ok(None);
+    };
     if arg != "--message-format" && !arg.starts_with("--message-format=") {
         return Ok(None);
     }

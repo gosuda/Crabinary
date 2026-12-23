@@ -11,13 +11,29 @@ RUSTC_BOOTSTRAP=reference_1_100 CARGO_TARGET_DIR="$PWD/target/adapter-target" ca
 RUSTC_BOOTSTRAP=reference_1_100 CARGO_TARGET_DIR="$PWD/target/adapter-target" cargo test -p reference_1_100 --locked --offline
 cargo --offline fmt --check -p reference_1_100
 
+target=target/adapter/reference_1_100.so
+staged=target/adapter-target/debug/libreference_1_100.so
+sha256_file=target/adapter/reference_1_100.so.sha256
 mkdir -p target/adapter
-cp target/adapter-target/debug/libreference_1_100.so target/adapter/reference_1_100.so
-symbols=$(nm -D --defined-only --extern-only target/adapter/reference_1_100.so | awk '{print $3}')
+new_digest=$(sha256sum "$staged" | cut -d' ' -f1)
+old_digest=''
+if [ -f "$target" ]; then
+    old_digest=$(sha256sum "$target" | cut -d' ' -f1)
+fi
+if [ "$new_digest" != "$old_digest" ]; then
+    cp "$staged" "$target"
+fi
+symbols=$(nm -D --defined-only --extern-only "$target" | awk '{print $3}')
 if [ "$symbols" != "crabinary_adapter_v1" ]; then
     echo "adapter export check failed: $symbols" >&2
     exit 1
 fi
-digest=$(sha256sum target/adapter/reference_1_100.so | cut -d' ' -f1)
-printf '%s\n' "$digest" > target/adapter/reference_1_100.so.sha256
-printf 'adapter %s %s\n' "$digest" "$PWD/target/adapter/reference_1_100.so"
+digest=$(sha256sum "$target" | cut -d' ' -f1)
+existing=''
+if [ -f "$sha256_file" ]; then
+    existing=$(cat "$sha256_file")
+fi
+if [ "$existing" != "$digest" ] || [ "$(wc -c < "$sha256_file" 2>/dev/null || echo 0)" -ne "${#digest}" ]; then
+    printf '%s' "$digest" > "$sha256_file"
+fi
+printf 'adapter %s %s\n' "$digest" "$PWD/$target"

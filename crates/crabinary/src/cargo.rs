@@ -89,7 +89,7 @@ fn finish_running(
     };
     let elapsed = outcome::elapsed_us(start);
     let code = stream::status_code(status);
-    if code == 0 && stream.finished.is_none() {
+    if code == 0 && stream.finished != Some(true) {
         return Attempt::Done(outcome::invalid_stream(context, elapsed));
     }
     if code == 0 {
