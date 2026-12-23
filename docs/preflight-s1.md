@@ -236,3 +236,11 @@ On 2026-12-23 `scripts/preflight_policy run` exited 0 and printed `policy freshn
 ## Hard-link preflight (task 26)
 
 On 2026-12-23 `scripts/preflight_policy links` exited 0 and printed `hard links: pass`. `scripts/preflight_policy links --planted` exited 1 and printed `hard links: fail`.
+
+## Compiler wrapper preflight (task 16)
+
+On 2026-12-24 a scratch copy of `crates/gate/cases/policy/` with a configured wrapper in a private `CARGO_HOME/config.toml` built with pinned `cargo build --offline`; with the wrapper variables `RUSTC_WRAPPER=` and `RUSTC_WORKSPACE_WRAPPER=` set empty, `rc=0 no_marker`; with both wrapper variables unset, `rc=0 marker_present`.
+
+On 2026-12-24 a fresh-target layer experiment with the wrapper in the scratch project's `.cargo/config.toml` and `CARGO_BUILD_RUSTC_WRAPPER`/`CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER` set: empty `RUSTC_WRAPPER`/`RUSTC_WORKSPACE_WRAPPER` gave `rc=0 no_marker`, only the CARGO_BUILD variables set gave `rc=0 marker_present`, and all four unset gave `rc=0 marker_present`.
+
+The built `crab build --offline` on a scratch policy fixture with all four wrapper variables nonempty exited 0, printed exactly one line `crab: warning: ignored compiler wrapper: CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER,CARGO_BUILD_RUSTC_WRAPPER,RUSTC_WORKSPACE_WRAPPER,RUSTC_WRAPPER`, and left no wrapper marker file.
