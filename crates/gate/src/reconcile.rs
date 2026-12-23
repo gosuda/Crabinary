@@ -9,6 +9,7 @@ use receipt::grant::{Binding, GrantTable};
 use receipt::keys::Pin;
 use serde::{Deserialize, Serialize};
 
+use crate::compare::{packaging_line, write_packaging};
 use crate::failure::{Failure, read};
 use crate::manifest::{Manifest, Population};
 
@@ -179,12 +180,31 @@ pub(crate) fn private_table(root: &Path) -> Result<PathBuf, Failure> {
     Ok(private_copy(root, &committed(root))?.table)
 }
 
-pub(crate) fn reconcile(request: &Request<'_>) -> Result<Vec<String>, Failure> {
-    let committed = committed(request.root);
-    if !request.verify_authority {
-        return remove(request, &committed);
+fn check_packaging(committed: &Authority) -> Result<(), Failure> {
+    packaging_line(&read(&committed.table)?)?;
+    Ok(())
+}
+
+fn reconcile_committed(
+    request: &Request<'_>,
+    committed: &Authority,
+) -> Result<Vec<String>, Failure> {
+    let packaging = std::env::var_os("CRABINARY_ADAPTER_PATH").is_some();
+    if packaging {
+        check_packaging(committed)?;
     }
-    let copy = private_copy(request.root, &committed)?;
+    let lines = remove(request, committed)?;
+    if packaging {
+        write_packaging(request.root, &read(&committed.table)?)?;
+    }
+    Ok(lines)
+}
+
+fn reconcile_verified(
+    request: &Request<'_>,
+    committed: &Authority,
+) -> Result<Vec<String>, Failure> {
+    let copy = private_copy(request.root, committed)?;
     let lines = remove(request, &copy)?;
     if read(&copy.table)? != read(&committed.table)? {
         return Err(Failure::finding(format!(
@@ -193,4 +213,13 @@ pub(crate) fn reconcile(request: &Request<'_>) -> Result<Vec<String>, Failure> {
         )));
     }
     Ok(lines)
+}
+
+pub(crate) fn reconcile(request: &Request<'_>) -> Result<Vec<String>, Failure> {
+    let committed = committed(request.root);
+    if request.verify_authority {
+        reconcile_verified(request, &committed)
+    } else {
+        reconcile_committed(request, &committed)
+    }
 }

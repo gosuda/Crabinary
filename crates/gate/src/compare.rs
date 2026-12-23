@@ -1,6 +1,7 @@
 //! The comparator and the gate typestate that yields a `GatePass`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
 
 use receipt::capability::{Capability, Owner};
 use receipt::digest::Digest;
@@ -19,6 +20,51 @@ const MINIMUM_GENERATED: usize = 20;
 /// A fixture pass never reaches the shipped table or an epoch.
 const FIXTURE_STAGE_VERSION: &str = "0.0.0";
 const FIXTURE_EPOCH: u64 = 1;
+
+pub(crate) fn adapter_digest() -> Result<String, Failure> {
+    let adapter = std::env::var_os("CRABINARY_ADAPTER_PATH")
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| Failure::tool("CRABINARY_ADAPTER_PATH is not set".to_owned()))?;
+    let mut sidecar = PathBuf::from(adapter).into_os_string();
+    sidecar.push(".sha256");
+    let sidecar = PathBuf::from(sidecar);
+    let contents = std::fs::read_to_string(&sidecar).map_err(|error| {
+        Failure::tool(format!(
+            "cannot read adapter digest {}: {error}",
+            sidecar.display()
+        ))
+    })?;
+    let token = contents.split_whitespace().next().ok_or_else(|| {
+        Failure::tool(format!("malformed adapter digest in {}", sidecar.display()))
+    })?;
+    let valid = token.len() == 64
+        && token
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    if !valid {
+        return Err(Failure::tool(format!(
+            "malformed adapter digest in {}: expected 64 lowercase hex characters",
+            sidecar.display()
+        )));
+    }
+    Ok(token.to_owned())
+}
+
+pub(crate) fn packaging_line(table: &[u8]) -> Result<String, Failure> {
+    Ok(format!(
+        "embedded adapter {} grants {}",
+        adapter_digest()?,
+        Digest::of(table).to_hex()
+    ))
+}
+
+pub(crate) fn write_packaging(root: &Path, table: &[u8]) -> Result<(), Failure> {
+    let directory = root.join("target").join("gate");
+    std::fs::create_dir_all(&directory).map_err(|error| Failure::at(&directory, error))?;
+    let path = directory.join("packaging.txt");
+    let line = packaging_line(table)?;
+    std::fs::write(&path, format!("{line}\n")).map_err(|error| Failure::at(&path, error))
+}
 
 fn kind_class(kind: OutcomeKind) -> Option<&'static str> {
     match kind {

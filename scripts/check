@@ -281,8 +281,144 @@ row_audit() {
     pass_status $?
 }
 
+gate_name_ok() {
+    case $1 in
+        syntax.* | resolve.* | typing.* | body.* | instantiate.* | generate.* | assemble.* | execute.* | format.* | lint.* | doc.*) ;;
+        *) return 1 ;;
+    esac
+    gate_rest=${1#*.}
+    [ -n "$gate_rest" ] || return 1
+    case $gate_rest in
+        *' '*) return 1 ;;
+    esac
+}
+
+parse_gate_names() {
+    gate_names=
+    gate_rest=$1
+    case $gate_rest in ,* | *,) return 1 ;; esac
+    while [ -n "$gate_rest" ]; do
+        case $gate_rest in
+            *,*) gate_name=${gate_rest%%,*}; gate_rest=${gate_rest#*,} ;;
+            *) gate_name=$gate_rest; gate_rest= ;;
+        esac
+        gate_name_ok "$gate_name" || return 1
+        case " $gate_names " in *" $gate_name "*) return 1 ;; esac
+        gate_names="$gate_names $gate_name"
+    done
+    [ -n "$gate_names" ]
+}
+
 row_gate_full() {
-    die 2 infrastructure 'row gate-full is not written yet (S1 tasks 17 and 18)'
+    need_strace
+    need_jq
+    rm -f target/gate/packaging.txt target/gate/gate_full_elapsed_s.txt
+    mkdir -p target/gate || die 2 infrastructure
+    gate_verify=0
+    case ${GITHUB_EVENT_NAME:-}:${GITHUB_REF:-}:${GITHUB_HEAD_REF:-} in
+        push:refs/heads/main:* | pull_request:*:fault/parity | pull_request:*:pin-move) gate_verify=1 ;;
+    esac
+    gate_operation=${CRABINARY_GATE_OPERATION:-}
+    case $gate_operation in
+        '' | withdraw) ;;
+        *) die 2 infrastructure 'invalid CRABINARY_GATE_OPERATION' ;;
+    esac
+    gate_candidates=
+    if [ "${CRABINARY_GATE_CANDIDATES+set}" = set ]; then
+        [ -z "$gate_operation" ] && [ "$gate_verify" -eq 0 ] ||
+            die 2 infrastructure 'CRABINARY_GATE_CANDIDATES conflicts with the gate operation'
+        parse_gate_names "$CRABINARY_GATE_CANDIDATES" ||
+            die 2 infrastructure 'invalid CRABINARY_GATE_CANDIDATES'
+        gate_candidates=$gate_names
+        jq -r '.cases[]?.capabilities[]?' crates/gate/corpus/manifest.json \
+            >"$CHECK_WORK/gate-known" || die 2 infrastructure
+        for gate_population in crates/gate/corpus/population/*.json; do
+            [ -e "$gate_population" ] || continue
+            basename "$gate_population" .json >>"$CHECK_WORK/gate-known"
+        done
+        for gate_name in $gate_candidates; do
+            grep -qxF "$gate_name" "$CHECK_WORK/gate-known" ||
+                die 2 infrastructure "unknown capability $gate_name"
+        done
+    fi
+    gate_withdraw=
+    if [ "${CRABINARY_GATE_WITHDRAW+set}" = set ]; then
+        [ "$gate_operation" = withdraw ] ||
+            die 2 infrastructure 'CRABINARY_GATE_WITHDRAW outside withdrawal'
+        parse_gate_names "$CRABINARY_GATE_WITHDRAW" ||
+            die 2 infrastructure 'invalid CRABINARY_GATE_WITHDRAW'
+        gate_withdraw=$gate_names
+    fi
+    build_crab
+    gate_full_start_ns=$(date +%s%N)
+    if [ "$gate_operation" = withdraw ]; then
+        target/debug/gate reconcile --withdraw-only $gate_withdraw
+        pass_status $?
+    elif [ "$gate_verify" -eq 1 ]; then
+        target/debug/gate reconcile --verify-authority
+        pass_status $?
+    else
+        target/debug/gate reconcile
+        pass_status $?
+    fi
+    if [ "$gate_operation" != withdraw ]; then
+        jq -r '.rows[]?.capability // empty' crates/crabinary/grants.json >"$CHECK_WORK/gate-shipped" || die 2 infrastructure
+        gate_shipped=$(sort -u "$CHECK_WORK/gate-shipped" | tr '\n' ' ')
+        gate_qualifying=
+        for gate_name in $gate_shipped $gate_candidates; do
+            case " $gate_qualifying " in *" $gate_name "*) ;;
+            *) gate_qualifying="$gate_qualifying $gate_name" ;;
+            esac
+        done
+        if [ -n "$gate_qualifying" ] && [ "$gate_verify" -eq 0 ]; then
+            die 2 infrastructure 'gate run promotion not implemented: writes only a scratch table beside the manifest'
+        fi
+        if [ -n "$gate_qualifying" ]; then
+            gate_results=$CHECK_WORK/gate-full-results
+            rm -rf "$gate_results"
+            mkdir -p "$gate_results" || die 2 infrastructure
+            gate_mode=
+            [ "$gate_verify" -eq 0 ] || gate_mode='--verify-authority'
+            for gate_name in $gate_qualifying; do
+                target/debug/gate run $gate_mode --results "$gate_results" \
+                    crates/gate/corpus/manifest.json "$gate_name" \
+                    >"$CHECK_WORK/gate-full.out" 2>"$CHECK_WORK/gate-full.err"
+                gate_status=$?
+                cat "$CHECK_WORK/gate-full.out"
+                cat "$CHECK_WORK/gate-full.err" >&2
+                case $gate_status in
+                    0) ;;
+                    1)
+                        case " $gate_shipped " in *" $gate_name "*)
+                            die 1 failed ;;
+                        esac
+                        case $gate_name in
+                            generate.core | generate.unwind) die 1 failed ;;
+                        esac
+                        printf 'no grant: %s\n' "$gate_name"
+                        ;;
+                    *) die 2 infrastructure ;;
+                esac
+            done
+        fi
+    fi
+    if [ "$gate_verify" -eq 0 ]; then
+        [ -f target/gate/packaging.txt ] || die 2 infrastructure 'packaging.txt missing'
+        build_crab
+        target/debug/crab doctor >"$CHECK_WORK/doctor.out" 2>"$CHECK_WORK/doctor.err" || :
+        grep -Fxf target/gate/packaging.txt "$CHECK_WORK/doctor.err" >/dev/null ||
+            die 1 failed 'packaging line differs from doctor'
+    fi
+    if [ "$gate_operation" != withdraw ] && [ "$gate_verify" -eq 0 ]; then
+        target/debug/gate docs --quickstart crates/gate/cases/quickstart
+        pass_status $?
+    fi
+    gate_full_end_ns=$(date +%s%N)
+    gate_full_elapsed_ns=$((gate_full_end_ns - gate_full_start_ns))
+    [ "$gate_full_elapsed_ns" -ge 0 ] || die 2 infrastructure
+    gate_full_elapsed_s=$(((gate_full_elapsed_ns + 999999999) / 1000000000))
+    printf '%s\n' "$gate_full_elapsed_s" >target/gate/gate_full_elapsed_s.txt ||
+        die 2 infrastructure 'cannot write gate_full_elapsed_s.txt'
 }
 
 row_cost() {
