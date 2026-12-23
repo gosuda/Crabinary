@@ -244,3 +244,7 @@ On 2026-12-24 a scratch copy of `crates/gate/cases/policy/` with a configured wr
 On 2026-12-24 a fresh-target layer experiment with the wrapper in the scratch project's `.cargo/config.toml` and `CARGO_BUILD_RUSTC_WRAPPER`/`CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER` set: empty `RUSTC_WRAPPER`/`RUSTC_WORKSPACE_WRAPPER` gave `rc=0 no_marker`, only the CARGO_BUILD variables set gave `rc=0 marker_present`, and all four unset gave `rc=0 marker_present`.
 
 The built `crab build --offline` on a scratch policy fixture with all four wrapper variables nonempty exited 0, printed exactly one line `crab: warning: ignored compiler wrapper: CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER,CARGO_BUILD_RUSTC_WRAPPER,RUSTC_WORKSPACE_WRAPPER,RUSTC_WRAPPER`, and left no wrapper marker file.
+
+## Adapter export preflight (task 8)
+
+On 2026-12-24 `scripts/build_adapter` exited 0 and produced `target/adapter/reference_1_100.so`. `nm -D --defined-only --extern-only target/adapter/reference_1_100.so` printed `0000000000016990 T crabinary_adapter_v1`. The 64-character SHA-256 digest of `target/adapter/reference_1_100.so` is `1492f918aa38f00127efeade9dee9aba806f53cbb1259bf5afcbf97723c8bf95`.
