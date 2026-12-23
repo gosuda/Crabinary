@@ -84,6 +84,9 @@ if [ "$mode" = record ]; then set -- "$@" --metadata "$scratch/metadata.json"; f
 if [ "$mode" = record ] && [ -f target/gate/gate_full_elapsed_s.txt ]; then
   set -- "$@" --gate-full-elapsed target/gate/gate_full_elapsed_s.txt
 fi
+if [ "$mode" = record ] && [ -f target/gate/quickstart_elapsed_s.txt ]; then
+  set -- "$@" --quickstart-elapsed target/gate/quickstart_elapsed_s.txt
+fi
 
 target/debug/gate "$@" >"$scratch/gate.out" 2>"$scratch/gate.err"
 status=$?

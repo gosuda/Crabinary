@@ -1,4 +1,4 @@
-use super::*;
+use crate::docs::quickstart::{QuickRun, check_runs, extract_commands};
 
 const OUT: &str =
     "running 1 test\ntest tests::adds ... ok\ntest result: ok. 1 passed; finished in 0.01s\n";

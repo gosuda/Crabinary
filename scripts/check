@@ -312,7 +312,7 @@ parse_gate_names() {
 row_gate_full() {
     need_strace
     need_jq
-    rm -f target/gate/packaging.txt target/gate/gate_full_elapsed_s.txt
+    rm -f target/gate/packaging.txt target/gate/gate_full_elapsed_s.txt target/gate/quickstart_elapsed_s.txt
     mkdir -p target/gate || die 2 infrastructure
     gate_verify=0
     case ${GITHUB_EVENT_NAME:-}:${GITHUB_REF:-}:${GITHUB_HEAD_REF:-} in

@@ -3,7 +3,7 @@
 use super::render::write_table;
 use super::{
     COMMAND, MEASUREMENT_FAILED, Metadata, Opts, Table, budget_of, budget_value, measurement_path,
-    median, read_table, stage_num,
+    median, quickstart_verdict, read_table, stage_num,
 };
 use crate::failure::Failure;
 
@@ -41,6 +41,25 @@ fn gate_full_elapsed(opts: &Opts, stage: &str) -> Result<Option<u64>, Failure> {
     }
 }
 
+fn quickstart_elapsed(opts: &Opts, stage: &str) -> Result<Option<f64>, Failure> {
+    if let Some(path) = &opts.quickstart_elapsed {
+        let text = std::fs::read_to_string(path).map_err(|_| Failure::tool(MEASUREMENT_FAILED))?;
+        let elapsed: f64 = text
+            .trim()
+            .parse()
+            .map_err(|_| Failure::tool(MEASUREMENT_FAILED))?;
+        if elapsed.is_finite() && elapsed >= 0.0 {
+            Ok(Some(elapsed))
+        } else {
+            Err(Failure::tool(MEASUREMENT_FAILED))
+        }
+    } else if stage_num(stage) == 0 {
+        Ok(None)
+    } else {
+        Err(Failure::tool(MEASUREMENT_FAILED))
+    }
+}
+
 fn require_host(opts: &Opts) -> Result<(), Failure> {
     if opts.host_class.is_empty() || opts.host_class == "local" {
         Err(Failure::tool("host class missing"))
@@ -67,6 +86,28 @@ fn is_utc_stamp(stamp: &[u8]) -> bool {
         _ => byte == shape,
     };
     stamp.len() == SHAPE.len() && stamp.iter().zip(SHAPE).all(fits)
+}
+
+fn elapsed_tables(opts: &Opts, stage: &str) -> Result<Vec<(&'static str, Table)>, Failure> {
+    let mut rows = Vec::new();
+    if let Some(elapsed) = gate_full_elapsed(opts, stage)? {
+        let mut gate_full = Table::new();
+        gate_full.insert(
+            "elapsed_s".to_string(),
+            toml::Value::Integer(i64::try_from(elapsed).unwrap_or(i64::MAX)),
+        );
+        rows.push(("gate_full", gate_full));
+    }
+    if let Some(elapsed) = quickstart_elapsed(opts, stage)? {
+        let mut quickstart = Table::new();
+        quickstart.insert("elapsed_s".to_string(), toml::Value::Float(elapsed));
+        quickstart.insert(
+            "verdict".to_string(),
+            toml::Value::String(quickstart_verdict(elapsed).to_string()),
+        );
+        rows.push(("quickstart", quickstart));
+    }
+    Ok(rows)
 }
 
 pub(super) fn record(stage: &str, opts: &Opts, times: &[f64]) -> Result<(), Failure> {
@@ -109,13 +150,8 @@ pub(super) fn record(stage: &str, opts: &Opts, times: &[f64]) -> Result<(), Fail
         ],
     );
     table.insert("clean_check".to_string(), toml::Value::Table(clean));
-    if let Some(elapsed) = gate_full_elapsed(opts, stage)? {
-        let mut gate_full = Table::new();
-        gate_full.insert(
-            "elapsed_s".to_string(),
-            toml::Value::Integer(i64::try_from(elapsed).unwrap_or(i64::MAX)),
-        );
-        table.insert("gate_full".to_string(), toml::Value::Table(gate_full));
+    for (name, extra) in elapsed_tables(opts, stage)? {
+        table.insert(name.to_string(), toml::Value::Table(extra));
     }
     write_table(&path, &table)?;
     println!("median_s={med} budget_s={}", budget_of(med));
