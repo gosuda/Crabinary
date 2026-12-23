@@ -117,16 +117,24 @@ jobs:
       - name: "Offline namespace check"
         run: |
           set -eu
-          unshare --user --map-current-user --net true || { echo "infrastructure: the runner refuses the offline namespace" >&2; exit 1; }
+          if unshare --user --map-current-user --net true; then
+            wrapper=unshare
+          elif bwrap --unshare-net --bind / / --dev /dev --proc /proc true; then
+            wrapper=bwrap
+          else
+            echo "infrastructure: the runner refuses the offline namespace" >&2; exit 1
+          fi
+          echo "CRABINARY_OFFLINE_WRAPPER=$wrapper" >> "$GITHUB_ENV"
+          export CRABINARY_OFFLINE_WRAPPER=$wrapper
           probe=$(mktemp); chmod 0000 "$probe"
-          if unshare --user --map-current-user --net cat "$probe" >/dev/null 2>&1; then
+          if scripts/offline cat "$probe" >/dev/null 2>&1; then
             echo "infrastructure: offline namespace does not deny reads" >&2; rm -f "$probe"; exit 1
           fi
           rm -f "$probe"
       - name: "Rows format gate-build manifests floor"
         timeout-minutes: 2
         run: |
-          unshare --user --map-current-user --net ./scripts/check format gate-build manifests floor
+          scripts/offline ./scripts/check format gate-build manifests floor
 
   lint:
     needs: "floor"
@@ -190,16 +198,24 @@ jobs:
       - name: "Offline namespace check"
         run: |
           set -eu
-          unshare --user --map-current-user --net true || { echo "infrastructure: the runner refuses the offline namespace" >&2; exit 1; }
+          if unshare --user --map-current-user --net true; then
+            wrapper=unshare
+          elif bwrap --unshare-net --bind / / --dev /dev --proc /proc true; then
+            wrapper=bwrap
+          else
+            echo "infrastructure: the runner refuses the offline namespace" >&2; exit 1
+          fi
+          echo "CRABINARY_OFFLINE_WRAPPER=$wrapper" >> "$GITHUB_ENV"
+          export CRABINARY_OFFLINE_WRAPPER=$wrapper
           probe=$(mktemp); chmod 0000 "$probe"
-          if unshare --user --map-current-user --net cat "$probe" >/dev/null 2>&1; then
+          if scripts/offline cat "$probe" >/dev/null 2>&1; then
             echo "infrastructure: offline namespace does not deny reads" >&2; rm -f "$probe"; exit 1
           fi
           rm -f "$probe"
       - name: "Rows gate-build lint sloplint"
         timeout-minutes: 5
         run: |
-          unshare --user --map-current-user --net ./scripts/check gate-build lint sloplint
+          scripts/offline ./scripts/check gate-build lint sloplint
       - name: "Read adapter digest"
         id: adapter_digest
         run: |
@@ -272,16 +288,24 @@ jobs:
       - name: "Offline namespace check"
         run: |
           set -eu
-          unshare --user --map-current-user --net true || { echo "infrastructure: the runner refuses the offline namespace" >&2; exit 1; }
+          if unshare --user --map-current-user --net true; then
+            wrapper=unshare
+          elif bwrap --unshare-net --bind / / --dev /dev --proc /proc true; then
+            wrapper=bwrap
+          else
+            echo "infrastructure: the runner refuses the offline namespace" >&2; exit 1
+          fi
+          echo "CRABINARY_OFFLINE_WRAPPER=$wrapper" >> "$GITHUB_ENV"
+          export CRABINARY_OFFLINE_WRAPPER=$wrapper
           probe=$(mktemp); chmod 0000 "$probe"
-          if unshare --user --map-current-user --net cat "$probe" >/dev/null 2>&1; then
+          if scripts/offline cat "$probe" >/dev/null 2>&1; then
             echo "infrastructure: offline namespace does not deny reads" >&2; rm -f "$probe"; exit 1
           fi
           rm -f "$probe"
       - name: "Rows gate-build test linkage"
         timeout-minutes: 5
         run: |
-          unshare --user --map-current-user --net ./scripts/check gate-build test linkage
+          scripts/offline ./scripts/check gate-build test linkage
       - name: "Read adapter digest"
         id: adapter_digest
         run: |
@@ -328,16 +352,24 @@ jobs:
       - name: "Offline namespace check"
         run: |
           set -eu
-          unshare --user --map-current-user --net true || { echo "infrastructure: the runner refuses the offline namespace" >&2; exit 1; }
+          if unshare --user --map-current-user --net true; then
+            wrapper=unshare
+          elif bwrap --unshare-net --bind / / --dev /dev --proc /proc true; then
+            wrapper=bwrap
+          else
+            echo "infrastructure: the runner refuses the offline namespace" >&2; exit 1
+          fi
+          echo "CRABINARY_OFFLINE_WRAPPER=$wrapper" >> "$GITHUB_ENV"
+          export CRABINARY_OFFLINE_WRAPPER=$wrapper
           probe=$(mktemp); chmod 0000 "$probe"
-          if unshare --user --map-current-user --net cat "$probe" >/dev/null 2>&1; then
+          if scripts/offline cat "$probe" >/dev/null 2>&1; then
             echo "infrastructure: offline namespace does not deny reads" >&2; rm -f "$probe"; exit 1
           fi
           rm -f "$probe"
       - name: "Rows adapter"
         timeout-minutes: 5
         run: |
-          unshare --user --map-current-user --net ./scripts/check adapter
+          scripts/offline ./scripts/check adapter
       - name: "Read adapter digest"
         id: adapter_digest
         run: |
@@ -410,16 +442,24 @@ jobs:
       - name: "Offline namespace check"
         run: |
           set -eu
-          unshare --user --map-current-user --net true || { echo "infrastructure: the runner refuses the offline namespace" >&2; exit 1; }
+          if unshare --user --map-current-user --net true; then
+            wrapper=unshare
+          elif bwrap --unshare-net --bind / / --dev /dev --proc /proc true; then
+            wrapper=bwrap
+          else
+            echo "infrastructure: the runner refuses the offline namespace" >&2; exit 1
+          fi
+          echo "CRABINARY_OFFLINE_WRAPPER=$wrapper" >> "$GITHUB_ENV"
+          export CRABINARY_OFFLINE_WRAPPER=$wrapper
           probe=$(mktemp); chmod 0000 "$probe"
-          if unshare --user --map-current-user --net cat "$probe" >/dev/null 2>&1; then
+          if scripts/offline cat "$probe" >/dev/null 2>&1; then
             echo "infrastructure: offline namespace does not deny reads" >&2; rm -f "$probe"; exit 1
           fi
           rm -f "$probe"
       - name: "Rows gate-build gate-slice"
         timeout-minutes: 5
         run: |
-          unshare --user --map-current-user --net ./scripts/check gate-build gate-slice
+          scripts/offline ./scripts/check gate-build gate-slice
       - name: "Read adapter digest"
         id: adapter_digest
         run: |
@@ -512,16 +552,24 @@ jobs:
       - name: "Offline namespace check"
         run: |
           set -eu
-          unshare --user --map-current-user --net true || { echo "infrastructure: the runner refuses the offline namespace" >&2; exit 1; }
+          if unshare --user --map-current-user --net true; then
+            wrapper=unshare
+          elif bwrap --unshare-net --bind / / --dev /dev --proc /proc true; then
+            wrapper=bwrap
+          else
+            echo "infrastructure: the runner refuses the offline namespace" >&2; exit 1
+          fi
+          echo "CRABINARY_OFFLINE_WRAPPER=$wrapper" >> "$GITHUB_ENV"
+          export CRABINARY_OFFLINE_WRAPPER=$wrapper
           probe=$(mktemp); chmod 0000 "$probe"
-          if unshare --user --map-current-user --net cat "$probe" >/dev/null 2>&1; then
+          if scripts/offline cat "$probe" >/dev/null 2>&1; then
             echo "infrastructure: offline namespace does not deny reads" >&2; rm -f "$probe"; exit 1
           fi
           rm -f "$probe"
       - name: "Rows gate-build cost"
         timeout-minutes: 23
         run: |
-          unshare --user --map-current-user --net ./scripts/check gate-build cost
+          scripts/offline ./scripts/check gate-build cost
       - name: "Read adapter digest"
         id: adapter_digest
         run: |
@@ -549,7 +597,7 @@ jobs:
       - name: "Record S0 measurement"
         if: "needs.floor.outputs.stage_gate == 'true'"
         run: |
-          unshare --user --map-current-user --net ./scripts/measure_build record s0
+          scripts/offline ./scripts/measure_build record s0
       - name: "Require measured_at"
         if: "needs.floor.outputs.stage_gate == 'true'"
         run: |
@@ -666,22 +714,30 @@ jobs:
       - name: "Offline namespace check"
         run: |
           set -eu
-          unshare --user --map-current-user --net true || { echo "infrastructure: the runner refuses the offline namespace" >&2; exit 1; }
+          if unshare --user --map-current-user --net true; then
+            wrapper=unshare
+          elif bwrap --unshare-net --bind / / --dev /dev --proc /proc true; then
+            wrapper=bwrap
+          else
+            echo "infrastructure: the runner refuses the offline namespace" >&2; exit 1
+          fi
+          echo "CRABINARY_OFFLINE_WRAPPER=$wrapper" >> "$GITHUB_ENV"
+          export CRABINARY_OFFLINE_WRAPPER=$wrapper
           probe=$(mktemp); chmod 0000 "$probe"
-          if unshare --user --map-current-user --net cat "$probe" >/dev/null 2>&1; then
+          if scripts/offline cat "$probe" >/dev/null 2>&1; then
             echo "infrastructure: offline namespace does not deny reads" >&2; rm -f "$probe"; exit 1
           fi
           rm -f "$probe"
       - name: "Build gate"
         run: |
-          unshare --user --map-current-user --net cargo build -p gate --locked --offline
+          scripts/offline cargo build -p gate --locked --offline
       - name: "Run gate fault"
         timeout-minutes: "${{ matrix.slug == 'budget-binds' && 60 || 23 }}"
         run: |
           if [ -n "${{ matrix.state }}" ]; then
-            unshare --user --map-current-user --net ./target/debug/gate fault "${{ matrix.slug }}" "${{ matrix.state }}"
+            scripts/offline ./target/debug/gate fault "${{ matrix.slug }}" "${{ matrix.state }}"
           else
-            unshare --user --map-current-user --net ./target/debug/gate fault "${{ matrix.slug }}"
+            scripts/offline ./target/debug/gate fault "${{ matrix.slug }}"
           fi
 
   models:
@@ -716,13 +772,21 @@ jobs:
       - name: "Offline namespace check"
         run: |
           set -eu
-          unshare --user --map-current-user --net true || { echo "infrastructure: the runner refuses the offline namespace" >&2; exit 1; }
+          if unshare --user --map-current-user --net true; then
+            wrapper=unshare
+          elif bwrap --unshare-net --bind / / --dev /dev --proc /proc true; then
+            wrapper=bwrap
+          else
+            echo "infrastructure: the runner refuses the offline namespace" >&2; exit 1
+          fi
+          echo "CRABINARY_OFFLINE_WRAPPER=$wrapper" >> "$GITHUB_ENV"
+          export CRABINARY_OFFLINE_WRAPPER=$wrapper
           probe=$(mktemp); chmod 0000 "$probe"
-          if unshare --user --map-current-user --net cat "$probe" >/dev/null 2>&1; then
+          if scripts/offline cat "$probe" >/dev/null 2>&1; then
             echo "infrastructure: offline namespace does not deny reads" >&2; rm -f "$probe"; exit 1
           fi
           rm -f "$probe"
       - name: "Rows models"
         timeout-minutes: 50
         run: |
-          unshare --user --map-current-user --net ./scripts/check models
+          scripts/offline ./scripts/check models

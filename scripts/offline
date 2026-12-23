@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+mode=${CRABINARY_OFFLINE_WRAPPER:-unshare}
+case "$mode" in
+  unshare)
+    exec unshare --user --map-current-user --net "$@"
+    ;;
+  bwrap)
+    exec bwrap --unshare-net --bind / / --dev /dev --proc /proc "$@"
+    ;;
+  *)
+    echo "infrastructure: unknown offline wrapper" >&2
+    exit 1
+    ;;
+esac
