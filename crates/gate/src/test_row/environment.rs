@@ -9,6 +9,7 @@ use std::process::Command;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait};
 
 use super::parse::{Executable, tool};
+use crate::cargo_compat;
 use crate::failure::Failure;
 
 const TARGET_LIBDIR: &str = "lib/rustlib/x86_64-unknown-linux-gnu/lib";
@@ -66,30 +67,18 @@ fn sysroot() -> Result<PathBuf, Failure> {
     Ok(PathBuf::from(text.trim_end()))
 }
 
-/// Native directories inside the target directory, the output and `deps`
-/// directories, the sysroot target libraries, then the inherited value.
+/// The dynamic-library search path that pinned Cargo gives the executable.
 fn search_path(exe: &Executable, sysroot: &Path) -> Result<OsString, Failure> {
-    let parent = exe.path.parent().ok_or_else(tool)?;
-    let output = if parent.ends_with("deps") {
-        parent.parent().ok_or_else(tool)?
-    } else {
-        parent
-    };
-    let mut paths: Vec<PathBuf> = exe
-        .native
-        .iter()
-        .filter(|path| path.starts_with(output))
-        .cloned()
-        .collect();
-    paths.extend([
-        output.to_path_buf(),
-        output.join("deps"),
-        sysroot.join(TARGET_LIBDIR),
-    ]);
-    if let Some(inherited) = std::env::var_os("LD_LIBRARY_PATH") {
-        paths.extend(std::env::split_paths(&inherited));
-    }
-    std::env::join_paths(paths).map_err(|_| tool())
+    let artifact_root = cargo_compat::artifact_root(&exe.path)?;
+    let dependencies = cargo_compat::dependency_outputs(&artifact_root, &exe.dylib_files);
+    let paths = cargo_compat::search_paths(
+        exe.native.iter().cloned(),
+        &artifact_root,
+        &dependencies,
+        &sysroot.join(TARGET_LIBDIR),
+        std::env::var_os("LD_LIBRARY_PATH").as_deref(),
+    );
+    cargo_compat::join_paths(&paths)
 }
 
 fn read_packages(

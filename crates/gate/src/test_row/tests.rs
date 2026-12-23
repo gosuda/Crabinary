@@ -175,6 +175,48 @@ fn check_cargo_environment() {
 }
 
 #[test]
+fn native_directories_below_the_artifact_root_reach_new_layout_tests_first() {
+    check_new_layout_native_path();
+}
+
+fn check_new_layout_native_path() {
+    let scratch = crate::fixture::Scratch::new();
+    scratch.write(
+        "Cargo.toml",
+        "[package]\nname = \"fake\"\nversion = \"0.1.0\"\n[workspace]\n",
+    );
+    scratch.write("src/lib.rs", "");
+    let unit_out = scratch
+        .path()
+        .join("target/debug/build/fake/eeeeeeeeeeeeeeee/out");
+    std::fs::create_dir_all(&unit_out).unwrap();
+    let script = unit_out.join("fake-test");
+    std::fs::write(&script, script_source("environment")).unwrap();
+    let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&script, permissions).unwrap();
+    let native = scratch
+        .path()
+        .join("target/debug/build/fake/1111111111111111/out");
+    std::fs::create_dir_all(&native).unwrap();
+    let manifest = scratch.path().join("Cargo.toml");
+    let stream = format!(
+        "{{\"reason\":\"build-script-executed\",\"package_id\":\"fake 0.1.0 (path+file:///fake)\",\"linked_paths\":[\"native={}\"],\"env\":[]}}\n{{\"reason\":\"compiler-artifact\",\"package_id\":\"fake 0.1.0 (path+file:///fake)\",\"manifest_path\":\"{}\",\"executable\":\"{}\",\"target\":{{\"kind\":[\"test\"],\"name\":\"fake\"}},\"profile\":{{\"test\":true}}}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n",
+        native.display(),
+        manifest.display(),
+        script.display()
+    );
+
+    assert!(run_stream(stream.as_bytes()).is_ok());
+    let seen = std::fs::read_to_string(unit_out.join("environment")).unwrap();
+    let search = seen.lines().nth(2).unwrap();
+    let paths: Vec<std::path::PathBuf> =
+        std::env::split_paths(std::ffi::OsStr::new(search)).collect();
+    assert_eq!(paths[0], native);
+    assert_eq!(paths[1], scratch.path().join("target/debug"));
+}
+
+#[test]
 fn binary_variables_skip_test_harnesses_and_keep_hyphens() {
     check_binary_variables();
 }

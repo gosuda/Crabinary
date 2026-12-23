@@ -1,6 +1,7 @@
 //! The gate command that grants stages from measured runs.
 #![forbid(unsafe_code)]
 
+mod cargo_compat;
 mod cli;
 mod compare;
 mod corpus;

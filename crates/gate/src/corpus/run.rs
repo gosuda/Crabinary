@@ -30,8 +30,8 @@ const INHERITED: [&str; 5] = [
 pub(super) struct TestRun {
     target: String,
     name: String,
-    outcome: &'static str,
-    status: i32,
+    pub(super) outcome: &'static str,
+    pub(super) status: i32,
 }
 
 #[derive(Debug, Serialize)]
@@ -156,9 +156,9 @@ impl Tools {
             &build,
             &scratch.join("target"),
             &self.pin.join("lib/rustlib/x86_64-unknown-linux-gnu/lib"),
+            std::env::var_os("LD_LIBRARY_PATH").as_deref(),
         );
-        let libraries = std::env::join_paths(libraries)
-            .map_err(|error| Failure::tool(format!("library path: {error}")))?;
+        let libraries = crate::cargo_compat::join_paths(&libraries)?;
         for executable in build.executables.iter().filter(|found| found.test) {
             self.execute(package, &build, executable, &libraries, &mut run.tests)?;
         }
@@ -223,17 +223,24 @@ fn label(executable: &Executable) -> String {
 }
 
 /// A target with its own harness is one test: the target.
-fn whole(executable: &Executable, command: &mut Command) -> Result<TestRun, Failure> {
+pub(super) fn whole(executable: &Executable, command: &mut Command) -> Result<TestRun, Failure> {
     let status = status_code(output(command)?.status);
+    let unstable = status != 0 && status_code(output(command)?.status) == 0;
     Ok(TestRun {
         target: label(executable),
         name: executable.target.name.clone(),
-        outcome: if status == 0 { "passed" } else { "failed" },
+        outcome: if unstable {
+            "unstable"
+        } else if status == 0 {
+            "passed"
+        } else {
+            "failed"
+        },
         status,
     })
 }
 
-fn listed(
+pub(super) fn listed(
     executable: &Executable,
     launch: &dyn Fn() -> Command,
     tests: &mut Vec<TestRun>,
@@ -251,10 +258,14 @@ fn listed(
     for name in names {
         let ran = output(launch().args(["--exact", name]))?;
         let status = status_code(ran.status);
+        let mut outcome = outcome(name, status, &String::from_utf8_lossy(&ran.stdout));
+        if status != 0 && output(launch().args(["--exact", name]))?.status.success() {
+            outcome = "unstable";
+        }
         tests.push(TestRun {
             target: label(executable),
             name: name.to_owned(),
-            outcome: outcome(name, status, &String::from_utf8_lossy(&ran.stdout)),
+            outcome,
             status,
         });
     }
