@@ -1,0 +1,193 @@
+//! Forbidden names, tokens, calls and lint suppression attributes.
+
+use super::Finding;
+use super::exceptions::Listed;
+use super::lex::{self, Kind, Token};
+use super::source::{File, groups};
+
+const LOWERED_CASES: [&str; 3] = ["ProptestConfig", "with_cases", "PROPTEST_CASES"];
+/// Files whose string literals may hold the names that the literal rules forbid.
+const LITERAL_EXEMPT: [&str; 3] = [
+    "crates/gate/src/scan_floor/names.rs",
+    "crates/gate/src/scan_manifests/names.rs",
+    "crates/gate/src/fault.rs",
+];
+const TABLE_FILE: &str = "grants.json";
+const MAIN: &str = "crates/crabinary/src/main.rs";
+const BUILD: &str = "crates/crabinary/build.rs";
+const ROLE: &str = "crates/crabinary/src/role.rs";
+
+pub(super) fn check(file: &File<'_>, listed: &Listed, findings: &mut Vec<Finding>) {
+    lowered_cases(file, findings);
+    table_literals(file, findings);
+    calls(file, findings);
+    words(file, findings);
+    attributes(file, listed, findings);
+}
+
+fn lowered_cases(file: &File<'_>, findings: &mut Vec<Finding>) {
+    let exempt = LITERAL_EXEMPT.contains(&file.path);
+    let searched = file.literal.iter().filter(|t| match t.kind {
+        Kind::Ident => true,
+        Kind::Str => !exempt,
+        _ => false,
+    });
+    for token in searched {
+        for word in lex::words(token.text).filter(|w| LOWERED_CASES.contains(w)) {
+            let message = format!("\"{word}\" changes the property case count");
+            findings.push(Finding::new(
+                "proptest-config",
+                file.path,
+                token.line,
+                message,
+            ));
+        }
+    }
+}
+
+/// Only `gate` writes the grant table; two literals outside it may name it.
+fn table_literals(file: &File<'_>, findings: &mut Vec<Finding>) {
+    if file.path.starts_with("crates/gate/") {
+        return;
+    }
+    let tokens = &file.literal;
+    let mut used = false;
+    for (at, token) in tokens.iter().enumerate() {
+        let named = token.kind == Kind::Str && token.text.contains(TABLE_FILE);
+        if !named || file.is_test(token) {
+            continue;
+        }
+        if !used && exempt_literal(file.path, &tokens[..at], token.text) {
+            used = true;
+            continue;
+        }
+        let message = "only gate may name the shipped grant table";
+        findings.push(Finding::new("grants-table", file.path, token.line, message));
+    }
+}
+
+fn exempt_literal(path: &str, before: &[Token<'_>], literal: &str) -> bool {
+    match path {
+        MAIN => literal == "\"../grants.json\"" && ends_with(before, &["include_bytes", "!", "("]),
+        BUILD => literal == "\"cargo:rerun-if-changed=grants.json\"",
+        _ => false,
+    }
+}
+
+fn ends_with(tokens: &[Token<'_>], tail: &[&str]) -> bool {
+    tokens.len() >= tail.len()
+        && tokens[tokens.len() - tail.len()..]
+            .iter()
+            .zip(tail)
+            .all(|(token, text)| token.text == *text)
+}
+
+fn starts_with(tokens: &[Token<'_>], head: &[&str]) -> bool {
+    tokens.len() >= head.len() && tokens.iter().zip(head).all(|(t, text)| t.is(text))
+}
+
+/// The constructors and the decoder that only named places may use.
+fn calls(file: &File<'_>, findings: &mut Vec<Finding>) {
+    for at in 0..file.code.len() {
+        let rest = &file.code[at..];
+        let line = rest[0].line;
+        if let Some(message) = forbidden_call(file, &file.code[..at], rest) {
+            findings.push(Finding::new("constructor", file.path, line, message));
+        }
+    }
+}
+
+fn forbidden_call(
+    file: &File<'_>,
+    before: &[Token<'_>],
+    rest: &[Token<'_>],
+) -> Option<&'static str> {
+    if starts_with(rest, &["CandidateView", ":", ":", "new"]) {
+        let allowed = file.path.starts_with("crates/gate/") || receipt_test(file, &rest[0]);
+        return (!allowed).then_some("CandidateView::new outside gate");
+    }
+    table_call(file, rest).or_else(|| decode_call(file, before, rest))
+}
+
+fn table_call(file: &File<'_>, rest: &[Token<'_>]) -> Option<&'static str> {
+    let constructs = starts_with(rest, &["ExpectedBindings", ":", ":", "new"])
+        || starts_with(rest, &["ExpectedBindings", ":", ":", "default"]);
+    let parses = starts_with(rest, &["Grant", ":", ":", "parse"]);
+    if parses || constructs {
+        let allowed = file.path == MAIN || file.is_test(&rest[0]);
+        return (!allowed).then_some("grant table parsing outside crabinary main.rs");
+    }
+    None
+}
+
+fn decode_call(file: &File<'_>, before: &[Token<'_>], rest: &[Token<'_>]) -> Option<&'static str> {
+    let decodes = starts_with(rest, &["decode_candidate", "("]) && !ends_with(before, &["fn"]);
+    let allowed = file.path == ROLE || receipt_test(file, &rest[0]);
+    (decodes && !allowed).then_some("decode_candidate outside the forced compiler entry")
+}
+
+fn receipt_test(file: &File<'_>, token: &Token<'_>) -> bool {
+    file.path.starts_with("crates/receipt/") && file.is_test(token)
+}
+
+/// The type name `Overlay` and the unfinished-code macros.
+fn words(file: &File<'_>, findings: &mut Vec<Finding>) {
+    for (at, token) in file.code.iter().enumerate() {
+        let banged = file.code.get(at + 1).is_some_and(|t| t.is("!"));
+        if token.is("Overlay") {
+            let message = "the type name Overlay is forbidden";
+            findings.push(Finding::new("overlay", file.path, token.line, message));
+        } else if banged && (token.is("todo") || token.is("unimplemented")) {
+            let message = format!("{}! is forbidden", token.text);
+            findings.push(Finding::new("todo", file.path, token.line, message));
+        }
+    }
+}
+
+fn attributes(file: &File<'_>, listed: &Listed, findings: &mut Vec<Finding>) {
+    let code = &file.code;
+    let Ok(close) = groups(code) else {
+        return;
+    };
+    for at in (0..code.len()).filter(|&at| code[at].is("#")) {
+        let open = at + 1 + usize::from(code.get(at + 1).is_some_and(|t| t.is("!")));
+        if !code.get(open).is_some_and(|t| t.is("[")) {
+            continue;
+        }
+        let body = &code[open + 1..close[open]];
+        if suppresses(body) && !(listed.allows_unsafe(file.path) && expects_unsafe(body)) {
+            let message = "lint suppression attribute";
+            findings.push(Finding::new(
+                "lint-attribute",
+                file.path,
+                code[at].line,
+                message,
+            ));
+        }
+    }
+}
+
+fn suppresses(body: &[Token<'_>]) -> bool {
+    let head = body.first().map_or("", |t| t.text);
+    let conditional = head == "cfg_attr"
+        && body
+            .windows(2)
+            .any(|w| (w[0].is("allow") || w[0].is("expect")) && w[1].is("("));
+    head == "allow" || head == "expect" || conditional
+}
+
+fn expects_unsafe(body: &[Token<'_>]) -> bool {
+    let shape = ["expect", "(", "unsafe_code", ",", "reason", "=", ")"];
+    body.len() == shape.len() && starts_with(body, &shape)
+}
+
+/// Source seeds with the names that only an exempt literal may hold.
+#[cfg(test)]
+pub(super) mod seeds {
+    pub(crate) const CASE_LITERAL: &str = "const C: &str = \"ProptestConfig\";\n";
+    pub(crate) const CASE_CODE: &str = "const C: u32 = with_cases;\n";
+    pub(crate) const TABLE_WRITE: &str =
+        "fn f() { std::fs::write(\"crates/crabinary/grants.json\", b\"\"); }\n";
+    pub(crate) const RERUN: &str =
+        "fn main() { println!(\"cargo:rerun-if-changed=grants.json\"); }\n";
+}

@@ -1,0 +1,3 @@
+#!/bin/sh
+echo "GNU readelf (GNU Binutils for Ubuntu) 2.47"
+exit 0

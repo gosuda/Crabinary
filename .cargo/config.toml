@@ -1,2 +1,5 @@
-[env]
-RUSTC_BOOTSTRAP = "crabinary_rustc_1_100"
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"

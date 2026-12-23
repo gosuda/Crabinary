@@ -1,1223 +1,381 @@
 #!/bin/sh
-set -eu
+# Gate rows in order (D52). Usage: scripts/check [full | <row>...].
+# Exit status 0 pass, 1 finding, 2 tool error; one cause line follows 1 or 2.
+set -u
 
-unset RUSTUP_TOOLCHAIN CRABINARY_ADAPTER_BIN
+rows='format gate-build manifests floor lint sloplint test linkage models adapter gate-slice audit gate-full cost'
+planted='exit-status kind-crash kind-fallback kind-removed kind-skip kind-timeout lane panic stdout'
+
+# Ends the current row. $1 status, $2 cause, $3 finding printed before it.
+die() {
+    [ $# -lt 3 ] || printf '%s\n' "$3" >&2
+    printf '%s\n' "$2" >"$CHECK_WORK/cause"
+    exit "$1"
+}
+
+# Maps the status of a tool that itself exits 0, 1 or 2.
+pass_status() {
+    case $1 in
+        0) ;;
+        1) die 1 failed ;;
+        *) die 2 infrastructure ;;
+    esac
+}
+
+# Cargo exit rule for a failed command: $1 status, $2 its standard error.
+cargo_status() {
+    case $1 in 126 | 127) return 2 ;; esac
+    ! grep -qF -e 'attempting to make an HTTP request' -e 'offline mode (via' \
+        -e 'you are in the offline mode' "$2" || return 2
+    return 1
+}
+
+try_cargo() {
+    "$@" 2>"$CHECK_WORK/stderr"
+    status=$?
+    cat "$CHECK_WORK/stderr" >&2
+    [ "$status" -ne 0 ] || return 0
+    cargo_status "$status" "$CHECK_WORK/stderr"
+}
+
+run_cargo() {
+    try_cargo "$@"
+    case $? in
+        0) ;;
+        1) die 1 failed ;;
+        *) die 2 infrastructure ;;
+    esac
+}
+
+need_jq() {
+    jq --version 2>/dev/null | head -n 1 | awk -F'[-.]' '
+        /^jq-[0-9]+\.[0-9]+\.[0-9]+$/ {
+            ok = $2 > 1 || ($2 == 1 && ($3 > 8 || ($3 == 8 && $4 >= 2)))
+        }
+        END { exit !ok }' || die 2 infrastructure 'jq 1.8.2 or later is required'
+}
+
+need_strace() {
+    strace --version >/dev/null 2>&1 || die 2 infrastructure 'strace is required'
+}
+
+build_crab() {
+    run_cargo cargo build -p crabinary --locked --offline
+}
+
+row_format() {
+    need_jq
+    run_cargo cargo metadata --locked --offline --format-version 1 --no-deps >"$CHECK_WORK/metadata"
+    members=$(jq -r '.packages[].name | select(. != "reference_1_100")' "$CHECK_WORK/metadata") &&
+        [ -n "$members" ] || die 2 infrastructure 'no workspace member to format'
+    set --
+    for member in $members; do
+        set -- "$@" -p "$member"
+    done
+    run_cargo cargo --offline fmt --check "$@"
+}
+
+row_gate_build() { run_cargo cargo build -p gate --locked --offline; }
+
+row_manifests() {
+    target/debug/gate scan manifests
+    pass_status $?
+}
+
+row_floor() {
+    target/debug/gate scan floor
+    pass_status $?
+}
+
+row_lint() {
+    run_cargo cargo clippy --workspace --exclude reference_1_100 --all-targets \
+        --all-features --locked --offline -- -D warnings
+}
+
+row_sloplint() {
+    set --
+    for path in crates/* crates/gate/*; do
+        case $path in
+            crates/gate | crates/gate/corpus) ;;
+            *) [ ! -e "$path" ] || set -- "$@" "$path" ;;
+        esac
+    done
+    [ $# -gt 0 ] || die 2 infrastructure 'no path for sloplint'
+    sloplint check --format json "$@" >"$CHECK_WORK/sloplint.json"
+    case $? in
+        0 | 1) ;;
+        *) die 2 infrastructure ;;
+    esac
+    target/debug/gate scan floor --sloplint "$CHECK_WORK/sloplint.json"
+    pass_status $?
+}
+
+# Doc tests, rerun once unchanged for classification only (D39).
+doc_tests() {
+    set -- cargo test --workspace --exclude reference_1_100 --all-features --locked --offline --doc
+    try_cargo "$@"
+    case $? in
+        0) return 0 ;;
+        2) return 3 ;;
+    esac
+    try_cargo "$@"
+    case $? in
+        0) return 1 ;;
+        1) return 2 ;;
+        *) return 3 ;;
+    esac
+}
+
+row_test() {
+    need_strace
+    run_cargo cargo test --workspace --exclude reference_1_100 --all-features --locked \
+        --offline --no-run --message-format=json >"$CHECK_WORK/tests.json"
+    target/debug/gate test-row <"$CHECK_WORK/tests.json" 2>"$CHECK_WORK/test-row"
+    status=$?
+    # The row prints one aggregate cause, so drop a bare cause line of gate.
+    grep -vxE 'failed|unstable|infrastructure' "$CHECK_WORK/test-row" >&2
+    # Ranks: 0 pass, 1 unstable, 2 failed, 3 infrastructure.
+    case $status in
+        0) executables=0 ;;
+        1)
+            executables=2
+            ! grep -qE '^(gate: )?unstable$' "$CHECK_WORK/test-row" || executables=1
+            ;;
+        *) executables=3 ;;
+    esac
+    doc_tests
+    docs=$?
+    [ "$docs" -le "$executables" ] || executables=$docs
+    case $executables in
+        0) ;;
+        1) die 1 unstable ;;
+        2) die 1 failed ;;
+        *) die 2 infrastructure ;;
+    esac
+}
+
+row_linkage() {
+    need_jq
+    sysroot=$(rustc --print sysroot) || die 2 infrastructure
+    readobj=$sysroot/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-readobj
+    [ -x "$readobj" ] || die 2 infrastructure "missing $readobj"
+    run_cargo cargo build -p crabinary --locked --offline \
+        --message-format=json-render-diagnostics >"$CHECK_WORK/build.json"
+    jq -r 'select(.reason == "compiler-artifact" and .executable != null) | .executable' \
+        "$CHECK_WORK/build.json" >"$CHECK_WORK/executables" || die 2 infrastructure
+    [ -s "$CHECK_WORK/executables" ] || die 2 infrastructure 'no built executable'
+    while IFS= read -r executable; do
+        "$readobj" --needed-libs "$executable" >"$CHECK_WORK/needed" || die 2 infrastructure
+        ! grep -E 'libLLVM|librustc_driver' "$CHECK_WORK/needed" >&2 ||
+            die 1 failed "forbidden library needed by $executable"
+    done <"$CHECK_WORK/executables"
+}
+
+row_models() {
+    [ "$CHECK_STAGE" -eq 0 ] ||
+        die 2 infrastructure 'row models has no configuration schedule yet (S1 task 19)'
+    echo 'models: count 0'
+}
+
+row_adapter() {
+    scripts/build_adapter >"$CHECK_WORK/adapter.out"
+    status=$?
+    cat "$CHECK_WORK/adapter.out"
+    pass_status "$status"
+    path=$(sed -n '$s/^adapter [0-9a-f]\{64\} //p' "$CHECK_WORK/adapter.out")
+    [ -n "$path" ] || die 2 infrastructure 'adapter build printed no adapter line'
+    printf '%s\n' "$path" >"$CHECK_WORK/adapter.path"
+}
+
+row_gate_slice() {
+    need_strace
+    build_crab
+    target/debug/gate run --no-promote crates/gate/cases/comparator/manifest.json syntax.fixture
+    pass_status $?
+    cases=crates/gate/cases/comparator/planted
+    # shellcheck disable=SC2086 # one class per word
+    [ "$(ls -A "$cases" | LC_ALL=C sort)" = "$(printf '%s\n' $planted)" ] ||
+        die 2 infrastructure "planted case set differs: $cases"
+    for class in $planted; do
+        target/debug/gate run --no-promote "$cases/$class/manifest.json" syntax.fixture
+        case $? in
+            0) die 1 failed "planted difference not seen: $class" ;;
+            1) ;;
+            *) die 2 infrastructure ;;
+        esac
+    done
+    target/debug/gate docs
+    pass_status $?
+}
+
+row_audit() {
+    build_crab
+    target/debug/crab audit
+    pass_status $?
+}
+
+row_gate_full() {
+    die 2 infrastructure 'row gate-full is not written yet (S1 tasks 17 and 18)'
+}
+
+row_cost() {
+    scripts/measure_build compare
+    pass_status $?
+}
+
+first_stage() {
+    case $1 in
+        models | adapter | gate-full) echo 1 ;;
+        audit) echo 2 ;;
+        *) echo 0 ;;
+    esac
+}
+
+# Twice the row target, in seconds. Row models: 5 minutes per group.
+limit() {
+    case $1 in
+        format | manifests | floor) echo 10 ;;
+        gate-build) echo 40 ;;
+        lint) echo 80 ;;
+        sloplint | audit) echo 20 ;;
+        test) if [ "$CHECK_STAGE" -ge 2 ]; then echo 160; else echo 140; fi ;;
+        linkage | gate-slice) echo 30 ;;
+        models) echo 300 ;;
+        adapter) echo 110 ;;
+        gate-full) echo 1040 ;;
+        cost) echo 120 ;;
+    esac
+}
+
+kill_session() {
+    [ -z "$1" ] || {
+        kill -KILL "$1" 2>/dev/null
+        pkill -KILL -s "$1" 2>/dev/null
+    }
+}
+
+# Runs one row in its own session under its limit; exits the script on failure.
+run_row() {
+    started=$(date +%s)
+    rm -f "$CHECK_WORK/cause" "$CHECK_WORK/timeout"
+    # A background job ignores INT and QUIT; env restores them.
+    setsid env --default-signal=INT,QUIT sh "$self" --row "$1" &
+    row_pid=$!
+    setsid sh -c 'sleep "$1" && : >"$2" && pkill -KILL -s "$3"' watch \
+        "$(limit "$1")" "$CHECK_WORK/timeout" "$row_pid" >/dev/null 2>&1 &
+    watch_pid=$!
+    wait "$row_pid"
+    status=$?
+    kill_session "$watch_pid"
+    elapsed=$(($(date +%s) - started))
+    if [ -e "$CHECK_WORK/timeout" ]; then
+        status=1
+        echo timeout >"$CHECK_WORK/cause"
+    fi
+    row_pid=
+    if [ "$status" -eq 0 ]; then
+        echo "check: $1: pass (${elapsed}s)"
+        return 0
+    fi
+    [ "$status" -le 2 ] || status=2
+    echo "check: $1: fail (${elapsed}s)"
+    cat "$CHECK_WORK/cause" 2>/dev/null || echo infrastructure
+    exit "$status"
+}
+
+usage() {
+    echo "usage: scripts/check [full | <row>...]; rows: $rows" >&2
+    echo infrastructure
+    exit 2
+}
+
+abort() {
+    echo "check: $1" >&2
+    echo infrastructure
+    exit 2
+}
+
+if [ "${1:-}" = --row ]; then
+    case " $rows " in *" $2 "*) ;; *) usage ;; esac
+    "row_$(printf %s "$2" | tr - _)"
+    exit 0
+fi
+
+cd "$(dirname "$0")/.." || abort 'cannot enter the repository root'
+self=$PWD/scripts/check
+
+unset RUSTUP_TOOLCHAIN CARGO_BUILD_TARGET_DIR CARGO_BUILD_TARGET
+for name in $(env | sed -n 's/^\(GIT_[^=]*\)=.*/\1/p'); do unset "$name"; done
+# The rows start `target/debug/gate`, so no inherited setting may move the build.
+export CARGO_TARGET_DIR="$PWD/target"
+export RUSTC_WRAPPER='' RUSTC_WORKSPACE_WRAPPER=''
 export RUSTUP_AUTO_INSTALL=0 RUSTUP_NO_UPDATE_CHECK=1 CARGO_NET_OFFLINE=true
 export PATH="$HOME/.local/bin:$PATH"
-cargo_home="${CARGO_HOME:-$HOME/.cargo}"
-if [ -x "$cargo_home/bin/rustup" ]; then
-    export PATH="$cargo_home/bin:$PATH"
-fi
-
-channel=$(python3 -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml", "rb"))["toolchain"]["channel"])')
-compiler=$(rustup which --toolchain "$channel" rustc)
-sysroot="${compiler%/bin/rustc}"
-export PATH="${compiler%/*}:$PATH"
-export LD_LIBRARY_PATH="$sysroot/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-rustc --version
-
-if [ ! -f .cargo/config.toml ] || grep -Eq 'RUSTC_BOOTSTRAP[[:space:]]*=[[:space:]]*["'"'"']?1["'"'"']?([[:space:]]|$)' .cargo/config.toml; then
-    echo "error: .cargo/config.toml must scope RUSTC_BOOTSTRAP to crabinary_rustc_1_100, never 1" >&2
-    exit 1
-fi
-
-cargo --offline fmt --all -- --check
-cargo clippy --locked --offline --workspace --all-targets --all-features -- -D warnings
-cargo build --locked --offline --workspace --bins --all-features
-cargo test --locked --offline --workspace --lib --bins --all-features
-cargo test --locked --offline --workspace --doc --all-features
-cargo test --locked --offline -p crabinary-rustc-1-100 --all-targets
-cargo test --locked --offline -p crabinary --tests --no-run
-
-if ! command -v sloplint >/dev/null 2>&1; then
-    echo "error: sloplint is required on PATH" >&2
-    exit 1
-fi
-slop_json=$(mktemp /tmp/crabinary-sloplint.XXXXXX.json)
-trap 'rm -f "$slop_json"' EXIT
-sloplint check --format json src adapters tests >"$slop_json"
-python3 - "$slop_json" <<'PY'
-import json
-import sys
-
-with open(sys.argv[1], "r", encoding="utf-8") as handle:
-    report = json.load(handle)
-findings = report.get("findings", [])
-summary_count = report.get("summary", {}).get("findings", len(findings))
-skipped = report["summary"]["skipped"]
-if findings or summary_count != 0 or skipped != 0:
-    print(f"error: sloplint reported {summary_count} finding(s) and skipped {skipped} file(s):", file=sys.stderr)
-    for item in findings:
-        print(f"  {item}", file=sys.stderr)
-    sys.exit(1)
-PY
-
-CRABINARY_BOUNDARY_ADAPTER=$(python3 adapters/rustc-1-100/test_binary.py cargo)
-export CRABINARY_BOUNDARY_ADAPTER
-
-python3 - <<'PY'
-import os
-import re
-import signal
-import subprocess
-import sys
-from bisect import bisect_left
-from collections.abc import Iterator
-from pathlib import Path
-
-ROOT = Path(".").resolve()
-SCAN_DIRS = [ROOT / "src", ROOT / "adapters", ROOT / "tests"]
-
-
-def is_ident_start(ch: str) -> bool:
-    return ch.isidentifier()
-
-
-def is_ident_cont(ch: str) -> bool:
-    return ch.isalnum() or ch == "_" or (not ch.isascii() and ("a" + ch).isidentifier())
-
-
-JOINT_PUNCT = frozenset(
-    "<= == != >= && || << >> += -= *= /= %= ^= &= |= <<= >>= .. ... ..= :: -> <- =>".split()
-)
-
-
-def tokenize_rust(source: str, rel_path: str, errors: list[str]) -> list[tuple[str, int, int]]:
-    tokens: list[tuple[str, int, int]] = []
-    n = len(source)
-    i = 0
-    line = 1
-    col = 1
-    in_adapter = rel_path.startswith("adapters/")
-
-    def advance(count: int = 1) -> None:
-        nonlocal i, line, col
-        for _ in range(count):
-            if source[i] == "\n":
-                line += 1
-                col = 1
-            else:
-                col += 1
-            i += 1
-
-    def push_literal() -> None:
-        if i < n and is_ident_start(source[i]):
-            while i < n and is_ident_cont(source[i]):
-                advance()
-        tokens.append(('"' + source[start:i], start_line, start_col))
-
-    while i < n:
-        ch = source[i]
-        if ch in " \t\r\n":
-            advance()
-            continue
-
-        if ch == "/" and i + 1 < n and source[i + 1] == "/":
-            start_line, start_col = line, col
-            end = source.find("\n", i)
-            if end == -1:
-                end = n
-            text = source[i:end]
-            is_doc = (
-                text.startswith("//!")
-                or (text.startswith("///") and (len(text) == 3 or text[3] != "/"))
-            )
-            is_safety = in_adapter and text.startswith("// SAFETY:")
-            if not is_doc and not is_safety:
-                errors.append(f"{rel_path}:{start_line}:{start_col}: non-doc line comment")
-            advance(end - i)
-            continue
-
-        if ch == "/" and i + 1 < n and source[i + 1] == "*":
-            start_line, start_col = line, col
-            is_doc = False
-            if i + 2 < n and source[i + 2] == "!":
-                is_doc = True
-            elif i + 3 < n and source[i + 2] == "*" and source[i + 3] not in ("*", "/"):
-                is_doc = True
-            if not is_doc:
-                errors.append(f"{rel_path}:{start_line}:{start_col}: non-doc block comment")
-            depth = 1
-            advance(2)
-            while i < n and depth > 0:
-                if source[i] == "/" and i + 1 < n and source[i + 1] == "*":
-                    depth += 1
-                    advance(2)
-                elif source[i] == "*" and i + 1 < n and source[i + 1] == "/":
-                    depth -= 1
-                    advance(2)
-                else:
-                    advance()
-            continue
-
-        start, start_line, start_col = i, line, col
-        prev_ident = i > 0 and is_ident_cont(source[i - 1])
-        raw_prefix = 0
-        if not prev_ident:
-            if source.startswith(("br", "cr"), i):
-                raw_prefix = 2
-            elif ch == "r":
-                raw_prefix = 1
-        if raw_prefix:
-            j = i + raw_prefix
-            while j < n and source[j] == "#":
-                j += 1
-            if j < n and source[j] == '"':
-                hashes = j - (i + raw_prefix)
-                advance((j - i) + 1)
-                closing = '"' + ("#" * hashes)
-                end = source.find(closing, i)
-                if end == -1:
-                    advance(n - i)
-                else:
-                    advance((end - i) + len(closing))
-                push_literal()
-                continue
-
-        if ch == '"' or (not prev_ident and source.startswith(('b"', 'c"'), i)):
-            advance(1 if ch == '"' else 2)
-            while i < n and source[i] != '"':
-                if source[i] == "\\" and i + 1 < n:
-                    advance(2)
-                else:
-                    advance()
-            if i < n:
-                advance()
-            push_literal()
-            continue
-
-        if ch == "'" or (not prev_ident and source.startswith("b'", i)):
-            offset = 2 if ch == "b" else 1
-            if i + offset < n and source[i + offset] == "\\":
-                advance(offset + 2 if i + offset + 1 < n else offset + 1)
-                while i < n and source[i] != "'" and source[i] != "\n":
-                    advance()
-                if i < n and source[i] == "'":
-                    advance()
-                push_literal()
-                continue
-            if i + offset + 1 < n and source[i + offset + 1] == "'":
-                advance(offset + 2)
-                push_literal()
-                continue
-            if ch == "'" and i + 1 < n and is_ident_start(source[i + 1]):
-                advance()
-                if source.startswith("r#", i) and i + 2 < n and is_ident_start(source[i + 2]):
-                    advance(2)
-                while i < n and is_ident_cont(source[i]):
-                    advance()
-                tokens.append((source[start:i], start_line, start_col))
-                continue
-
-        if ch.isdigit():
-            while i < n and (source[i].isdigit() or source[i] == "_"):
-                advance()
-            if i < n and source[i] == "." and (
-                i + 1 == n or (source[i + 1] != "." and not is_ident_start(source[i + 1]))
-            ):
-                advance()
-                while i < n and (source[i].isdigit() or source[i] == "_"):
-                    advance()
-            if i + 1 < n and source[i] in "eE" and source[i + 1] in "+-":
-                advance(2)
-            while i < n and is_ident_cont(source[i]):
-                advance()
-            tokens.append((source[start:i], start_line, start_col))
-            continue
-
-        if is_ident_start(ch):
-            if ch == "r" and i + 2 < n and source[i + 1] == "#" and is_ident_start(source[i + 2]):
-                advance(2)
-            while i < n and is_ident_cont(source[i]):
-                advance()
-            tokens.append((source[start:i], start_line, start_col))
-            continue
-
-        punct = source[i:i + 3]
-        if punct not in JOINT_PUNCT:
-            punct = punct[:2]
-            if punct not in JOINT_PUNCT:
-                punct = ch
-        tokens.append((punct, line, col))
-        advance(len(punct))
-
-    return tokens
-
-
-def check_floor_tokens(tokens: list[tuple[str, int, int]], rel_path: str, errors: list[str]) -> None:
-    count = len(tokens)
-    for idx, (tok, line, col) in enumerate(tokens):
-        tok = tok.removeprefix("r#")
-        if tok in ("todo", "unimplemented") and idx + 1 < count and tokens[idx + 1][0] == "!":
-            errors.append(f"{rel_path}:{line}:{col}: forbidden macro `{tok}!`")
-        if tok == "#" and idx + 1 < count:
-            pos = idx + 1
-            if tokens[pos][0] == "!":
-                pos += 1
-            if (
-                pos + 2 < count
-                and tokens[pos][0] == "["
-                and tokens[pos + 1][0].removeprefix("r#") in ("allow", "expect")
-                and tokens[pos + 2][0] == "("
-            ):
-                errors.append(f"{rel_path}:{line}:{col}: forbidden lint suppression `{tokens[pos + 1][0]}`")
-
-
-Tree = str | tuple["Tree", ...]
-
-
-def item_stream(tokens: list[tuple[str, int, int]]) -> tuple[Tree, ...]:
-    stack: list[list[Tree]] = [[]]
-    for token, _, _ in tokens:
-        if token in ("(", "[", "{"):
-            stack.append([token])
-        elif token in (")", "]", "}") and len(stack) > 1:
-            group = tuple(stack.pop())
-            stack[-1].append(group)
-        else:
-            stack[-1].append(token)
-    return tuple(stack[0])
-
-
-Stream = tuple[Tree, ...]
-Capture = Stream | list["Capture"]
-
-
-Bindings = dict[str, Capture]
-CLOSING = {"(": ")", "[": "]", "{": "}"}
-FRAGMENTS = frozenset(
-    "ident tt item literal lifetime meta expr expr_2021 block pat pat_param path ty stmt vis".split()
-)
-
-
-def spelling(tree: Tree) -> str:
-    if isinstance(tree, str):
-        return tree.removeprefix('"')
-    opener = tree[0]
-    inner = " ".join(map(spelling, tree[1:]))
-    return opener + inner + CLOSING[opener] if opener in CLOSING else inner
-
-
-class Arguments:
-    def __init__(self, trees: Stream, parser: subprocess.Popen[bytes]) -> None:
-        self.trees = trees
-        self.parser = parser
-        self.ends = [-1]
-        source = bytearray()
-        for i, tree in enumerate(trees):
-            if i:
-                source.extend(b" ")
-            source.extend(spelling(tree).encode("utf-8"))
-            self.ends.append(len(source))
-        self.source = memoryview(source)
-
-    def consume(self, kind: Tree, pos: int) -> int | None:
-        if kind not in FRAGMENTS:
-            raise SystemExit(f"error: unknown module boundary fragment {kind!r}")
-        if pos < len(self.trees):
-            first = self.trees[pos]
-            if isinstance(first, tuple) and first[0] not in CLOSING:
-                if kind == "tt" or kind == first[0] == "vis":
-                    return pos + 1
-                if kind in ("ident", "lifetime"):
-                    return None
-        start = self.ends[pos] + 1
-        text = self.source[start:]
-        if len(text) > 16 * 1024 * 1024:
-            raise SystemExit("error: module boundary fragment exceeds 16 MiB")
-        signal.alarm(15)
-        self.parser.stdin.write(f"{kind} {len(text)}\n".encode("ascii"))
-        self.parser.stdin.write(text)
-        self.parser.stdin.flush()
-        reply = self.parser.stdout.readline(10)
-        signal.alarm(0)
-        if reply == b"-\n":
-            return None
-        if not re.fullmatch(rb"(?:0|[1-9][0-9]{0,7})\n", reply):
-            raise SystemExit("error: invalid module boundary parser reply")
-        consumed = int(reply)
-        if consumed == 0 and kind == "vis":
-            return pos
-        end = start + consumed
-        index = bisect_left(self.ends, end, pos + 1)
-        if not consumed or index == len(self.ends) or self.ends[index] != end:
-            raise SystemExit("error: module boundary parser returned an invalid token boundary")
-        return index
-
-
-def variables(parts: Stream) -> Iterator[str]:
-    for i, token in enumerate(parts):
-        if isinstance(token, tuple):
-            yield from variables(token)
-        elif i and parts[i - 1] == "$":
-            yield token
-
-
-def repetition(parts: Stream, i: int) -> tuple[Tree | None, Tree, int]:
-    if i < len(parts) and parts[i] in ("*", "+", "?"):
-        return None, parts[i], i + 1
-    if i + 1 < len(parts) and parts[i + 1] in ("*", "+"):
-        return parts[i], parts[i + 1], i + 2
-    raise SystemExit("error: incomplete module boundary macro repetition")
-
-
-def spend(budget: Iterator[int]) -> None:
-    if next(budget, None) is None:
-        raise SystemExit("error: module boundary macro expansion limit exceeded")
-
-
-def bind(
-    pattern: Stream, args: Arguments, pos: int, bindings: Bindings, budget: Iterator[int],
-) -> int | None:
-    trees = args.trees
-    i = 0
-    while i < len(pattern):
-        spend(budget)
-        token = pattern[i]
-        i += 1
-        if token != "$":
-            if pos == len(trees):
-                return None
-            arg = trees[pos]
-            if isinstance(token, tuple):
-                if not isinstance(arg, tuple) or token[0] != arg[0]:
-                    return None
-                group = Arguments(arg[1:], args.parser)
-                if bind(token[1:], group, 0, bindings, budget) != len(group.trees):
-                    return None
-            elif token != arg:
-                return None
-            pos += 1
-            continue
-        if i == len(pattern):
-            return None
-        name = pattern[i]
-        if isinstance(name, tuple):
-            sep, op, i = repetition(pattern, i + 1)
-            body = name[1:]
-            rows: list[Bindings] = []
-            while pos < len(trees):
-                start = pos
-                if rows and sep is not None:
-                    if trees[pos] != sep:
-                        break
-                    start += 1
-                row: Bindings = {}
-                end = bind(body, args, start, row, budget)
-                if end is None or end == start:
-                    break
-                rows.append(row)
-                pos = end
-                if op == "?":
-                    break
-            if not rows and op == "+":
-                return None
-            for key in variables(body):
-                bindings[key] = [row[key] for row in rows]
-            continue
-        if i + 2 >= len(pattern) or pattern[i + 1] != ":":
-            return None
-        kind = pattern[i + 2]
-        i += 3
-        end = args.consume(kind, pos)
-        if end is None:
-            return None
-        captured = trees[pos:end]
-        if kind not in ("ident", "tt", "lifetime") and not (
-            len(captured) == 1 and isinstance(captured[0], tuple) and captured[0][0] == kind
-        ):
-            captured = ((kind, *captured),)
-        bindings[name] = captured
-        pos = end
-    return pos
-
-
-def transcribe(parts: Stream, bindings: dict[str, Capture] | None, budget: Iterator[int]) -> Iterator[Tree]:
-    i = 0
-    while i < len(parts):
-        spend(budget)
-        token = parts[i]
-        i += 1
-        if isinstance(token, tuple):
-            yield tuple(transcribe(token, bindings, budget))
-        elif token != "$" or bindings is None or i == len(parts):
-            yield token
-        elif isinstance(parts[i], tuple):
-            body = parts[i][1:]
-            sep, _, i = repetition(parts, i + 1)
-            repeated = {
-                key: value for key in variables(body)
-                if isinstance(value := bindings.get(key), list)
-            }
-            for index, row in enumerate(zip(*repeated.values(), strict=True)):
-                if index and sep is not None:
-                    yield sep
-                yield from transcribe(body, bindings | dict(zip(repeated, row)), budget)
-        else:
-            value = bindings.get(parts[i])
-            if isinstance(value, tuple):
-                yield from transcribe(value, None, budget)
-                i += 1
-            else:
-                yield token
-
-
-def declarations(items: Iterator[Tree] | Stream) -> Iterator[Tree]:
-    for item in items:
-        if isinstance(item, tuple) and item[0] in ("item", "vis"):
-            yield from declarations(item[1:])
-        else:
-            yield item
-
-
-def macro_items(rules: Stream, args: Arguments, budget: Iterator[int]) -> Stream:
-    for i in range(1, len(rules) - 2):
-        spend(budget)
-        matcher, arrow, output = rules[i:i + 3]
-        if arrow != "=>" or not isinstance(matcher, tuple) or not isinstance(output, tuple):
-            continue
-        bindings: Bindings = {}
-        if bind(matcher[1:], args, 0, bindings, budget) == len(args.trees):
-            return tuple(declarations(transcribe(output[1:], bindings, budget)))
-    raise SystemExit("error: no matching module boundary macro arm")
-
-
-MacroPath = tuple[str, ...]
-MacroImport = tuple[MacroPath, str, bool]
-
-
-def local_macro_imports(items: Stream, start: int) -> Iterator[MacroImport]:
-    pending: list[tuple[Stream, int, MacroPath]] = [(items, start, ())]
-    while pending:
-        group, i, prefix = pending.pop()
-        if not prefix and i + 1 < len(group) and group[i] == "$" and group[i + 1] == "crate":
-            i += 1
-        path = list(prefix)
-        while i < len(group):
-            source = group[i]
-            if isinstance(source, tuple):
-                if source[0] == "{":
-                    base = tuple(path)
-                    pending.extend(
-                        (source, j, base) for j in range(1, len(source))
-                        if j == 1 or source[j - 1] == ","
-                    )
-                break
-            if not is_ident_start(source[0]):
-                break
-            i += 1
-            if i < len(group) and group[i] == "::":
-                path.append(source.removeprefix("r#"))
-                i += 1
-                continue
-            module_only = bool(path) and source == "self"
-            if not module_only:
-                path.append(source.removeprefix("r#"))
-            alias = path[-1]
-            if i + 1 < len(group) and group[i] == "as":
-                alias = group[i + 1]
-                i += 2
-            if i < len(group) and group[i] not in (",", ";"):
-                break
-            if isinstance(alias, str) and alias != "_":
-                yield tuple(path), alias.removeprefix("r#"), module_only
-            break
-
-
-class LocalMacros:
-    def __init__(self, module: str) -> None:
-        self.module = module
-        self.textual: dict[str, Stream] = {}
-        self.exports: dict[str, Stream] = {}
-        self.modules = {"self": "self", "crate": "crate", "super": "crate"}
-        self.waiting: dict[str, list[MacroImport]] = {}
-
-    def local_path(self, path: MacroPath) -> MacroPath:
-        name = path[0]
-        for i in range(1, len(path)):
-            scope = self.modules.get(name)
-            if scope is None:
-                return path[i - 1:]
-            if scope == "crate":
-                if path[i] != self.module:
-                    return ()
-                name = "self"
-            else:
-                name = path[i]
-        return (name,)
-
-    def exported(self, path: MacroPath) -> Stream | None:
-        local = self.local_path(path)
-        return self.exports.get(local[0]) if len(local) == 1 else None
-
-    def bind_import(self, path: MacroPath, alias: str, module_only: bool, rules: Stream | None) -> None:
-        pending = [(path, alias, module_only or rules is not None)]
-        if rules is not None:
-            self.exports[alias] = rules
-            pending.extend(self.waiting.pop(alias, ()))
-        while pending:
-            path, alias, module_only = pending.pop()
-            path = self.local_path(path)
-            if not path:
-                continue
-            name = path[0]
-            self.waiting.setdefault(name, []).append((path, alias, module_only))
-            if len(path) > 1:
-                continue
-            changed = False
-            if name in self.modules and alias not in self.modules:
-                self.modules[alias] = self.modules[name]
-                changed = True
-            if not module_only and name in self.exports and alias not in self.exports:
-                self.exports[alias] = self.exports[name]
-                changed = True
-            if changed:
-                pending.extend(self.waiting.pop(alias, ()))
-
-    def actions(self, items: Stream) -> list[tuple[str, MacroPath, Tree]]:
-        definitions: dict[str, Stream] = {}
-        actions: list[tuple[str, MacroPath, Tree]] = []
-        for i, token in enumerate(items):
-            if token == "use":
-                for path, alias, module_only in local_macro_imports(items, i + 1):
-                    rules = None
-                    if not module_only and len(path) == 1:
-                        rules = definitions.get(path[0], self.textual.get(path[0]))
-                        if rules is None:
-                            actions.append(("use", path, alias))
-                    self.bind_import(path, alias, module_only, rules)
-            if token != "!" or i == 0 or i + 1 == len(items):
-                continue
-            name, target = items[i - 1], items[i + 1]
-            if not isinstance(name, str) or not is_ident_start(name[0]):
-                continue
-            if name == "macro_rules" and isinstance(target, str) and i + 2 < len(items):
-                body = items[i + 2]
-                if isinstance(body, tuple):
-                    key = target.removeprefix("r#")
-                    definitions[key] = body
-                    actions.append(("define", (key,), body))
-            elif isinstance(target, tuple):
-                start = i - 1
-                while start >= 2 and items[start - 1] == "::" and isinstance(items[start - 2], str):
-                    if not is_ident_start(items[start - 2][0]):
-                        break
-                    start -= 2
-                if start and items[start - 1] == "::":
-                    continue
-                path = tuple(part.removeprefix("r#") for part in items[start:i:2])
-                actions.append(("call", path, target))
-        return actions
-
-
-def declaration_streams(
-    root: Stream, module: str, limit: int, parser: subprocess.Popen[bytes],
-) -> Iterator[Stream]:
-    budget = iter(range(limit))
-    macros = LocalMacros(module)
-    yield root
-    pending = macros.actions(root)
-    while pending:
-        pending.reverse()
-        deferred: list[tuple[str, MacroPath, Tree]] = []
-        while pending:
-            action = pending.pop()
-            kind, path, target = action
-            name = path[0]
-            if isinstance(target, str):
-                if name in macros.textual:
-                    macros.bind_import(path, target, False, macros.textual[name])
-                else:
-                    deferred.append(action)
-                continue
-            if kind == "define":
-                macros.textual[name] = target
-                deferred.append(action)
-                continue
-            rules = macros.textual.get(name) if len(path) == 1 else None
-            if rules is None:
-                rules = macros.exported(path)
-            if rules is None:
-                deferred.append(action)
-                continue
-            items = macro_items(rules, Arguments(target[1:], parser), budget)
-            yield items
-            pending.extend(reversed(macros.actions(items)))
-        if not any(kind == "call" and macros.exported(path) is not None for kind, path, _ in deferred):
-            return
-        macros.textual.clear()
-        pending = deferred
-
-
-def collect_private_children(
-    tokens: list[tuple[str, int, int]], children: set[str], parser: subprocess.Popen[bytes], module: str,
-) -> None:
-    root = item_stream(tokens)
-    public: set[str] = set()
-    for items in declaration_streams(root, module, 128 * len(tokens), parser):
-        for i, token in enumerate(items):
-            if token != "mod" or i + 1 == len(items):
-                continue
-            name = items[i + 1]
-            if not isinstance(name, str) or not is_ident_start(name[0]):
-                continue
-            if i and items[i - 1] == "pub":
-                if items is root:
-                    public.add(name.removeprefix("r#"))
-            else:
-                children.add(name.removeprefix("r#"))
-    children.difference_update(public)
-
-
-def collect_private_submodules(parser: subprocess.Popen[bytes]) -> dict[str, set[str]]:
-    src = ROOT / "src"
-    private: dict[str, set[str]] = {}
-    for entry in sorted(src.iterdir()):
-        if not entry.is_dir() or entry.name == "bin":
-            continue
-        mod_rs = entry / "mod.rs"
-        if not mod_rs.is_file():
-            continue
-        candidates: set[str] = set()
-        for child in entry.iterdir():
-            if child.is_file() and child.suffix == ".rs" and child.name != "mod.rs":
-                candidates.add(child.stem)
-            elif child.is_dir() and (child / "mod.rs").is_file():
-                candidates.add(child.name)
-        tokens = tokenize_rust(mod_rs.read_text(encoding="utf-8"), str(mod_rs.relative_to(ROOT)), [])
-        collect_private_children(tokens, candidates, parser, entry.name)
-        if candidates:
-            private[entry.name] = candidates
-    return private
-
-
-def file_module_path(rel_path: str) -> list[str]:
-    parts = list(Path(rel_path).with_suffix("").parts)
-    if parts and parts[0] == "src":
-        parts = parts[1:]
-    if parts in (["lib"], ["engine"], ["main"]):
-        return []
-    if parts and parts[-1] == "mod":
-        parts = parts[:-1]
-    return parts
-
-
-def resolve_path(segs: list[str], cur_mod: list[str], is_use: bool, in_core_src: bool) -> list[str] | None:
-    if not segs:
-        return None
-    head = segs[0]
-    if head in ("crabinary", "crabinary_engine"):
-        return segs[1:]
-    if head == "crate":
-        return segs[1:] if in_core_src else None
-    if head == "self":
-        return cur_mod + segs[1:] if in_core_src else None
-    if head == "super":
-        if not in_core_src:
-            return None
-        base = list(cur_mod)
-        idx = 0
-        while idx < len(segs) and segs[idx] == "super":
-            if not base:
-                return None
-            base.pop()
-            idx += 1
-        return base + segs[idx:]
-    if is_use and not cur_mod:
-        return segs
-    return None
-
-
-def parse_use_tree(
-    tokens: list[tuple[str, int, int]],
-    idx: int,
-    prefix: list[str],
-    out: list[tuple[list[str], int, int]],
-) -> int:
-    n = len(tokens)
-    cur = list(prefix)
-    start_line, start_col = (tokens[idx][1], tokens[idx][2]) if idx < n else (0, 0)
-    while idx < n:
-        tok, _, _ = tokens[idx]
-        if tok == "{":
-            idx += 1
-            while idx < n and tokens[idx][0] not in ("}", ";"):
-                idx = parse_use_tree(tokens, idx, cur, out)
-                if idx < n and tokens[idx][0] == ",":
-                    idx += 1
-            if idx < n and tokens[idx][0] == "}":
-                idx += 1
-            return idx
-        if tok == "::":
-            idx += 1
-            continue
-        if tok in (",", ";", "}"):
-            if cur:
-                out.append((cur, start_line, start_col))
-            return idx
-        if tok == "as":
-            if cur:
-                out.append((cur, start_line, start_col))
-            idx += 1
-            while idx < n and tokens[idx][0] not in (",", ";", "}"):
-                idx += 1
-            return idx
-        if tok == "*":
-            out.append((cur + ["*"], start_line, start_col))
-            idx += 1
-            continue
-        if is_ident_start(tok[0]):
-            cur.append(tok.removeprefix("r#"))
-            idx += 1
-            continue
-        idx += 1
-    if cur:
-        out.append((cur, start_line, start_col))
-    return idx
-
-
-def check_module_boundaries(
-    tokens: list[tuple[str, int, int]],
-    rel_path: str,
-    private_subs: dict[str, set[str]],
-    errors: list[str],
-) -> None:
-    in_core_src = rel_path.startswith("src/")
-    parts = Path(rel_path).parts
-    owning_mod = parts[1] if in_core_src and len(parts) >= 3 and parts[1] != "bin" else None
-    cur_mod = file_module_path(rel_path) if in_core_src else []
-
-    def inspect(segs: list[str], line: int, col: int, is_use: bool) -> None:
-        if segs and segs[0] in ("serde", "sonic_rs") and owning_mod != "lsp":
-            errors.append(
-                f"{rel_path}:{line}:{col}: `{segs[0]}` is restricted to `src/lsp/`"
-            )
-            return
-        resolved = resolve_path(segs, cur_mod, is_use, in_core_src)
-        if not resolved or len(resolved) < 2:
-            return
-        mod_name, member = resolved[0], resolved[1]
-        if mod_name == owning_mod:
-            return
-        if member in private_subs.get(mod_name, set()):
-            errors.append(
-                f"{rel_path}:{line}:{col}: deep import into private submodule `crate::{mod_name}::{member}`"
-            )
-
-    n = len(tokens)
-    i = 0
-    while i < n:
-        tok, line, col = tokens[i]
-        if tok == "use" and i + 1 < n and tokens[i + 1][0] != "<":
-            i += 1
-            if tokens[i][0] == "::":
-                i += 1
-            expanded: list[tuple[list[str], int, int]] = []
-            i = parse_use_tree(tokens, i, [], expanded)
-            for segs, sl, sc in expanded:
-                inspect(segs, sl, sc, True)
-            if i < n and tokens[i][0] == ";":
-                i += 1
-            continue
-        tok = tok.removeprefix("r#")
-        if tok in ("crate", "crabinary", "crabinary_engine", "self", "super", "serde", "sonic_rs") and i + 2 < n and tokens[i + 1][0] == "::":
-            segs = [tok]
-            j = i + 1
-            while j + 1 < n and tokens[j][0] == "::" and is_ident_start(tokens[j + 1][0][0]):
-                segs.append(tokens[j + 1][0].removeprefix("r#"))
-                j += 2
-            inspect(segs, line, col, False)
-            i = j
-            continue
-        i += 1
-
-
-def check_direct_module_visibility(errors: list[str], parser: subprocess.Popen[bytes]) -> None:
-    direct = (
-        "pub(crate) mod stats { pub fn median() {} } "
-        "pub mod api { pub mod r#stats {} } "
-        "const _: &str = stringify!(pub mod stats {}); "
-        "const _: &str = stringify![pub mod stats {}]; "
-        "pub mod r#visible;"
-    )
-    macro = "macro_rules! define { () => { mod r#stats { pub fn median() {} } } } define!();"
-    imports = tokenize_rust(
-        "pub mod measurement; use measurement::stats::median; "
-        "pub fn run() { median(); crate::measurement::visible::run(); }",
-        "src/lib.rs",
-        errors,
-    )
-    for source, children in (
-        (direct, {"visible"}),
-        (macro, set()),
-        ("macro_rules! m { () => { pub mod stats; } } m!();", {"stats"}),
-        ("macro_rules! m { ($i:item) => { $i } } m! { pub(crate) mod stats {} }", set()),
-    ):
-        declarations = tokenize_rust(source, "src/measurement/mod.rs", errors)
-        collect_private_children(declarations, children, parser, "measurement")
-        findings: list[str] = []
-        check_module_boundaries(imports, "src/lib.rs", {"measurement": children}, findings)
-        if len(findings) != 1 or not findings[0].endswith(
-            "deep import into private submodule `crate::measurement::stats`"
-        ):
-            errors.append(f"{source}: expected only a deep import into measurement::stats, got {findings}")
-
-    for source in (
-        "pub fn stats() {} pub mod api { mod stats {} }",
-        "macro_rules! m { () => { pub mod api { mod stats {} } } } m!(); pub fn stats() {}",
-        "macro_rules! m { () => { pub fn f() { mod stats {} } } } m!(); pub fn stats() {}",
-        "const S: &str = stringify!(mod stats); pub fn stats() {}",
-        "macro_rules! m { (mod stats) => { pub fn stats() {} } } m!(mod stats);",
-        "macro_rules! m { (a) => { mod stats {} }; (b) => { pub fn stats() {} } } m!(b);",
-        "macro_rules! m { () => { mod stats {} } } pub fn stats() {}",
-    ):
-        children: set[str] = set()
-        collect_private_children(
-            tokenize_rust(source, "src/measurement/mod.rs", errors), children, parser, "measurement"
-        )
-        for consumer in ("use measurement::stats;", "crate::measurement::stats();"):
-            findings = []
-            check_module_boundaries(
-                tokenize_rust(consumer, "src/lib.rs", errors), "src/lib.rs",
-                {"measurement": children}, findings,
-            )
-            if findings:
-                errors.append(f"{source}: {consumer} must name the function, got {findings}")
-
-
-def pinned_fragment_child_imports() -> Iterator[tuple[bool, str]]:
-    direct = "pub(crate) mod stats { pub fn median() {} }"
-    nested = "pub mod api { mod stats {} } pub fn stats() {}"
-    for matcher, argument in (
-        ("$t:ty { $n:ident }", "u8 { name }"),
-        ("$t:ty { $n:ident }", "Vec<u8> { name }"),
-        ("$t:path { $n:ident }", "std::mem { name }"),
-        ("$e:expr", "|x,y| x+y"),
-        ("$e:expr => $n:ident", '|x,y| x != y && x <= y => name'),
-        ("$t:ty { $n:ident }", "&'é mut Vec<u8> { r#type }"),
-        ("$s:literal, $c:literal, $l:lifetime", """r#"é"#, 'ß', 'a"""),
-        ("$op:tt, $n:ident", ">>=, name"),
-        ("$v:vis fn $n:ident", "fn name"),
-        ("$v:vis fn $n:ident", "pub(crate) fn name"),
-    ):
-        for deny, selected, fallback in ((True, direct, nested), (False, nested, direct)):
-            yield deny, (
-                f"macro_rules! m {{ ({matcher}) => {{ {selected} }}; "
-                f"($($rest:tt)*) => {{ {fallback} }} }} m!({argument});"
-            )
-
-    repeat = (
-        "macro_rules! m { ($($e:expr => $t:ty { $n:ident });+) => { "
-        "$(pub(crate) mod $n { pub fn median() {} })+ }; ($($rest:tt)*) => {} } "
-    )
-    forward = (
-        "macro_rules! emit { (u8 { $n:ident }) => {}; "
-        "($t:ty { $n:ident }) => { pub(crate) mod $n { pub fn median() {} } } } "
-        "macro_rules! m { ($t:ty, $n:ident) => { emit!($t { $n }); } } "
-    )
-    for deny, name, extra in ((True, "r#stats", ""), (False, "other", "pub fn stats() {}")):
-        yield deny, repeat + f"m!(0 => u8 {{ first }}; |x,y| x+y => Vec<u8> {{ {name} }}); {extra}"
-        yield deny, forward + f"m!(u8, {name}); {extra}"
-
-
-def resolve_local_macro_aliases() -> Iterator[tuple[bool, str]]:
-    direct = "pub(crate) mod stats { pub fn median() {} }"
-    nested = "pub mod api { mod stats {} } pub fn stats() {}"
-    for deny, selected, other in ((True, direct, nested), (False, nested, direct)):
-        define = f"macro_rules! define {{ () => {{ {selected} }} }}"
-        shadow = f"macro_rules! define {{ () => {{ {other} }} }}"
-        for invocation in (
-            "pub(crate) use define as emit; emit!();",
-            "pub(crate) use define as first; use first as emit; emit!();",
-            "pub(crate) use {define as emit}; emit!();",
-            "use define as r#emit; emit!();",
-            "use {std::fmt, {r#define as first, first as emit,}}; r#emit!();",
-            "emit!(); use first as emit; use define as first;",
-            "use define as emit; self::emit!();",
-            f"use define as emit; {shadow} emit!();",
-            f"macro_rules! forward {{ () => {{ define!(); }} }} forward!(); {shadow}",
-        ):
-            yield deny, f"{define} {invocation}"
-        yield deny, (
-            f"macro_rules! define {{ ($t:ty) => {{ {selected} }}; ($($rest:tt)*) => {{ {other} }} }} "
-            "use define as emit; emit!(Vec<u8>);"
-        )
-    unused = f"macro_rules! define {{ () => {{ {direct} }} }}"
-    for source in (
-        "use define as emit; mod api { super::emit!(); }",
-        "use define as emit; fn f() { emit!(); }",
-        "use define as emit; const S: &str = stringify!(emit!());",
-        "pub fn capture<T>() -> impl Copy + use<T> { 0u8 }",
-        "mod api { macro_rules! define { () => {} } pub(crate) use define; } "
-        "use api::{define as emit}; emit!();",
-        "mod api { macro_rules! define { () => {} } pub(crate) use define; } api::define!();",
-    ):
-        yield False, f"{unused} {source} pub fn stats() {{}}"
-
-
-def third_local_macro_namespaces() -> Iterator[tuple[bool, str]]:
-    direct = "pub(crate) mod stats { pub fn median() {} }"
-    nested = "pub mod api { mod stats {} } pub fn stats() {}"
-    for deny, selected, other in ((True, direct, nested), (False, nested, direct)):
-        define = f"macro_rules! define {{ () => {{ {selected} }} }}"
-        yield deny, (
-            f"macro_rules! install {{ () => {{ {define} }} }} "
-            "macro_rules! publish { () => { pub(crate) use install as init; } } "
-            "crate::measurement::init!(); pub(crate) use define as emit; "
-            "crate::measurement::emit!(); publish!();"
-        )
-        forward = (
-            "macro_rules! forward { () => { use $crate::measurement::emit as run; run!(); } } "
-            "macro_rules! publish { () => { pub(crate) use define as emit; } } forward!();"
-        )
-        for invocation in (
-            "pub(crate) use define; crate::measurement::define!();",
-            "pub(crate) use define as emit; super::measurement::emit!();",
-            "pub(crate) use define; use crate::measurement::define as emit; emit!();",
-            "pub(crate) use define as emit; macro_rules! forward { () => { "
-            "use $crate::measurement::emit as run; run!(); } } forward!();",
-            "macro_rules! publish { () => { pub(crate) use define as emit; } } "
-            "crate::measurement::emit!(); publish!();",
-            f"{forward} publish!();",
-            f"{forward} macro_rules! run {{ () => {{ {other} }} }} publish!();",
-            "macro_rules! route { () => { define!(); } } "
-            "macro_rules! publish { () => { pub(crate) use route as emit; use $crate::measurement as here; } } "
-            f"here::emit!(); macro_rules! define {{ () => {{ {other} }} }} publish!();",
-            "pub(crate) use define as emit; use crate::measurement as here; here::emit!();",
-            "pub(crate) use define as emit; use crate::measurement::{self as here}; here::emit!();",
-            "pub(crate) use define as emit; use here::emit as first; use first as run; "
-            "use super::{r#measurement::{self as r#here}}; r#run!();",
-            "use define as Emit; pub struct Marker; use Marker as Emit; Emit!(); pub fn keep(_: Emit) {}",
-            "pub struct Marker; use Marker as Emit; use define as Emit; Emit!(); pub fn keep(_: Emit) {}",
-            f"use define as emit; macro_rules! define {{ () => {{ {other} }} }} self::emit!();",
-            f"macro_rules! emit {{ () => {{ {other} }} }} macro_rules! emit {{ () => {{ {selected} }} }} emit!();",
-        ):
-            yield deny, f"{define} {invocation}"
-    unused = f"macro_rules! define {{ () => {{ {direct} }} }} pub(crate) use define as emit;"
-    yield False, f"{unused} pub fn stats() {{}}"
-    yield False, (
-        f"{unused} mod other {{ macro_rules! emit {{ () => {{ pub fn stats() {{}} }} }} pub(crate) use emit; }} "
-        "use crate::measurement::other as here; here::emit!();"
-    )
-
-
-def contract_macro_child_imports(errors: list[str], parser: subprocess.Popen[bytes]) -> None:
-    child = "pub(crate) mod stats { pub fn median() {} }"
-    function = "pub fn stats() {}"
-    repeat = "macro_rules! m { ($($n:ident),*) => { $( pub(crate) mod stats { pub fn $n() {} } )* } }"
-    cases = [
-        (True, f"macro_rules! m {{ (($x:ident)) => {{ {child} }} }} m!((x));"),
-        (True, "macro_rules! m { ($n:ident) => { pub(crate) mod $n { pub fn median() {} } } } m!(stats);"),
-        (True, "macro_rules! m { ([$i:item]) => { $i } } m!([pub(crate) mod r#stats {}]);"),
-        (True, "macro_rules! m { ($($n:ident),+) => { $(mod $n {})+ } } m!(first, stats);"),
-        (True, f"{repeat} m!(median);"),
-        (False, f"{repeat} m!(); {function}"),
-        (False, "macro_rules! m { ($($n:ident),* ; $($stats:ident),*) => { "
-                "$(pub(crate) mod stats { pub fn $n() {} })* $(pub fn $stats() {})* } } m!(; stats);"),
-        (True, "macro_rules! emit { ($i:item) => { $i } } "
-               "macro_rules! m { ($n:ident) => { emit! { pub(crate) mod $n {} } } } m!(stats);"),
-        (False, "macro_rules! m { ($a:item $b:item) => { pub mod api { $a } $b } } "
-                "m! { mod stats {} pub fn stats() {} }"),
-        (False, "macro_rules! m { ($n:ident, $i:item) => { pub fn $n() {} pub mod api { $i } } } "
-                "m!(stats, mod stats {});"),
-        (False, "macro_rules! m { ($a:item $b:item) => { $a } } m! { pub fn stats() {} mod stats {} }"),
-        (False, 'const S: &str = r#"pub(crate) mod stats {}"#; pub fn stats() {}'),
-    ]
-    for api, internal in (
-        ('"api"', '"internal"'), ('r#"api"#', 'r#"internal"#'), ('b"a"', 'b"b"'),
-        ('c"a"', 'c"b"'), ("'a'", "'b'"), ("b'a'", "b'b'"),
-    ):
-        arms = f"({api}) => {{ {function} }}; ({internal}) => {{ {child} }}"
-        cases.append((True, f"macro_rules! m {{ {arms} }} m!({internal});"))
-        cases.append((False, f"macro_rules! m {{ {arms} }} m!({api});"))
-    forward = "macro_rules! m { ($a:item $b:item) => { pub mod api { $a } $b } }"
-    for first in ("use std::{fmt};", "pub const N: u8 = { 42 };"):
-        cases.append((True, f"{forward} m! {{ {first} {child} }}"))
-        cases.append((False, f"{forward} m! {{ {first} {function} }}"))
-    for matcher, argument in (
-        ("$n:literal", "42"),
-        ("$n:literal", "-12_345i64"),
-        ("$n:tt", "3.14e-2f64"),
-        ("$t:ty", "Vec<u8>"),
-        ("$p:path", "std::mem"),
-        ("$meta:meta $i:item", 'doc = "example" mod ignored {}'),
-    ):
-        cases.append((True, f"macro_rules! m {{ ({matcher}) => {{ {child} }} }} m!({argument});"))
-        cases.append((False, f"macro_rules! m {{ ({matcher}) => {{ pub mod api {{ {child} }} }} }} "
-                             f"m!({argument}); {function}"))
-    for kind, value in (("ty", "Result<u8, Vec<u8>>"), ("path", "std::mem"), ("expr", "1 + f(2, 3)")):
-        arms = f"($x:{kind}, $n:ident) => {{ mod $n {{ pub fn median() {{}} }} }}"
-        cases.append((True, f"macro_rules! m {{ {arms} }} m!({value}, r#stats);"))
-        cases.append((False, f"macro_rules! m {{ {arms} }} m!({value}, other); {function}"))
-    for kind, value in (("literal", "-0x2a_i32"), ("tt", "3.14e-2f64")):
-        emit = f"macro_rules! m {{ ($x:{kind}, $n:ident) => {{ mod $n {{ pub fn median() {{}} }} }} }}"
-        cases.append((True, f"{emit} m!({value}, stats);"))
-        cases.append((False, f"{emit} m!({value}, other); {function}"))
-    cases.append((False, 'macro_rules! m { ($m:meta $i:item) => { pub fn stats() {} } } '
-                         'm!(doc = "example" mod stats {});'))
-    routed = f"macro_rules! m {{ ($x:expr) => {{ {function} }}; ($x:expr, internal) => {{ {child} }} }}"
-    cases.append((True, f"{routed} m!(1 + 2, internal);"))
-    cases.append((False, f"{routed} m!(1 + 2);"))
-    compare = "macro_rules! m { ($x:expr => $n:ident) => { mod $n { pub fn median() {} } } }"
-    cases.append((True, f"{compare} m!(a == b => stats);"))
-    cases.append((False, f"{compare} m!(a == b => other); {function}"))
-    cases.append((True, f"{forward} m! {{ const B: bool = 1 < 2; {child} }}"))
-    cases.append((False, f"{forward} m! {{ const B: bool = 1 < 2; {function} }}"))
-    numeric = f"macro_rules! m {{ (42) => {{ {function} }}; ($n:literal) => {{ {child} }} }}"
-    cases.append((False, f"{numeric} m!(42);"))
-    cases.append((True, f"{numeric} m!(42u32);"))
-    repeated = "macro_rules! m { ($($t:ty => $n:ident);*) => { $(mod $n { pub fn median() {} })* } }"
-    cases.append((True, f"{repeated} m!(Vec<u8> => first; Result<u8, u8> => stats);"))
-    cases.append((False, f"{repeated} m!(); {function}"))
-    for kind, accepted, rejected in (
-        ("path", "std::mem", "42"),
-        ("path", "::std::r#mem", 'r#"raw"#'),
-        ("path", "Vec<u8>", "foo + 1"),
-        ("path", "crate::api", "foo.bar"),
-        ("ty", "Vec<u8>", "1 + 2"),
-        ("ty", "&'a mut [u8]", "false"),
-        ("ty", "Result<u8, Vec<u8>>", "Vec<u8> + 2"),
-        ("ty", "(u8, u16)", "value.field"),
-        ("ident", "r#type", "_"),
-        ("ident", "true", "'label"),
-        ("literal", 'r#"raw"#', "r#raw"),
-        ("literal", "false", "false + 1"),
-        ("literal", "'x'", "'x"),
-        ("lifetime", "'static", "name"),
-        ("lifetime", "'a", "'a'"),
-        ("expr", "1 + f(2, 3)", "let x"),
-        ("expr", "a == b", "a b"),
-        ("expr", "const { 42 }", "Vec<u8>"),
-        ("expr_2021", "true", "const { 42 }"),
-        ("expr_2021", 'r#"raw"#', "_"),
-    ):
-        emission = f"macro_rules! m {{ ($x:{kind}) => {{ {function} }}; ({rejected}) => {{ {child} }} }}"
-        cases.append((True, f"{emission} m!({rejected});"))
-        cases.append((False, f"{emission} m!({accepted});"))
-        competing = f"macro_rules! m {{ ($x:{kind}) => {{ {function} }}; ({accepted}) => {{ {child} }} }}"
-        cases.append((False, f"{competing} m!({accepted});"))
-    cases.append((True, f"macro_rules! m {{ ($p:pat) => {{ {function} }}; (x + 1) => {{ {child} }} }} m!(x + 1);"))
-    cases.append((True, "macro_rules! m { (($x:ty), $n:ident) => { pub fn $n() {} }; "
-                        "((1 + 2), $n:ident) => { #[cfg(any())] pub(super) mod $n {} } } m!((1 + 2), r#stats);"))
-    cases.extend(pinned_fragment_child_imports())
-    cases.extend(resolve_local_macro_aliases())
-    cases.extend(third_local_macro_namespaces())
-    for deny, source in cases:
-        children: set[str] = set()
-        collect_private_children(
-            tokenize_rust(source, "src/measurement/mod.rs", errors), children, parser, "measurement"
-        )
-        consumers = (
-            "use measurement::stats;",
-            "use measurement::stats as internal;",
-            "use measurement::stats::median; pub fn call(){median();}",
-            "pub fn call(){crate::measurement::stats::median();}",
-        ) if deny else (
-            "use measurement::stats; pub fn call(){stats();}",
-            "use measurement::stats as public_fn; pub fn call(){public_fn();}",
-            "pub fn call(){crate::measurement::stats();}",
-        )
-        for consumer in consumers:
-            findings: list[str] = []
-            check_module_boundaries(
-                tokenize_rust(consumer, "src/lib.rs", errors), "src/lib.rs",
-                {"measurement": children}, findings,
-            )
-            if len(findings) != int(deny) or any(
-                not finding.endswith("deep import into private submodule `crate::measurement::stats`")
-                for finding in findings
-            ):
-                errors.append(f"{source}: {consumer} expected deny={deny}, got {findings}")
-
-
-def check_engine_imports(private: dict[str, set[str]], errors: list[str]) -> None:
-    for path, prefix in (
-        ("src/engine.rs", ""),
-        ("src/lib.rs", ""),
-        ("src/engine.rs", "crate::"),
-        ("tests/client.rs", "crabinary::"),
-        ("adapters/rustc-1-100/src/lib.rs", "crabinary_engine::"),
-    ):
-        imports = f"use {prefix}plan::{{manifest::Target, BuildPlan}};"
-        if prefix:
-            imports += f" fn f() {{ {prefix}plan::manifest::f(); {prefix}plan::BuildPlan::new(); }}"
-        findings: list[str] = []
-        check_module_boundaries(tokenize_rust(imports, path, errors), path, private, findings)
-        if len(findings) != (2 if prefix else 1) or any(
-            not finding.endswith("deep import into private submodule `crate::plan::manifest`")
-            for finding in findings
-        ):
-            errors.append(f"{path}: expected rejection of only plan::manifest, got {findings}")
-
-
-def main(parser: subprocess.Popen[bytes]) -> int:
-    errors: list[str] = []
-    check_direct_module_visibility(errors, parser)
-    contract_macro_child_imports(errors, parser)
-    private_subs = collect_private_submodules(parser)
-    check_engine_imports(private_subs, errors)
-    for scan_dir in SCAN_DIRS:
-        if not scan_dir.is_dir():
-            continue
-        for dirpath, _, filenames in os.walk(scan_dir):
-            for name in sorted(filenames):
-                if not name.endswith(".rs"):
-                    continue
-                path = Path(dirpath) / name
-                rel_path = path.relative_to(ROOT).as_posix()
-                source = path.read_text(encoding="utf-8")
-                tokens = tokenize_rust(source, rel_path, errors)
-                check_floor_tokens(tokens, rel_path, errors)
-                check_module_boundaries(tokens, rel_path, private_subs, errors)
-    if errors:
-        for msg in sorted(errors):
-            print(msg, file=sys.stderr)
-        return 1
-    return 0
-
-
-def timed_out(signum: int, frame: object) -> None:
-    raise SystemExit("error: module boundary parser timed out")
-
-
-adapter = Path(os.environ.get("CRABINARY_BOUNDARY_ADAPTER", ""))
-if not adapter.is_absolute():
-    sys.exit("error: CRABINARY_BOUNDARY_ADAPTER must name an absolute executable")
-signal.signal(signal.SIGALRM, timed_out)
-try:
-    with subprocess.Popen(
-        [adapter, "--boundary-fragments"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-        stderr=subprocess.DEVNULL,
-    ) as parser:
-        try:
-            status = main(parser)
-            signal.alarm(15)
-            parser.stdin.close()
-            if parser.stdout.read(1) or parser.wait() != 0:
-                sys.exit("error: module boundary parser failed at shutdown")
-            signal.alarm(0)
-        finally:
-            if parser.poll() is None:
-                parser.kill()
-except OSError as error:
-    sys.exit(f"error: module boundary parser I/O failed: {error}")
-sys.exit(status)
-PY
-
-if [ -d models ]; then
-    for spec in models/*.tla; do
-        [ -e "$spec" ] || continue
-        if ! command -v tlc >/dev/null 2>&1; then
-            echo "error: tlc is required on PATH to verify $spec" >&2
-            exit 1
-        fi
-        name=$(basename "$spec" .tla)
-        cfg="models/$name.cfg"
-        meta=$(mktemp -d "${TMPDIR:-/tmp}/crabinary-tlc-$name.XXXXXXXX")
-        if [ -f "$cfg" ]; then
-            tlc -cleanup -metadir "$meta" -config "$cfg" "$spec"
-        else
-            tlc -cleanup -metadir "$meta" "$spec"
-        fi
+cargo_home=${CARGO_HOME:-$HOME/.cargo}
+[ ! -x "$cargo_home/bin/rustup" ] || PATH=$cargo_home/bin:$PATH
+
+stage=$(cat crates/gate/stage 2>/dev/null && echo .)
+case $stage in
+    S[0-9]. | S10.) CHECK_STAGE=${stage#S} && CHECK_STAGE=${CHECK_STAGE%.} ;;
+    *) abort 'crates/gate/stage is missing or invalid' ;;
+esac
+export CHECK_STAGE
+
+selected=
+if [ $# -eq 0 ] || [ "$*" = full ]; then
+    for row in $rows; do
+        [ "$CHECK_STAGE" -ge "$(first_stage "$row")" ] || continue
+        case ${1:-default}:$row in
+            default:audit | default:gate-full | default:cost) ;;
+            *) selected="$selected $row" ;;
+        esac
+    done
+else
+    for row in "$@"; do
+        case " $rows " in *" $row "*) ;; *) usage ;; esac
+        # Row models is defined before S1: it counts an empty set.
+        [ "$row" = models ] || [ "$CHECK_STAGE" -ge "$(first_stage "$row")" ] ||
+            abort "row $row starts at S$(first_stage "$row")"
+        selected="$selected $row"
     done
 fi
+
+# Rows that start gate run gate-build first.
+for row in $selected; do
+    case $row in
+        manifests | floor | sloplint | test | gate-slice | gate-full | cost)
+            selected="$selected gate-build"
+            break
+            ;;
+    esac
+done
+
+CHECK_WORK=$(mktemp -d "${TMPDIR:-/tmp}/crabinary-check.XXXXXX") || abort 'mktemp failed'
+export CHECK_WORK
+row_pid=
+watch_pid=
+trap 'kill_session "$row_pid"; kill_session "$watch_pid"; rm -rf "$CHECK_WORK"' EXIT
+trap 'exit 1' INT TERM HUP
+
+adapter_done=
+for row in $rows; do
+    case " $selected " in *" $row "*) ;; *) continue ;; esac
+    # From S1 the build of crabinary embeds the adapter: build it once, first.
+    case $row in
+        lint | test | linkage | gate-slice | audit | gate-full | cost)
+            if [ "$CHECK_STAGE" -ge 1 ] && [ -z "$adapter_done" ]; then
+                run_row adapter
+                adapter_done="check: adapter: pass (${elapsed}s)"
+                CRABINARY_ADAPTER_PATH=$(cat "$CHECK_WORK/adapter.path")
+                export CRABINARY_ADAPTER_PATH
+            fi
+            ;;
+        adapter)
+            if [ -n "$adapter_done" ]; then
+                echo "$adapter_done"
+                continue
+            fi
+            ;;
+    esac
+    run_row "$row"
+done

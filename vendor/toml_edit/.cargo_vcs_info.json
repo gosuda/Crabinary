@@ -1,0 +1,6 @@
+{
+  "git": {
+    "sha1": "4e78d0dd506df435fd16f08224f5d4d746c79b25"
+  },
+  "path_in_vcs": "crates/toml_edit"
+}

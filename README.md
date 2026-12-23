@@ -1,31 +1,73 @@
 # Crabinary
 
-Crabinary is a proposed Rust compiler and language server. [The design](SPEC.md)
-defines the reference conditions and acceptance tests. Work starts with
-measurement in section 11. The library currently calculates p95 latency for
-one condition with at least 100 observations.
+## 1. Statement
 
-## Start developing
+Crabinary is one executable, `crab`, that is a Rust toolchain for
+unmodified Cargo projects on Linux x86-64: the pinned rustc 1.100.1 is
+the test oracle and the fail-closed fallback, and the product generator
+is one library generator behind one seam (D1, D60). [J.R.R. Tolkien]
 
-Install [rustup](https://rustup.rs/), a native C linker, [sloplint v0.2.0](https://github.com/gosuda/sloplint/releases/tag/v0.2.0) on `PATH` (for example in `$HOME/.local/bin`), and `tlc` from [TLA+ v1.7.4](https://github.com/tlaplus/tlaplus/releases/tag/v1.7.4) with a Java runtime when `models/*.tla` files are present. From the repository root, run the following commands. Rustup selects Rust 1.100.1 with Clippy, rustfmt, `llvm-tools-preview`, `rustc-dev`, and `rust-analyzer`. The first run downloads missing components.
+## 2. Example
 
-```sh
-./scripts/check
-git config --local core.hooksPath .githooks
+The quickstart example lands with delivery stage S1. [Richard Feynman]
+
+## 3. Present stage
+
+The block below is the standard output of `crab doctor` in the healthy
+fixture `crates/gate/cases/doctor_healthy/`, where every check passes.
+`gate docs` compares it byte for byte with the run it starts there.
+[Edward Tufte]
+
+<!-- crab doctor -->
+```
+version: ok
+component rustc-x86_64-unknown-linux-gnu: ok
+component cargo-x86_64-unknown-linux-gnu: ok
+component rust-std-x86_64-unknown-linux-gnu: ok
+component rustc-dev-x86_64-unknown-linux-gnu: ok
+component rust-src: ok
+component llvm-tools-preview-x86_64-unknown-linux-gnu: ok
+component clippy-preview-x86_64-unknown-linux-gnu: ok
+component rustfmt-preview-x86_64-unknown-linux-gnu: ok
+component rust-analyzer-preview-x86_64-unknown-linux-gnu: ok
+librustc_driver: ok
+std: ok
+rust-lld: ok
+cc: ok
+readelf: ok
+timeout version: timeout (GNU coreutils) 9.12
+readelf version: GNU readelf (GNU Binutils for Ubuntu) 2.47
+jq version: jq-1.8.2
 ```
 
-The second command selects the tracked pre-commit hook for this clone.
-If you use a custom hook, call `./scripts/check` from it instead.
-The hook checks the working tree. CI checks the submitted revision.
-Stable rustfmt skips the nightly-only import grouping settings with warnings.
+At delivery stage S0 the shipped grant table holds no rows, so `doctor`
+prints no grant line. [Tony Hoare]
 
-Run `cargo test --locked --workspace --lib --bins --all-features` for the unit tests. For the five [SPEC.md](SPEC.md) section 9 acceptance targets in `tests/`, run
+## 4. Quick start
 
-```sh
-cargo test --locked -p crabinary --tests --no-fail-fast
-```
+The quickstart lands with delivery stage S1: `crab doctor`, then
+`crab test` on an unmodified Cargo project. [Richard Feynman]
 
-Each target deliberately fails until its behavior has an executable proof.
-CI formats, lints, checks with `sloplint`, and compiles these targets. A green run establishes build health only. Record performance on native Linux x86-64 under section 9.4.
+## 5. Installation
 
-See [contribution rules](CONTRIBUTE.md) and [review rules](REVIEW.md).
+Linux x86-64. Prerequisites, with versions first: rustup with the
+pinned toolchain 1.100.1 (see `rust-toolchain.toml`), a `cc` driver,
+`readelf`, `timeout`, and `jq` 1.8.2 or later on `PATH`. [Tony Hoare]
+
+## 6. Usage
+
+The commands of the present delivery stage are `crab --help` and
+`crab doctor`. A command of a later delivery stage ends with the typed
+refusal `NotDelivered` and exit status 101 (D50). [Dieter Rams]
+
+## 7. Documentation
+
+See [docs/](docs/). [David Parnas]
+
+## 8. Contributing
+
+See [CONTRIBUTE.md](CONTRIBUTE.md) and [REVIEW.md](REVIEW.md). [David Parnas]
+
+## 9. Licence
+
+Apache-2.0. [David Parnas]

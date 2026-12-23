@@ -1,0 +1,9 @@
+{
+  "version": 1,
+  "kind": "population",
+  "capability": "generate.core",
+  "cases": [
+    { "id": "generated/1.rs", "exclusion": null },
+    { "id": "crates/na\u00efve-0.1.0.crate", "exclusion": "reference fails" }
+  ]
+}

@@ -1,0 +1,94 @@
+use receipt::digest::Digest;
+use receipt::keys::Pin;
+
+use super::{EPOCHS, MANIFEST, Request, TABLE, VERSIONS, reconcile};
+use crate::fixture::{Scratch, population};
+
+fn pin() -> Pin {
+    Pin::new(Digest::of(b"pin"))
+}
+
+/// The canonical row of `capability` in a tree whose epoch is `epoch`.
+fn row(capability: &str, epoch: u64) -> String {
+    let corpus = Digest::of(br#"{"cases":[]}"#).to_hex();
+    let population = Digest::of(population(capability, &[]).as_bytes()).to_hex();
+    let pin = pin().digest().to_hex();
+    format!(
+        r#"{{"binding":{{"corpus":"{corpus}","epoch":{epoch},"pin":"{pin}","population":"{population}","stage_version":"0.1.0"}},"capability":"{capability}"}}"#
+    )
+}
+
+fn table(rows: &[String]) -> String {
+    format!(r#"{{"rows":[{}]}}"#, rows.join(","))
+}
+
+/// A tree with an invalidated row (`syntax.a`) and two current ones.
+fn tree() -> Scratch {
+    let scratch = Scratch::new();
+    scratch.write(MANIFEST, r#"{"cases":[]}"#);
+    scratch.write(VERSIONS, r#"{"syntax":"0.1.0"}"#);
+    scratch.write(EPOCHS, r#"{"syntax.a":2,"syntax.b":1,"syntax.c":1}"#);
+    for name in ["syntax.a", "syntax.b", "syntax.c"] {
+        let file = format!("crates/gate/corpus/population/{name}.json");
+        scratch.write(&file, &population(name, &[]));
+    }
+    let rows = [row("syntax.a", 1), row("syntax.b", 1), row("syntax.c", 1)];
+    scratch.write(TABLE, &table(&rows));
+    scratch
+}
+
+fn request<'a>(scratch: &'a Scratch, names: &[&str], verify_authority: bool) -> Request<'a> {
+    Request {
+        root: scratch.path(),
+        pin: pin(),
+        withdraw: names.iter().map(|name| name.parse().unwrap()).collect(),
+        verify_authority,
+    }
+}
+
+#[test]
+fn removes_the_invalidated_and_the_selected_row_once() {
+    check_removes_the_invalidated_and_the_selected_row_once();
+}
+
+fn check_removes_the_invalidated_and_the_selected_row_once() {
+    let scratch = tree();
+    let epochs = scratch.read(EPOCHS);
+    let request = request(&scratch, &["syntax.b"], false);
+    let lines = reconcile(&request).unwrap();
+    let expected = [row("syntax.a", 1), row("syntax.b", 1)].map(|row| format!("removed {row}"));
+    assert_eq!(lines, expected);
+    let left = table(&[row("syntax.c", 1)]).into_bytes();
+    assert_eq!(scratch.read(TABLE), left);
+    assert_eq!(reconcile(&request).unwrap(), Vec::<String>::new());
+    assert_eq!(scratch.read(TABLE), left);
+    assert_eq!(scratch.read(EPOCHS), epochs);
+}
+
+#[test]
+fn a_bad_selection_changes_nothing() {
+    check_a_bad_selection_changes_nothing();
+}
+
+fn check_a_bad_selection_changes_nothing() {
+    let scratch = tree();
+    let before = scratch.read(TABLE);
+    for names in [&["syntax.unheard"][..], &["syntax.b", "syntax.b"]] {
+        let failure = reconcile(&request(&scratch, names, false)).unwrap_err();
+        assert_eq!(failure.code, 2, "{}", failure.message);
+    }
+    assert_eq!(scratch.read(TABLE), before);
+}
+
+#[test]
+fn verification_reports_a_change_and_keeps_the_committed_files() {
+    check_verification_reports_a_change_and_keeps_the_committed_files();
+}
+
+fn check_verification_reports_a_change_and_keeps_the_committed_files() {
+    let scratch = tree();
+    let before = scratch.read(TABLE);
+    let failure = reconcile(&request(&scratch, &[], true)).unwrap_err();
+    assert_eq!(failure.code, 1);
+    assert_eq!(scratch.read(TABLE), before);
+}
