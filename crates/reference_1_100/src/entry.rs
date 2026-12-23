@@ -3,7 +3,7 @@
     reason = "the adapter C entry reads the caller context and argv under D24"
 )]
 
-use std::ffi::{CStr, c_char, c_int};
+use std::ffi::{CStr, c_char, c_int, c_void};
 use std::process::ExitCode;
 
 extern crate rustc_driver;
@@ -86,7 +86,12 @@ pub unsafe extern "C" fn crabinary_adapter_v1(
     };
     // SAFETY: the address was checked non-zero and aligned; D24 requires the role to pass a live EntryContext.
     let context = unsafe { &*(address as *const EntryContext) };
-    if context.callbacks.is_null() || context.lane > 1 {
+    if context.callbacks.is_null() {
+        return 101;
+    }
+    // SAFETY: callbacks was checked non-null; D24 requires the role to pass a live CallbackTable.
+    let callback_table = unsafe { &*context.callbacks };
+    if !callback_table.complete() {
         return 101;
     }
     let Some(kind) = crate::backend::BackendKind::from_lane_byte(context.lane) else {
@@ -98,7 +103,7 @@ pub unsafe extern "C" fn crabinary_adapter_v1(
     append_sysroot(&mut compiler_args);
     let result = std::panic::catch_unwind(|| {
         rustc_driver::catch_with_exit_code(|| {
-            let mut callbacks = crate::backend::AdapterCallbacks::new(kind);
+            let mut callbacks = crate::backend::AdapterCallbacks::new(kind, callback_table);
             rustc_driver::run_compiler(&compiler_args, &mut callbacks);
         })
     });
@@ -109,10 +114,48 @@ pub unsafe extern "C" fn crabinary_adapter_v1(
     }
 }
 
-/// The callback table passed by the role; only its first field is read here.
+/// A reply produced by a callback.
+#[repr(C)]
+pub struct Reply {
+    /// Pointer to the reply data.
+    pub ptr: *const u8,
+    /// Length of the reply data, in bytes.
+    pub len: usize,
+}
+
+/// A callback invoked by the adapter.
+pub type Callback = extern "C" fn(
+    state: *mut c_void,
+    request: *const u8,
+    request_len: usize,
+    reply: *mut Reply,
+) -> c_int;
+
+/// The callback table passed by the role.
 #[repr(C)]
 pub struct CallbackTable {
-    state: *mut core::ffi::c_void,
+    /// Opaque state passed through to each callback.
+    pub state: *mut c_void,
+    /// Callback used to verify a request.
+    pub verify: Option<Callback>,
+    /// Callback used to generate a reply.
+    pub generate: Option<Callback>,
+    /// Callback used to read an instance.
+    pub read_instance: Option<Callback>,
+    /// Callback used to publish an instance.
+    pub publish_instance: Option<Callback>,
+    /// Callback used to report a miss.
+    pub report_miss: Option<Callback>,
+}
+
+impl CallbackTable {
+    fn complete(&self) -> bool {
+        self.verify.is_some()
+            && self.generate.is_some()
+            && self.read_instance.is_some()
+            && self.publish_instance.is_some()
+            && self.report_miss.is_some()
+    }
 }
 
 /// The entry context placed in memory by the role.

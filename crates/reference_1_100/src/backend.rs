@@ -17,6 +17,8 @@ use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_interface::interface::Config;
 use rustc_session::EarlySession;
 
+use crate::entry::CallbackTable;
+
 /// The generation lane selected before analysis (D24).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BackendKind {
@@ -76,19 +78,32 @@ pub fn apply_config(kind: BackendKind, config: &mut Config) {
 /// The adapter callbacks; `config` is the one backend hook.
 pub struct AdapterCallbacks {
     kind: BackendKind,
+    callbacks: usize,
 }
 
 impl AdapterCallbacks {
     /// Callbacks for one generation lane, fixed before analysis.
+    ///
+    /// `callbacks` is the opaque callback-table pointer supplied by the
+    /// entry point; it may be null when no table was supplied.
     #[must_use]
-    pub fn new(kind: BackendKind) -> AdapterCallbacks {
-        AdapterCallbacks { kind }
+    pub fn new(kind: BackendKind, callbacks: *const CallbackTable) -> AdapterCallbacks {
+        AdapterCallbacks {
+            kind,
+            callbacks: callbacks as usize,
+        }
     }
 
     /// The lane these callbacks select.
     #[must_use]
     pub fn kind(&self) -> BackendKind {
         self.kind
+    }
+
+    /// The opaque callback-table address supplied to `new`.
+    #[must_use]
+    pub fn callbacks_addr(&self) -> usize {
+        self.callbacks
     }
 }
 
