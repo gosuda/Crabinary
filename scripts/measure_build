@@ -1,0 +1,96 @@
+#!/bin/sh
+# Clean-check measurement driver (D55). Modes: compare, record <stage>, rebaseline <stage>.
+set -u
+
+mode=${1:-}
+case "$mode" in
+  compare) stage_arg='' ;;
+  record|rebaseline) stage_arg=${2:-} ;;
+  *) echo "usage: measure_build compare|record <stage>|rebaseline <stage>" >&2; exit 2 ;;
+esac
+
+cd "$(dirname "$0")/.." || exit 2
+for name in $(env | sed -n 's/^\(GIT_[^=]*\)=.*/\1/p'); do unset "$name"; done
+export RUSTC_WRAPPER='' RUSTC_WORKSPACE_WRAPPER=''
+export CARGO_NET_OFFLINE=true
+
+stage=$(cat crates/gate/stage 2>/dev/null) || { echo "measurement failed"; exit 2; }
+
+# Adapter path: required from S1, except the S1 rebaseline (build-cost rules 3, 6).
+need_adapter=1
+case "$stage" in
+  S0) need_adapter=0 ;;
+  S1) case "$mode" in rebaseline) need_adapter=0 ;; esac ;;
+esac
+if [ "$need_adapter" = 1 ] && [ -z "${CRABINARY_ADAPTER_PATH:-}" ]; then
+  echo "adapter path missing"; exit 2
+fi
+
+# Host class: only from the environment (D55).
+host_class=${CRABINARY_HOST_CLASS:-}
+case "$mode" in
+  record|rebaseline)
+    if [ -z "$host_class" ]; then echo "host class missing"; exit 2; fi ;;
+  compare)
+    if [ -z "$host_class" ]; then host_class=local; fi ;;
+esac
+
+# Early checks (before any hyperfine run): stage argument and required tools.
+case "$mode" in
+  record|rebaseline)
+    stage_lower=$(printf %s "$stage" | tr '[:upper:]' '[:lower:]')
+    stage_arg_lower=$(printf %s "$stage_arg" | tr '[:upper:]' '[:lower:]')
+    if [ "$stage_arg_lower" != "$stage_lower" ]; then
+      echo "measurement failed"; exit 2
+    fi ;;
+esac
+if [ ! -x target/debug/gate ] || ! command -v hyperfine >/dev/null 2>&1; then
+  echo "measurement failed"; exit 2
+fi
+
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/crabinary-measure.XXXXXX") || { echo "measurement failed"; exit 2; }
+trap 'rm -rf "$scratch"' EXIT INT TERM
+
+export CARGO_TARGET_DIR="$scratch/target"
+export CARGO_INCREMENTAL=0
+clean_cmd='cargo check --workspace --exclude reference_1_100 --locked --offline'
+
+if ! hyperfine --shell=none --runs 5 --prepare "rm -rf $scratch/target" \
+    --export-json "$scratch/hyperfine.json" "$clean_cmd" >"$scratch/hyperfine.out" 2>&1; then
+  echo "measurement failed"; exit 2
+fi
+measured_at=$(date -u +%Y-%m-%dT%H:%M:%SZ)
+revision=$(git rev-parse HEAD 2>/dev/null || echo '')
+hostname_value=$(hostname 2>/dev/null || echo '')
+processor=$(sed -n 's/^model name[[:space:]]*:[[:space:]]*//p' /proc/cpuinfo 2>/dev/null | head -n 1)
+
+if [ "$mode" = record ]; then
+  if ! cargo metadata --locked --offline --format-version 1 >"$scratch/metadata.json" 2>"$scratch/metadata.err"; then
+    echo "measurement failed"; exit 2
+  fi
+fi
+
+set -- measure "$mode"
+if [ "$mode" != compare ]; then set -- "$@" "$stage_arg"; fi
+set -- "$@" \
+  --hyperfine "$scratch/hyperfine.json" \
+  --host-class "$host_class" \
+  --measured-at "$measured_at" \
+  --revision "$revision" \
+  --host "$hostname_value" \
+  --processor "$processor" \
+  --owner-yes-date "${CRABINARY_OWNER_YES_DATE:-}"
+if [ "$mode" = record ]; then set -- "$@" --metadata "$scratch/metadata.json"; fi
+if [ "$mode" = record ] && [ -f target/gate/gate_full_elapsed_s.txt ]; then
+  set -- "$@" --gate-full-elapsed target/gate/gate_full_elapsed_s.txt
+fi
+
+target/debug/gate "$@" >"$scratch/gate.out" 2>"$scratch/gate.err"
+status=$?
+cat "$scratch/gate.out"
+if [ "$status" != 0 ]; then
+  # gate prints "gate: <cause>"; this script prints the bare cause line (D55).
+  sed -n 's/^gate: //p' "$scratch/gate.err" | head -n 1
+  exit "$status"
+fi
+exit 0

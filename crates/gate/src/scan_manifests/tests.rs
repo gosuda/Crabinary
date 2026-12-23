@@ -1,0 +1,346 @@
+use std::io::Write as _;
+
+use super::names::planted;
+use super::tables::Row;
+use super::{Report, command, edges, licences, scan};
+use crate::fixture::Scratch;
+
+const CONSTRAINTS: &str = "\
+| rule | limit or scan |
+|---|---|
+| Licences | The list: `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `MIT`. A `GPL` id fails. |
+
+## Authorized dependencies
+
+| crate | version | licence | checksum | requirement |
+|---|---|---|---|---|
+| `serde` | 1.0.0 | MIT | `abc` | D53 |
+";
+
+const LOCK: &str = "\
+[[package]]
+name = \"gate\"
+version = \"0.1.0\"
+[[package]]
+name = \"receipt\"
+version = \"0.1.0\"
+[[package]]
+name = \"serde\"
+version = \"1.0.0\"
+source = \"registry+x\"
+checksum = \"abc\"
+";
+
+const CONFIG: &str = "\
+[source.crates-io]
+replace-with = \"vendored\"
+[source.vendored]
+directory = \"vendor\"
+";
+
+pub(super) fn manifest(name: &str) -> String {
+    format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\n")
+}
+
+/// The crates of stage S0.
+pub(super) const BASE: [&str; 3] = ["crabinary", "receipt", "gate"];
+
+/// Every later crate up to stage S5, in the order of the record.
+const LATER: [(u8, &str); 11] = [
+    (1, "reference_1_100"),
+    (1, "instance"),
+    (1, "generate"),
+    (1, "store"),
+    (2, "derive"),
+    (2, "effect"),
+    (2, "package"),
+    (2, "runner"),
+    (3, "editor"),
+    (5, "syntax"),
+    (6, "resolve"),
+];
+
+pub(super) fn workspace(names: &[&str]) -> String {
+    let quoted = names.iter().map(|name| format!("\"crates/{name}\""));
+    let dirs: Vec<String> = quoted.collect();
+    format!("[workspace]\nmembers = [{}]\n", dirs.join(", "))
+}
+
+/// Moves a clean tree to `stage` with a stub member for each crate it adds.
+pub(super) fn advance(tree: &Scratch, stage: u8) {
+    let mut names = BASE.to_vec();
+    for (_, name) in LATER.iter().filter(|(first, _)| *first <= stage) {
+        tree.write(&format!("crates/{name}/Cargo.toml"), &manifest(name));
+        tree.write(&format!("crates/{name}/src/lib.rs"), "");
+        names.push(name);
+    }
+    tree.write("Cargo.toml", &workspace(&names));
+    tree.write("crates/gate/stage", &format!("S{stage}"));
+}
+
+fn vendored(licence: &str) -> String {
+    format!("[package]\nname = \"serde\"\nversion = \"1.0.0\"\nlicense = \"{licence}\"\n")
+}
+
+pub(super) fn clean() -> Scratch {
+    let tree = Scratch::new();
+    tree.write("Cargo.toml", &workspace(&BASE));
+    tree.write("crates/gate/stage", "S0");
+    tree.write("CONSTRAINTS.md", CONSTRAINTS);
+    tree.write("Cargo.lock", LOCK);
+    tree.write(".cargo/config.toml", CONFIG);
+    tree.write("vendor/serde/Cargo.toml", &vendored("MIT"));
+    for name in BASE {
+        tree.write(&format!("crates/{name}/Cargo.toml"), &manifest(name));
+        tree.write(&format!("crates/{name}/src/lib.rs"), "");
+    }
+    let uses = "      - uses: a/b@0123456789012345678901234567890123456789 # v1\n";
+    tree.write(".github/workflows/check.yml", uses);
+    tree.write("scripts/check", "");
+    tree.write("scripts/build_adapter", planted::EXEMPT_TEXT);
+    tree
+}
+
+pub(super) fn append(tree: &Scratch, path: &str, text: &str) {
+    let mut options = std::fs::OpenOptions::new();
+    let file = options
+        .create(true)
+        .append(true)
+        .open(tree.path().join(path));
+    let written = file.and_then(|mut file| file.write_all(text.as_bytes()));
+    assert!(written.is_ok(), "{path}: {written:?}");
+}
+
+pub(super) fn rules(tree: &Scratch) -> Vec<&'static str> {
+    match scan(tree.path()) {
+        Ok(Report { findings, .. }) => findings.iter().map(|finding| finding.rule).collect(),
+        Err(_) => vec!["tool error"],
+    }
+}
+
+pub(super) fn code(tree: &Scratch) -> u8 {
+    let root = tree.path().display().to_string();
+    command(&[root]).map_or_else(|failure| failure.code, |()| 0)
+}
+
+#[test]
+fn clean_tree_passes() {
+    assert_clean_tree_passes();
+}
+
+fn assert_clean_tree_passes() {
+    let tree = clean();
+    assert_eq!(rules(&tree), Vec::<&str>::new());
+    assert_eq!(code(&tree), 0);
+}
+
+#[test]
+fn empty_directory_is_a_tool_error() {
+    assert_empty_directory_is_a_tool_error();
+}
+
+fn assert_empty_directory_is_a_tool_error() {
+    assert_eq!(code(&Scratch::new()), 2);
+}
+
+#[test]
+fn each_seeded_violation_names_its_rule() {
+    assert_each_seeded_violation_names_its_rule();
+}
+
+fn assert_each_seeded_violation_names_its_rule() {
+    for (path, text, rule) in planted::APPENDED {
+        let tree = clean();
+        append(&tree, path, text);
+        assert!(rules(&tree).contains(rule), "{path}: {text}");
+        assert_eq!(code(&tree), 1, "{path}: {text}");
+    }
+}
+
+#[test]
+fn exempt_files_hold_planted_text_in_literals() {
+    assert_exempt_files_hold_planted_text_in_literals();
+}
+
+fn assert_exempt_files_hold_planted_text_in_literals() {
+    let tree = clean();
+    tree.write("crates/gate/src/fault.rs", planted::EXEMPT_TEXT);
+    tree.write("crates/gate/corpus/x/Cargo.toml", "not toml [");
+    assert_eq!(rules(&tree), Vec::<&str>::new());
+}
+
+#[test]
+fn unlisted_member_and_missing_replacement_fail() {
+    assert_unlisted_member_and_missing_replacement_fail();
+}
+
+fn assert_unlisted_member_and_missing_replacement_fail() {
+    let tree = clean();
+    tree.write(
+        "Cargo.toml",
+        &workspace(&["crabinary", "receipt", "gate", "odd"]),
+    );
+    tree.write("crates/odd/Cargo.toml", &manifest("odd"));
+    tree.write(".cargo/config.toml", "");
+    assert_eq!(rules(&tree), ["members", "source replacement"]);
+}
+
+#[test]
+fn a_vendored_licence_outside_the_list_fails() {
+    assert_a_vendored_licence_outside_the_list_fails();
+}
+
+fn assert_a_vendored_licence_outside_the_list_fails() {
+    let tree = clean();
+    tree.write("vendor/serde/Cargo.toml", &vendored("GPL-3.0"));
+    assert_eq!(rules(&tree), ["licences"]);
+}
+
+#[test]
+fn licence_expressions_follow_their_operators() {
+    assert_licence_expressions_follow_their_operators();
+}
+
+fn assert_licence_expressions_follow_their_operators() {
+    let allowed = ["MIT", "Apache-2.0", "Apache-2.0 WITH LLVM-exception"].map(String::from);
+    for (expression, expected) in [
+        ("MIT/GPL-3.0", true),
+        ("GPL-3.0 OR Apache-2.0 WITH LLVM-exception", true),
+        ("(MIT OR GPL-3.0) AND Apache-2.0", true),
+        ("MIT AND GPL-3.0", false),
+        ("MIT WITH LLVM-exception", false),
+        ("MIT OR", false),
+        ("", false),
+    ] {
+        assert_eq!(
+            licences::permitted(expression, &allowed),
+            expected,
+            "{expression}"
+        );
+    }
+}
+
+#[test]
+fn unreadable_inputs_are_tool_errors() {
+    assert_unreadable_inputs_are_tool_errors();
+}
+
+fn assert_unreadable_inputs_are_tool_errors() {
+    for (path, text) in [
+        ("Cargo.lock", "["),
+        ("vendor/serde/Cargo.toml", "["),
+        ("CONSTRAINTS.md", "no tables\n"),
+        ("Cargo.toml", "[workspace]\nmembers = [\"crates/absent\"]\n"),
+        ("crates/gate/corpus/stage_versions.json", "["),
+    ] {
+        let tree = clean();
+        tree.write(path, text);
+        assert_eq!(code(&tree), 2, "{path}");
+    }
+}
+
+#[test]
+fn a_stage_version_must_be_literal_and_recorded() {
+    assert_a_stage_version_must_be_literal_and_recorded();
+}
+
+fn assert_a_stage_version_must_be_literal_and_recorded() {
+    let tree = clean();
+    advance(&tree, 2);
+    append(
+        &tree,
+        "Cargo.lock",
+        "[[package]]\nname = \"runner\"\nversion = \"0.1.0\"\n",
+    );
+    let versions = "crates/gate/corpus/stage_versions.json";
+    tree.write(versions, "{\"execute\":\"0.1.0\"}");
+    assert_eq!(rules(&tree), Vec::<&str>::new());
+    tree.write(versions, "{\"execute\":\"0.2.0\"}");
+    assert_eq!(rules(&tree), ["stage versions"]);
+    let inherited = "[package]\nname = \"runner\"\nversion.workspace = true\n";
+    tree.write("crates/runner/Cargo.toml", inherited);
+    tree.write(versions, "{}");
+    assert_eq!(rules(&tree), ["stage versions"]);
+}
+
+#[test]
+fn kernel_crate_is_legal_in_syntax() {
+    assert_kernel_crate_is_legal_in_syntax();
+}
+
+fn assert_kernel_crate_is_legal_in_syntax() {
+    let tree = clean();
+    advance(&tree, 5);
+    tree.write("crates/syntax/Cargo.toml", planted::KERNEL_MANIFEST);
+    tree.write("crates/syntax/src/lib.rs", planted::KERNEL_SOURCE);
+    append(
+        &tree,
+        "Cargo.lock",
+        "[[package]]\nname = \"syntax\"\nversion = \"0.1.0\"\n",
+    );
+    assert_eq!(rules(&tree), Vec::<&str>::new());
+}
+
+fn rows(outside: &'static [&'static str]) -> [Row; 3] {
+    [
+        Row {
+            name: "crabinary",
+            first: 0,
+            crates: &[],
+            outside: &[],
+            dev: &[],
+        },
+        Row {
+            name: "receipt",
+            first: 0,
+            crates: &[],
+            outside: &[],
+            dev: &[],
+        },
+        Row {
+            name: "gate",
+            first: 0,
+            crates: &[],
+            outside,
+            dev: &[],
+        },
+    ]
+}
+
+#[test]
+fn the_edge_rule_follows_the_given_table() {
+    assert_the_edge_rule_follows_the_given_table();
+}
+
+fn assert_the_edge_rule_follows_the_given_table() {
+    let tree = clean();
+    append(&tree, "crates/gate/Cargo.toml", "serde = \"1\"\n");
+    let mut findings = Vec::new();
+    let Ok(loaded) = super::tree::Tree::load(tree.path()) else {
+        panic!("the clean tree loads")
+    };
+    edges::check(&loaded, &rows(&["serde"]), &mut findings);
+    assert!(findings.is_empty());
+    edges::check(&loaded, &rows(&[]), &mut findings);
+    assert_eq!(findings.len(), 1);
+}
+
+#[test]
+fn a_corpus_only_package_is_not_authorized() {
+    assert_a_corpus_only_package_is_not_authorized();
+}
+
+fn assert_a_corpus_only_package_is_not_authorized() {
+    let package = "[[package]]\nname = \"corpus-only\"\nversion = \"1.0.0\"\n\
+         source = \"registry+x\"\nchecksum = \"def\"\n";
+    let tree = clean();
+    tree.write("crates/gate/corpus/x/Cargo.lock", package);
+    tree.write(
+        "docs/preflight-s0.md",
+        "## Corpus resolution\n\n| crate | version | licence | SHA-256 |\n|---|---|---|---|\n\
+         | `corpus-only` | 1.0.0 | MIT | `def` |\n",
+    );
+    assert_eq!(rules(&tree), Vec::<&str>::new());
+    append(&tree, "Cargo.lock", package);
+    assert_eq!(rules(&tree), ["authorized packages"]);
+}

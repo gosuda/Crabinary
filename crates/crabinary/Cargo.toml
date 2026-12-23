@@ -1,0 +1,20 @@
+[package]
+name = "crabinary"
+version.workspace = true
+edition = "2024"
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "crab"
+path = "src/main.rs"
+
+[dependencies]
+receipt = { path = "../receipt" }
+
+[build-dependencies]
+receipt = { path = "../receipt" }

@@ -1,0 +1,3 @@
+#!/bin/sh
+echo "timeout (GNU coreutils) 9.12"
+exit 0

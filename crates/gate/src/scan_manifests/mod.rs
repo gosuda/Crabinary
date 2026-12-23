@@ -1,0 +1,124 @@
+//! `gate scan manifests`: the member, dependency, name, licence, source and workflow rules.
+
+mod edges;
+mod licences;
+mod members;
+mod names;
+mod sources;
+mod tables;
+#[cfg(test)]
+mod tests;
+mod tree;
+mod versions;
+mod workflow;
+
+use std::path::{Path, PathBuf};
+
+use crate::failure::{self, Failure};
+use crate::scan_floor::lex;
+use tree::Tree;
+
+/// One violated rule.
+#[derive(Debug)]
+pub(crate) struct Finding {
+    path: PathBuf,
+    line: u32,
+    rule: &'static str,
+    detail: String,
+}
+
+impl Finding {
+    fn new(path: &Path, line: u32, rule: &'static str, detail: impl Into<String>) -> Finding {
+        Finding {
+            path: path.to_path_buf(),
+            line,
+            rule,
+            detail: detail.into(),
+        }
+    }
+
+    fn render(&self) -> String {
+        format!(
+            "{}:{}: {}: {}",
+            self.path.display(),
+            self.line,
+            self.rule,
+            self.detail
+        )
+    }
+}
+
+/// Runs the scan over the optional root directory, else the working directory.
+pub(crate) fn command(args: &[String]) -> Result<(), Failure> {
+    let root = match args {
+        [] => Path::new("."),
+        [root] => Path::new(root),
+        _ => return Err(Failure::tool("usage: gate scan manifests [<root>]")),
+    };
+    let report = scan(root)?;
+    println!("manifests: read {} files", report.read);
+    if report.findings.is_empty() {
+        return Ok(());
+    }
+    for finding in &report.findings {
+        println!("{}", finding.render());
+    }
+    Err(Failure::finding(format!(
+        "{} manifest findings",
+        report.findings.len()
+    )))
+}
+
+struct Report {
+    findings: Vec<Finding>,
+    read: usize,
+}
+
+fn scan(root: &Path) -> Result<Report, Failure> {
+    let tree = Tree::load(root)?;
+    let mut findings = Vec::new();
+    let allowed = licences::allow_list(&tree.constraints)?;
+    let authorized = sources::authorized(&tree.constraints)?;
+    edges::check(&tree, &tables::CRATES, &mut findings);
+    members::check(&tree, &tables::CRATES, &mut findings)?;
+    names::check_manifests(&tree, &mut findings);
+    licences::check(&tree, &allowed, &mut findings)?;
+    sources::check(&tree, &authorized, &mut findings);
+    versions::check(&tree, &mut findings)?;
+    let mut read = 4 + tree.members.len() + tree.vendored.len();
+    for path in &tree.files {
+        read += 1;
+        check_file(&tree, path, &mut findings)?;
+    }
+    Ok(Report { findings, read })
+}
+
+fn check_file(tree: &Tree, path: &Path, findings: &mut Vec<Finding>) -> Result<(), Failure> {
+    let full = tree.root.join(path);
+    let bytes = failure::read(&full)?;
+    if path.extension().is_some_and(|extension| extension == "rs") {
+        return check_rust(tree, path, &bytes, findings);
+    }
+    names::check_text(path, &bytes, findings);
+    if path.starts_with(".github") {
+        workflow::check(path, &bytes, findings);
+    }
+    Ok(())
+}
+
+fn check_rust(
+    tree: &Tree,
+    path: &Path,
+    bytes: &[u8],
+    findings: &mut Vec<Finding>,
+) -> Result<(), Failure> {
+    let full = tree.root.join(path);
+    let source = std::str::from_utf8(bytes).map_err(|error| Failure::at(&full, error))?;
+    let tokens = lex::lex(source)
+        .map_err(|error| Failure::at(&full, format!("line {}: unterminated token", error.line)))?;
+    names::check_rust(path, &lex::literal(&tokens), findings);
+    if let Some(member) = tree.crate_root_of(path) {
+        edges::check_pub_use(path, &lex::stripped(&tokens), member, findings);
+    }
+    Ok(())
+}

@@ -1,0 +1,1 @@
+//! generated/kind-crash.rs
