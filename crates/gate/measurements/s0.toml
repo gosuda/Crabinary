@@ -1,0 +1,13 @@
+[clean_check]
+budget_s = 12
+command = "cargo check --workspace --exclude reference_1_100 --locked --offline"
+host = "depot-machine"
+host_class = "depot-ubuntu-24.04"
+max_s = 10.437972684
+measured_at = "2026-12-23T05:46:59Z"
+measured_revision = "18866c7235f13e281dde582fbf0cdf8525b570d6"
+median_s = 10.340553831
+min_s = 9.781547722
+package_count = 100
+processor = "AMD EPYC 9R45 96-Core Processor"
+runs_s = [9.781547722, 9.964520164, 10.427505553, 10.340553831, 10.437972684]
