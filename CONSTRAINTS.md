@@ -197,6 +197,37 @@ One row per external crate name and version of the root `Cargo.lock` (D23). The 
 | `zerocopy` | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | `cba8a86aee14fc8cc6c208af60854b3d4ab7185a9a369a12c648faa2716ff42a` | closure of `sonic-rs` (D53) |
 | `zerocopy-derive` | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | `f89bca3b96ceb3cfcb4572790402f977442270d252b9a8504ebc258760c55f94` | closure of `sonic-rs` (D53) |
 | `zmij` | 1.0.23 | MIT | `29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b` | closure of `sonic-rs` (D53) |
+| `allocator-api2` | 0.2.22 | MIT OR Apache-2.0 | `57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014` | closure of `generate` (D1) |
+| `anyhow` | 1.0.105 | MIT OR Apache-2.0 | `2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902` | closure of `generate` (D1) |
+| `arbitrary` | 1.5.0 | MIT OR Apache-2.0 | `3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed` | closure of `generate` (D1) |
+| `cranelift-assembler-x64` | 0.139.0 | Apache-2.0 WITH LLVM-exception | `97657ff4e6e5431e1de91fcf6ba204e3671f56dd7119b09430ba80fc1a3fc47d` | closure of `generate` (D1) |
+| `cranelift-assembler-x64-meta` | 0.139.0 | Apache-2.0 WITH LLVM-exception | `30f4fee340117aebbc085d16281088681a1687730adc9469d0fd76184d7ef154` | closure of `generate` (D1) |
+| `cranelift-bforest` | 0.139.0 | Apache-2.0 WITH LLVM-exception | `0b8c4a2274eaee240b15347b39851b0618a418f30b88b16e587395510c8600ca` | closure of `generate` (D1) |
+| `cranelift-bitset` | 0.139.0 | Apache-2.0 WITH LLVM-exception | `43f40bc47fc3bdb4baf300e84af1d5f43716a5a22700ddd8e25898fde1fca001` | closure of `generate` (D1) |
+| `cranelift-codegen` | 0.139.0 | Apache-2.0 WITH LLVM-exception | `6d93a0bd3f40eb6f745ca5ce7883811192af0c10e1f99216507c7eee29645e88` | D1 generator, direct |
+| `cranelift-codegen-meta` | 0.139.0 | Apache-2.0 WITH LLVM-exception | `5001ec4f5ddb88a41f5da5d777bcb6328636da2a91d492d4d85cdde1c893f14e` | closure of `generate` (D1) |
+| `cranelift-codegen-shared` | 0.139.0 | Apache-2.0 WITH LLVM-exception | `8d12b9d741ea6676418b1924e2d9bbe6a4e8f49cb3d37a54ca7fe9bebda5aa94` | closure of `generate` (D1) |
+| `cranelift-control` | 0.139.0 | Apache-2.0 WITH LLVM-exception | `522cbf604650d90ec75c2504213640e7434a27ec4d399cd534392377563794a5` | closure of `generate` (D1) |
+| `cranelift-entity` | 0.139.0 | Apache-2.0 WITH LLVM-exception | `154749b168a7ee52b33cf0a07993ca362f9a864c4beb97f15e0c52842bac176e` | closure of `generate` (D1) |
+| `cranelift-frontend` | 0.139.0 | Apache-2.0 WITH LLVM-exception | `302c86596f9a017387532b07952570576dcb303742a9cb69a511fad53a8fb83c` | D1 generator, direct |
+| `cranelift-isle` | 0.139.0 | Apache-2.0 WITH LLVM-exception | `c5e33458103c6ba2dd35ef2532438182a25000ab4651f7ef6fdec1415d3a69e3` | closure of `generate` (D1) |
+| `cranelift-module` | 0.139.0 | Apache-2.0 WITH LLVM-exception | `24d1b19692bd84129a2460636f330793a2e157050cec08cd66285ea32884fb52` | D1 generator, direct |
+| `cranelift-object` | 0.139.0 | Apache-2.0 WITH LLVM-exception | `a2c0cbf86b524e4f044de92a53ab6d4e0a1b1878b36f5d9aba5d2cfb9adf588e` | D1 generator, direct |
+| `cranelift-srcgen` | 0.139.0 | Apache-2.0 WITH LLVM-exception | `41923edf9430d8aa609e4d751a06cc1892bf6b55bf49a746cef33b2618ad3faa` | closure of `generate` (D1) |
+| `crc32fast` | 1.5.6 | MIT OR Apache-2.0 | `fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945` | closure of `generate` (D1) |
+| `foldhash` | 0.2.0 | Zlib | `77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb` | closure of `generate` (D1) |
+| `gimli` | 0.33.0 | MIT OR Apache-2.0 | `0bf7f043f89559805f8c7cacc432749b2fa0d0a0a9ee46ce47164ed5ba7f126c` | D23 record write support |
+| `hashbrown` | 0.16.1 | MIT OR Apache-2.0 | `841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100` | closure of `generate` (D1) |
+| `heck` | 0.5.0 | MIT OR Apache-2.0 | `2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea` | closure of `generate` (D1) |
+| `libm` | 0.2.16 | MIT | `b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981` | closure of `generate` (D1) |
+| `log` | 0.4.35 | MIT OR Apache-2.0 | `5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c` | closure of `generate` (D1) |
+| `object` | 0.40.0 | Apache-2.0 OR MIT | `dd229a0361b9d0d4396176e02d65897f487eebeab7caa6d443855ee152ca0b9c` | object file writing and reading |
+| `regalloc2` | 0.15.4 | Apache-2.0 WITH LLVM-exception | `f96f9aafc8017a29aac9910047746450f7379d9e9bb9c7dae1cf6ff925aac4e0` | closure of `generate` (D1) |
+| `rustc-hash` | 2.1.5 | Apache-2.0 OR MIT | `2af34bff64b5830c0d8e220b4e63492bc310b6abc7a97cd7dd4e28899b98ffbf` | closure of `generate` (D1) |
+| `smallvec` | 1.16.7 | MIT OR Apache-2.0 | `a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b` | closure of `generate` (D1) |
+| `stable_deref_trait` | 1.2.1 | MIT OR Apache-2.0 | `6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596` | closure of `generate` (D1) |
+| `target-lexicon` | 0.13.6 | Apache-2.0 WITH LLVM-exception | `8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da` | target description |
+| `wasmtime-internal-core` | 52.0.0 | Apache-2.0 WITH LLVM-exception | `4eb4c69d7ac7005043cb32a34e46c722a95b1fd46d638e22d114af725e2318a1` | closure of `generate` (D1) |
 
 ## Delivery rules
 
@@ -209,6 +240,8 @@ One row per external crate name and version of the root `Cargo.lock` (D23). The 
 
 | Rule | Path | Owner | Reason | Expiry |
 |---|---|---|---|---|
+| Unsafe code | `crates/crabinary/src/role/loader.rs` | project owner | adapter loader uses `dlopen` and `dlsym` under D24 | S10 exit gate |
+| Unsafe code | `crates/reference_1_100/src/entry.rs` | project owner | adapter C entry reads the caller context and argv under D24 | when the adapter is removed |
 
 - An entry MUST name one rule row, one path, one owner, one reason and one expiry. Apart from the bracket tag, the expiry cell holds exactly one of three forms: a UTC date `YYYY-MM-DD`, the text `S<n> exit gate` with n from 0 to 10, or, for the adapter entry only, `when the adapter is removed` (D24). A date has passed when the current UTC date is later. `S<n> exit gate` with n below 10 has passed when the integer in `crates/gate/stage` is greater than n. `S10 exit gate` has passed when `crates/gate/stage` holds `S10` and `crates/gate/measurements/s10.toml` at `origin/main` holds a `clean_check` entry. [Tony Hoare]
 - A blank expiry, a passed expiry, a path that does not exist or a rule marked "no exception" fails the `floor` row. [Tony Hoare]

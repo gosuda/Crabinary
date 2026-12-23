@@ -133,6 +133,8 @@ jobs:
     runs-on: "depot-ubuntu-24.04"
     env:
       CRABINARY_HOST_CLASS: "depot-ubuntu-24.04"
+    outputs:
+      adapter_digest: "${{ steps.adapter_digest.outputs.adapter_digest }}"
     steps:
       - uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" # v7.0.1
         with:
@@ -198,12 +200,22 @@ jobs:
         timeout-minutes: 5
         run: |
           unshare --user --map-current-user --net ./scripts/check gate-build lint sloplint
+      - name: "Read adapter digest"
+        id: adapter_digest
+        run: |
+          set -eu
+          digest=$(cat target/adapter/reference_1_100.so.sha256 2>/dev/null) || { echo "failed: adapter digest missing" >&2; exit 1; }
+          case "$digest" in *[!0-9a-f]*|'') echo "failed: adapter digest missing" >&2; exit 1 ;; esac
+          [ "${#digest}" -eq 64 ] || { echo "failed: adapter digest missing" >&2; exit 1; }
+          echo "adapter_digest=$digest" >> "$GITHUB_OUTPUT"
 
   test:
     needs: "floor"
     runs-on: "depot-ubuntu-24.04"
     env:
       CRABINARY_HOST_CLASS: "depot-ubuntu-24.04"
+    outputs:
+      adapter_digest: "${{ steps.adapter_digest.outputs.adapter_digest }}"
     steps:
       - uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" # v7.0.1
         with:
@@ -270,12 +282,78 @@ jobs:
         timeout-minutes: 5
         run: |
           unshare --user --map-current-user --net ./scripts/check gate-build test linkage
+      - name: "Read adapter digest"
+        id: adapter_digest
+        run: |
+          set -eu
+          digest=$(cat target/adapter/reference_1_100.so.sha256 2>/dev/null) || { echo "failed: adapter digest missing" >&2; exit 1; }
+          case "$digest" in *[!0-9a-f]*|'') echo "failed: adapter digest missing" >&2; exit 1 ;; esac
+          [ "${#digest}" -eq 64 ] || { echo "failed: adapter digest missing" >&2; exit 1; }
+          echo "adapter_digest=$digest" >> "$GITHUB_OUTPUT"
+
+  adapter:
+    needs: "floor"
+    runs-on: "depot-ubuntu-24.04"
+    timeout-minutes: 10
+    env:
+      CRABINARY_HOST_CLASS: "depot-ubuntu-24.04"
+    outputs:
+      adapter_digest: "${{ steps.adapter_digest.outputs.adapter_digest }}"
+    steps:
+      - uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: "Install jq 1.8.2"
+        run: |
+          set -eu
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o "$HOME/.local/bin/jq" "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64"
+          echo "b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f  $HOME/.local/bin/jq" | sha256sum -c -
+          chmod 0755 "$HOME/.local/bin/jq"
+          [ "$(jq --version)" = "jq-1.8.2" ]
+      - name: "Restore target cache"
+        if: "github.event_name == 'pull_request'"
+        uses: "actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9" # v6.1.0
+        with:
+          path: "target"
+          key: "target-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.github/workflows/check.yml') }}"
+      - name: "Install pinned Rust and fetch locked dependencies"
+        run: |
+          set -eu
+          unset RUSTUP_TOOLCHAIN
+          rustup toolchain install --no-update --no-self-update
+          host=$(rustc --print host-tuple)
+          cargo fetch --locked --target "$host"
+      - name: "Offline namespace check"
+        run: |
+          set -eu
+          unshare --user --map-current-user --net true || { echo "infrastructure: the runner refuses the offline namespace" >&2; exit 1; }
+          probe=$(mktemp); chmod 0000 "$probe"
+          if unshare --user --map-current-user --net cat "$probe" >/dev/null 2>&1; then
+            echo "infrastructure: offline namespace does not deny reads" >&2; rm -f "$probe"; exit 1
+          fi
+          rm -f "$probe"
+      - name: "Rows adapter"
+        timeout-minutes: 5
+        run: |
+          unshare --user --map-current-user --net ./scripts/check adapter
+      - name: "Read adapter digest"
+        id: adapter_digest
+        run: |
+          set -eu
+          digest=$(cat target/adapter/reference_1_100.so.sha256 2>/dev/null) || { echo "failed: adapter digest missing" >&2; exit 1; }
+          case "$digest" in *[!0-9a-f]*|'') echo "failed: adapter digest missing" >&2; exit 1 ;; esac
+          [ "${#digest}" -eq 64 ] || { echo "failed: adapter digest missing" >&2; exit 1; }
+          echo "adapter_digest=$digest" >> "$GITHUB_OUTPUT"
 
   gate-slice:
-    needs: "test"
+    needs: ["test", "adapter"]
     runs-on: "depot-ubuntu-24.04"
     env:
       CRABINARY_HOST_CLASS: "depot-ubuntu-24.04"
+    outputs:
+      adapter_digest: "${{ steps.adapter_digest.outputs.adapter_digest }}"
     steps:
       - uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" # v7.0.1
         with:
@@ -342,13 +420,23 @@ jobs:
         timeout-minutes: 5
         run: |
           unshare --user --map-current-user --net ./scripts/check gate-build gate-slice
+      - name: "Read adapter digest"
+        id: adapter_digest
+        run: |
+          set -eu
+          digest=$(cat target/adapter/reference_1_100.so.sha256 2>/dev/null) || { echo "failed: adapter digest missing" >&2; exit 1; }
+          case "$digest" in *[!0-9a-f]*|'') echo "failed: adapter digest missing" >&2; exit 1 ;; esac
+          [ "${#digest}" -eq 64 ] || { echo "failed: adapter digest missing" >&2; exit 1; }
+          echo "adapter_digest=$digest" >> "$GITHUB_OUTPUT"
 
   full:
-    needs: ["floor", "lint", "test", "gate-slice"]
+    needs: ["floor", "lint", "test", "adapter", "models", "gate-slice"]
     if: "(github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.base_ref == 'main' && github.head_ref == 'pin-move')"
     runs-on: "depot-ubuntu-24.04"
     env:
       CRABINARY_HOST_CLASS: "depot-ubuntu-24.04"
+    outputs:
+      adapter_digest: "${{ steps.adapter_digest.outputs.adapter_digest }}"
     steps:
       - uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" # v7.0.1
         with:
@@ -434,6 +522,30 @@ jobs:
         timeout-minutes: 23
         run: |
           unshare --user --map-current-user --net ./scripts/check gate-build cost
+      - name: "Read adapter digest"
+        id: adapter_digest
+        run: |
+          set -eu
+          digest=$(cat target/adapter/reference_1_100.so.sha256 2>/dev/null) || { echo "failed: adapter digest missing" >&2; exit 1; }
+          case "$digest" in *[!0-9a-f]*|'') echo "failed: adapter digest missing" >&2; exit 1 ;; esac
+          [ "${#digest}" -eq 64 ] || { echo "failed: adapter digest missing" >&2; exit 1; }
+          echo "adapter_digest=$digest" >> "$GITHUB_OUTPUT"
+      - name: "Compare adapter digests"
+        run: |
+          set -eu
+          digest="${{ steps.adapter_digest.outputs.adapter_digest }}"
+          if [ "$digest" != "${{ needs.lint.outputs.adapter_digest }}" ]; then
+            echo "failed: adapter digest differs: lint" >&2; exit 1
+          fi
+          if [ "$digest" != "${{ needs.test.outputs.adapter_digest }}" ]; then
+            echo "failed: adapter digest differs: test" >&2; exit 1
+          fi
+          if [ "$digest" != "${{ needs.gate-slice.outputs.adapter_digest }}" ]; then
+            echo "failed: adapter digest differs: gate-slice" >&2; exit 1
+          fi
+          if [ "$digest" != "${{ needs.adapter.outputs.adapter_digest }}" ]; then
+            echo "failed: adapter digest differs: adapter" >&2; exit 1
+          fi
       - name: "Record S0 measurement"
         if: "needs.floor.outputs.stage_gate == 'true'"
         run: |
@@ -523,6 +635,13 @@ jobs:
               strace --version >/dev/null 2>&1 || { echo "infrastructure: strace setup failed" >&2; exit 1; }
               ;;
           esac
+          # Cases whose rows reach models need tla2tools.
+          case "${{ matrix.slug }}" in
+            models-decide|checker-is-the-pinned-one)
+              echo "b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7  tla2tools-1.8.0.jar" | sha256sum -c -
+              echo "CRABINARY_TLA2TOOLS=$PWD/tla2tools-1.8.0.jar" >> "$GITHUB_ENV"
+              ;;
+          esac
           if [ "${{ matrix.slug }}" = budget-binds ]; then
             curl -fsSL -o "$tmp_dir/hyperfine.tar.gz" \
               "https://github.com/sharkdp/hyperfine/releases/download/v2.0.0/hyperfine-v2.0.0-x86_64-unknown-linux-gnu.tar.gz"
@@ -564,3 +683,46 @@ jobs:
           else
             unshare --user --map-current-user --net ./target/debug/gate fault "${{ matrix.slug }}"
           fi
+
+  models:
+    needs: "floor"
+    runs-on: "depot-ubuntu-24.04"
+    timeout-minutes: 51
+    env:
+      CRABINARY_HOST_CLASS: "depot-ubuntu-24.04"
+    steps:
+      - uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: "Verify tla2tools 1.8.0"
+        run: |
+          set -eu
+          echo "b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7  tla2tools-1.8.0.jar" | sha256sum -c -
+          echo "CRABINARY_TLA2TOOLS=$PWD/tla2tools-1.8.0.jar" >> "$GITHUB_ENV"
+      - name: "Restore target cache"
+        if: "github.event_name == 'pull_request'"
+        uses: "actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9" # v6.1.0
+        with:
+          path: "target"
+          key: "target-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.github/workflows/check.yml') }}"
+      - name: "Install pinned Rust and fetch locked dependencies"
+        run: |
+          set -eu
+          unset RUSTUP_TOOLCHAIN
+          rustup toolchain install --no-update --no-self-update
+          host=$(rustc --print host-tuple)
+          cargo fetch --locked --target "$host"
+      - name: "Offline namespace check"
+        run: |
+          set -eu
+          unshare --user --map-current-user --net true || { echo "infrastructure: the runner refuses the offline namespace" >&2; exit 1; }
+          probe=$(mktemp); chmod 0000 "$probe"
+          if unshare --user --map-current-user --net cat "$probe" >/dev/null 2>&1; then
+            echo "infrastructure: offline namespace does not deny reads" >&2; rm -f "$probe"; exit 1
+          fi
+          rm -f "$probe"
+      - name: "Rows models"
+        timeout-minutes: 50
+        run: |
+          unshare --user --map-current-user --net ./scripts/check models

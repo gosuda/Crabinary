@@ -1,0 +1,23 @@
+#!/bin/sh
+set -eu
+
+cd "$(dirname "$0")/.."
+export RUSTC_WRAPPER='' RUSTC_WORKSPACE_WRAPPER=''
+unset CARGO_BUILD_BUILD_DIR RUSTFLAGS
+export CARGO_TARGET_DIR="$PWD/target/adapter-target"
+
+RUSTC_BOOTSTRAP=reference_1_100 CARGO_TARGET_DIR="$PWD/target/adapter-target" cargo build -p reference_1_100 --locked --offline
+RUSTC_BOOTSTRAP=reference_1_100 CARGO_TARGET_DIR="$PWD/target/adapter-target" cargo clippy -p reference_1_100 --all-targets --locked --offline -- -D warnings
+RUSTC_BOOTSTRAP=reference_1_100 CARGO_TARGET_DIR="$PWD/target/adapter-target" cargo test -p reference_1_100 --locked --offline
+cargo --offline fmt --check -p reference_1_100
+
+mkdir -p target/adapter
+cp target/adapter-target/debug/libreference_1_100.so target/adapter/reference_1_100.so
+symbols=$(nm -D --defined-only --extern-only target/adapter/reference_1_100.so | awk '{print $3}')
+if [ "$symbols" != "crabinary_adapter_v1" ]; then
+    echo "adapter export check failed: $symbols" >&2
+    exit 1
+fi
+digest=$(sha256sum target/adapter/reference_1_100.so | cut -d' ' -f1)
+printf '%s\n' "$digest" > target/adapter/reference_1_100.so.sha256
+printf 'adapter %s %s\n' "$digest" "$PWD/target/adapter/reference_1_100.so"

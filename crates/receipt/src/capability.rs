@@ -1,7 +1,11 @@
 //! Capabilities, their owners and the used set.
 
+use std::path::PathBuf;
+
 use crate::canonical;
+use crate::digest::Digest;
 use crate::grant::Binding;
+use crate::keys::UnitKey;
 use serde::{Deserialize, Serialize};
 
 /// The eight stages and the three tools. The domain is fixed (D38).
@@ -212,97 +216,89 @@ impl From<Uses> for Vec<(Capability, Binding)> {
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{Capability, Owner, Uses};
-    use crate::canonical;
-    use crate::digest::Digest;
-    use crate::grant::Binding;
-    use crate::keys::Pin;
+/// A capability miss for one unit key, with the sources the session read (D21, D51).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct CapabilityMiss {
+    unit_key: UnitKey,
+    capability: Capability,
+    sources: Vec<(PathBuf, Digest)>,
+}
 
-    #[test]
-    fn rejects_unknown_owners_and_empty_names() {
-        check_rejects_unknown_owners_and_empty_names();
+impl<'de> Deserialize<'de> for CapabilityMiss {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        #[derive(Deserialize)]
+        struct Wire {
+            unit_key: UnitKey,
+            capability: Capability,
+            sources: Vec<(PathBuf, Digest)>,
+        }
+
+        let wire = Wire::deserialize(deserializer)?;
+        if !wire.sources.windows(2).all(|pair| pair[0] < pair[1]) {
+            return Err(serde::de::Error::custom(
+                "capability miss sources are not strictly increasing",
+            ));
+        }
+        Ok(CapabilityMiss {
+            unit_key: wire.unit_key,
+            capability: wire.capability,
+            sources: wire.sources,
+        })
     }
+}
 
-    fn check_rejects_unknown_owners_and_empty_names() {
-        for text in ["fmt.style", ".style", "lint.", "lint", ""] {
-            assert!(text.parse::<Capability>().is_err(), "{text}");
+impl CapabilityMiss {
+    /// Returns the miss, with sources sorted by path and digest and deduplicated.
+    #[must_use]
+    pub fn new(
+        unit_key: UnitKey,
+        capability: Capability,
+        mut sources: Vec<(PathBuf, Digest)>,
+    ) -> CapabilityMiss {
+        sources.sort();
+        sources.dedup();
+        CapabilityMiss {
+            unit_key,
+            capability,
+            sources,
         }
     }
 
-    #[test]
-    fn splits_at_the_first_dot_and_orders_by_bytes() {
-        check_splits_at_the_first_dot_and_orders_by_bytes();
+    /// The launch key of the unit.
+    #[must_use]
+    pub fn unit_key(&self) -> UnitKey {
+        self.unit_key
     }
 
-    fn check_splits_at_the_first_dot_and_orders_by_bytes() {
-        let dotted: Capability = "lint.a.b".parse().unwrap();
-        assert_eq!((dotted.owner(), dotted.name()), (Owner::Lint, "a.b"));
-        let mut names: Vec<&str> = Owner::ALL.iter().map(|owner| owner.name()).collect();
-        let listed = names.clone();
-        names.sort_unstable();
-        assert_eq!(names, listed);
+    /// The missed capability.
+    #[must_use]
+    pub fn capability(&self) -> &Capability {
+        &self.capability
     }
 
-    fn binding(name: &str) -> Binding {
-        Binding::new(
-            Pin::new(Digest::of(name.as_bytes())),
-            Digest::of(name.as_bytes()),
-            Digest::of(name.as_bytes()),
-            name.to_owned(),
-            1,
-        )
-    }
-
-    fn used_grant(capability: &str, binding_name: &str) -> (Capability, Binding) {
-        (capability.parse().unwrap(), binding(binding_name))
-    }
-
-    #[test]
-    fn keeps_two_bindings_of_one_capability() {
-        check_keeps_two_bindings_of_one_capability();
-    }
-
-    fn check_keeps_two_bindings_of_one_capability() {
-        let capability: Capability = "lint.style".parse().unwrap();
-        let uses = Uses::new(vec![
-            (capability.clone(), binding("b")),
-            (capability.clone(), binding("a")),
-            (capability.clone(), binding("a")),
-        ]);
-        assert_eq!(uses.as_slice().len(), 2);
-        assert_eq!(uses.as_slice()[0].0, capability);
-        assert_eq!(uses.as_slice()[1].0, capability);
-        assert_ne!(uses.as_slice()[0].1, uses.as_slice()[1].1);
-        assert_ne!(uses.as_slice()[0], uses.as_slice()[1]);
-    }
-
-    fn used_grant_json(used: &(Capability, Binding)) -> String {
-        let binding_bytes = canonical::to_vec(&used.1).unwrap();
-        let binding_text = std::str::from_utf8(&binding_bytes).unwrap();
-        format!(r#"["{}",{binding_text}]"#, String::from(used.0.clone()))
-    }
-
-    #[test]
-    fn canonical_uses_must_be_strictly_increasing() {
-        check_canonical_uses_must_be_strictly_increasing();
-    }
-
-    fn check_canonical_uses_must_be_strictly_increasing() {
-        let mut sorted = vec![used_grant("lint.style", "b"), used_grant("lint.style", "a")];
-        sorted.sort_unstable_by(super::cmp_used);
-        let first = used_grant_json(&sorted[0]);
-        let second = used_grant_json(&sorted[1]);
-
-        let sorted_json = format!("[{first},{second}]");
-        let uses: Uses = canonical::from_slice(sorted_json.as_bytes()).unwrap();
-        assert_eq!(uses.as_slice(), sorted.as_slice());
-
-        let swapped_json = format!("[{second},{first}]");
-        assert!(canonical::from_slice::<Uses>(swapped_json.as_bytes()).is_err());
-
-        let duplicate_json = format!("[{first},{first}]");
-        assert!(canonical::from_slice::<Uses>(duplicate_json.as_bytes()).is_err());
+    /// The path and digest of each source the session read, in sorted order.
+    #[must_use]
+    pub fn sources(&self) -> &[(PathBuf, Digest)] {
+        &self.sources
     }
 }
+
+/// The S1 `generate.*` capability names and construct table.
+pub mod generate;
+/// The requested LTO mode of a unit.
+pub mod lto;
+
+#[cfg(test)]
+mod lto_tests;
+#[cfg(test)]
+mod tests;
+
+pub use generate::{
+    GENERATE_ARCH_FEATURES, GENERATE_CAPABILITY_NAMES, GENERATE_CONSTRUCT_CAPABILITIES,
+    capability_for_generate_construct, generate_arch_capability, generate_debug_vars_capability,
+    generate_named_capability,
+};
+pub use lto::{LtoRequested, lto_requested, lto_required};

@@ -10,6 +10,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::compare::{Corpus, Gate, GatePass, below_minimum, differences};
 use crate::failure::{Failure, read};
+use crate::generate::execution;
 use crate::manifest::{Case, Kind, Listed, Manifest, Population, listed};
 use crate::reconcile;
 
@@ -26,6 +27,8 @@ pub(crate) struct Request<'a> {
     pub(crate) manifest: PathBuf,
     pub(crate) capability: Capability,
     pub(crate) mode: Mode,
+    /// The directory of the shared candidate executions (rule 13).
+    pub(crate) results: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,7 +41,7 @@ pub(crate) enum Mode {
     VerifyAuthority,
 }
 
-#[derive(Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum OutcomeKind {
     Ok,
@@ -56,7 +59,7 @@ pub(crate) enum Lane {
 }
 
 /// A prerecorded outcome of an S0 fixture run.
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Outcome {
     pub(crate) exit_status: i32,
@@ -124,12 +127,11 @@ fn outcome(directory: &Path, entry: &Listed) -> Result<Outcome, Failure> {
     canonical::from_slice(&bytes).map_err(|error| Failure::at(&directory.join(path), error))
 }
 
-fn pairs(manifest: &Manifest, selected: &[&Case]) -> Result<Vec<Pair>, Failure> {
-    let Some(outcomes) = &manifest.outcomes else {
-        return Err(Failure::tool(
-            "no outcome source: the manifest has no outcomes",
-        ));
-    };
+fn fixture_pairs(manifest: &Manifest, selected: &[&Case]) -> Result<Vec<Pair>, Failure> {
+    let outcomes = manifest
+        .outcomes
+        .as_ref()
+        .ok_or_else(|| Failure::tool("no outcome source: the manifest has no outcomes"))?;
     if let Some(id) = outcomes.keys().find(|id| !manifest.cases.contains_key(*id)) {
         return Err(Failure::tool(format!("outcome for unknown case {id}")));
     }
@@ -144,6 +146,50 @@ fn pairs(manifest: &Manifest, selected: &[&Case]) -> Result<Vec<Pair>, Failure> 
         })
     };
     selected.iter().map(load).collect()
+}
+
+/// The outcomes of the generated cases of a shipped corpus, observed in both
+/// lanes of a forced run through the compiler role (S1 task 17).
+fn live_pairs(request: &Request<'_>, selected: &[&Case]) -> Result<Vec<Pair>, Failure> {
+    let mut cases = Vec::new();
+    for case in selected {
+        if case.kind != Kind::Generated {
+            return Err(Failure::tool(format!(
+                "case {}: only generated cases have a forced replay",
+                case.id
+            )));
+        }
+        cases.push(*case);
+    }
+    let permitted = vec![request.capability.clone()];
+    let candidate = execution::Candidate {
+        tested: &request.capability,
+        permitted: &permitted,
+    };
+    let name = String::from(request.capability.clone());
+    execution::pairs(
+        &execution::Tools::detect()?,
+        &cases,
+        &candidate,
+        request.results.as_deref(),
+    )
+    .map_err(|failure| Failure::tool(format!("{name}: {}", failure.message)))
+}
+
+fn outcomes(
+    request: &Request<'_>,
+    manifest: &Manifest,
+    selected: &[&Case],
+) -> Result<Vec<Pair>, Failure> {
+    match (&manifest.outcomes, request.capability.owner()) {
+        (Some(_), _) => fixture_pairs(manifest, selected),
+        (None, Owner::Generate) if selected.iter().any(|case| case.kind == Kind::Generated) => {
+            live_pairs(request, selected)
+        }
+        (None, _) => Err(Failure::tool(
+            "no outcome source: the manifest has no outcomes",
+        )),
+    }
 }
 
 /// Whether `path` is in the shipped corpus or beside the shipped grant table.
@@ -203,7 +249,7 @@ pub(crate) fn prepare(request: &Request<'_>) -> Result<Prepared, Failure> {
     };
     selected.sort_unstable_by(|left, right| left.id.cmp(&right.id));
     Ok(Prepared {
-        pairs: pairs(&manifest, &selected)?,
+        pairs: outcomes(request, &manifest, &selected)?,
         sliced_from: sliced.then_some(qualifying.len()),
         corpus: Corpus {
             manifest: manifest.digest,

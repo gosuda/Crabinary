@@ -1,0 +1,303 @@
+#!/bin/sh
+# Policy-freshness and hard-link preflights for S1 tasks 23 and 26 (D51).
+#
+# Usage:
+#   scripts/preflight_policy run [--planted]
+#   scripts/preflight_policy links [--planted]
+#
+# With no run/links argument the script acts as the recording RUSTC:
+# it answers -vV from the pin plus the crabinary-policy line, logs every
+# other invocation as one line to $PREFLIGHT_LOG, then forwards to the
+# pinned rustc.  Cargo reaches that mode through RUSTC=$0 in run/links.
+#
+# run exit status: 0 native (policy freshness: pass), 3 fallback-required
+# (policy freshness: fail), 1 unsupported.  links exit status: 0 pass, 1 fail.
+set -u
+
+pin_dir() {
+    if [ -n "${RUSTUP_HOME:-}" ]; then
+        printf '%s/toolchains/1.100.1-x86_64-unknown-linux-gnu' "$RUSTUP_HOME"
+    elif [ -n "${HOME:-}" ]; then
+        printf '%s/.rustup/toolchains/1.100.1-x86_64-unknown-linux-gnu' "$HOME"
+    else
+        return 1
+    fi
+}
+
+PIN=$(pin_dir) || PIN=''
+
+record_rustc() {
+    [ -n "$PIN" ] && [ -x "$PIN/bin/rustc" ] || exit 127
+    if [ "$#" -eq 1 ] && [ "$1" = '-vV' ]; then
+        "$PIN/bin/rustc" -vV
+        if [ -n "${PREFLIGHT_POLICY:-}" ]; then
+            printf 'crabinary-policy: %s\n' "$PREFLIGHT_POLICY"
+        fi
+        exit 0
+    fi
+    if [ -n "${PREFLIGHT_LOG:-}" ]; then
+        printf '%s\n' "$*" >>"$PREFLIGHT_LOG"
+    fi
+    exec "$PIN/bin/rustc" "$@"
+}
+
+case "${1:-}" in
+    run | links) ;;
+    *) record_rustc "$@" ;;
+esac
+
+mode=$1
+planted=0
+case "${2:-}" in
+    '') ;;
+    --planted) planted=1 ;;
+    *) echo "usage: preflight_policy run|links [--planted]" >&2; exit 1 ;;
+esac
+[ "$#" -le 2 ] || { echo "usage: preflight_policy run|links [--planted]" >&2; exit 1; }
+
+repo=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+self=$repo/scripts/preflight_policy
+fixture=$repo/crates/gate/cases/policy
+
+links_fail() {
+    printf 'hard links: fail\n'
+    exit 1
+}
+
+if [ -z "$PIN" ] || [ ! -x "$PIN/bin/rustc" ] || [ ! -x "$PIN/bin/cargo" ]; then
+    case $mode in
+        run)
+            printf 'policy freshness: unsupported\nstderr: missing\nmetadata: missing\nbuild_directory: missing\n'
+            ;;
+        *) printf 'hard links: fail\n' ;;
+    esac
+    exit 1
+fi
+
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/crabinary-preflight.XXXXXX") || exit 1
+trap 'rm -rf "$scratch"' EXIT INT TERM
+
+# do_build <label> <target-dir> <policy> <json:0|1>
+# Sets build_status; writes $scratch/<label>.out/.err/.log.
+do_build() {
+    label=$1 target_dir=$2 policy=$3 json=$4
+    : >"$scratch/$label.log"
+    if [ "$json" = 1 ]; then
+        fmt_arg='--message-format=json-render-diagnostics'
+    else
+        fmt_arg=''
+    fi
+    # Word splitting of $fmt_arg is intentional: it is empty or one option.
+    # shellcheck disable=SC2086
+    CARGO_TARGET_DIR=$target_dir CARGO_CACHE_RUSTC_INFO=0 \
+        RUSTC=$self RUSTC_WRAPPER='' RUSTC_WORKSPACE_WRAPPER='' \
+        PREFLIGHT_POLICY=$policy PREFLIGHT_LOG=$scratch/$label.log \
+        "$PIN/bin/cargo" build --offline $fmt_arg \
+        --manifest-path "$fixture/Cargo.toml" \
+        >"$scratch/$label.out" 2>"$scratch/$label.err"
+    build_status=$?
+}
+
+# count_same <file> <pattern...>: lines containing every pattern.
+count_matching() {
+    file=$1; shift
+    n=0
+    while IFS= read -r line; do
+        ok=1
+        for pat in "$@"; do
+            case $line in
+                *"$pat"*) ;;
+                *) ok=0 ;;
+            esac
+        done
+        [ "$ok" = 1 ] && n=$((n + 1))
+    done <"$file"
+    printf '%s' "$n"
+}
+
+# Compile lines in a recording log: --crate-name present, value not ___.
+count_compile() {
+    awk '
+        {
+            for (i = 1; i <= NF; i++) {
+                if ($i == "--crate-name" && i < NF && $(i + 1) != "___") { n++; break }
+            }
+        }
+        END { print n + 0 }' "$1"
+}
+
+# Extract "<crate> <kind> <value>" rows for -C metadata/extra-filename.
+extract_metadata() {
+    awk '
+        {
+            crate = ""
+            for (i = 1; i <= NF; i++) {
+                if ($i == "--crate-name" && i < NF) crate = $(i + 1)
+                else if ($i ~ /^(metadata|extra-filename)=/ && crate != "" && crate != "___") {
+                    eq = index($i, "=")
+                    print crate, substr($i, 1, eq - 1), substr($i, eq + 1)
+                }
+            }
+        }' "$1" | sort -u
+}
+
+# metadata_status <a-rows> <b-rows>: changed | unchanged | missing
+metadata_status() {
+    if [ ! -s "$1" ] || [ ! -s "$2" ]; then
+        printf 'missing'
+        return
+    fi
+    awk '
+        NR == FNR { old[$1 "," $2] = $3; n++; next }
+        { new[$1 "," $2] = $3; m++ }
+        END {
+            if (n != m) { print "missing"; exit }
+            changed = 0
+            for (k in old) {
+                if (!(k in new)) { print "missing"; exit }
+                if (new[k] != old[k]) changed = 1
+            }
+            if (changed) print "changed"
+            else print "unchanged"
+        }' "$1" "$2"
+}
+
+if [ "$mode" = links ]; then
+    command -v jq >/dev/null 2>&1 || links_fail
+    do_build links "$scratch/target" a 1
+    [ "$build_status" -eq 0 ] || links_fail
+
+    # Record the (st_dev, st_ino) pair of every file the recording rustc
+    # wrote below each --out-dir it was given (stat -c '%d %i').
+    awk '{ for (i = 1; i <= NF; i++) if ($i == "--out-dir" && i < NF) print $(i + 1) }' \
+        "$scratch/links.log" | sort -u >"$scratch/outdirs"
+    [ -s "$scratch/outdirs" ] || links_fail
+    : >"$scratch/pairs"
+    while IFS= read -r outdir; do
+        [ -d "$outdir" ] || links_fail
+        find "$outdir" -type f -exec stat -c '%d %i' {} + >>"$scratch/pairs" || links_fail
+    done <"$scratch/outdirs"
+    sort -u "$scratch/pairs" >"$scratch/pairs.sorted"
+    mv "$scratch/pairs.sorted" "$scratch/pairs"
+    [ -s "$scratch/pairs" ] || links_fail
+
+    jq -r 'select(.reason == "compiler-artifact") | .filenames[]?' \
+        "$scratch/links.out" >"$scratch/filenames" || links_fail
+    [ -s "$scratch/filenames" ] || links_fail
+
+    if [ "$planted" = 1 ]; then
+        first=$(head -n 1 "$scratch/filenames")
+        cp "$first" "$first.crab-preflight-copy" || links_fail
+        mv "$first.crab-preflight-copy" "$first" || links_fail
+    fi
+
+    fail=0
+    count=0
+    while IFS= read -r path; do
+        count=$((count + 1))
+        pair=$(stat -c '%d %i' "$path" 2>/dev/null) || { fail=1; continue; }
+        grep -qx "$pair" "$scratch/pairs" || fail=1
+    done <"$scratch/filenames"
+    [ "$count" -gt 0 ] || fail=1
+    if [ "$fail" = 0 ]; then
+        printf 'hard links: pass\n'
+        exit 0
+    fi
+    links_fail
+fi
+
+# --- run mode (task 23) ---
+if [ "$planted" = 1 ]; then
+    policy_a='' policy_b=''
+else
+    policy_a=a policy_b=b
+fi
+
+target=$scratch/target
+do_build req1 "$target" "$policy_a" 1
+status1=$build_status
+do_build req2 "$target" "$policy_b" 1
+status2=$build_status
+do_build req3 "$target" "$policy_b" 1
+status3=$build_status
+
+stderr_result=missing
+metadata_result=missing
+builddir_result=missing
+
+if [ "$status1" -eq 0 ] && [ "$status2" -eq 0 ] && [ "$status3" -eq 0 ]; then
+    # stderr agreement on two fresh target directories.
+    do_build plain "$scratch/target-plain" "$policy_a" 0
+    plain_status=$build_status
+    do_build json "$scratch/target-json" "$policy_a" 1
+    json_status=$build_status
+    if [ "$plain_status" -eq 0 ] && [ "$json_status" -eq 0 ]; then
+        sed '/^    Finished/d' "$scratch/plain.err" >"$scratch/plain.norm"
+        sed '/^    Finished/d' "$scratch/json.err" >"$scratch/json.norm"
+        if cmp -s "$scratch/plain.norm" "$scratch/json.norm"; then
+            stderr_result=agree
+        else
+            stderr_result=disagree
+        fi
+    fi
+
+    "$PIN/bin/cargo" metadata --format-version 1 --no-deps --offline \
+        --manifest-path "$fixture/Cargo.toml" >"$scratch/metadata.json" 2>"$scratch/metadata.err"
+    if [ $? -eq 0 ] && grep -q '"build_directory"' "$scratch/metadata.json"; then
+        builddir_result=present
+    else
+        builddir_result=missing
+    fi
+
+    extract_metadata "$scratch/req1.log" >"$scratch/meta-a"
+    extract_metadata "$scratch/req2.log" >"$scratch/meta-b"
+    metadata_result=$(metadata_status "$scratch/meta-a" "$scratch/meta-b")
+
+    if [ "$metadata_result" = missing ]; then
+        # Native freshness may have suppressed the req2 compile lines.
+        # Obtain them with a separate forced rebuild at the same paths
+        # under the same policy; its lines do not count above.
+        touch "$fixture/app/src/main.rs" "$fixture/lib/src/lib.rs" "$fixture/lib/build.rs"
+        do_build forced "$target" "$policy_b" 1
+        if [ "$build_status" -eq 0 ]; then
+            extract_metadata "$scratch/forced.log" >"$scratch/meta-b"
+            metadata_result=$(metadata_status "$scratch/meta-a" "$scratch/meta-b")
+        fi
+    fi
+fi
+
+verdict=unsupported
+exit_code=1
+if [ "$status1" -eq 0 ] && [ "$status2" -eq 0 ] && [ "$status3" -eq 0 ]; then
+    n2=$(count_matching "$scratch/req2.out" '"reason":"compiler-artifact"')
+    n3=$(count_matching "$scratch/req3.out" '"reason":"compiler-artifact"')
+    fresh2_false=$(count_matching "$scratch/req2.out" '"reason":"compiler-artifact"' '"fresh":false')
+    fresh3_true=$(count_matching "$scratch/req3.out" '"reason":"compiler-artifact"' '"fresh":true')
+    compile2=$(count_compile "$scratch/req2.log")
+    compile3=$(count_compile "$scratch/req3.log")
+
+    req2_ok=0
+    req3_ok=0
+    if [ "$n2" -gt 0 ] && [ "$fresh2_false" = "$n2" ] && [ "$compile2" = "$n2" ]; then
+        req2_ok=1
+    fi
+    if [ "$n3" -gt 0 ] && [ "$fresh3_true" = "$n3" ] && [ "$compile3" = 0 ]; then
+        req3_ok=1
+    fi
+
+    if [ "$req2_ok" = 1 ] && [ "$req3_ok" = 1 ] && [ "$metadata_result" = changed ] &&
+        [ "$stderr_result" = agree ] && [ "$builddir_result" = present ]; then
+        verdict=pass
+        exit_code=0
+    elif [ "$req2_ok" = 0 ] && [ "$metadata_result" = changed ] &&
+        [ "$stderr_result" = agree ] && [ "$builddir_result" = present ]; then
+        verdict=fail
+        exit_code=3
+    fi
+fi
+
+printf 'policy freshness: %s\n' "$verdict"
+printf 'stderr: %s\n' "$stderr_result"
+printf 'metadata: %s\n' "$metadata_result"
+printf 'build_directory: %s\n' "$builddir_result"
+exit "$exit_code"

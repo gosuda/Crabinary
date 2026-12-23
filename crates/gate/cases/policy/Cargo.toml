@@ -1,0 +1,6 @@
+[workspace]
+members = ["app", "lib"]
+resolver = "3"
+
+[profile.dev]
+panic = "abort"

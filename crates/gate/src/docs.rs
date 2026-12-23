@@ -11,11 +11,14 @@ use crate::failure::Failure;
 const TOOLCHAIN: &str = "toolchains/1.100.1-x86_64-unknown-linux-gnu";
 const HELP_MARKER: &str = "<!-- crab --help -->";
 const DOCTOR_MARKER: &str = "<!-- crab doctor -->";
+const QUICKSTART_MARKER: &str = "<!-- quickstart -->";
 
 /// Runs `docs_match_executable` against the built `crab` in the tree root.
 pub(crate) fn command(args: &[String]) -> Result<(), Failure> {
-    if !args.is_empty() {
-        return Err(Failure::tool("usage: gate docs"));
+    match args {
+        [flag, project] if flag == "--quickstart" => return quickstart(Path::new(project)),
+        [] => {}
+        _ => return Err(Failure::tool("usage: gate docs [--quickstart <project>]")),
     }
     let root = std::env::current_dir().map_err(|error| Failure::tool(error.to_string()))?;
     let crab = root.join("target/debug/crab");
@@ -218,3 +221,162 @@ fn run_doctor(crab: &Path, env: &FixtureEnv) -> Result<String, Failure> {
         )))
     }
 }
+
+/// One quickstart command run: its line, exit code, and combined output.
+struct QuickRun {
+    name: String,
+    code: Option<i32>,
+    text: String,
+}
+
+/// Runs the quickstart block in the project and compares its last command
+/// with pinned `cargo test` on the same project.
+fn quickstart(project: &Path) -> Result<(), Failure> {
+    let root = std::env::current_dir().map_err(|error| Failure::tool(error.to_string()))?;
+    let crab = root.join("target/debug/crab");
+    if !crab.is_file() {
+        return Err(Failure::tool("target/debug/crab is missing"));
+    }
+    let bytes = crate::failure::read(&root.join("docs/quickstart.md"))?;
+    let text =
+        String::from_utf8(bytes).map_err(|_| Failure::tool("docs/quickstart.md: not UTF-8"))?;
+    let commands = extract_commands(&text).ok_or_else(|| {
+        Failure::finding(format!(
+            "missing block {QUICKSTART_MARKER} in docs/quickstart.md"
+        ))
+    })?;
+    let dir = root.join(project);
+    let mut runs = Vec::new();
+    for line in &commands {
+        runs.push(run_line(line, &crab, &dir, &root)?);
+    }
+    check_runs(&runs, &run_pinned(&dir)?)
+}
+
+/// The non-empty lines of the fenced block after the quickstart marker.
+fn extract_commands(text: &str) -> Option<Vec<String>> {
+    Some(
+        block(text, QUICKSTART_MARKER)?
+            .lines()
+            .map(str::trim)
+            .filter(|line| !line.is_empty())
+            .map(str::to_owned)
+            .collect(),
+    )
+}
+
+/// Runs one quickstart line in the project with `target/debug` first on PATH.
+fn run_line(line: &str, crab: &Path, dir: &Path, root: &Path) -> Result<QuickRun, Failure> {
+    let words: Vec<&str> = line.split_whitespace().collect();
+    let Some((program, args)) = words.split_first() else {
+        return Err(Failure::finding(format!(
+            "empty quickstart command: {line:?}"
+        )));
+    };
+    let program_path: &Path = if *program == "crab" {
+        crab
+    } else {
+        Path::new(program)
+    };
+    let debug = root.join("target/debug");
+    let path = match std::env::var_os("PATH") {
+        Some(old) => format!("{}:{}", debug.display(), old.to_string_lossy()),
+        None => debug.display().to_string(),
+    };
+    capture(line, program_path, args, dir, Some(&path))
+}
+
+/// Runs `program` with `args` in `dir`, combining stdout and stderr lossily.
+fn capture(
+    name: &str,
+    program: &Path,
+    args: &[&str],
+    dir: &Path,
+    path: Option<&str>,
+) -> Result<QuickRun, Failure> {
+    let mut command = Command::new(program);
+    command.args(args).current_dir(dir);
+    if let Some(path) = path {
+        command.env("PATH", path);
+    }
+    let output = command
+        .output()
+        .map_err(|error| Failure::tool(format!("{name}: {error}")))?;
+    Ok(QuickRun {
+        name: name.to_string(),
+        code: output.status.code(),
+        text: format!(
+            "{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        ),
+    })
+}
+
+/// Runs pinned `cargo test` in the project.
+fn run_pinned(dir: &Path) -> Result<QuickRun, Failure> {
+    let cargo = crate::pin::toolchain()?.join("bin/cargo");
+    capture("cargo test", &cargo, &["test"], dir, None)
+}
+
+/// The test-outcome lines of one run, with summary finish times cut.
+fn outcomes(text: &str) -> Vec<String> {
+    text.lines()
+        .map(str::trim)
+        .filter_map(|line| {
+            if line.starts_with("test result:")
+                || (line.starts_with("test ") && line.contains(" ... "))
+                || (line.starts_with("running ") && line.contains(" test"))
+            {
+                Some(
+                    line.split(" finished in")
+                        .next()
+                        .unwrap_or(line)
+                        .to_string(),
+                )
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+/// Requires each earlier run to exit 0 and the last run to match the pinned
+/// run in exit code and test outcomes.
+fn check_runs(runs: &[QuickRun], pinned: &QuickRun) -> Result<(), Failure> {
+    let Some(last) = runs.last() else {
+        return Err(Failure::finding("quickstart block is empty"));
+    };
+    for run in &runs[..runs.len() - 1] {
+        if run.code != Some(0) {
+            return Err(Failure::finding(format!(
+                "quickstart command {} failed with status {:?}",
+                run.name, run.code
+            )));
+        }
+    }
+    let want = outcomes(&pinned.text);
+    let got = outcomes(&last.text);
+    if last.code == pinned.code && got == want {
+        return Ok(());
+    }
+    let (line, expected, found) = first_diff(
+        &want.iter().fold(String::new(), |mut text, line| {
+            text.push_str(line);
+            text.push('\n');
+            text
+        }),
+        &got.iter().fold(String::new(), |mut text, line| {
+            text.push_str(line);
+            text.push('\n');
+            text
+        }),
+    );
+    Err(Failure::finding(format!(
+        "quickstart last command {} differs from pinned cargo test at outcome line {line}: status expected {:?}, found {:?}; expected {expected:?}, found {found:?}",
+        last.name, pinned.code, last.code
+    )))
+}
+
+#[cfg(test)]
+mod tests;

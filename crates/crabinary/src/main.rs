@@ -1,9 +1,12 @@
 //! The `crab` command.
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 
 #[cfg(test)]
 mod binding_inputs;
+mod cargo;
 mod cli;
+mod policy;
+mod role;
 mod command {
     pub mod doctor;
 }
@@ -37,6 +40,9 @@ fn main() -> ExitCode {
 }
 
 fn run(args: &[OsString]) -> io::Result<u8> {
+    if std::env::var_os("CRABINARY_ROLE") == Some(OsString::from("compiler")) {
+        return Ok(role::run(args));
+    }
     let pin = Pin::new(Digest::from_hex(PIN_DIGEST).map_err(io::Error::other)?);
     match cli::parse(args) {
         cli::Invocation::Help => {
@@ -44,6 +50,10 @@ fn run(args: &[OsString]) -> io::Result<u8> {
             Ok(0)
         }
         cli::Invocation::Doctor => doctor(pin),
+        cli::Invocation::Cargo => {
+            let policy = policy_snapshot(pin);
+            cargo::run(args, policy.as_deref())
+        }
         cli::Invocation::Refuse(refusal) => {
             receipt_line(&refusal.command, &args[refusal.words..], pin).map(|line| {
                 eprint!("{}{line}", refusal.diagnostic());
@@ -68,6 +78,13 @@ fn expected_bindings(rows: &[(&str, &str, bool)]) -> io::Result<ExpectedBindings
         map.insert(capability, binding);
     }
     Ok(ExpectedBindings::new(explicit).with_prospective(prospective))
+}
+
+/// The policy snapshot computed from the live grants, if they parse.
+fn policy_snapshot(pin: Pin) -> Option<String> {
+    let expected = expected_bindings(EXPECTED).ok()?;
+    let grants = Grant::parse(GRANTS, &pin, &expected).ok()?;
+    policy::compute(&grants).ok()
 }
 
 /// Runs `doctor`: 0 without a finding, 1 with one (D50).

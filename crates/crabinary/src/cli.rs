@@ -8,6 +8,11 @@ Usage: crab <command>
 
 Commands:
   doctor    check the pinned toolchain and the host tools
+  build     build a package through Cargo
+  check     check a package through Cargo
+  run       run a package through Cargo
+  test      test a package through Cargo
+  bench     benchmark a package through Cargo
 
 Options:
   --help    print this help
@@ -20,6 +25,8 @@ pub enum Invocation {
     Help,
     /// Run `doctor`.
     Doctor,
+    /// Run a Cargo command through the compiler role.
+    Cargo,
     /// End with a diagnostic and a receipt, without running anything.
     Refuse(Refusal),
 }
@@ -104,8 +111,10 @@ pub fn parse(args: &[OsString]) -> Invocation {
         "doctor" => refuse(RefusalKind::FlagGrammar, first, 1),
         "repl" | "eval" => refuse(RefusalKind::Deferred, first, 1),
         "store" => store(args),
-        "build" | "check" | "run" | "test" | "bench" | "fmt" | "lint" | "doc" | "explain"
-        | "watch" | "audit" | "dap" | "lsp" => refuse(RefusalKind::NotDelivered, first, 1),
+        "build" | "check" | "run" | "test" | "bench" => Invocation::Cargo,
+        "fmt" | "lint" | "doc" | "explain" | "watch" | "audit" | "dap" | "lsp" => {
+            refuse(RefusalKind::NotDelivered, first, 1)
+        }
         _ => refuse(RefusalKind::UnknownCommand, first, 1),
     }
 }

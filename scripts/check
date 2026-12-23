@@ -88,7 +88,7 @@ row_floor() {
 }
 
 row_lint() {
-    run_cargo cargo clippy --workspace --exclude reference_1_100 --all-targets \
+    run_cargo env CARGO_TARGET_DIR="$PWD/target/clippy" cargo clippy --workspace --exclude reference_1_100 --all-targets \
         --all-features --locked --offline -- -D warnings
 }
 
@@ -172,9 +172,76 @@ row_linkage() {
 }
 
 row_models() {
-    [ "$CHECK_STAGE" -eq 0 ] ||
-        die 2 infrastructure 'row models has no configuration schedule yet (S1 task 19)'
-    echo 'models: count 0'
+    if [ "$CHECK_STAGE" -eq 0 ]; then
+        echo 'models: count 0'
+        return 0
+    fi
+    jar=${CRABINARY_TLA2TOOLS:-tla2tools-1.8.0.jar}
+    [ -f "$jar" ] || die 2 infrastructure 'tla2tools 1.8.0 missing or differs'
+    got=$(sha256sum "$jar" | cut -d' ' -f1)
+    [ "$got" = b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7 ] ||
+        die 2 infrastructure 'tla2tools 1.8.0 missing or differs'
+    command -v java >/dev/null 2>&1 || die 2 infrastructure 'java is required'
+    expected='grant_lane.p1.base
+grant_lane.p1.fault1
+revoke.p2.base
+revoke.p2.fault1
+lane_units.p4.meta0.base
+lane_units.p4.meta0.fault1
+lane_units.p4.meta0.fault2
+lane_units.p4.meta1.base
+lane_units.p4.meta1.fault1
+lane_units.p4.meta1.fault2'
+    scheduled=''
+    completed=''
+    group_limit=300
+    for id in $expected; do
+        echo "models: scheduled $id"
+        scheduled="$scheduled $id"
+        model=${id%%.*}
+        tla="models/$model.tla"
+        cfg="models/$id.cfg"
+        mkdir -p "$CHECK_WORK/tlc/$id" || die 2 infrastructure
+        out="$CHECK_WORK/tlc-$id.out"
+        timeout "$group_limit" java -XX:+UseParallelGC -cp "$jar" tlc2.TLC \
+            -workers 1 -noGenerateSpecTE -metadir "$CHECK_WORK/tlc/$id" \
+            -config "$cfg" "$tla" >"$out" 2>&1
+        status=$?
+        case "$status" in
+            0|10|11|12|13)
+                completed="$completed $id"
+                echo "models: completed $id"
+                ;;
+            124) die 1 timeout ;;
+            *) die 2 infrastructure ;;
+        esac
+        count=$(sed -n 's/^[0-9][0-9]* states generated, \([0-9][0-9]*\) distinct states found.*/\1/p' "$out" | tail -n 1)
+        [ -n "$count" ] || die 2 infrastructure
+        echo "models: $id states $count"
+        [ "$count" -le 1000000 ] || die 1 failed
+        case "$id" in
+            *.base)
+                [ "$status" -eq 0 ] || die 1 failed
+                ;;
+            *.fault1)
+                case "$id" in
+                    grant_lane.p1.fault1) [ "$status" -eq 13 ] && grep -qF 'DeliverUsesLiveGrants is violated' "$out" || die 1 failed ;;
+                    revoke.p2.fault1) [ "$status" -eq 13 ] && grep -qF 'NoUseAfterCounterexample is violated' "$out" || die 1 failed ;;
+                    lane_units.*.fault1) [ "$status" -eq 12 ] && grep -qF 'Invariant Clean is violated' "$out" || die 1 failed ;;
+                    *) die 2 infrastructure ;;
+                esac
+                ;;
+            *.fault2)
+                [ "$status" -eq 12 ] && grep -qF 'Invariant ClosedUnderDependents is violated' "$out" || die 1 failed
+                ;;
+            *) die 2 infrastructure ;;
+        esac
+    done
+    [ "$(printf '%s\n' $expected | LC_ALL=C sort)" = "$(printf '%s\n' $scheduled | LC_ALL=C sort)" ] ||
+        die 2 infrastructure "configuration set differs: expected"
+    [ "$(printf '%s\n' $scheduled | LC_ALL=C sort)" = "$(printf '%s\n' $completed | LC_ALL=C sort)" ] ||
+        die 2 infrastructure "configuration set differs: completed"
+    echo "models: count $(printf '%s\n' $expected | wc -l)"
 }
 
 row_adapter() {
@@ -240,7 +307,7 @@ limit() {
         sloplint | audit) echo 20 ;;
         test) if [ "$CHECK_STAGE" -ge 2 ]; then echo 160; else echo 140; fi ;;
         linkage | gate-slice) echo 30 ;;
-        models) echo 300 ;;
+        models) echo 3100 ;;
         adapter) echo 110 ;;
         gate-full) echo 1040 ;;
         cost) echo 120 ;;
@@ -304,8 +371,9 @@ fi
 cd "$(dirname "$0")/.." || abort 'cannot enter the repository root'
 self=$PWD/scripts/check
 
-unset RUSTUP_TOOLCHAIN CARGO_BUILD_TARGET_DIR CARGO_BUILD_TARGET
+unset RUSTUP_TOOLCHAIN CARGO_BUILD_TARGET_DIR CARGO_BUILD_TARGET CARGO_BUILD_BUILD_DIR RUSTFLAGS
 for name in $(env | sed -n 's/^\(GIT_[^=]*\)=.*/\1/p'); do unset "$name"; done
+for name in $(env | sed -n 's/^\(RUSTC_[^=]*\)=.*/\1/p'); do unset "$name"; done
 # The rows start `target/debug/gate`, so no inherited setting may move the build.
 export CARGO_TARGET_DIR="$PWD/target"
 export RUSTC_WRAPPER='' RUSTC_WORKSPACE_WRAPPER=''
@@ -352,6 +420,9 @@ done
 
 CHECK_WORK=$(mktemp -d "${TMPDIR:-/tmp}/crabinary-check.XXXXXX") || abort 'mktemp failed'
 export CHECK_WORK
+if [ "$CHECK_STAGE" -ge 1 ] && [ ! -x scripts/build_adapter ]; then
+    run_cargo cargo build -p reference_1_100 --locked --offline
+fi
 row_pid=
 watch_pid=
 trap 'kill_session "$row_pid"; kill_session "$watch_pid"; rm -rf "$CHECK_WORK"' EXIT
@@ -363,7 +434,7 @@ for row in $rows; do
     # From S1 the build of crabinary embeds the adapter: build it once, first.
     case $row in
         lint | test | linkage | gate-slice | audit | gate-full | cost)
-            if [ "$CHECK_STAGE" -ge 1 ] && [ -z "$adapter_done" ]; then
+            if [ "$CHECK_STAGE" -ge 1 ] && [ -x scripts/build_adapter ] && [ -z "$adapter_done" ]; then
                 run_row adapter
                 adapter_done="check: adapter: pass (${elapsed}s)"
                 CRABINARY_ADAPTER_PATH=$(cat "$CHECK_WORK/adapter.path")

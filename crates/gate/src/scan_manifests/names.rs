@@ -1,5 +1,7 @@
 //! Forbidden names. This file may hold them inside string literals.
 
+use std::collections::BTreeSet;
+use std::fs;
 use std::path::Path;
 
 use toml::{Table, Value};
@@ -126,6 +128,54 @@ fn compiler_name(name: &str, path: &Path) -> bool {
 
 fn kernel_crate(path: &Path) -> bool {
     KERNEL_CRATES.iter().any(|dir| path.starts_with(dir))
+}
+
+/// Record `path`'s member if the file names a `rustc_*` crate.
+pub(super) fn record_compiler_member(
+    tree: &Tree,
+    path: &Path,
+    tokens: &[Token<'_>],
+    namers: &mut BTreeSet<String>,
+) {
+    let Some(member) = tree
+        .members
+        .iter()
+        .find(|member| path.starts_with(&member.dir))
+    else {
+        return;
+    };
+    let names_compiler = tokens.iter().any(|token| {
+        let word = token.text.trim_start_matches("r#");
+        matches!(token.kind, Kind::Ident)
+            && word.starts_with(COMPILER_PREFIX)
+            && word != LITERAL_ESCAPER
+    });
+    if names_compiler {
+        namers.insert(member.name.clone());
+    }
+}
+
+/// Report unless exactly one member names a `rustc_*` crate.
+pub(super) fn check_compiler_count(
+    tree: &Tree,
+    namers: &BTreeSet<String>,
+    findings: &mut Vec<Finding>,
+) {
+    let stage = tree.root.join("crates/gate/stage");
+    let Ok(stage) = fs::read_to_string(stage) else {
+        return;
+    };
+    if stage.trim() == "S0" {
+        return;
+    }
+    if namers.len() != 1 {
+        let line = tree.workspace.line_of("members");
+        let detail = format!(
+            "workspace members naming a rustc_* crate: {} (expected 1)",
+            namers.len()
+        );
+        findings.push(Finding::new(&tree.workspace.path, line, COMPILER, detail));
+    }
 }
 
 /// The token rules of one Rust source file over its literal stream.

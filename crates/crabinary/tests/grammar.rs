@@ -52,8 +52,7 @@ fn check_every_refusal_prints_its_diagnostic_and_one_receipt_and_writes_no_file(
 {
     let mut cases: Vec<(Vec<&str>, i32, String)> = Vec::new();
     let later = [
-        "build", "check", "run", "test", "bench", "fmt", "lint", "doc", "explain", "watch",
-        "audit", "dap", "lsp",
+        "fmt", "lint", "doc", "explain", "watch", "audit", "dap", "lsp",
     ];
     for command in later {
         let line = format!("NotDelivered: {command} is not available in this build");

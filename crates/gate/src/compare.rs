@@ -20,7 +20,7 @@ const MINIMUM_GENERATED: usize = 20;
 const FIXTURE_STAGE_VERSION: &str = "0.0.0";
 const FIXTURE_EPOCH: u64 = 1;
 
-fn kind_class(kind: &OutcomeKind) -> Option<&'static str> {
+fn kind_class(kind: OutcomeKind) -> Option<&'static str> {
     match kind {
         OutcomeKind::Ok => None,
         OutcomeKind::Skip => Some("kind-skip"),
@@ -56,8 +56,8 @@ fn pair_differences(pair: &Pair) -> impl Iterator<Item = String> {
         reference,
         candidate,
     } = pair;
-    let first = kind_class(&reference.kind);
-    let second = kind_class(&candidate.kind).filter(|class| first != Some(*class));
+    let first = kind_class(reference.kind);
+    let second = kind_class(candidate.kind).filter(|class| first != Some(*class));
     let kinds = [first, second].map(|class| {
         class.map(|class| {
             format!(
