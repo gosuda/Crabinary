@@ -1,0 +1,145 @@
+//! The code record of one instance: its section, symbols and relocations.
+
+use cranelift_codegen::binemit::Reloc;
+use cranelift_codegen::ir::{ExternalName, Function};
+use cranelift_codegen::{CompiledCode, MachReloc, RelocTarget};
+use instance::body::{Body, Linkage, StaticData, SymbolId, Visibility};
+use receipt::capability::capability_for_generate_construct;
+
+use super::{Lowered, unsupported};
+use crate::record::{
+    CodeRecord, RelocKind, RelocationRecord, SectionKind, SectionRecord, SymbolKind, SymbolLinkage,
+    SymbolRecord,
+};
+
+const TEXT_ALIGN: u64 = 16;
+
+/// The record linkage of the defined symbol.
+fn linkage_of(body: &Body) -> SymbolLinkage {
+    match body.linkage {
+        Linkage::External => match body.visibility {
+            Visibility::Default => SymbolLinkage::Export,
+            Visibility::Hidden => SymbolLinkage::Hidden,
+            Visibility::Protected => SymbolLinkage::Protected,
+        },
+        Linkage::Internal => SymbolLinkage::Local,
+        Linkage::LinkOnceOdr | Linkage::WeakOdr | Linkage::LinkOnceAny | Linkage::WeakAny => {
+            SymbolLinkage::Weak
+        }
+    }
+}
+
+/// The code record of a static body from its allocation.
+///
+/// A static with relocations and a thread-local static have no lowering yet.
+pub(super) fn static_record(body: &Body, data: StaticData) -> Lowered<CodeRecord> {
+    if data.thread_local {
+        return Err(capability_for_generate_construct("thread-local"));
+    }
+    let memory = body.allocation(data.alloc).ok_or_else(unsupported)?;
+    if !memory.relocations.is_empty() {
+        return Err(unsupported());
+    }
+    let (kind, default_name) = if memory.mutable {
+        (SectionKind::Data, ".data")
+    } else {
+        (SectionKind::ReadOnlyData, ".rodata")
+    };
+    let section = SectionRecord {
+        name: section_name(body, default_name),
+        kind,
+        align: memory.align.max(1),
+        bytes: memory.bytes.clone(),
+    };
+    let symbol = defined_symbol(body, SymbolKind::Data, &section)?;
+    Ok(CodeRecord::new(vec![section], vec![symbol], Vec::new()))
+}
+
+/// The code record of a compiled function.
+pub(super) fn function_record(
+    body: &Body,
+    func: &Function,
+    compiled: &CompiledCode,
+) -> Lowered<CodeRecord> {
+    let section = SectionRecord {
+        name: section_name(body, ".text"),
+        kind: SectionKind::Text,
+        align: TEXT_ALIGN,
+        bytes: compiled.code_buffer().to_vec(),
+    };
+    let mut symbols = vec![defined_symbol(body, SymbolKind::Function, &section)?];
+    let mut relocations = Vec::new();
+    for reloc in compiled.buffer.relocs() {
+        let name = referenced_name(body, func, reloc)?;
+        let symbol = symbol_index(&mut symbols, name);
+        relocations.push(RelocationRecord {
+            section: 0,
+            offset: u64::from(reloc.offset),
+            symbol,
+            kind: reloc_kind(reloc.kind)?,
+            addend: reloc.addend,
+        });
+    }
+    Ok(CodeRecord::new(vec![section], symbols, relocations))
+}
+
+fn section_name(body: &Body, default_name: &str) -> String {
+    body.section
+        .clone()
+        .unwrap_or_else(|| default_name.to_string())
+}
+
+fn defined_symbol(body: &Body, kind: SymbolKind, section: &SectionRecord) -> Lowered<SymbolRecord> {
+    Ok(SymbolRecord {
+        name: body.symbol.clone(),
+        kind,
+        linkage: linkage_of(body),
+        section: Some(0),
+        offset: 0,
+        size: u64::try_from(section.bytes.len()).map_err(|_| unsupported())?,
+    })
+}
+
+/// The body symbol that a relocation names; library calls have no lowering.
+fn referenced_name<'a>(body: &'a Body, func: &Function, reloc: &MachReloc) -> Lowered<&'a str> {
+    let RelocTarget::ExternalName(ExternalName::User(reference)) = &reloc.target else {
+        return Err(unsupported());
+    };
+    let name = func
+        .params
+        .user_named_funcs()
+        .get(*reference)
+        .ok_or_else(unsupported)?;
+    let symbol = body
+        .symbol_ref(SymbolId(name.index))
+        .ok_or_else(unsupported)?;
+    Ok(&symbol.name)
+}
+
+/// The index of the symbol with this name, adding an import when it is new.
+fn symbol_index(symbols: &mut Vec<SymbolRecord>, name: &str) -> usize {
+    if let Some(index) = symbols.iter().position(|symbol| symbol.name == name) {
+        return index;
+    }
+    symbols.push(SymbolRecord {
+        name: name.to_string(),
+        kind: SymbolKind::Function,
+        linkage: SymbolLinkage::Import,
+        section: None,
+        offset: 0,
+        size: 0,
+    });
+    symbols.len() - 1
+}
+
+fn reloc_kind(reloc: Reloc) -> Lowered<RelocKind> {
+    Ok(match reloc {
+        Reloc::Abs4 => RelocKind::Abs4,
+        Reloc::Abs8 => RelocKind::Abs8,
+        Reloc::X86PCRel4 => RelocKind::PcRel4,
+        Reloc::X86CallPCRel4 => RelocKind::CallPcRel4,
+        Reloc::X86CallPLTRel4 => RelocKind::CallPltPcRel4,
+        Reloc::X86GOTPCRel4 => RelocKind::GotPcRel4,
+        _ => return Err(unsupported()),
+    })
+}

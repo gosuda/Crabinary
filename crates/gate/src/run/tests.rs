@@ -40,6 +40,7 @@ fn request<'a>(scratch: &'a Scratch, directory: &str, capability: &str) -> Reque
         manifest: scratch.path().join(directory).join("manifest.json"),
         capability: capability.parse().unwrap(),
         mode: Mode::NoPromote,
+        results: None,
     }
 }
 

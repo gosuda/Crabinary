@@ -11,6 +11,11 @@ Usage: crab <command>
 
 Commands:
   doctor    check the pinned toolchain and the host tools
+  build     build a package through Cargo
+  check     check a package through Cargo
+  run       run a package through Cargo
+  test      test a package through Cargo
+  bench     benchmark a package through Cargo
 
 Options:
   --help    print this help

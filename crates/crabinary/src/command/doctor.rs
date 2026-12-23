@@ -7,6 +7,7 @@ use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use receipt::digest::Digest;
 use receipt::grant::{Grant, GrantTable};
 
 const TOOLCHAIN: &str = "toolchains/1.100.1-x86_64-unknown-linux-gnu";
@@ -68,6 +69,10 @@ impl Report {
 /// Runs every check. `grants` are the rows of `table` that bind in this build,
 /// and `effective` are those of `grants` that no revocation names.
 pub fn run(table: &GrantTable, grants: &[Grant], effective: &[Grant]) -> Report {
+    eprintln!(
+        "{}",
+        embedded_line(crate::ADAPTER_DIGEST, Digest::of(crate::GRANTS).to_hex())
+    );
     let mut report = Report {
         stdout: grant_lines(table, grants, effective),
         failed: None,
@@ -89,6 +94,13 @@ fn grant_lines(table: &GrantTable, grants: &[Grant], effective: &[Grant]) -> Str
         let _ = writeln!(lines, "grant {}: {state}", String::from(capability.clone()));
     }
     lines
+}
+
+fn embedded_line(
+    adapter_digest: impl std::fmt::Display,
+    grants_digest: impl std::fmt::Display,
+) -> String {
+    format!("embedded adapter {adapter_digest} grants {grants_digest}")
 }
 
 /// The pin below `$RUSTUP_HOME`, else below `$HOME/.rustup`.

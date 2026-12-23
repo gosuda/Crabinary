@@ -87,7 +87,14 @@ pub(super) fn advance(tree: &Scratch, stage: u8) {
     let mut lock = LOCK.to_owned();
     for (_, name) in LATER.iter().filter(|(first, _)| *first <= stage) {
         tree.write(&format!("crates/{name}/Cargo.toml"), &manifest(name));
-        tree.write(&format!("crates/{name}/src/lib.rs"), "");
+        if *name == "reference_1_100" {
+            tree.write(
+                "crates/reference_1_100/src/lib.rs",
+                &format!("extern crate {}{};\n", "rustc", "_driver"),
+            );
+        } else {
+            tree.write(&format!("crates/{name}/src/lib.rs"), "");
+        }
         lock.push_str("[[package]]\nname = \"");
         lock.push_str(name);
         lock.push_str("\"\nversion = \"0.1.0\"\n");

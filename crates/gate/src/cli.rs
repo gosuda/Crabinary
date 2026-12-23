@@ -54,19 +54,27 @@ fn capability(text: &str) -> Result<Capability, Failure> {
 struct RunArgs {
     no_promote: bool,
     verify_authority: bool,
-    results: bool,
+    results: Option<PathBuf>,
     operands: Vec<String>,
+}
+
+fn results_dir<'a>(args: &mut impl Iterator<Item = &'a str>) -> Result<PathBuf, Failure> {
+    let Some(directory) = args.next() else {
+        return Err(Failure::tool("--results needs a directory"));
+    };
+    Ok(PathBuf::from(directory))
 }
 
 fn run_args(args: &[String]) -> Result<RunArgs, Failure> {
     let mut parsed = RunArgs::default();
-    for arg in args {
-        match arg.as_str() {
+    let mut args = args.iter().map(String::as_str);
+    while let Some(arg) = args.next() {
+        match arg {
             "--no-promote" => parsed.no_promote = true,
             "--verify-authority" => parsed.verify_authority = true,
-            "--results" => parsed.results = true,
+            "--results" => parsed.results = Some(results_dir(&mut args)?),
             flag if flag.starts_with('-') => return Err(Failure::tool(USAGE)),
-            _ => parsed.operands.push(arg.clone()),
+            _ => parsed.operands.push(arg.to_owned()),
         }
     }
     Ok(parsed)
@@ -74,9 +82,6 @@ fn run_args(args: &[String]) -> Result<RunArgs, Failure> {
 
 fn run_command(args: &[String]) -> Result<(), Failure> {
     let parsed = run_args(args)?;
-    if parsed.results {
-        return Err(Failure::tool("--results is not implemented before S1"));
-    }
     let mode = match (parsed.no_promote, parsed.verify_authority) {
         (true, true) => return Err(Failure::tool(USAGE)),
         (true, false) => run::Mode::NoPromote,
@@ -91,6 +96,7 @@ fn run_command(args: &[String]) -> Result<(), Failure> {
         manifest: PathBuf::from(manifest),
         capability: capability(name)?,
         mode,
+        results: parsed.results,
     };
     let prepared = run::prepare(&request)?;
     for line in prepared.lines(&request.capability) {

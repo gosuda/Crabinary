@@ -1,0 +1,10 @@
+[package]
+name = "check_lib"
+version = "0.1.0"
+edition = "2024"
+
+[workspace]
+members = ["macro"]
+
+[dependencies]
+probe_macro = { path = "macro" }

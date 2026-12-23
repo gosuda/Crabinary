@@ -14,7 +14,15 @@ generator is one library generator behind one seam (D1, D60, D61).
 
 ## 2. Example
 
-The quickstart example lands with delivery stage S1. [Richard Feynman]
+On an unmodified Cargo project, the quickstart example is:
+
+```
+$ crab test
+<!-- parent-fill: exact output of `crab test` from the quickstart case after S1 task 21 runs -->
+```
+
+`crates/gate/measurements/s1.toml` is the sole source for any timed figure;
+no measured value is stated here. [Richard Feynman]
 
 ## 3. Present stage
 
@@ -45,13 +53,19 @@ readelf version: GNU readelf (GNU Binutils for Ubuntu) 2.47
 jq version: jq-1.8.2
 ```
 
-At delivery stage S0 the shipped grant table holds no rows, so `doctor`
-prints no grant line. [Tony Hoare]
+At delivery stage S1, `doctor` prints one grant line per shipped row
+(`granted`/`revoked`/`unbound`) in the shipped grant table. [Tony Hoare]
+
+<!-- parent-fill: the fenced block above must be regenerated from the healthy fixture
+`crates/gate/cases/doctor_healthy/` after grant promotion (S1 task 18/21),
+because the fenced block above is still the S0 output. -->
 
 ## 4. Quick start
 
-The quickstart lands with delivery stage S1: `crab doctor`, then
-`crab test` on an unmodified Cargo project. [Richard Feynman]
+Run `crab doctor`, then `crab test` on an unmodified Cargo project. See
+[docs/quickstart.md](docs/quickstart.md). The 300 s figure is stated only as
+a target, citing `crates/gate/measurements/s1.toml`; no measured value is
+stated. [Richard Feynman]
 
 ## 5. Installation
 
@@ -70,7 +84,13 @@ refusal `NotDelivered` and exit status 101 (D50). [Dieter Rams]
 
 ## 7. Documentation
 
-See [docs/](docs/). [David Parnas]
+See the documentation below. [David Parnas]
+
+- [docs/quickstart.md](docs/quickstart.md)
+- [docs/reference.md](docs/reference.md)
+- [docs/howto-reference-code.md](docs/howto-reference-code.md)
+- [docs/lanes-and-grants.md](docs/lanes-and-grants.md)
+- [docs/](docs/)
 
 ## 8. Contributing
 

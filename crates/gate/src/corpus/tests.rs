@@ -45,14 +45,14 @@ fn variables(env: Vec<(String, String)>) -> BTreeMap<String, String> {
 }
 
 #[test]
-fn only_the_generated_set_is_refused_before_the_manifest_is_read() {
-    assert_only_the_generated_set_is_refused_before_the_manifest_is_read();
+fn an_unknown_set_is_refused_before_the_manifest_is_read() {
+    assert_an_unknown_set_is_refused_before_the_manifest_is_read();
 }
 
-fn assert_only_the_generated_set_is_refused_before_the_manifest_is_read() {
-    let failure = reference(Path::new("absent/manifest.json"), "generated").unwrap_err();
+fn assert_an_unknown_set_is_refused_before_the_manifest_is_read() {
+    let failure = reference(Path::new("absent/manifest.json"), "ui").unwrap_err();
     assert_eq!(failure.code, 2);
-    assert!(failure.message.contains("generated"));
+    assert!(failure.message.contains("set ui "));
 }
 
 #[test]

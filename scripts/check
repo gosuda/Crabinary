@@ -88,7 +88,7 @@ row_floor() {
 }
 
 row_lint() {
-    run_cargo cargo clippy --workspace --exclude reference_1_100 --all-targets \
+    run_cargo env CARGO_TARGET_DIR="$PWD/target/clippy" cargo clippy --workspace --exclude reference_1_100 --all-targets \
         --all-features --locked --offline -- -D warnings
 }
 
@@ -172,9 +172,76 @@ row_linkage() {
 }
 
 row_models() {
-    [ "$CHECK_STAGE" -eq 0 ] ||
-        die 2 infrastructure 'row models has no configuration schedule yet (S1 task 19)'
-    echo 'models: count 0'
+    if [ "$CHECK_STAGE" -eq 0 ]; then
+        echo 'models: count 0'
+        return 0
+    fi
+    jar=${CRABINARY_TLA2TOOLS:-tla2tools-1.8.0.jar}
+    [ -f "$jar" ] || die 2 infrastructure 'tla2tools 1.8.0 missing or differs'
+    got=$(sha256sum "$jar" | cut -d' ' -f1)
+    [ "$got" = b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7 ] ||
+        die 2 infrastructure 'tla2tools 1.8.0 missing or differs'
+    command -v java >/dev/null 2>&1 || die 2 infrastructure 'java is required'
+    expected='grant_lane.p1.base
+grant_lane.p1.fault1
+revoke.p2.base
+revoke.p2.fault1
+lane_units.p4.meta0.base
+lane_units.p4.meta0.fault1
+lane_units.p4.meta0.fault2
+lane_units.p4.meta1.base
+lane_units.p4.meta1.fault1
+lane_units.p4.meta1.fault2'
+    scheduled=''
+    completed=''
+    group_limit=300
+    for id in $expected; do
+        echo "models: scheduled $id"
+        scheduled="$scheduled $id"
+        model=${id%%.*}
+        tla="models/$model.tla"
+        cfg="models/$id.cfg"
+        mkdir -p "$CHECK_WORK/tlc/$id" || die 2 infrastructure
+        out="$CHECK_WORK/tlc-$id.out"
+        timeout "$group_limit" java -XX:+UseParallelGC -cp "$jar" tlc2.TLC \
+            -workers 1 -noGenerateSpecTE -metadir "$CHECK_WORK/tlc/$id" \
+            -config "$cfg" "$tla" >"$out" 2>&1
+        status=$?
+        case "$status" in
+            0|10|11|12|13)
+                completed="$completed $id"
+                echo "models: completed $id"
+                ;;
+            124) die 1 timeout ;;
+            *) die 2 infrastructure ;;
+        esac
+        count=$(sed -n 's/^[0-9][0-9]* states generated, \([0-9][0-9]*\) distinct states found.*/\1/p' "$out" | tail -n 1)
+        [ -n "$count" ] || die 2 infrastructure
+        echo "models: $id states $count"
+        [ "$count" -le 1000000 ] || die 1 failed
+        case "$id" in
+            *.base)
+                [ "$status" -eq 0 ] || die 1 failed
+                ;;
+            *.fault1)
+                case "$id" in
+                    grant_lane.p1.fault1) [ "$status" -eq 13 ] && grep -qF 'DeliverUsesLiveGrants is violated' "$out" || die 1 failed ;;
+                    revoke.p2.fault1) [ "$status" -eq 13 ] && grep -qF 'NoUseAfterCounterexample is violated' "$out" || die 1 failed ;;
+                    lane_units.*.fault1) [ "$status" -eq 12 ] && grep -qF 'Invariant Clean is violated' "$out" || die 1 failed ;;
+                    *) die 2 infrastructure ;;
+                esac
+                ;;
+            *.fault2)
+                [ "$status" -eq 12 ] && grep -qF 'Invariant ClosedUnderDependents is violated' "$out" || die 1 failed
+                ;;
+            *) die 2 infrastructure ;;
+        esac
+    done
+    [ "$(printf '%s\n' $expected | LC_ALL=C sort)" = "$(printf '%s\n' $scheduled | LC_ALL=C sort)" ] ||
+        die 2 infrastructure "configuration set differs: expected"
+    [ "$(printf '%s\n' $scheduled | LC_ALL=C sort)" = "$(printf '%s\n' $completed | LC_ALL=C sort)" ] ||
+        die 2 infrastructure "configuration set differs: completed"
+    echo "models: count $(printf '%s\n' $expected | wc -l)"
 }
 
 row_adapter() {
@@ -214,8 +281,144 @@ row_audit() {
     pass_status $?
 }
 
+gate_name_ok() {
+    case $1 in
+        syntax.* | resolve.* | typing.* | body.* | instantiate.* | generate.* | assemble.* | execute.* | format.* | lint.* | doc.*) ;;
+        *) return 1 ;;
+    esac
+    gate_rest=${1#*.}
+    [ -n "$gate_rest" ] || return 1
+    case $gate_rest in
+        *' '*) return 1 ;;
+    esac
+}
+
+parse_gate_names() {
+    gate_names=
+    gate_rest=$1
+    case $gate_rest in ,* | *,) return 1 ;; esac
+    while [ -n "$gate_rest" ]; do
+        case $gate_rest in
+            *,*) gate_name=${gate_rest%%,*}; gate_rest=${gate_rest#*,} ;;
+            *) gate_name=$gate_rest; gate_rest= ;;
+        esac
+        gate_name_ok "$gate_name" || return 1
+        case " $gate_names " in *" $gate_name "*) return 1 ;; esac
+        gate_names="$gate_names $gate_name"
+    done
+    [ -n "$gate_names" ]
+}
+
 row_gate_full() {
-    die 2 infrastructure 'row gate-full is not written yet (S1 tasks 17 and 18)'
+    need_strace
+    need_jq
+    rm -f target/gate/packaging.txt target/gate/gate_full_elapsed_s.txt
+    mkdir -p target/gate || die 2 infrastructure
+    gate_verify=0
+    case ${GITHUB_EVENT_NAME:-}:${GITHUB_REF:-}:${GITHUB_HEAD_REF:-} in
+        push:refs/heads/main:* | pull_request:*:fault/parity | pull_request:*:pin-move) gate_verify=1 ;;
+    esac
+    gate_operation=${CRABINARY_GATE_OPERATION:-}
+    case $gate_operation in
+        '' | withdraw) ;;
+        *) die 2 infrastructure 'invalid CRABINARY_GATE_OPERATION' ;;
+    esac
+    gate_candidates=
+    if [ "${CRABINARY_GATE_CANDIDATES+set}" = set ]; then
+        [ -z "$gate_operation" ] && [ "$gate_verify" -eq 0 ] ||
+            die 2 infrastructure 'CRABINARY_GATE_CANDIDATES conflicts with the gate operation'
+        parse_gate_names "$CRABINARY_GATE_CANDIDATES" ||
+            die 2 infrastructure 'invalid CRABINARY_GATE_CANDIDATES'
+        gate_candidates=$gate_names
+        jq -r '.cases[]?.capabilities[]?' crates/gate/corpus/manifest.json \
+            >"$CHECK_WORK/gate-known" || die 2 infrastructure
+        for gate_population in crates/gate/corpus/population/*.json; do
+            [ -e "$gate_population" ] || continue
+            basename "$gate_population" .json >>"$CHECK_WORK/gate-known"
+        done
+        for gate_name in $gate_candidates; do
+            grep -qxF "$gate_name" "$CHECK_WORK/gate-known" ||
+                die 2 infrastructure "unknown capability $gate_name"
+        done
+    fi
+    gate_withdraw=
+    if [ "${CRABINARY_GATE_WITHDRAW+set}" = set ]; then
+        [ "$gate_operation" = withdraw ] ||
+            die 2 infrastructure 'CRABINARY_GATE_WITHDRAW outside withdrawal'
+        parse_gate_names "$CRABINARY_GATE_WITHDRAW" ||
+            die 2 infrastructure 'invalid CRABINARY_GATE_WITHDRAW'
+        gate_withdraw=$gate_names
+    fi
+    build_crab
+    gate_full_start_ns=$(date +%s%N)
+    if [ "$gate_operation" = withdraw ]; then
+        target/debug/gate reconcile --withdraw-only $gate_withdraw
+        pass_status $?
+    elif [ "$gate_verify" -eq 1 ]; then
+        target/debug/gate reconcile --verify-authority
+        pass_status $?
+    else
+        target/debug/gate reconcile
+        pass_status $?
+    fi
+    if [ "$gate_operation" != withdraw ]; then
+        jq -r '.rows[]?.capability // empty' crates/crabinary/grants.json >"$CHECK_WORK/gate-shipped" || die 2 infrastructure
+        gate_shipped=$(sort -u "$CHECK_WORK/gate-shipped" | tr '\n' ' ')
+        gate_qualifying=
+        for gate_name in $gate_shipped $gate_candidates; do
+            case " $gate_qualifying " in *" $gate_name "*) ;;
+            *) gate_qualifying="$gate_qualifying $gate_name" ;;
+            esac
+        done
+        if [ -n "$gate_qualifying" ] && [ "$gate_verify" -eq 0 ]; then
+            die 2 infrastructure 'gate run promotion not implemented: writes only a scratch table beside the manifest'
+        fi
+        if [ -n "$gate_qualifying" ]; then
+            gate_results=$CHECK_WORK/gate-full-results
+            rm -rf "$gate_results"
+            mkdir -p "$gate_results" || die 2 infrastructure
+            gate_mode=
+            [ "$gate_verify" -eq 0 ] || gate_mode='--verify-authority'
+            for gate_name in $gate_qualifying; do
+                target/debug/gate run $gate_mode --results "$gate_results" \
+                    crates/gate/corpus/manifest.json "$gate_name" \
+                    >"$CHECK_WORK/gate-full.out" 2>"$CHECK_WORK/gate-full.err"
+                gate_status=$?
+                cat "$CHECK_WORK/gate-full.out"
+                cat "$CHECK_WORK/gate-full.err" >&2
+                case $gate_status in
+                    0) ;;
+                    1)
+                        case " $gate_shipped " in *" $gate_name "*)
+                            die 1 failed ;;
+                        esac
+                        case $gate_name in
+                            generate.core | generate.unwind) die 1 failed ;;
+                        esac
+                        printf 'no grant: %s\n' "$gate_name"
+                        ;;
+                    *) die 2 infrastructure ;;
+                esac
+            done
+        fi
+    fi
+    if [ "$gate_verify" -eq 0 ]; then
+        [ -f target/gate/packaging.txt ] || die 2 infrastructure 'packaging.txt missing'
+        build_crab
+        target/debug/crab doctor >"$CHECK_WORK/doctor.out" 2>"$CHECK_WORK/doctor.err" || :
+        grep -Fxf target/gate/packaging.txt "$CHECK_WORK/doctor.err" >/dev/null ||
+            die 1 failed 'packaging line differs from doctor'
+    fi
+    if [ "$gate_operation" != withdraw ] && [ "$gate_verify" -eq 0 ]; then
+        target/debug/gate docs --quickstart crates/gate/cases/quickstart
+        pass_status $?
+    fi
+    gate_full_end_ns=$(date +%s%N)
+    gate_full_elapsed_ns=$((gate_full_end_ns - gate_full_start_ns))
+    [ "$gate_full_elapsed_ns" -ge 0 ] || die 2 infrastructure
+    gate_full_elapsed_s=$(((gate_full_elapsed_ns + 999999999) / 1000000000))
+    printf '%s\n' "$gate_full_elapsed_s" >target/gate/gate_full_elapsed_s.txt ||
+        die 2 infrastructure 'cannot write gate_full_elapsed_s.txt'
 }
 
 row_cost() {
@@ -240,7 +443,7 @@ limit() {
         sloplint | audit) echo 20 ;;
         test) if [ "$CHECK_STAGE" -ge 2 ]; then echo 160; else echo 140; fi ;;
         linkage | gate-slice) echo 30 ;;
-        models) echo 300 ;;
+        models) echo 3100 ;;
         adapter) echo 110 ;;
         gate-full) echo 1040 ;;
         cost) echo 120 ;;
@@ -304,8 +507,9 @@ fi
 cd "$(dirname "$0")/.." || abort 'cannot enter the repository root'
 self=$PWD/scripts/check
 
-unset RUSTUP_TOOLCHAIN CARGO_BUILD_TARGET_DIR CARGO_BUILD_TARGET
+unset RUSTUP_TOOLCHAIN CARGO_BUILD_TARGET_DIR CARGO_BUILD_TARGET CARGO_BUILD_BUILD_DIR RUSTFLAGS
 for name in $(env | sed -n 's/^\(GIT_[^=]*\)=.*/\1/p'); do unset "$name"; done
+for name in $(env | sed -n 's/^\(RUSTC_[^=]*\)=.*/\1/p'); do unset "$name"; done
 # The rows start `target/debug/gate`, so no inherited setting may move the build.
 export CARGO_TARGET_DIR="$PWD/target"
 export RUSTC_WRAPPER='' RUSTC_WORKSPACE_WRAPPER=''
@@ -352,6 +556,9 @@ done
 
 CHECK_WORK=$(mktemp -d "${TMPDIR:-/tmp}/crabinary-check.XXXXXX") || abort 'mktemp failed'
 export CHECK_WORK
+if [ "$CHECK_STAGE" -ge 1 ] && [ ! -x scripts/build_adapter ]; then
+    run_cargo cargo build -p reference_1_100 --locked --offline
+fi
 row_pid=
 watch_pid=
 trap 'kill_session "$row_pid"; kill_session "$watch_pid"; rm -rf "$CHECK_WORK"' EXIT
@@ -363,7 +570,7 @@ for row in $rows; do
     # From S1 the build of crabinary embeds the adapter: build it once, first.
     case $row in
         lint | test | linkage | gate-slice | audit | gate-full | cost)
-            if [ "$CHECK_STAGE" -ge 1 ] && [ -z "$adapter_done" ]; then
+            if [ "$CHECK_STAGE" -ge 1 ] && [ -x scripts/build_adapter ] && [ -z "$adapter_done" ]; then
                 run_row adapter
                 adapter_done="check: adapter: pass (${elapsed}s)"
                 CRABINARY_ADAPTER_PATH=$(cat "$CHECK_WORK/adapter.path")

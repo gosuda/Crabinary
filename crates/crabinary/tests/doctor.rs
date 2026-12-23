@@ -129,6 +129,17 @@ impl Fixture {
     }
 }
 
+fn after_embedded(stderr: &str) -> &str {
+    match stderr.split_once('\n') {
+        Some((line, rest))
+            if line.starts_with("embedded adapter ") && line.contains(" grants ") =>
+        {
+            rest
+        }
+        _ => "",
+    }
+}
+
 fn failed_rows(stdout: &str) -> Vec<&str> {
     stdout
         .lines()
@@ -147,8 +158,9 @@ fn assert_healthy(output: &Output) {
     for (line, tool) in versions.iter().zip(["timeout", "readelf", "jq"]) {
         assert!(line.starts_with(&format!("{tool} version: ")), "{stdout}");
     }
-    assert_eq!(stderr.lines().count(), 1, "{stderr}");
-    assert!(stderr.starts_with('{'), "{stderr}");
+    let receipt = after_embedded(&stderr);
+    assert_eq!(receipt.lines().count(), 1, "{stderr}");
+    assert!(receipt.starts_with('{'), "{stderr}");
 }
 
 fn assert_finding(output: &Output, rows: &[&str]) {
@@ -160,7 +172,7 @@ fn assert_finding(output: &Output, rows: &[&str]) {
         .rsplit_once(": ")
         .map_or(rows[0], |(label, _)| label);
     let diagnostic = format!("crab: doctor: pin check failed: {label}\n");
-    let receipt = stderr.strip_prefix(&diagnostic);
+    let receipt = after_embedded(&stderr).strip_prefix(&diagnostic);
     assert!(
         receipt.is_some_and(|line| line.starts_with('{') && line.lines().count() == 1),
         "{stderr}"

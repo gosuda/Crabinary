@@ -1,0 +1,259 @@
+use super::{RecordKey, RecordKind, Store, resolve_dir_from};
+use crate::restart::CapabilityMiss;
+use proptest::prelude::*;
+use receipt::digest::Digest;
+use receipt::keys::UnitKey;
+use std::path::PathBuf;
+
+fn temp_store(tag: &str) -> (Store, PathBuf) {
+    let root =
+        std::env::temp_dir().join(format!("crabinary-store-test-{}-{tag}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    (Store::new(root.clone()), root)
+}
+
+fn miss(unit: &UnitKey, capability: &str, source: &str) -> CapabilityMiss {
+    CapabilityMiss::new(
+        *unit,
+        capability.parse().expect("capability parses"),
+        vec![(PathBuf::from(source), Digest::of(source.as_bytes()))],
+    )
+}
+
+#[test]
+fn resolves_store_dir_in_order() {
+    check_resolves_store_dir_in_order();
+}
+
+fn check_resolves_store_dir_in_order() {
+    let s = std::ffi::OsString::from("/s");
+    let x = std::ffi::OsString::from("/x");
+    let h = std::ffi::OsString::from("/h");
+    assert_eq!(
+        resolve_dir_from(
+            Some(s.as_os_str()),
+            Some(x.as_os_str()),
+            Some(h.as_os_str())
+        ),
+        Some(PathBuf::from("/s"))
+    );
+    assert_eq!(
+        resolve_dir_from(None, Some(x.as_os_str()), Some(h.as_os_str())),
+        Some(PathBuf::from("/x/crabinary/store"))
+    );
+    assert_eq!(
+        resolve_dir_from(None, None, Some(h.as_os_str())),
+        Some(PathBuf::from("/h/.cache/crabinary/store"))
+    );
+    assert_eq!(resolve_dir_from(None, None, None), None);
+    assert_eq!(
+        resolve_dir_from(
+            Some(std::ffi::OsString::new().as_os_str()),
+            Some(x.as_os_str()),
+            None
+        ),
+        Some(PathBuf::from("/x/crabinary/store"))
+    );
+}
+
+#[test]
+fn publishes_and_reads_instance_bytes() {
+    check_publishes_and_reads_instance_bytes();
+}
+
+fn check_publishes_and_reads_instance_bytes() {
+    let (store, root) = temp_store("instance");
+    let digest = Digest::of(b"instance-key");
+    assert_eq!(store.read_instance(digest).expect("absent reads"), None);
+    store
+        .publish_instance(digest, b"body-bytes")
+        .expect("publish");
+    assert_eq!(
+        store.read_instance(digest).expect("read back"),
+        Some(b"body-bytes".to_vec())
+    );
+    store
+        .publish_instance(digest, b"body-bytes")
+        .expect("equal republish");
+    assert_eq!(
+        store.read_instance(digest).expect("read again"),
+        Some(b"body-bytes".to_vec())
+    );
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn corrupt_byte_is_rejected() {
+    check_corrupt_byte_is_rejected();
+}
+
+fn check_corrupt_byte_is_rejected() {
+    let (store, root) = temp_store("corrupt");
+    let digest = Digest::of(b"corrupt-key");
+    store.publish_instance(digest, b"payload").expect("publish");
+    let path = root.join("instance").join(digest.to_hex());
+    let mut bytes = std::fs::read(&path).expect("record bytes");
+    let last = bytes.len() - 1;
+    bytes[last] ^= 1;
+    std::fs::write(&path, &bytes).expect("corrupt the record");
+    assert!(matches!(
+        store.read_instance(digest),
+        Err(super::StoreError::Corrupt { .. })
+    ));
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn concurrent_miss_writers_keep_both_entries() {
+    check_concurrent_miss_writers_keep_both_entries();
+}
+
+fn check_concurrent_miss_writers_keep_both_entries() {
+    let (store, root) = temp_store("concurrent");
+    let unit = UnitKey::new(Digest::of(b"unit"));
+    let key = RecordKey::new(RecordKind::Restart, unit.digest());
+    let mut handles = Vec::new();
+    for capability in ["generate.core", "generate.unwind"] {
+        let store = store.clone();
+        handles.push(std::thread::spawn(move || {
+            store
+                .record_miss(key, miss(&unit, capability, "src/lib.rs"))
+                .expect("record miss");
+        }));
+    }
+    for handle in handles {
+        handle.join().expect("writer ends");
+    }
+    let entries = store
+        .read_restart(key)
+        .expect("restart reads")
+        .expect("restart present");
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].capability().name(), "core");
+    assert_eq!(entries[1].capability().name(), "unwind");
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn failed_lock_preserves_restart_bytes() {
+    check_failed_lock_preserves_restart_bytes();
+}
+
+fn check_failed_lock_preserves_restart_bytes() {
+    let (store, root) = temp_store("lockfail");
+    let unit = UnitKey::new(Digest::of(b"unit"));
+    let key = RecordKey::new(RecordKind::Restart, unit.digest());
+    store
+        .record_miss(key, miss(&unit, "generate.core", "a.rs"))
+        .expect("first miss");
+    let path = root.join("restart").join(unit.digest().to_hex());
+    let before = std::fs::read(&path).expect("record before");
+    let lock = root
+        .join("locks")
+        .join(format!("restart-{}.lock", unit.digest().to_hex()));
+    let _ = std::fs::remove_file(&lock);
+    std::fs::create_dir(&lock).expect("lock path becomes a directory");
+    let error = store
+        .record_miss(key, miss(&unit, "generate.unwind", "b.rs"))
+        .expect_err("locked out update fails");
+    assert_eq!(error.path(), Some(&lock));
+    assert_eq!(std::fs::read(&path).expect("record after"), before);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn corrupt_restart_record_is_rebuilt_with_only_the_new_entry() {
+    check_corrupt_restart_record_is_rebuilt_with_only_the_new_entry();
+}
+
+fn check_corrupt_restart_record_is_rebuilt_with_only_the_new_entry() {
+    let (store, root) = temp_store("rebuild");
+    let unit = UnitKey::new(Digest::of(b"unit"));
+    let key = RecordKey::new(RecordKind::Restart, unit.digest());
+    store
+        .record_miss(key, miss(&unit, "generate.core", "a.rs"))
+        .expect("first miss");
+    let path = root.join("restart").join(unit.digest().to_hex());
+    let mut bytes = std::fs::read(&path).expect("record bytes");
+    bytes[20] ^= 1;
+    std::fs::write(&path, &bytes).expect("corrupt the record");
+    let merged = store
+        .record_miss(key, miss(&unit, "generate.unwind", "b.rs"))
+        .expect("rebuild");
+    assert_eq!(merged.len(), 1);
+    assert_eq!(merged[0].capability().name(), "unwind");
+    assert_eq!(store.lookup_restart(key, |_| None).len(), 0);
+    assert_eq!(store.lookup_restart(key, crate::digest_of).len(), 0);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn failed_rename_preserves_destination() {
+    check_failed_rename_preserves_destination();
+}
+
+fn check_failed_rename_preserves_destination() {
+    let (store, root) = temp_store("renamefail");
+    let digest = Digest::of(b"rename-key");
+    store
+        .publish_instance(digest, b"original")
+        .expect("publish original");
+    let instance_dir = root.join("instance");
+    let path = instance_dir.join(digest.to_hex());
+    std::fs::remove_file(&path).expect("replace destination");
+    std::fs::create_dir(&path).expect("destination becomes a directory");
+    let marker = path.join("marker");
+    std::fs::write(&marker, b"marker-bytes").expect("write marker");
+    let error = store
+        .publish_instance(digest, b"replacement")
+        .expect_err("rename onto a non-empty directory fails");
+    assert_eq!(error.path(), Some(&path));
+    assert_eq!(
+        std::fs::read(&marker).expect("marker after"),
+        b"marker-bytes".to_vec()
+    );
+    let mut names: Vec<String> = std::fs::read_dir(&instance_dir)
+        .expect("instance dir reads")
+        .map(|entry| {
+            entry
+                .expect("entry reads")
+                .file_name()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect();
+    names.sort();
+    assert_eq!(names, vec![digest.to_hex()]);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+proptest! {
+    #[test]
+    fn prop_instance_roundtrip(bytes in proptest::collection::vec(0u8..=255, 0..256)) {
+        check_prop_instance_roundtrip(&bytes);
+    }
+}
+
+fn check_prop_instance_roundtrip(bytes: &[u8]) {
+    let (store, root) = temp_store("prop-instance");
+    let digest = Digest::of(bytes);
+    store
+        .publish_instance(digest, bytes)
+        .expect("publish arbitrary bytes");
+    assert_eq!(
+        store.read_instance(digest).expect("read back"),
+        Some(bytes.to_vec())
+    );
+    if !bytes.is_empty() {
+        let path = root.join("instance").join(digest.to_hex());
+        let mut on_disk = std::fs::read(&path).expect("record bytes");
+        let last = on_disk.len() - 1;
+        on_disk[last] ^= 1;
+        std::fs::write(&path, &on_disk).expect("corrupt the trailer");
+        assert!(matches!(
+            store.read_instance(digest),
+            Err(super::StoreError::Corrupt { .. })
+        ));
+    }
+    let _ = std::fs::remove_dir_all(root);
+}

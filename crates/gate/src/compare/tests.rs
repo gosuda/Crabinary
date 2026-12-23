@@ -147,6 +147,7 @@ fn run(scratch: &Scratch, directory: &str, mode: Mode, pin: &str) -> Result<(), 
         manifest: scratch.path().join(directory).join("manifest.json"),
         capability: CAPABILITY.parse().unwrap(),
         mode,
+        results: None,
     };
     let prepared = prepare(&request)?;
     judge(&request, &prepared, || {

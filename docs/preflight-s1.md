@@ -1,0 +1,238 @@
+# S1 preflight
+
+Grounding date: 2026-12-23. [Richard Feynman]
+Plan: `local://crabinary-integrated-toolchain-plan.md`. [Tony Hoare]
+Advisory lookup date: 2026-12-23. Advisory database: local copy of `https://github.com/RustSec/advisory-db` at `6fe4086` (2026-12-20). [Herbert Simon]
+
+## Licence allow-list
+
+Quoted from the Constraints row `Licences` of the approved plan:
+
+> The licence allow-list is this fixed list of SPDX ids: `Apache-2.0`, `Apache-2.0 WITH LLVM-exception`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `Unicode-3.0`, `Unicode-DFS-2016`, `CC0-1.0`, `Unlicense`. A licence expression passes when one alternative of each `OR` and every part of each `AND` is in the list. A legacy licence string that separates ids with `/` reads as an `OR` of those ids. Any other id is a finding. A GPL licence is a finding.
+
+## Metadata-only published graph (task 27)
+
+Resolved with the local sparse registry index and the workspace lock constraints, with pinned versions =0.139.0 for every `cranelift-*` package, `regalloc2` 0.15.4, `gimli` 0.33.0, `object` 0.40.0 and `wasmtime-internal-core` 52.0.0. The source of every row is `registry+https://github.com/rust-lang/crates.io-index`. The checksum is the published registry checksum. Enabled features are the workspace union over normal and build edges for the x86-64 Linux target; dev-dependencies of transitive packages are excluded. The closure holds 128 external packages: 16 archives are absent from the local cache and 112 are present.
+
+The published closure of `cranelift-codegen` 0.139.0 holds 14 `cranelift-*` packages, not 13: `cranelift-assembler-x64-meta` is a required closure member of `cranelift-assembler-x64` 0.139.0 and `cranelift-codegen-meta` 0.139.0. All 14 resolved `cranelift-*` packages are version 0.139.0 (mismatches: 0). The plan table names the other 13 explicitly and keeps the version decision; this record reports the actual closure.
+
+### Direct crates
+
+| crate | version | licence | selected features | cache | advisory result | checksum | requirement |
+|---|---|---|---|---|---|---|---|
+| `cranelift-codegen` | 0.139.0 | Apache-2.0 WITH LLVM-exception | `std, unwind, x86` | missing | not affected (RUSTSEC-2021-0067) | `6d93a0bd3f40eb6f745ca5ce7883811192af0c10e1f99216507c7eee29645e88` | D1 generator, direct |
+| `cranelift-frontend` | 0.139.0 | Apache-2.0 WITH LLVM-exception | `std` | missing | no advisory | `302c86596f9a017387532b07952570576dcb303742a9cb69a511fad53a8fb83c` | D1 generator, direct |
+| `cranelift-module` | 0.139.0 | Apache-2.0 WITH LLVM-exception | `std` | missing | no advisory | `24d1b19692bd84129a2460636f330793a2e157050cec08cd66285ea32884fb52` | D1 generator, direct |
+| `cranelift-object` | 0.139.0 | Apache-2.0 WITH LLVM-exception | `unwind` | missing | no advisory | `a2c0cbf86b524e4f044de92a53ab6d4e0a1b1878b36f5d9aba5d2cfb9adf588e` | D1 generator, direct |
+| `gimli` | 0.33.0 | MIT OR Apache-2.0 | `write` | present | no advisory | `0bf7f043f89559805f8c7cacc432749b2fa0d0a0a9ee46ce47164ed5ba7f126c` | D23 record write support |
+| `object` | 0.40.0 | Apache-2.0 OR MIT | `read_core, elf, write, std` | present | no advisory | `dd229a0361b9d0d4396176e02d65897f487eebeab7caa6d443855ee152ca0b9c` | object file writing and reading |
+| `target-lexicon` | 0.13.6 | Apache-2.0 WITH LLVM-exception | `default` | present | no advisory | `8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da` | target description |
+| `libc` | 0.2.192 | MIT OR Apache-2.0 | `default` | present | no advisory | `8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308` | D44 loader |
+| `serde` | 1.0.230 | MIT OR Apache-2.0 | `derive` | present | no advisory | `8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9` | D53 messages, S0 admitted |
+| `sonic-rs` | 0.5.12 | Apache-2.0 | `default` | present | no advisory | `79a57e1ba7bd7c1b0f0901130b9a331669153e3fb16e4124a5cb2da7a36ad74d` | D53 messages, S0 admitted |
+| `sha2` | 0.11.3 | MIT OR Apache-2.0 | `no default` | present | not affected (RUSTSEC-2021-0100) | `820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c` | D43 digest, S0 admitted |
+| `toml` | 1.2.3+spec-1.1.0 | MIT OR Apache-2.0 | `std, parse, serde` | present | no advisory | `26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073` | D53 config, S0 admitted |
+| `proptest` | 1.12.0 | MIT OR Apache-2.0 | `default` | present | no advisory | `b8530004ccb15eae51c7e40009fbe317f341f804db54dc033eec1c50be28cfa0` | D57 property tests, dev, S0 admitted |
+
+### Missing archives for owner authorization (task 2)
+
+16 exact archives are absent from `$HOME/.cargo/registry/cache/index.crates.io-1949cf8c6b5b557f/`:
+
+| crate | version | licence | advisory result | published checksum |
+|---|---|---|---|---|
+| `cranelift-assembler-x64` | 0.139.0 | Apache-2.0 WITH LLVM-exception | no advisory | `97657ff4e6e5431e1de91fcf6ba204e3671f56dd7119b09430ba80fc1a3fc47d` |
+| `cranelift-assembler-x64-meta` | 0.139.0 | Apache-2.0 WITH LLVM-exception | no advisory | `30f4fee340117aebbc085d16281088681a1687730adc9469d0fd76184d7ef154` |
+| `cranelift-bforest` | 0.139.0 | Apache-2.0 WITH LLVM-exception | no advisory | `0b8c4a2274eaee240b15347b39851b0618a418f30b88b16e587395510c8600ca` |
+| `cranelift-bitset` | 0.139.0 | Apache-2.0 WITH LLVM-exception | no advisory | `43f40bc47fc3bdb4baf300e84af1d5f43716a5a22700ddd8e25898fde1fca001` |
+| `cranelift-codegen` | 0.139.0 | Apache-2.0 WITH LLVM-exception | not affected (RUSTSEC-2021-0067) | `6d93a0bd3f40eb6f745ca5ce7883811192af0c10e1f99216507c7eee29645e88` |
+| `cranelift-codegen-meta` | 0.139.0 | Apache-2.0 WITH LLVM-exception | no advisory | `5001ec4f5ddb88a41f5da5d777bcb6328636da2a91d492d4d85cdde1c893f14e` |
+| `cranelift-codegen-shared` | 0.139.0 | Apache-2.0 WITH LLVM-exception | no advisory | `8d12b9d741ea6676418b1924e2d9bbe6a4e8f49cb3d37a54ca7fe9bebda5aa94` |
+| `cranelift-control` | 0.139.0 | Apache-2.0 WITH LLVM-exception | no advisory | `522cbf604650d90ec75c2504213640e7434a27ec4d399cd534392377563794a5` |
+| `cranelift-entity` | 0.139.0 | Apache-2.0 WITH LLVM-exception | no advisory | `154749b168a7ee52b33cf0a07993ca362f9a864c4beb97f15e0c52842bac176e` |
+| `cranelift-frontend` | 0.139.0 | Apache-2.0 WITH LLVM-exception | no advisory | `302c86596f9a017387532b07952570576dcb303742a9cb69a511fad53a8fb83c` |
+| `cranelift-isle` | 0.139.0 | Apache-2.0 WITH LLVM-exception | no advisory | `c5e33458103c6ba2dd35ef2532438182a25000ab4651f7ef6fdec1415d3a69e3` |
+| `cranelift-module` | 0.139.0 | Apache-2.0 WITH LLVM-exception | no advisory | `24d1b19692bd84129a2460636f330793a2e157050cec08cd66285ea32884fb52` |
+| `cranelift-object` | 0.139.0 | Apache-2.0 WITH LLVM-exception | no advisory | `a2c0cbf86b524e4f044de92a53ab6d4e0a1b1878b36f5d9aba5d2cfb9adf588e` |
+| `cranelift-srcgen` | 0.139.0 | Apache-2.0 WITH LLVM-exception | no advisory | `41923edf9430d8aa609e4d751a06cc1892bf6b55bf49a746cef33b2618ad3faa` |
+| `regalloc2` | 0.15.4 | Apache-2.0 WITH LLVM-exception | no advisory | `f96f9aafc8017a29aac9910047746450f7379d9e9bb9c7dae1cf6ff925aac4e0` |
+| `wasmtime-internal-core` | 52.0.0 | Apache-2.0 WITH LLVM-exception | no advisory | `4eb4c69d7ac7005043cb32a34e46c722a95b1fd46d638e22d114af725e2318a1` |
+
+The fetch request is the transitive closure of the 128 packages in the published graph: these 16 missing archives and the 112 cached archives needed by the closure. The earlier plan note that `object` 0.40.0, `rustc-hash` 2.1.5 and `smallvec` 1.16.7 are absent from or present in the cache was checked against the cache on 2026-12-23: `object` 0.40.0, `rustc-hash` 2.1.5 and `smallvec` 1.16.7 are present.
+
+Owner authorization: yes, dated 2026-12-23, from the owner reply "yes, fetch" for the complete 128-package graph above and all 16 listed missing archives. [Tony Hoare, Herbert Simon]
+
+## Fetch record (task 4)
+
+All 16 authorized archives were fetched from `https://static.crates.io/crates/<crate>/<crate>-<version>.crate` on 2026-12-23 after the owner's dated yes. Each received archive was verified against the approved checksum before use. The 112 cached archives were verified against their approved checksums. The resolved external graph contains exactly the 128 packages below; `Cargo.lock` and the vendored manifests agree on every name, version, source and checksum.
+
+| crate | version | verified SHA-256 |
+|---|---|---|
+| `cranelift-assembler-x64` | 0.139.0 | `97657ff4e6e5431e1de91fcf6ba204e3671f56dd7119b09430ba80fc1a3fc47d` |
+| `cranelift-assembler-x64-meta` | 0.139.0 | `30f4fee340117aebbc085d16281088681a1687730adc9469d0fd76184d7ef154` |
+| `cranelift-bforest` | 0.139.0 | `0b8c4a2274eaee240b15347b39851b0618a418f30b88b16e587395510c8600ca` |
+| `cranelift-bitset` | 0.139.0 | `43f40bc47fc3bdb4baf300e84af1d5f43716a5a22700ddd8e25898fde1fca001` |
+| `cranelift-codegen` | 0.139.0 | `6d93a0bd3f40eb6f745ca5ce7883811192af0c10e1f99216507c7eee29645e88` |
+| `cranelift-codegen-meta` | 0.139.0 | `5001ec4f5ddb88a41f5da5d777bcb6328636da2a91d492d4d85cdde1c893f14e` |
+| `cranelift-codegen-shared` | 0.139.0 | `8d12b9d741ea6676418b1924e2d9bbe6a4e8f49cb3d37a54ca7fe9bebda5aa94` |
+| `cranelift-control` | 0.139.0 | `522cbf604650d90ec75c2504213640e7434a27ec4d399cd534392377563794a5` |
+| `cranelift-entity` | 0.139.0 | `154749b168a7ee52b33cf0a07993ca362f9a864c4beb97f15e0c52842bac176e` |
+| `cranelift-frontend` | 0.139.0 | `302c86596f9a017387532b07952570576dcb303742a9cb69a511fad53a8fb83c` |
+| `cranelift-isle` | 0.139.0 | `c5e33458103c6ba2dd35ef2532438182a25000ab4651f7ef6fdec1415d3a69e3` |
+| `cranelift-module` | 0.139.0 | `24d1b19692bd84129a2460636f330793a2e157050cec08cd66285ea32884fb52` |
+| `cranelift-object` | 0.139.0 | `a2c0cbf86b524e4f044de92a53ab6d4e0a1b1878b36f5d9aba5d2cfb9adf588e` |
+| `cranelift-srcgen` | 0.139.0 | `41923edf9430d8aa609e4d751a06cc1892bf6b55bf49a746cef33b2618ad3faa` |
+| `regalloc2` | 0.15.4 | `f96f9aafc8017a29aac9910047746450f7379d9e9bb9c7dae1cf6ff925aac4e0` |
+| `wasmtime-internal-core` | 52.0.0 | `4eb4c69d7ac7005043cb32a34e46c722a95b1fd46d638e22d114af725e2318a1` |
+
+The downloaded `wasmtime-internal-core` 52.0.0 manifest declares `Apache-2.0 WITH LLVM-exception`, equal to the registry-declared licence. All D1 feature names (`std`, `unwind`, `x86`) are present in the 0.139.0 Cranelift manifests.
+
+## Workspace resolution
+
+The 128 rows below are the resolved external workspace dependency inventory after task 4. Every version, licence and checksum was verified against `Cargo.lock` and the staged `vendor/` manifests; the feature column is the task 27 selected-feature record.
+
+| crate | version | licence | enabled features | cache | advisory result | checksum |
+|---|---|---|---|---|---|---|
+| `ahash` | 0.8.17 | MIT OR Apache-2.0 | default,runtime-rng,std | present | no advisory | `ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860` |
+| `allocator-api2` | 0.2.22 | MIT OR Apache-2.0 | alloc | present | no advisory | `57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014` |
+| `anyhow` | 1.0.105 | MIT OR Apache-2.0 | std | present | not affected (RUSTSEC-2026-0190) | `2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902` |
+| `arbitrary` | 1.5.0 | MIT OR Apache-2.0 | default | present | no advisory | `3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed` |
+| `autocfg` | 1.5.2 | Apache-2.0 OR MIT | default | present | no advisory | `107d767ae7f210ff0fc54d5c3a5b82d419af40bac5d038cc0a8a85c1c9720d0c` |
+| `bit-set` | 0.11.1 | Apache-2.0 OR MIT | default,std | present | no advisory | `56d87354e4229f54a44f7bf2435906a4656dba36026ab6eaca629a2c436a691c` |
+| `bit-vec` | 0.10.2 | Apache-2.0 OR MIT | default,std | present | no advisory | `72503af1e72be411d74ca45cd6b309878fcb35354e252fc2a3a8bda3a97082a0` |
+| `bitflags` | 2.13.2 | MIT OR Apache-2.0 | default,std | present | no advisory | `3ded4057c258ba199e2d26386d3af3780957ecaee6c4ef4041c6b4b8b97c0b06` |
+| `block-buffer` | 0.12.3 | MIT OR Apache-2.0 | default | present | no advisory | `43e7eabd7bc4da18c621ff9b7b3c6709f373bc4894616cdc37a72d4cf98b5e88` |
+| `borsh` | 1.9.0 | MIT OR Apache-2.0 | - | present | no advisory | `8a1f4a482976d8fcdf7c3077aace5d52caadd1a736cd79dbceeb339a934c6706` |
+| `borsh-derive` | 1.9.0 | Apache-2.0 | - | present | no advisory | `b1a69e8200f49ed7aa75b19107fae0a78aaf87356cb2383f959e4933a22f44c5` |
+| `bumpalo` | 3.20.4 | MIT OR Apache-2.0 | default,allocator-api2 | present | not affected (RUSTSEC-2020-0006, RUSTSEC-2022-0078) | `87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db` |
+| `bytes` | 1.12.2 | MIT | default,std | present | not affected (RUSTSEC-2026-0007) | `776dfebd015e2d8732c684a2c71003674ccb49457b539b9e82151ba38e96dd7c` |
+| `cfg-if` | 1.0.5 | MIT OR Apache-2.0 | default | present | no advisory | `4e7648175b45a9a48536d676f68d918270699102aa8dab5496df06904c914600` |
+| `cfg_aliases` | 0.2.2 | MIT | - | present | no advisory | `f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527` |
+| `chacha20` | 0.10.2 | MIT OR Apache-2.0 | rng | present | no advisory | `65c35e4b699c7e15ccbe7ee35c005e4fc0a278d22238a2857e6ce2dadeda1b06` |
+| `core_detect` | 1.0.0 | MIT/Apache-2.0 | default | present | no advisory | `7f8f80099a98041a3d1622845c271458a2d73e688351bf3cb999266764b81d48` |
+| `cpufeatures` | 0.3.2 | MIT OR Apache-2.0 | default | present | no advisory | `792875f53bfca91efff5671af88fdc4e2522c9f2252002f23045316c3aaaba4f` |
+| `cranelift-assembler-x64` | 0.139.0 | Apache-2.0 WITH LLVM-exception | default | missing | no advisory | `97657ff4e6e5431e1de91fcf6ba204e3671f56dd7119b09430ba80fc1a3fc47d` |
+| `cranelift-assembler-x64-meta` | 0.139.0 | Apache-2.0 WITH LLVM-exception | default | missing | no advisory | `30f4fee340117aebbc085d16281088681a1687730adc9469d0fd76184d7ef154` |
+| `cranelift-bforest` | 0.139.0 | Apache-2.0 WITH LLVM-exception | default | missing | no advisory | `0b8c4a2274eaee240b15347b39851b0618a418f30b88b16e587395510c8600ca` |
+| `cranelift-bitset` | 0.139.0 | Apache-2.0 WITH LLVM-exception | default | missing | no advisory | `43f40bc47fc3bdb4baf300e84af1d5f43716a5a22700ddd8e25898fde1fca001` |
+| `cranelift-codegen` | 0.139.0 | Apache-2.0 WITH LLVM-exception | std,unwind,x86 | missing | not affected (RUSTSEC-2021-0067) | `6d93a0bd3f40eb6f745ca5ce7883811192af0c10e1f99216507c7eee29645e88` |
+| `cranelift-codegen-meta` | 0.139.0 | Apache-2.0 WITH LLVM-exception | default | missing | no advisory | `5001ec4f5ddb88a41f5da5d777bcb6328636da2a91d492d4d85cdde1c893f14e` |
+| `cranelift-codegen-shared` | 0.139.0 | Apache-2.0 WITH LLVM-exception | default | missing | no advisory | `8d12b9d741ea6676418b1924e2d9bbe6a4e8f49cb3d37a54ca7fe9bebda5aa94` |
+| `cranelift-control` | 0.139.0 | Apache-2.0 WITH LLVM-exception | fuzz | missing | no advisory | `522cbf604650d90ec75c2504213640e7434a27ec4d399cd534392377563794a5` |
+| `cranelift-entity` | 0.139.0 | Apache-2.0 WITH LLVM-exception | default | missing | no advisory | `154749b168a7ee52b33cf0a07993ca362f9a864c4beb97f15e0c52842bac176e` |
+| `cranelift-frontend` | 0.139.0 | Apache-2.0 WITH LLVM-exception | std | missing | no advisory | `302c86596f9a017387532b07952570576dcb303742a9cb69a511fad53a8fb83c` |
+| `cranelift-isle` | 0.139.0 | Apache-2.0 WITH LLVM-exception | default | missing | no advisory | `c5e33458103c6ba2dd35ef2532438182a25000ab4651f7ef6fdec1415d3a69e3` |
+| `cranelift-module` | 0.139.0 | Apache-2.0 WITH LLVM-exception | default,std | missing | no advisory | `24d1b19692bd84129a2460636f330793a2e157050cec08cd66285ea32884fb52` |
+| `cranelift-object` | 0.139.0 | Apache-2.0 WITH LLVM-exception | unwind | missing | no advisory | `a2c0cbf86b524e4f044de92a53ab6d4e0a1b1878b36f5d9aba5d2cfb9adf588e` |
+| `cranelift-srcgen` | 0.139.0 | Apache-2.0 WITH LLVM-exception | default | missing | no advisory | `41923edf9430d8aa609e4d751a06cc1892bf6b55bf49a746cef33b2618ad3faa` |
+| `crc32fast` | 1.5.6 | MIT OR Apache-2.0 | std | present | no advisory | `fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945` |
+| `crypto-common` | 0.2.2 | MIT OR Apache-2.0 | default | present | no advisory | `ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453` |
+| `digest` | 0.11.3 | MIT OR Apache-2.0 | default,block-api | present | no advisory | `f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2` |
+| `equivalent` | 1.0.3 | Apache-2.0 OR MIT | - | present | no advisory | `00d174d5400e5e8fd687ad1049e2f578285fa914201b1af7e8b112a4546bd826` |
+| `errno` | 0.3.15 | MIT OR Apache-2.0 | - | present | no advisory | `e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776` |
+| `fastrand` | 2.5.0 | Apache-2.0 OR MIT | default,alloc,std | present | no advisory | `da7c62ceae207dd37ea5b845da6a0696c799f85e97da1ab5b7910be3c1c80223` |
+| `faststr` | 0.2.34 | MIT OR Apache-2.0 | default,serde,std | present | no advisory | `1ca7d44d22004409a61c393afb3369c8f7bb74abcae49fe249ee01dcc3002113` |
+| `fnv` | 1.0.7 | Apache-2.0 / MIT | default,std | present | no advisory | `3f9eec918d3f24069decb9af1554cad7c880e2da24a9afd88aca000531ab82c1` |
+| `foldhash` | 0.2.0 | Zlib | - | present | no advisory | `77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb` |
+| `futures-core` | 0.3.34 | MIT OR Apache-2.0 | - | present | no advisory | `92d699e522242e69e3003b94ecc1f960f3a5e015aa7c5d7486e65ad01dd94f5e` |
+| `futures-task` | 0.3.34 | MIT OR Apache-2.0 | - | present | not affected (RUSTSEC-2020-0060, RUSTSEC-2020-0061) | `cd417de3d1d015fc3bfd2b1ea46dfc7bab72ef86f1cc7cc9c78e728b34a6d1fd` |
+| `futures-util` | 0.3.34 | MIT OR Apache-2.0 | - | present | not affected (RUSTSEC-2020-0059, RUSTSEC-2020-0062) | `0d50a92467f8ba5dd6e3ee5d4bd04d73ab2e4e1c44474a0674821dfce14b79bc` |
+| `getrandom` | 0.4.4 | MIT OR Apache-2.0 | default,std,sys_rng | present | no advisory | `5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f` |
+| `gimli` | 0.33.0 | MIT OR Apache-2.0 | read,read-core,std,write | present | no advisory | `0bf7f043f89559805f8c7cacc432749b2fa0d0a0a9ee46ce47164ed5ba7f126c` |
+| `hashbrown` | 0.16.1 | MIT OR Apache-2.0 | - | present | not affected (RUSTSEC-2024-0402) | `841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100` |
+| `hashbrown` | 0.17.2 | MIT OR Apache-2.0 | default-hasher | present | not affected (RUSTSEC-2024-0402) | `735eaa21a6a5ffb2e84362faaeb90c05ba8e19797ca30428478cb6ea3a4921bc` |
+| `heck` | 0.5.0 | MIT OR Apache-2.0 | default | present | no advisory | `2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea` |
+| `hybrid-array` | 0.4.16 | MIT OR Apache-2.0 | default | present | no advisory | `bddab54b28b8a2c2c8b5c976a5a325b3f166910cf5b0f64f0a415e9317072a89` |
+| `indexmap` | 2.15.0 | Apache-2.0 OR MIT | std | present | no advisory | `79f7d9f3c5adb32b20c91a75e49ba642d67cf8a0c3df7432e685f2bfefa14b78` |
+| `itoa` | 1.0.19 | MIT OR Apache-2.0 | default | present | no advisory | `3bd1574e617a9a6c1f8f8181bd7e841e1f20e4277607ef28945765188d6284d4` |
+| `js-sys` | 0.3.107 | MIT OR Apache-2.0 | - | present | no advisory | `8dc09d2154098bbf4ef54eab6b117a3c24cbbffe94046b16ee6d6d4510584d3a` |
+| `libc` | 0.2.192 | MIT OR Apache-2.0 | default,std | present | no advisory | `8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308` |
+| `libm` | 0.2.16 | MIT | default,arch | present | no advisory | `b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981` |
+| `linux-raw-sys` | 0.12.1 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | auxvec,elf,errno,general,ioctl,no_std | present | no advisory | `32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53` |
+| `log` | 0.4.35 | MIT OR Apache-2.0 | - | present | no advisory | `5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c` |
+| `memchr` | 2.8.4 | Unlicense OR MIT | alloc,std | present | no advisory | `4566d79b1fa17cb1520b5ec00f8d8865b2121b8e2e27a6ebbac504f45d86eb36` |
+| `munge` | 0.4.7 | MIT | - | present | no advisory | `5e17401f259eba956ca16491461b6e8f72913a0a114e39736ce404410f915a0c` |
+| `munge_macro` | 0.4.7 | MIT | - | present | no advisory | `4568f25ccbd45ab5d5603dc34318c1ec56b117531781260002151b8530a9f931` |
+| `num-traits` | 0.2.19 | MIT OR Apache-2.0 | std | present | no advisory | `071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841` |
+| `object` | 0.40.0 | Apache-2.0 OR MIT | coff,elf,macho,pe,read_core,std,write,write_core,write_std,xcoff | present | no advisory | `dd229a0361b9d0d4396176e02d65897f487eebeab7caa6d443855ee152ca0b9c` |
+| `once_cell` | 1.21.4 | MIT OR Apache-2.0 | alloc,race,std | present | not affected (RUSTSEC-2019-0017) | `9f7c3e4beb33f85d45ae3e3a1792185706c8e16d043238c593331cc7cd313b50` |
+| `pin-project-lite` | 0.2.19 | Apache-2.0 OR MIT | - | present | no advisory | `f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe` |
+| `proc-macro-crate` | 3.5.0 | MIT OR Apache-2.0 | - | present | no advisory | `e67ba7e9b2b56446f1d419b1d807906278ffa1a658a8a5d8a39dcb1f5a78614f` |
+| `proc-macro2` | 1.0.107 | MIT OR Apache-2.0 | default,proc-macro | present | no advisory | `985e7ec9bb745e6ce6535b544d84d6cd6f7ad8bd711c398938ae983b91a766d9` |
+| `proptest` | 1.12.0 | MIT OR Apache-2.0 | default,bit-set,fork,std,timeout | present | no advisory | `b8530004ccb15eae51c7e40009fbe317f341f804db54dc033eec1c50be28cfa0` |
+| `ptr_meta` | 0.3.2 | MIT | - | present | no advisory | `743da816b98c921cdbe8628ef7381b76f25ecf4da599fc80aca90eae7ef70cc0` |
+| `ptr_meta_derive` | 0.3.2 | MIT | - | present | no advisory | `1c8d9ca532f185d5d4db7a7c9d51420b452168ea1c2b913953281bd6fe1fcbd0` |
+| `quick-error` | 1.2.3 | MIT/Apache-2.0 | default | present | no advisory | `a1d01941d82fa2ab50be1e79e6714289dd7cde78eba4c074bc5a4374f650dfe0` |
+| `quote` | 1.0.47 | MIT OR Apache-2.0 | default,proc-macro | present | no advisory | `1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001` |
+| `r-efi` | 7.2.0 | MIT OR Apache-2.0 OR LGPL-2.1-or-later | - | present | no advisory | `985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4` |
+| `rancor` | 0.1.3 | MIT | - | present | no advisory | `9b534442d0fcdb55d66f373d9cac6d33b6293a2335bc2136dbd06ce0e87d2572` |
+| `rand` | 0.10.5 | MIT OR Apache-2.0 | alloc,std,sys_rng | present | no advisory | `c3c39e495a89562f371647a166266ac5e2e5e1734a9961edbf41222eab2697d7` |
+| `rand_core` | 0.10.1 | MIT OR Apache-2.0 | default | present | no advisory | `63b8176103e19a2643978565ca18b50549f6101881c443590420e4dc998a3c69` |
+| `rand_xorshift` | 0.5.0 | MIT OR Apache-2.0 | default | present | no advisory | `60aa6af80be32871323012e02e6e65f8a7cc7890931ae421d217ad8fe0df2ccf` |
+| `ref-cast` | 1.0.27 | MIT OR Apache-2.0 | default | present | no advisory | `7e440fb4e4b4147295338efb76001ab9e4efc0e5839df2c47fc5ac2381d365c3` |
+| `ref-cast-impl` | 1.0.27 | MIT OR Apache-2.0 | default | present | no advisory | `92ecd8964f8453721699a1ed72037b0db49ce2f5a5138486ee89bed6f67cdf3a` |
+| `regalloc2` | 0.15.4 | Apache-2.0 WITH LLVM-exception | default,checker,std | missing | no advisory | `f96f9aafc8017a29aac9910047746450f7379d9e9bb9c7dae1cf6ff925aac4e0` |
+| `regex-syntax` | 0.8.12 | MIT OR Apache-2.0 | default,std,unicode,unicode-age,unicode-bool,unicode-case,unicode-gencat,unicode-perl,unicode-script,unicode-segment | present | no advisory | `d902046e6a28a1e4c3cab97258a0ce11e994903f01c2d97a9447a0b3df85f4f6` |
+| `rend` | 0.5.4 | MIT | - | present | no advisory | `663ba70707f96e871406fe10d68128412e619b06d1d47cb91c3a4c6501176240` |
+| `rkyv` | 0.8.18 | MIT | - | present | not affected (RUSTSEC-2021-0054, RUSTSEC-2026-0001, RUSTSEC-2026-0122, RUSTSEC-2026-0233, RUSTSEC-2026-0234, RUSTSEC-2026-0235) | `d9776093b7ca170454ab1406954f7b7d97a57c51dc6c0642957fb2ef25c2d399` |
+| `rkyv_derive` | 0.8.18 | MIT | - | present | no advisory | `1c25ef604ac7dd839d44d64648952ea23c97866f124ff671b0ed2cf3ad9bb06e` |
+| `rustc-hash` | 2.1.5 | Apache-2.0 OR MIT | std | present | no advisory | `2af34bff64b5830c0d8e220b4e63492bc310b6abc7a97cd7dd4e28899b98ffbf` |
+| `rustix` | 1.1.6 | Apache-2.0 WITH LLVM-exception OR Apache-2.0 OR MIT | default,alloc,fs,std | present | no advisory | `e5e76742e5294153d4dde1207dbec5bdd81eef6fabdc0d2118babadabfd858aa` |
+| `rustversion` | 1.0.23 | MIT OR Apache-2.0 | - | present | no advisory | `cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f` |
+| `rusty-fork` | 0.3.1 | MIT/Apache-2.0 | timeout | present | no advisory | `cc6bf79ff24e648f6da1f8d1f011e9cac26491b619e6b9280f2b47f1774e6ee2` |
+| `serde` | 1.0.230 | MIT OR Apache-2.0 | default,alloc,derive,rc,std | present | no advisory | `8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9` |
+| `serde_core` | 1.0.230 | MIT OR Apache-2.0 | alloc,rc,result,std | present | no advisory | `10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28` |
+| `serde_derive` | 1.0.230 | MIT OR Apache-2.0 | default | present | no advisory | `b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e` |
+| `serde_spanned` | 1.1.3 | MIT OR Apache-2.0 | alloc,serde,std | present | no advisory | `9c187e0a369471c550af028cba56d4f4fa2a489ad28151ae95a4d340a2a8b782` |
+| `sha2` | 0.11.3 | MIT OR Apache-2.0 | - | present | not affected (RUSTSEC-2021-0100) | `820083d430c52864bf834423fc988cbcf61685d6f9d22a765a64e3f6cfe3521c` |
+| `simdutf8` | 0.1.5 | MIT OR Apache-2.0 | default,aarch64_neon,std | present | no advisory | `e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e` |
+| `slab` | 0.4.12 | MIT | - | present | not affected (RUSTSEC-2025-0047) | `0c790de23124f9ab44544d7ac05d60440adc586479ce501c1d6d7da3cd8c9cf5` |
+| `smallvec` | 1.16.7 | MIT OR Apache-2.0 | default,union | present | not affected (RUSTSEC-2018-0003, RUSTSEC-2018-0018, RUSTSEC-2019-0009, RUSTSEC-2019-0012, RUSTSEC-2021-0003) | `a45c9b37f353e2af7d6d19bee9af91fb0c46dec0cdf92fa014e882ee916cb56b` |
+| `sonic-number` | 0.1.3 | Apache-2.0 | default | present | no advisory | `d7c350a05f295f922fc153a3af8b443c10db70904a9291a624ddb6058c6110d0` |
+| `sonic-rs` | 0.5.12 | Apache-2.0 | default | present | no advisory | `79a57e1ba7bd7c1b0f0901130b9a331669153e3fb16e4124a5cb2da7a36ad74d` |
+| `sonic-simd` | 0.1.4 | Apache-2.0 | default | present | no advisory | `f99e664ecd2d85a68c87e3c7a3cfe691f647ea9e835de984aba4d54a41f817d4` |
+| `stable_deref_trait` | 1.2.1 | MIT OR Apache-2.0 | - | present | no advisory | `6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596` |
+| `syn` | 2.0.119 | MIT OR Apache-2.0 | default,clone-impls,derive,full,parsing,printing,proc-macro | present | no advisory | `872831b642d1a07999a962a351ed35b955ea2cfc8f3862091e2a240a84f17297` |
+| `syn` | 3.0.10 | MIT OR Apache-2.0 | default,clone-impls,derive,parsing,printing,proc-macro | present | no advisory | `4ae9ccbea3a7b0b09443036490c8f34a8b1b760fd345e5c0dae0aac718faea79` |
+| `target-lexicon` | 0.13.6 | Apache-2.0 WITH LLVM-exception | default | present | no advisory | `8c447be3a2abfa84b2d91680c56600bd6b2873866de27b36ec911be705e291da` |
+| `tempfile` | 3.27.0 | MIT OR Apache-2.0 | default | present | no advisory | `32497e9a4c7b38532efcdebeef879707aa9f794296a4f0244f6f69e9bc8574bd` |
+| `thiserror` | 2.0.21 | MIT OR Apache-2.0 | default,std | present | no advisory | `09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e` |
+| `thiserror-impl` | 2.0.21 | MIT OR Apache-2.0 | default | present | no advisory | `fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524` |
+| `tinyvec` | 1.13.3 | Zlib OR Apache-2.0 OR MIT | - | present | no advisory | `fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee` |
+| `toml` | 1.2.3+spec-1.1.0 | MIT OR Apache-2.0 | parse,serde,std | present | no advisory | `26b1f26e9485c1fa43ee89fe76e9f3fb9e2e52bb227f8594b4d687496b83d073` |
+| `toml_datetime` | 1.1.3+spec-1.1.0 | MIT OR Apache-2.0 | alloc,serde,std | present | no advisory | `173f25c883cd2176a2d8212155638c0a60d484a9d84546d270866f40f56b6e49` |
+| `toml_edit` | 0.25.22+spec-1.1.0 | MIT OR Apache-2.0 | - | present | no advisory | `6b9e2f174230a9e221833335599d494f42b5888d57ba05bad4ea1eea52708a79` |
+| `toml_parser` | 1.1.7+spec-1.1.0 | MIT OR Apache-2.0 | alloc,std | present | no advisory | `0bb28d6e049a9766c3bd91a8326e6179f5b132dec87906bb97018ef7a2f3431a` |
+| `toml_writer` | 1.2.0+spec-1.1.0 | MIT OR Apache-2.0 | - | present | no advisory | `009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a` |
+| `typenum` | 1.20.1 | MIT OR Apache-2.0 | default,const-generics | present | no advisory | `b6f5e870be6c3b371b77fe0ee0bafb859fa4964b4404c27de1d380043c4dda20` |
+| `unarray` | 0.1.4 | MIT OR Apache-2.0 | default | present | no advisory | `eaea85b334db583fe3274d12b4cd1880032beab409c0d774be044d4480ab9a94` |
+| `unicode-ident` | 1.0.27 | (MIT OR Apache-2.0) AND Unicode-3.0 | default | present | no advisory | `a2c754d6c33795a1c324727428e5a7dedb5b06195f9890bdbcba760d3e246563` |
+| `uuid` | 1.29.3 | Apache-2.0 OR MIT | - | present | no advisory | `3c14b15dffa2f4bd712103e857140aa04a4f2ff6e955c77d7eb8e53ee02a3b64` |
+| `version_check` | 0.9.5 | MIT/Apache-2.0 | default | present | no advisory | `0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a` |
+| `wait-timeout` | 0.2.1 | MIT/Apache-2.0 | default | present | no advisory | `09ac3b126d3914f9849036f826e054cbabdc8519970b8998ddaf3b5bd3c65f11` |
+| `wasm-bindgen` | 0.2.130 | MIT OR Apache-2.0 | - | present | no advisory | `a0181c14ddd6c7b8b0b0132a5f1ea2f32be0d893cd3ea97b6e3b28886b8a3d1c` |
+| `wasm-bindgen-macro` | 0.2.130 | MIT OR Apache-2.0 | - | present | no advisory | `6e931a02a39abdbf66966fc35902b5ed58344750a70885bed4ebb3d8eaf28ed9` |
+| `wasm-bindgen-macro-support` | 0.2.130 | MIT OR Apache-2.0 | - | present | no advisory | `2ca4b54280e455bd831e33a6b8e734baf432fe63fbc35c42ac14ce67a043a53a` |
+| `wasm-bindgen-shared` | 0.2.130 | MIT OR Apache-2.0 | - | present | no advisory | `3b1f9c3798725016c6ee5f2f57869ec0831e8bbc0ab0310a86e787e97f41389e` |
+| `wasmtime-internal-core` | 52.0.0 | Apache-2.0 WITH LLVM-exception | default | missing | no advisory | `4eb4c69d7ac7005043cb32a34e46c722a95b1fd46d638e22d114af725e2318a1` |
+| `windows-link` | 0.2.1 | MIT OR Apache-2.0 | - | present | no advisory | `f0805222e57f7521d6a62e36fa9163bc891acd422f971defe97d64e70d0a4fe5` |
+| `windows-sys` | 0.61.2 | MIT OR Apache-2.0 | - | present | no advisory | `ae137229bcbd6cdf0f7b80a31df61766145077ddf49416a728b02cb3921ff3fc` |
+| `winnow` | 1.0.5 | MIT | - | present | no advisory | `8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef` |
+| `zerocopy` | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | simd | present | not affected (RUSTSEC-2023-0074) | `cba8a86aee14fc8cc6c208af60854b3d4ab7185a9a369a12c648faa2716ff42a` |
+| `zerocopy-derive` | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | default | present | no advisory | `f89bca3b96ceb3cfcb4572790402f977442270d252b9a8504ebc258760c55f94` |
+| `zmij` | 1.0.23 | MIT | default | present | no advisory | `29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b` |
+
+## Task 4 verification
+
+The 128 rows of the Workspace resolution table above are the resolved external workspace dependencies. The package set check compared pinned `cargo metadata` (7 workspace members, 135 total packages, 128 external packages), root `Cargo.lock` and the union of the S0 and S1 Workspace resolution inventories: every external key matches name and version, with no missing or extra entry. The planted missing-member check removed `crates/reference_1_100` from a copy of the root manifest and `gate scan manifests` exited 1 with `reference_1_100 of S1 is not a member at S1`.
+
+## Check-mode preflight (task 22)
+
+On 2026-12-23 the fixture `crates/gate/corpus/fixtures/check_host/` (library with one build script and one procedural-macro crate, each with one `asm!` block inside an `unsafe` block) was checked with pinned `cargo check -v --offline --target-dir <fresh temporary directory>` and pinned `RUSTC`. The `Running` lines of pinned `rustc` record: `check_lib` (library unit) `--emit=dep-info,metadata`; `build_script_build` (build script unit) `--emit=dep-info,link`; `probe_macro` (procedural macro unit) `--emit=dep-info,link`. Library: metadata only. Build script and procedural macro: link. These values match the pinned Cargo behavior required by D22.
+
+## Policy freshness (task 23)
+
+On 2026-12-23 `scripts/preflight_policy run` exited 0 and printed `policy freshness: pass`, `stderr: agree`, `metadata: changed`, `build_directory: present`. The planted control exited 1 and printed `policy freshness: unsupported`, `stderr: agree`, `metadata: unchanged`, `build_directory: present`.
+
+## Hard-link preflight (task 26)
+
+On 2026-12-23 `scripts/preflight_policy links` exited 0 and printed `hard links: pass`. `scripts/preflight_policy links --planted` exited 1 and printed `hard links: fail`.

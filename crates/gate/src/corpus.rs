@@ -27,8 +27,10 @@ struct Journal {
 /// Runs the reference over the set `set` of `manifest`, writes its journal and
 /// records the journal digest and the failed cases in the manifest.
 pub(crate) fn reference(manifest: &Path, set: &str) -> Result<(), Failure> {
-    if set != "crates" {
-        return Err(Failure::tool(format!("set {set} has no reference run")));
+    match set {
+        "crates" => {}
+        "generated" => return crate::generate::reference::reference(manifest),
+        _ => return Err(Failure::tool(format!("set {set} has no reference run"))),
     }
     let mut document = document(manifest)?;
     let manifest = manifest

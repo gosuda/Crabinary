@@ -10,6 +10,7 @@ mod failure;
 mod fault;
 #[cfg(test)]
 mod fixture;
+mod generate;
 mod manifest;
 mod measure;
 mod pin;
