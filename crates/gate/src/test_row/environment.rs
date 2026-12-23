@@ -9,6 +9,7 @@ use std::process::Command;
 use sonic_rs::{JsonContainerTrait, JsonValueTrait};
 
 use super::parse::{Executable, tool};
+use crate::cargo_compat;
 use crate::failure::Failure;
 
 const TARGET_LIBDIR: &str = "lib/rustlib/x86_64-unknown-linux-gnu/lib";
@@ -26,6 +27,11 @@ const PACKAGE_FIELDS: [(&str, &str); 8] = [
 
 type Variables = Vec<(String, OsString)>;
 
+struct PackageData {
+    variables: Variables,
+    target: PathBuf,
+}
+
 /// Fills the `env` of each executable.
 pub(super) fn apply(executables: &mut [Executable]) -> Result<(), Failure> {
     let sysroot = sysroot()?;
@@ -37,7 +43,10 @@ pub(super) fn apply(executables: &mut [Executable]) -> Result<(), Failure> {
             read_packages(&cargo, &exe.manifest, &mut packages)?;
         }
         let package = packages.get(&exe.manifest).ok_or_else(tool)?;
-        let mut env = vec![("LD_LIBRARY_PATH".to_owned(), search_path(exe, &sysroot)?)];
+        let mut env = vec![(
+            "LD_LIBRARY_PATH".to_owned(),
+            search_path(exe, &sysroot, &package.target)?,
+        )];
         env.extend(exe.script_env.iter().map(|(k, v)| (k.clone(), v.into())));
         env.push(("CARGO".to_owned(), cargo.clone().into()));
         env.push(("CARGO_MANIFEST_DIR".to_owned(), exe.manifest_dir().into()));
@@ -45,7 +54,7 @@ pub(super) fn apply(executables: &mut [Executable]) -> Result<(), Failure> {
             "CARGO_MANIFEST_PATH".to_owned(),
             exe.manifest.clone().into(),
         ));
-        env.extend(package.iter().cloned());
+        env.extend(package.variables.iter().cloned());
         apply_config(&config, &mut env);
         exe.env = env;
     }
@@ -66,36 +75,37 @@ fn sysroot() -> Result<PathBuf, Failure> {
     Ok(PathBuf::from(text.trim_end()))
 }
 
-/// Native directories inside the target directory, the output and `deps`
-/// directories, the sysroot target libraries, then the inherited value.
-fn search_path(exe: &Executable, sysroot: &Path) -> Result<OsString, Failure> {
-    let parent = exe.path.parent().ok_or_else(tool)?;
-    let output = if parent.ends_with("deps") {
-        parent.parent().ok_or_else(tool)?
-    } else {
-        parent
-    };
-    let mut paths: Vec<PathBuf> = exe
-        .native
-        .iter()
-        .filter(|path| path.starts_with(output))
-        .cloned()
-        .collect();
-    paths.extend([
-        output.to_path_buf(),
-        output.join("deps"),
-        sysroot.join(TARGET_LIBDIR),
-    ]);
-    if let Some(inherited) = std::env::var_os("LD_LIBRARY_PATH") {
-        paths.extend(std::env::split_paths(&inherited));
-    }
-    std::env::join_paths(paths).map_err(|_| tool())
+/// The dynamic-library search path that pinned Cargo gives the executable.
+pub(super) fn search_path(
+    exe: &Executable,
+    sysroot: &Path,
+    target: &Path,
+) -> Result<OsString, Failure> {
+    let build_root = cargo_compat::artifact_root(&exe.path)?;
+    let artifact_root = target.join("debug");
+    let dependencies = cargo_compat::dependency_outputs(&build_root, &exe.dylib_files);
+    let paths = cargo_compat::search_paths(
+        exe.native.iter().cloned(),
+        &artifact_root,
+        &dependencies,
+        &sysroot.join(TARGET_LIBDIR),
+        std::env::var_os("LD_LIBRARY_PATH").as_deref(),
+    );
+    cargo_compat::join_paths(&paths)
+}
+
+fn target_directory(metadata: &sonic_rs::Object) -> Result<PathBuf, Failure> {
+    metadata
+        .get(&"target_directory")
+        .and_then(|path| path.as_str())
+        .map(PathBuf::from)
+        .ok_or_else(tool)
 }
 
 fn read_packages(
     cargo: &Path,
     manifest: &Path,
-    packages: &mut BTreeMap<PathBuf, Variables>,
+    packages: &mut BTreeMap<PathBuf, PackageData>,
 ) -> Result<(), Failure> {
     let output = stdout_of(
         Command::new(cargo)
@@ -104,19 +114,35 @@ fn read_packages(
             .arg(manifest),
     )?;
     let value: sonic_rs::Value = sonic_rs::from_slice(&output).map_err(|_| tool())?;
-    let list = value
-        .as_object()
-        .and_then(|object| object.get(&"packages"))
+    let metadata = value.as_object().ok_or_else(tool)?;
+    let target = target_directory(metadata)?;
+    let list = metadata
+        .get(&"packages")
         .and_then(|list| list.as_array())
         .ok_or_else(tool)?;
     for package in list {
-        let object = package.as_object().ok_or_else(tool)?;
-        let path = object
-            .get(&"manifest_path")
-            .and_then(|path| path.as_str())
-            .ok_or_else(tool)?;
-        packages.insert(PathBuf::from(path), package_env(object)?);
+        insert_package(package, &target, packages)?;
     }
+    Ok(())
+}
+
+fn insert_package(
+    package: &sonic_rs::Value,
+    target: &Path,
+    packages: &mut BTreeMap<PathBuf, PackageData>,
+) -> Result<(), Failure> {
+    let object = package.as_object().ok_or_else(tool)?;
+    let path = object
+        .get(&"manifest_path")
+        .and_then(|path| path.as_str())
+        .ok_or_else(tool)?;
+    packages.insert(
+        PathBuf::from(path),
+        PackageData {
+            variables: package_env(object)?,
+            target: target.to_path_buf(),
+        },
+    );
     Ok(())
 }
 

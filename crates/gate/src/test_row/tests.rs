@@ -175,6 +175,83 @@ fn check_cargo_environment() {
 }
 
 #[test]
+fn native_directories_below_the_artifact_root_reach_new_layout_tests_first() {
+    check_new_layout_native_path();
+}
+
+fn target_artifact_root() -> std::path::PathBuf {
+    crate::cargo_compat::artifact_root(&std::env::current_exe().unwrap()).unwrap()
+}
+
+fn unique_test_path(root: &std::path::Path, name: &str) -> std::path::PathBuf {
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    root.join(format!("gate-test-{}-{n}-{name}", std::process::id()))
+}
+
+fn write_executable(directory: &std::path::Path) -> std::path::PathBuf {
+    std::fs::create_dir_all(directory).unwrap();
+    let script = directory.join("fake-test");
+    std::fs::write(&script, script_source("environment")).unwrap();
+    let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&script, permissions).unwrap();
+    script
+}
+
+fn stream_with_native(native: &std::path::Path, executable: &std::path::Path) -> String {
+    let manifest = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("Cargo.toml");
+    format!(
+        "{{\"reason\":\"build-script-executed\",\"package_id\":\"gate 0.1.0 (path+file:///gate)\",\"linked_paths\":[\"native={}\"],\"env\":[]}}\n{{\"reason\":\"compiler-artifact\",\"package_id\":\"gate 0.1.0 (path+file:///gate)\",\"manifest_path\":\"{}\",\"executable\":\"{}\",\"target\":{{\"kind\":[\"test\"],\"name\":\"gate\"}},\"profile\":{{\"test\":true}}}}\n{{\"reason\":\"build-finished\",\"success\":true}}\n",
+        native.display(),
+        manifest.display(),
+        executable.display()
+    )
+}
+
+fn library_paths(environment_file: &std::path::Path) -> Vec<std::path::PathBuf> {
+    let seen = std::fs::read_to_string(environment_file).unwrap();
+    let search = seen.lines().nth(2).unwrap();
+    std::env::split_paths(std::ffi::OsStr::new(search)).collect()
+}
+
+fn check_new_layout_native_path() {
+    let artifact_root = target_artifact_root();
+    let unit_out = unique_test_path(&artifact_root.join("build/fake"), "unit").join("out");
+    let script = write_executable(&unit_out);
+    let native = unique_test_path(&artifact_root, "native");
+    std::fs::create_dir_all(&native).unwrap();
+    let stream = stream_with_native(&native, &script);
+
+    assert!(run_stream(stream.as_bytes()).is_ok());
+    let paths = library_paths(&unit_out.join("environment"));
+    assert_eq!(paths[0], native);
+    assert_eq!(paths[1], artifact_root);
+}
+
+#[test]
+fn separate_build_and_target_dirs_keep_the_target_artifact_root() {
+    check_split_build_target_root();
+}
+
+fn check_split_build_target_root() {
+    let artifact_root = target_artifact_root();
+    let scratch = crate::fixture::Scratch::new();
+    let unit_out = scratch
+        .path()
+        .join("intermediate-build/debug/build/fake/eeeeeeeeeeeeeeee/out");
+    let script = write_executable(&unit_out);
+    let native = unique_test_path(&artifact_root, "split-native");
+    std::fs::create_dir_all(&native).unwrap();
+    let stream = stream_with_native(&native, &script);
+
+    assert!(run_stream(stream.as_bytes()).is_ok());
+    let paths = library_paths(&unit_out.join("environment"));
+    assert_eq!(paths[0], native);
+    assert_eq!(paths[1], artifact_root);
+}
+
+#[test]
 fn binary_variables_skip_test_harnesses_and_keep_hyphens() {
     check_binary_variables();
 }

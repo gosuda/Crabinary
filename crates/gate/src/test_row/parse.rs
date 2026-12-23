@@ -14,8 +14,10 @@ pub(super) struct Executable {
     pub(super) kinds: Vec<String>,
     pub(super) script_env: Vec<(String, String)>,
     pub(super) bins: Vec<(String, Option<PathBuf>)>,
-    /// `linked_paths` of every build script, without the kind prefix.
+    /// `linked_paths` of every build script.
     pub(super) native: BTreeSet<PathBuf>,
+    /// Reported files of Rust `dylib` units.
+    pub(super) dylib_files: BTreeSet<PathBuf>,
     /// The test environment, filled by `environment::apply`.
     pub(super) env: Vec<(String, OsString)>,
 }
@@ -55,6 +57,8 @@ struct Artifact {
     exe: Option<PathBuf>,
     name: String,
     kinds: Vec<String>,
+    crate_types: Vec<String>,
+    outputs: Vec<PathBuf>,
     selected: bool,
     test: bool,
 }
@@ -134,15 +138,28 @@ fn artifact(object: &Object) -> Result<Artifact, Failure> {
     let target = child(object, "target")?;
     let exe = executable(object)?;
     let test = is_test_profile(object)?;
+    let (package, manifest, name) = artifact_identity(object, target)?;
     Ok(Artifact {
-        package: text(object, "package_id").ok_or_else(tool)?.to_owned(),
-        manifest: PathBuf::from(text(object, "manifest_path").ok_or_else(tool)?),
+        package,
+        manifest,
         exe: exe.clone(),
-        name: text(target, "name").ok_or_else(tool)?.to_owned(),
+        name,
         kinds: kinds(target)?,
+        crate_types: strings(target, "crate_types")?,
+        outputs: paths(object, "filenames")?,
         selected: test && exe.is_some(),
         test,
     })
+}
+
+fn artifact_identity(
+    object: &Object,
+    target: &Object,
+) -> Result<(String, PathBuf, String), Failure> {
+    let package = text(object, "package_id").ok_or_else(tool)?.to_owned();
+    let manifest = PathBuf::from(text(object, "manifest_path").ok_or_else(tool)?);
+    let name = text(target, "name").ok_or_else(tool)?.to_owned();
+    Ok((package, manifest, name))
 }
 
 fn executable(object: &Object) -> Result<Option<PathBuf>, Failure> {
@@ -176,6 +193,20 @@ fn kinds(target: &Object) -> Result<Vec<String>, Failure> {
         .collect()
 }
 
+fn strings(object: &Object, key: &str) -> Result<Vec<String>, Failure> {
+    let Some(values) = object.get(&key).and_then(|value| value.as_array()) else {
+        return Ok(Vec::new());
+    };
+    values
+        .iter()
+        .map(|value| value.as_str().map(str::to_owned).ok_or_else(tool))
+        .collect()
+}
+
+fn paths(object: &Object, key: &str) -> Result<Vec<PathBuf>, Failure> {
+    strings(object, key).map(|paths| paths.into_iter().map(PathBuf::from).collect())
+}
+
 fn script_env(object: &Object) -> Result<Vec<(String, String)>, Failure> {
     let Some(env) = object.get(&"env") else {
         return Ok(Vec::new());
@@ -198,15 +229,8 @@ fn linked_paths(object: &Object) -> Result<Vec<PathBuf>, Failure> {
         .as_array()
         .ok_or_else(tool)?
         .iter()
-        .map(|value| value.as_str().map(without_kind).ok_or_else(tool))
+        .map(|value| value.as_str().map(PathBuf::from).ok_or_else(tool))
         .collect()
-}
-
-fn without_kind(path: &str) -> PathBuf {
-    match path.split_once('=') {
-        Some(("native" | "crate" | "dependency" | "framework" | "all", rest)) => rest.into(),
-        _ => path.into(),
-    }
 }
 
 fn env_pair(pair: &sonic_rs::Value) -> Result<(&str, &str), Failure> {
@@ -221,6 +245,11 @@ fn env_pair(pair: &sonic_rs::Value) -> Result<(&str, &str), Failure> {
 }
 
 fn select(artifacts: &[Artifact], scripts: &Scripts) -> Result<Vec<Executable>, Failure> {
+    let dylib_files: BTreeSet<PathBuf> = artifacts
+        .iter()
+        .filter(|artifact| artifact.crate_types.iter().any(|kind| kind == "dylib"))
+        .flat_map(|artifact| artifact.outputs.iter().cloned())
+        .collect();
     let mut built = Vec::new();
     for artifact in artifacts {
         if !artifact.selected {
@@ -246,6 +275,7 @@ fn select(artifacts: &[Artifact], scripts: &Scripts) -> Result<Vec<Executable>, 
                 .unwrap_or_default(),
             bins,
             native: scripts.native.clone(),
+            dylib_files: dylib_files.clone(),
             env: Vec::new(),
         });
     }

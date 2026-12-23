@@ -1,5 +1,7 @@
 use std::collections::BTreeMap;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 use receipt::digest::Digest;
 
@@ -118,14 +120,65 @@ fn the_library_path_drops_native_directories_outside_the_target() {
 
 fn assert_the_library_path_drops_native_directories_outside_the_target() {
     let build = Build::parse(MESSAGES).unwrap();
-    let path = library_path(&build, Path::new("/t"), Path::new("/pin/lib"));
-    let expected = [
-        "/t/debug/build/a/out",
-        "/t/debug/deps",
-        "/t/debug",
-        "/pin/lib",
-    ];
+    let path = library_path(&build, Path::new("/t"), Path::new("/pin/lib"), None);
+    let expected = ["/t/debug/build/a/out", "/t/debug", "/pin/lib"];
     assert_eq!(path, expected.map(PathBuf::from));
+}
+
+#[test]
+fn a_failed_listed_test_that_passes_on_one_unchanged_rerun_is_unstable() {
+    assert_failed_listed_test_is_unstable();
+}
+
+fn assert_failed_listed_test_is_unstable() {
+    let (scratch, executable) = counting_executable();
+    let mut tests = Vec::new();
+    let launch = || Command::new(&executable.path);
+    super::run::listed(&executable, &launch, &mut tests).unwrap();
+
+    assert_eq!(tests.len(), 1);
+    assert_eq!(tests[0].outcome, "unstable");
+    assert_eq!(tests[0].status, 101);
+    assert_eq!(
+        std::fs::read_to_string(scratch.path().join("count")).unwrap(),
+        "2"
+    );
+}
+
+#[test]
+fn a_failed_custom_harness_that_passes_on_one_unchanged_rerun_is_unstable() {
+    assert_failed_custom_harness_is_unstable();
+}
+
+fn assert_failed_custom_harness_is_unstable() {
+    let (scratch, executable) = counting_executable();
+    let test = super::run::whole(&executable, &mut Command::new(&executable.path)).unwrap();
+
+    assert_eq!(test.outcome, "unstable");
+    assert_eq!(test.status, 101);
+    assert_eq!(
+        std::fs::read_to_string(scratch.path().join("count")).unwrap(),
+        "2"
+    );
+}
+
+fn counting_executable() -> (crate::fixture::Scratch, super::output::Executable) {
+    let scratch = crate::fixture::Scratch::new();
+    let script = scratch.path().join("counting-test");
+    scratch.write(
+        "counting-test",
+        "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--list\" ]; then printf 'flaky: test\\n'; exit 0; fi\ndone\ncount_file=\"$(dirname \"$0\")/count\"\ncount=0\n[ -f \"$count_file\" ] && count=$(cat \"$count_file\")\ncount=$((count + 1))\nprintf %s \"$count\" > \"$count_file\"\nif [ \"$count\" -eq 1 ]; then echo 'test flaky ... FAILED'; exit 101; fi\necho 'test flaky ... ok'\nexit 0\n",
+    );
+    let mut permissions = std::fs::metadata(&script).unwrap().permissions();
+    permissions.set_mode(0o755);
+    std::fs::set_permissions(&script, permissions).unwrap();
+    let messages = format!(
+        r#"{{"reason":"compiler-artifact","package_id":"a","target":{{"name":"counting","kind":["test"]}},"profile":{{"test":true}},"executable":"{}"}}"#,
+        script.display()
+    );
+    let build = Build::parse(&messages).unwrap();
+    let executable = build.executables.into_iter().next().unwrap();
+    (scratch, executable)
 }
 
 #[test]

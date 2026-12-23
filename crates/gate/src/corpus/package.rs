@@ -2,11 +2,13 @@
 //! (Cargo compatibility rule 4).
 
 use std::collections::BTreeSet;
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 
 use super::output::{Build, Executable};
+use crate::cargo_compat;
 use crate::failure::{Failure, read};
 
 #[derive(Debug, Default, Deserialize)]
@@ -167,15 +169,25 @@ fn version_parts(version: &str) -> (&str, &str) {
     release.split_once('-').unwrap_or((release, ""))
 }
 
-/// The library search path: the native directories of build scripts below
-/// `target`, the output directories and the target libraries of the pin.
-pub(super) fn library_path(build: &Build, target: &Path, pin_libraries: &Path) -> Vec<PathBuf> {
-    let native = build.scripts.iter().flat_map(|script| &script.linked_paths);
-    let native = native
-        .map(|path| PathBuf::from(path.split_once('=').map_or(path.as_str(), |(_, dir)| dir)))
-        .filter(|path| path.starts_with(target));
-    let debug = target.join("debug");
-    native
-        .chain([debug.join("deps"), debug, pin_libraries.to_path_buf()])
-        .collect()
+/// The library search path of pinned Cargo for the test executables.
+pub(super) fn library_path(
+    build: &Build,
+    target: &Path,
+    pin_libraries: &Path,
+    inherited: Option<&OsStr>,
+) -> Vec<PathBuf> {
+    let artifact_root = target.join("debug");
+    let native = build
+        .scripts
+        .iter()
+        .flat_map(|script| &script.linked_paths)
+        .map(PathBuf::from);
+    let dependencies = cargo_compat::dependency_outputs(&artifact_root, &build.dylib_files);
+    cargo_compat::search_paths(
+        native,
+        &artifact_root,
+        &dependencies,
+        pin_libraries,
+        inherited,
+    )
 }

@@ -1,6 +1,7 @@
 //! The records that pinned Cargo and libtest print.
 
 use std::collections::BTreeSet;
+use std::path::PathBuf;
 
 use serde::Deserialize;
 
@@ -10,6 +11,8 @@ use crate::failure::Failure;
 pub(super) struct Target {
     pub(super) name: String,
     pub(super) kind: Vec<String>,
+    #[serde(default)]
+    pub(super) crate_types: Vec<String>,
 }
 
 impl Target {
@@ -36,6 +39,8 @@ struct Line {
     profile: Option<Profile>,
     executable: Option<String>,
     #[serde(default)]
+    filenames: Vec<String>,
+    #[serde(default)]
     env: Vec<(String, String)>,
     #[serde(default)]
     linked_paths: Vec<String>,
@@ -60,6 +65,8 @@ pub(super) struct Script {
 pub(super) struct Build {
     pub(super) executables: Vec<Executable>,
     pub(super) scripts: Vec<Script>,
+    /// Reported files of Rust `dylib` units.
+    pub(super) dylib_files: BTreeSet<PathBuf>,
 }
 
 impl Build {
@@ -87,9 +94,14 @@ impl Build {
     }
 
     fn add_artifact(&mut self, line: Line) {
-        if let (Some(target), Some(profile), Some(path)) =
-            (line.target, line.profile, line.executable)
-        {
+        let Some(target) = line.target else {
+            return;
+        };
+        if target.crate_types.iter().any(|kind| kind == "dylib") {
+            self.dylib_files
+                .extend(line.filenames.iter().map(PathBuf::from));
+        }
+        if let (Some(profile), Some(path)) = (line.profile, line.executable) {
             self.executables.push(Executable {
                 package_id: line.package_id,
                 target,
