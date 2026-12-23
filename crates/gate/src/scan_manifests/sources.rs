@@ -179,7 +179,14 @@ enum MetadataOutcome {
 fn metadata_inventory(root: &Path) -> Result<MetadataOutcome, Failure> {
     let toolchain = crate::pin::toolchain()?;
     let output = Command::new(toolchain.join("bin/cargo"))
-        .args(["metadata", "--locked", "--offline", "--format-version", "1"])
+        .args([
+            "metadata",
+            "--locked",
+            "--offline",
+            "--format-version",
+            "1",
+            "--all-features",
+        ])
         .current_dir(root)
         .env("CARGO_NET_OFFLINE", "true")
         .env("RUSTC", toolchain.join("bin/rustc"))

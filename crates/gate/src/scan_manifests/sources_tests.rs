@@ -114,6 +114,25 @@ fn assert_metadata_ignores_toolchain_execution_overrides() {
 }
 
 #[test]
+fn an_optional_locked_dependency_is_part_of_the_inventory() {
+    assert_an_optional_locked_dependency_is_part_of_the_inventory();
+}
+
+fn assert_an_optional_locked_dependency_is_part_of_the_inventory() {
+    let tree = clean();
+    let path = "crates/receipt/Cargo.toml";
+    let manifest = std::fs::read_to_string(tree.path().join(path)).unwrap();
+    tree.write(
+        path,
+        &manifest.replace(
+            "serde = \"1\"",
+            "serde = { version = \"1\", optional = true }",
+        ),
+    );
+    assert_eq!(rules(&tree), Vec::<&str>::new());
+}
+
+#[test]
 fn an_extra_authorized_row_fails_the_exact_inventory() {
     assert_an_extra_authorized_row_fails_the_exact_inventory();
 }
