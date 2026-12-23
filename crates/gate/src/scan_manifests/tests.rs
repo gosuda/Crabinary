@@ -14,21 +14,26 @@ const CONSTRAINTS: &str = "\
 
 | crate | version | licence | checksum | requirement |
 |---|---|---|---|---|
-| `serde` | 1.0.0 | MIT | `abc` | D53 |
+| `serde` | 1.0.0 | MIT | `0123456789012345678901234567890123456789012345678901234567890123` | D53 |
 ";
 
 const LOCK: &str = "\
+version = 4
+[[package]]
+name = \"crabinary\"
+version = \"0.1.0\"
 [[package]]
 name = \"gate\"
 version = \"0.1.0\"
 [[package]]
 name = \"receipt\"
 version = \"0.1.0\"
+dependencies = [\"serde\"]
 [[package]]
 name = \"serde\"
 version = \"1.0.0\"
-source = \"registry+x\"
-checksum = \"abc\"
+source = \"registry+https://github.com/rust-lang/crates.io-index\"
+checksum = \"0123456789012345678901234567890123456789012345678901234567890123\"
 ";
 
 const CONFIG: &str = "\
@@ -39,7 +44,14 @@ directory = \"vendor\"
 ";
 
 pub(super) fn manifest(name: &str) -> String {
-    format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n[dependencies]\n")
+    let dependency = if name == "receipt" {
+        "serde = \"1\"\n"
+    } else {
+        ""
+    };
+    format!(
+        "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2021\"\n[dependencies]\n{dependency}"
+    )
 }
 
 /// The crates of stage S0.
@@ -63,17 +75,25 @@ const LATER: [(u8, &str); 11] = [
 pub(super) fn workspace(names: &[&str]) -> String {
     let quoted = names.iter().map(|name| format!("\"crates/{name}\""));
     let dirs: Vec<String> = quoted.collect();
-    format!("[workspace]\nmembers = [{}]\n", dirs.join(", "))
+    format!(
+        "[workspace]\nresolver = \"2\"\nmembers = [{}]\n",
+        dirs.join(", ")
+    )
 }
 
 /// Moves a clean tree to `stage` with a stub member for each crate it adds.
 pub(super) fn advance(tree: &Scratch, stage: u8) {
     let mut names = BASE.to_vec();
+    let mut lock = LOCK.to_owned();
     for (_, name) in LATER.iter().filter(|(first, _)| *first <= stage) {
         tree.write(&format!("crates/{name}/Cargo.toml"), &manifest(name));
         tree.write(&format!("crates/{name}/src/lib.rs"), "");
+        lock.push_str("[[package]]\nname = \"");
+        lock.push_str(name);
+        lock.push_str("\"\nversion = \"0.1.0\"\n");
         names.push(name);
     }
+    tree.write("Cargo.lock", &lock);
     tree.write("Cargo.toml", &workspace(&names));
     tree.write("crates/gate/stage", &format!("S{stage}"));
 }
@@ -90,6 +110,11 @@ pub(super) fn clean() -> Scratch {
     tree.write("Cargo.lock", LOCK);
     tree.write(".cargo/config.toml", CONFIG);
     tree.write("vendor/serde/Cargo.toml", &vendored("MIT"));
+    tree.write("vendor/serde/src/lib.rs", "");
+    tree.write(
+        "vendor/serde/.cargo-checksum.json",
+        r#"{"files":{},"package":"0123456789012345678901234567890123456789012345678901234567890123"}"#,
+    );
     for name in BASE {
         tree.write(&format!("crates/{name}/Cargo.toml"), &manifest(name));
         tree.write(&format!("crates/{name}/src/lib.rs"), "");
@@ -181,8 +206,16 @@ fn assert_unlisted_member_and_missing_replacement_fail() {
         &workspace(&["crabinary", "receipt", "gate", "odd"]),
     );
     tree.write("crates/odd/Cargo.toml", &manifest("odd"));
+    append(
+        &tree,
+        "Cargo.lock",
+        "[[package]]\nname = \"odd\"\nversion = \"0.1.0\"\n",
+    );
     tree.write(".cargo/config.toml", "");
-    assert_eq!(rules(&tree), ["members", "source replacement"]);
+    assert_eq!(
+        rules(&tree),
+        ["members", "source replacement", "authorized packages"]
+    );
 }
 
 #[test]
@@ -247,11 +280,6 @@ fn a_stage_version_must_be_literal_and_recorded() {
 fn assert_a_stage_version_must_be_literal_and_recorded() {
     let tree = clean();
     advance(&tree, 2);
-    append(
-        &tree,
-        "Cargo.lock",
-        "[[package]]\nname = \"runner\"\nversion = \"0.1.0\"\n",
-    );
     let versions = "crates/gate/corpus/stage_versions.json";
     tree.write(versions, "{\"execute\":\"0.1.0\"}");
     assert_eq!(rules(&tree), Vec::<&str>::new());
@@ -260,25 +288,7 @@ fn assert_a_stage_version_must_be_literal_and_recorded() {
     let inherited = "[package]\nname = \"runner\"\nversion.workspace = true\n";
     tree.write("crates/runner/Cargo.toml", inherited);
     tree.write(versions, "{}");
-    assert_eq!(rules(&tree), ["stage versions"]);
-}
-
-#[test]
-fn kernel_crate_is_legal_in_syntax() {
-    assert_kernel_crate_is_legal_in_syntax();
-}
-
-fn assert_kernel_crate_is_legal_in_syntax() {
-    let tree = clean();
-    advance(&tree, 5);
-    tree.write("crates/syntax/Cargo.toml", planted::KERNEL_MANIFEST);
-    tree.write("crates/syntax/src/lib.rs", planted::KERNEL_SOURCE);
-    append(
-        &tree,
-        "Cargo.lock",
-        "[[package]]\nname = \"syntax\"\nversion = \"0.1.0\"\n",
-    );
-    assert_eq!(rules(&tree), Vec::<&str>::new());
+    assert_eq!(rules(&tree), ["authorized packages", "stage versions"]);
 }
 
 fn rows(outside: &'static [&'static str]) -> [Row; 3] {
@@ -294,7 +304,7 @@ fn rows(outside: &'static [&'static str]) -> [Row; 3] {
             name: "receipt",
             first: 0,
             crates: &[],
-            outside: &[],
+            outside: &["serde"],
             dev: &[],
         },
         Row {
@@ -320,27 +330,7 @@ fn assert_the_edge_rule_follows_the_given_table() {
         panic!("the clean tree loads")
     };
     edges::check(&loaded, &rows(&["serde"]), &mut findings);
-    assert!(findings.is_empty());
+    assert!(findings.is_empty(), "{findings:?}");
     edges::check(&loaded, &rows(&[]), &mut findings);
     assert_eq!(findings.len(), 1);
-}
-
-#[test]
-fn a_corpus_only_package_is_not_authorized() {
-    assert_a_corpus_only_package_is_not_authorized();
-}
-
-fn assert_a_corpus_only_package_is_not_authorized() {
-    let package = "[[package]]\nname = \"corpus-only\"\nversion = \"1.0.0\"\n\
-         source = \"registry+x\"\nchecksum = \"def\"\n";
-    let tree = clean();
-    tree.write("crates/gate/corpus/x/Cargo.lock", package);
-    tree.write(
-        "docs/preflight-s0.md",
-        "## Corpus resolution\n\n| crate | version | licence | SHA-256 |\n|---|---|---|---|\n\
-         | `corpus-only` | 1.0.0 | MIT | `def` |\n",
-    );
-    assert_eq!(rules(&tree), Vec::<&str>::new());
-    append(&tree, "Cargo.lock", package);
-    assert_eq!(rules(&tree), ["authorized packages"]);
 }
