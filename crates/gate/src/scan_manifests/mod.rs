@@ -5,6 +5,8 @@ mod licences;
 mod members;
 mod names;
 mod sources;
+#[cfg(test)]
+mod sources_tests;
 mod tables;
 #[cfg(test)]
 mod tests;
@@ -83,14 +85,19 @@ fn scan(root: &Path) -> Result<Report, Failure> {
     members::check(&tree, &tables::CRATES, &mut findings)?;
     names::check_manifests(&tree, &mut findings);
     licences::check(&tree, &allowed, &mut findings)?;
-    sources::check(&tree, &authorized, &mut findings);
+    sources::check(&tree, &authorized, &mut findings)?;
     versions::check(&tree, &mut findings)?;
+    let read = check_files(&tree, &mut findings)?;
+    Ok(Report { findings, read })
+}
+
+fn check_files(tree: &Tree, findings: &mut Vec<Finding>) -> Result<usize, Failure> {
     let mut read = 4 + tree.members.len() + tree.vendored.len();
     for path in &tree.files {
         read += 1;
-        check_file(&tree, path, &mut findings)?;
+        check_file(tree, path, findings)?;
     }
-    Ok(Report { findings, read })
+    Ok(read)
 }
 
 fn check_file(tree: &Tree, path: &Path, findings: &mut Vec<Finding>) -> Result<(), Failure> {

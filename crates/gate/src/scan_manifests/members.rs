@@ -132,6 +132,9 @@ mod tests {
     fn assert_a_missing_required_crate_fails() {
         let tree = clean();
         tree.write("Cargo.toml", &workspace(&["receipt", "gate"]));
+        let lock = std::fs::read_to_string(tree.path().join("Cargo.lock")).unwrap();
+        let crabinary = "[[package]]\nname = \"crabinary\"\nversion = \"0.1.0\"\n";
+        tree.write("Cargo.lock", &lock.replace(crabinary, ""));
         assert_eq!(rules(&tree), ["members"]);
         assert_eq!(code(&tree), 1);
     }
@@ -193,6 +196,11 @@ mod tests {
     fn add(tree: &Scratch, name: &str) {
         tree.write(&format!("crates/{name}/Cargo.toml"), &manifest(name));
         tree.write(&format!("crates/{name}/src/lib.rs"), "");
+        super::super::tests::append(
+            tree,
+            "Cargo.lock",
+            &format!("[[package]]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+        );
         let root = std::fs::read_to_string(tree.path().join("Cargo.toml")).unwrap_or_default();
         let open = root.strip_suffix("]\n").unwrap_or(&root);
         tree.write("Cargo.toml", &format!("{open}, \"crates/{name}\"]\n"));

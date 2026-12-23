@@ -1,8 +1,10 @@
 //! Source replacement and the authorized packages of the lockfile.
 
-use std::collections::BTreeMap;
-use std::path::PathBuf;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Path, PathBuf};
+use std::process::Command;
 
+use serde::Deserialize;
 use toml::{Table, Value};
 
 use super::Finding;
@@ -38,12 +40,15 @@ pub(super) fn authorized(constraints: &(PathBuf, String)) -> Result<Authorized, 
         return Err(malformed());
     }
     rows.next().ok_or_else(malformed)?;
-    rows.map(|line| {
+    let mut authorized = Authorized::new();
+    for line in rows {
         let [name, version, _, checksum, _] =
             <[String; 5]>::try_from(cells(line).ok_or_else(malformed)?).map_err(|_| malformed())?;
-        Ok(((name, version), checksum))
-    })
-    .collect()
+        if authorized.insert((name, version), checksum).is_some() {
+            return Err(malformed());
+        }
+    }
+    Ok(authorized)
 }
 
 fn cells(line: &str) -> Option<Vec<String>> {
@@ -52,9 +57,13 @@ fn cells(line: &str) -> Option<Vec<String>> {
     Some(inner.split('|').map(cell).collect())
 }
 
-pub(super) fn check(tree: &Tree, authorized: &Authorized, findings: &mut Vec<Finding>) {
+pub(super) fn check(
+    tree: &Tree,
+    authorized: &Authorized,
+    findings: &mut Vec<Finding>,
+) -> Result<(), Failure> {
     check_replacement(tree, findings);
-    check_lock(tree, authorized, findings);
+    check_lock(tree, authorized, findings)
 }
 
 fn check_replacement(tree: &Tree, findings: &mut Vec<Finding>) {
@@ -89,10 +98,30 @@ fn stray_target(source: &Value, sources: Option<&Table>) -> Option<String> {
     (!is_directory).then(|| next.to_owned())
 }
 
-fn check_lock(tree: &Tree, authorized: &Authorized, findings: &mut Vec<Finding>) {
+fn check_lock(
+    tree: &Tree,
+    authorized: &Authorized,
+    findings: &mut Vec<Finding>,
+) -> Result<(), Failure> {
+    let locked = lock_inventory(tree, authorized, findings);
+    match metadata_inventory(&tree.root)? {
+        MetadataOutcome::Inventory(metadata) => {
+            compare_inventories(tree, authorized, &locked, &metadata, findings);
+        }
+        MetadataOutcome::Rejected(detail) => {
+            let detail = format!("pinned metadata does not resolve the workspace: {detail}");
+            findings.push(Finding::new(&tree.lock.path, 1, PACKAGES, detail));
+            compare_authorized(tree, authorized, &locked, findings);
+        }
+    }
+    Ok(())
+}
+
+fn lock_inventory(tree: &Tree, authorized: &Authorized, findings: &mut Vec<Finding>) -> Inventory {
     let lock = &tree.lock;
     let packages = lock.table.get("package").and_then(Value::as_array);
     let mut cranelift: BTreeMap<&str, &str> = BTreeMap::new();
+    let mut inventory = Inventory::new();
     for package in packages.into_iter().flatten() {
         let text = |key: &str| package.get(key).and_then(Value::as_str);
         let name = text("name").unwrap_or_default();
@@ -115,9 +144,111 @@ fn check_lock(tree: &Tree, authorized: &Authorized, findings: &mut Vec<Finding>)
         let member = text("source").is_none() && tree.members.iter().any(|m| m.name == name);
         let listed = authorized.get(&(name.to_owned(), version.to_owned()));
         let matching = listed.is_some_and(|sum| text("checksum") == Some(sum.as_str()));
+        if !member {
+            inventory.insert((name.to_owned(), version.to_owned()));
+        }
         if !member && !matching {
             let detail = format!("`{name}` {version} is not authorized with this checksum");
             report(PACKAGES, detail);
         }
     }
+    inventory
+}
+
+type Inventory = BTreeSet<(String, String)>;
+
+#[derive(Deserialize)]
+struct Metadata {
+    packages: Vec<MetadataPackage>,
+    workspace_members: BTreeSet<String>,
+}
+
+#[derive(Deserialize)]
+struct MetadataPackage {
+    id: String,
+    name: String,
+    version: String,
+}
+
+enum MetadataOutcome {
+    Inventory(Inventory),
+    Rejected(String),
+}
+
+/// The non-workspace package keys of pinned offline `cargo metadata`.
+fn metadata_inventory(root: &Path) -> Result<MetadataOutcome, Failure> {
+    let toolchain = crate::pin::toolchain()?;
+    let output = Command::new(toolchain.join("bin/cargo"))
+        .args([
+            "metadata",
+            "--locked",
+            "--offline",
+            "--format-version",
+            "1",
+            "--all-features",
+        ])
+        .current_dir(root)
+        .env("CARGO_NET_OFFLINE", "true")
+        .env("RUSTC", toolchain.join("bin/rustc"))
+        .env("CARGO_BUILD_RUSTC_WRAPPER", "/usr/bin/env")
+        .env("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "/usr/bin/env")
+        .output()
+        .map_err(|error| Failure::tool(format!("cargo metadata: {error}")))?;
+    if !output.status.success() {
+        let text = String::from_utf8_lossy(&output.stderr);
+        let detail = text
+            .lines()
+            .find(|line| line.starts_with("error:"))
+            .map_or("cargo metadata rejected the workspace", str::trim);
+        return Ok(MetadataOutcome::Rejected(detail.to_owned()));
+    }
+    let metadata: Metadata = sonic_rs::from_slice(&output.stdout)
+        .map_err(|error| Failure::tool(format!("cargo metadata JSON: {error}")))?;
+    let inventory = metadata
+        .packages
+        .into_iter()
+        .filter(|package| !metadata.workspace_members.contains(&package.id))
+        .map(|package| (package.name, package.version))
+        .collect();
+    Ok(MetadataOutcome::Inventory(inventory))
+}
+
+fn compare_inventories(
+    tree: &Tree,
+    authorized: &Authorized,
+    locked: &Inventory,
+    metadata: &Inventory,
+    findings: &mut Vec<Finding>,
+) {
+    compare_authorized(tree, authorized, locked, findings);
+    if metadata != locked {
+        let detail = format!(
+            "pinned metadata inventory is not exact: {}",
+            difference(locked, metadata)
+        );
+        findings.push(Finding::new(&tree.lock.path, 1, PACKAGES, detail));
+    }
+}
+
+fn compare_authorized(
+    tree: &Tree,
+    authorized: &Authorized,
+    locked: &Inventory,
+    findings: &mut Vec<Finding>,
+) {
+    let authorized: Inventory = authorized.keys().cloned().collect();
+    if let Some((name, version)) = authorized.difference(locked).next() {
+        let detail = format!("authorized inventory has extra `{name}` {version}");
+        findings.push(Finding::new(&tree.constraints.0, 1, PACKAGES, detail));
+    }
+}
+
+fn difference(expected: &Inventory, actual: &Inventory) -> String {
+    if let Some((name, version)) = expected.difference(actual).next() {
+        return format!("missing `{name}` {version}");
+    }
+    if let Some((name, version)) = actual.difference(expected).next() {
+        return format!("extra `{name}` {version}");
+    }
+    "keys differ".to_owned()
 }

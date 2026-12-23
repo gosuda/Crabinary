@@ -307,6 +307,8 @@ pub(super) mod planted {
 
     /// The same text is legal inside a string literal of an exempt file.
     pub(crate) const EXEMPT_TEXT: &str = "const A: &str = \"RUSTC_BOOTSTRAP rustc_middle\";\n";
+    pub(crate) const KERNEL_LEXER: &str = "ra-ap-rustc_lexer";
+    pub(crate) const KERNEL_ESCAPER: &str = "rustc-literal-escaper";
     pub(crate) const KERNEL_MANIFEST: &str = "[package]\nname = \"syntax\"\nversion = \"0.1.0\"\n\
          [dependencies]\nra-ap-rustc_lexer = \"0.1\"\nrustc-literal-escaper = \"0.0.8\"\n";
     pub(crate) const KERNEL_SOURCE: &str =
