@@ -185,7 +185,7 @@ impl Store {
         match self.read_restart(key) {
             Ok(Some(entries)) => entries
                 .into_iter()
-                .filter(|entry| entry.matches(&digest_of))
+                .filter(|entry| restart::sources_match(entry.sources(), &digest_of))
                 .collect(),
             _ => Vec::new(),
         }
