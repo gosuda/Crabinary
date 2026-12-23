@@ -7,18 +7,162 @@ on:
 permissions:
   contents: "read"
 
+concurrency:
+  group: "${{ github.workflow }}-${{ github.event_name == 'push' && github.sha || github.ref }}"
+  cancel-in-progress: "${{ github.event_name == 'pull_request' }}"
+
+env:
+  CARGO_INCREMENTAL: "0"
+
 jobs:
-  rust:
+  floor:
     runs-on: "depot-ubuntu-24.04"
-    timeout-minutes: 10
+    env:
+      CRABINARY_HOST_CLASS: "depot-ubuntu-24.04"
+    outputs:
+      matrix: "${{ steps.matrix.outputs.matrix }}"
+      stage_gate: "${{ steps.stagegate.outputs.run }}"
     steps:
-      - uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1"
+      - uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" # v7.0.1
         with:
           persist-credentials: false
-      - name: "Install pinned sloplint and tlc"
+          fetch-depth: 0
+      - name: "Base revision"
         run: |
           set -eu
-          mkdir -p "$HOME/.local/bin" "$HOME/.local/share/tlaplus"
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main \
+            || { echo "infrastructure: failed to fetch origin/main" >&2; exit 1; }
+          git rev-parse --verify origin/main >/dev/null \
+            || { echo "infrastructure: origin/main is unavailable" >&2; exit 1; }
+          git merge-base origin/main HEAD >/dev/null \
+            || { echo "infrastructure: HEAD has no merge base with origin/main" >&2; exit 1; }
+          if [ "${{ github.event_name }}" = push ] && [ "${{ github.ref }}" = refs/heads/main ]; then
+            git rev-parse --verify HEAD^1 >/dev/null \
+              || { echo "infrastructure: HEAD^1 is unavailable on a push to main" >&2; exit 1; }
+          fi
+      - name: "Stage and fault matrix"
+        id: matrix
+        run: |
+          set -eu
+          [ -f crates/gate/stage ] || { echo "crates/gate/stage is missing" >&2; exit 2; }
+          stage=$(cat crates/gate/stage)
+          case "$stage" in
+            S0|S1|S2|S3|S4|S5|S6|S7|S8|S9|S10) ;;
+            *) echo "crates/gate/stage is missing or invalid" >&2; exit 2 ;;
+          esac
+          n=${stage#S}
+          # Case slugs of crates/gate/src/fault.rs with their first stage.
+          cases="adapter-stays-alone:1 bootstrap-stays-scoped:0 exceptions-are-complete:0 format-is-checked:0 lockfile-is-binding:0 lints-are-errors:0 sloplint-decides:0 tests-decide:0 driver-stays-confined:1 models-decide:1 checker-is-the-pinned-one:1 comparator-sees-a-difference:0 gate-sees-a-wrong-result:1 audit-sees-an-advisory:2 build-is-offline:0 vendored-dependency-is-missing:0 budget-binds:1 limit-is-a-failure:0 rerun-does-not-pass:0 adapter-digests-agree:1 no-llvm-in-the-executable:0"
+          out='{"include":['
+          first=1
+          for entry in $cases; do
+            slug=${entry%%:*}; since=${entry##*:}
+            [ "$since" -le "$n" ] || continue
+            if [ "$slug" = budget-binds ] && [ "$n" -eq 10 ]; then
+              for state in s10-before s10-after; do
+                [ "$first" -eq 1 ] || out="$out,"
+                first=0
+                out="$out{\"slug\":\"$slug\",\"state\":\"$state\"}"
+              done
+            else
+              [ "$first" -eq 1 ] || out="$out,"
+              first=0
+              out="$out{\"slug\":\"$slug\"}"
+            fi
+          done
+          out="$out]}"
+          echo "matrix=$out" >> "$GITHUB_OUTPUT"
+      - name: "Stage-gate condition"
+        id: stagegate
+        env:
+          STAGE_GATE_ID: "s0"
+          STAGE_GATE_PR: "63"
+          STAGE_GATE_SUBJECT: "Merge pull request #63 from gosuda/feat/toolchain-s0-foundation"
+        run: |
+          set -eu
+          run=false
+          if [ "${{ github.event_name }}" = push ] && [ "${{ github.ref }}" = refs/heads/main ] \
+             && [ "$(git rev-parse HEAD)" = "${{ github.sha }}" ] \
+             && [ ! -e crates/gate/measurements/s0.toml ] \
+             && [ "$(git rev-list --parents -n 1 HEAD | wc -w)" -eq 3 ] \
+             && [ "$(git log -1 --format=%s HEAD)" = "$STAGE_GATE_SUBJECT" ] \
+             && git diff --no-ext-diff HEAD^1 HEAD -- .github/workflows/check.yml \
+                | grep -Eq "^\+ +STAGE_GATE_ID: \"$STAGE_GATE_ID\"\$" \
+             && git diff --no-ext-diff HEAD^1 HEAD -- .github/workflows/check.yml \
+                | grep -Eq "^\+ +STAGE_GATE_PR: \"$STAGE_GATE_PR\"\$"; then
+            run=true
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+      - name: "Install jq 1.8.2"
+        run: |
+          set -eu
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o "$HOME/.local/bin/jq" "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64"
+          echo "b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f  $HOME/.local/bin/jq" | sha256sum -c -
+          chmod 0755 "$HOME/.local/bin/jq"
+          [ "$(jq --version)" = "jq-1.8.2" ]
+      - name: "Restore target cache"
+        if: "github.event_name == 'pull_request'"
+        uses: "actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9" # v6.1.0
+        with:
+          path: "target"
+          key: "target-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.github/workflows/check.yml') }}"
+      - name: "Install pinned Rust and fetch locked dependencies"
+        run: |
+          set -eu
+          unset RUSTUP_TOOLCHAIN
+          rustup toolchain install --no-update --no-self-update
+          host=$(rustc --print host-tuple)
+          cargo fetch --locked --target "$host"
+      - name: "Offline namespace check"
+        run: |
+          set -eu
+          unshare --user --map-current-user --net true || { echo "infrastructure: the runner refuses the offline namespace" >&2; exit 1; }
+          probe=$(mktemp); chmod 0000 "$probe"
+          if unshare --user --map-current-user --net cat "$probe" >/dev/null 2>&1; then
+            echo "infrastructure: offline namespace does not deny reads" >&2; rm -f "$probe"; exit 1
+          fi
+          rm -f "$probe"
+      - name: "Rows format gate-build manifests floor"
+        timeout-minutes: 2
+        run: |
+          unshare --user --map-current-user --net ./scripts/check format gate-build manifests floor
+
+  lint:
+    needs: "floor"
+    runs-on: "depot-ubuntu-24.04"
+    env:
+      CRABINARY_HOST_CLASS: "depot-ubuntu-24.04"
+    steps:
+      - uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: "Base revision"
+        run: |
+          set -eu
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main \
+            || { echo "infrastructure: failed to fetch origin/main" >&2; exit 1; }
+          git rev-parse --verify origin/main >/dev/null \
+            || { echo "infrastructure: origin/main is unavailable" >&2; exit 1; }
+          git merge-base origin/main HEAD >/dev/null \
+            || { echo "infrastructure: HEAD has no merge base with origin/main" >&2; exit 1; }
+          if [ "${{ github.event_name }}" = push ] && [ "${{ github.ref }}" = refs/heads/main ]; then
+            git rev-parse --verify HEAD^1 >/dev/null \
+              || { echo "infrastructure: HEAD^1 is unavailable on a push to main" >&2; exit 1; }
+          fi
+      - name: "Install jq 1.8.2"
+        run: |
+          set -eu
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o "$HOME/.local/bin/jq" "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64"
+          echo "b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f  $HOME/.local/bin/jq" | sha256sum -c -
+          chmod 0755 "$HOME/.local/bin/jq"
+          [ "$(jq --version)" = "jq-1.8.2" ]
+      - name: "Install pinned sloplint 0.2.0"
+        run: |
+          set -eu
+          mkdir -p "$HOME/.local/bin"
           tmp_dir=$(mktemp -d)
           trap 'rm -rf "$tmp_dir"' EXIT
           curl -fsSL -o "$tmp_dir/sloplint.tar.gz" \
@@ -28,20 +172,479 @@ jobs:
             "$tmp_dir/sloplint.tar.gz" | sha256sum -c -
           tar -xzf "$tmp_dir/sloplint.tar.gz" -C "$tmp_dir" sloplint
           install -m 0755 "$tmp_dir/sloplint" "$HOME/.local/bin/sloplint"
-          curl -fsSL -o "$HOME/.local/share/tlaplus/tla2tools.jar" \
-            "https://github.com/tlaplus/tlaplus/releases/download/v1.8.0/tla2tools.jar"
-          printf '%s  %s\n' \
-            "b6cd3c359d6b9f5ee8af6699fb8e0e87606cbbff644954fbe79fd8f4b68da6f7" \
-            "$HOME/.local/share/tlaplus/tla2tools.jar" | sha256sum -c -
-          cat >"$HOME/.local/bin/tlc" <<'EOF'
-          #!/bin/sh
-          exec java -XX:+UseParallelGC -cp "$HOME/.local/share/tlaplus/tla2tools.jar" tlc2.TLC "$@"
-          EOF
-          chmod 0755 "$HOME/.local/bin/tlc"
-      - name: "Prepare pinned Rust and locked dependencies for offline checks"
+      - name: "Restore target cache"
+        if: "github.event_name == 'pull_request'"
+        uses: "actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9" # v6.1.0
+        with:
+          path: "target"
+          key: "target-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.github/workflows/check.yml') }}"
+      - name: "Install pinned Rust and fetch locked dependencies"
         run: |
+          set -eu
           unset RUSTUP_TOOLCHAIN
           rustup toolchain install --no-update --no-self-update
           host=$(rustc --print host-tuple)
           cargo fetch --locked --target "$host"
-      - run: "./scripts/check"
+      - name: "Offline namespace check"
+        run: |
+          set -eu
+          unshare --user --map-current-user --net true || { echo "infrastructure: the runner refuses the offline namespace" >&2; exit 1; }
+          probe=$(mktemp); chmod 0000 "$probe"
+          if unshare --user --map-current-user --net cat "$probe" >/dev/null 2>&1; then
+            echo "infrastructure: offline namespace does not deny reads" >&2; rm -f "$probe"; exit 1
+          fi
+          rm -f "$probe"
+      - name: "Rows gate-build lint sloplint"
+        timeout-minutes: 5
+        run: |
+          unshare --user --map-current-user --net ./scripts/check gate-build lint sloplint
+
+  test:
+    needs: "floor"
+    runs-on: "depot-ubuntu-24.04"
+    env:
+      CRABINARY_HOST_CLASS: "depot-ubuntu-24.04"
+    steps:
+      - uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: "Base revision"
+        run: |
+          set -eu
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main \
+            || { echo "infrastructure: failed to fetch origin/main" >&2; exit 1; }
+          git rev-parse --verify origin/main >/dev/null \
+            || { echo "infrastructure: origin/main is unavailable" >&2; exit 1; }
+          git merge-base origin/main HEAD >/dev/null \
+            || { echo "infrastructure: HEAD has no merge base with origin/main" >&2; exit 1; }
+          if [ "${{ github.event_name }}" = push ] && [ "${{ github.ref }}" = refs/heads/main ]; then
+            git rev-parse --verify HEAD^1 >/dev/null \
+              || { echo "infrastructure: HEAD^1 is unavailable on a push to main" >&2; exit 1; }
+          fi
+      - name: "Install jq 1.8.2"
+        run: |
+          set -eu
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o "$HOME/.local/bin/jq" "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64"
+          echo "b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f  $HOME/.local/bin/jq" | sha256sum -c -
+          chmod 0755 "$HOME/.local/bin/jq"
+          [ "$(jq --version)" = "jq-1.8.2" ]
+      - name: "Install strace if absent"
+        run: |
+          set -eu
+          if strace --version >/dev/null 2>&1; then
+            exit 0
+          fi
+          mkdir -p "$HOME/.local/bin"
+          tmp_dir=$(mktemp -d)
+          trap 'rm -rf "$tmp_dir"' EXIT
+          curl -fsSL -o "$tmp_dir/strace.deb" "https://archive.ubuntu.com/ubuntu/pool/main/s/strace/strace_6.8-0ubuntu2_amd64.deb"
+          echo "d588810ae26b06fee6678dc81e5b54f6efcde8e718e4589adb4d11d254b9820b  $tmp_dir/strace.deb" | sha256sum -c -
+          dpkg-deb -x "$tmp_dir/strace.deb" "$tmp_dir/root"
+          install -m 0755 "$tmp_dir/root/usr/bin/strace" "$HOME/.local/bin/strace"
+          strace --version >/dev/null 2>&1 || { echo "infrastructure: strace setup failed" >&2; exit 1; }
+      - name: "Restore target cache"
+        if: "github.event_name == 'pull_request'"
+        uses: "actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9" # v6.1.0
+        with:
+          path: "target"
+          key: "target-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.github/workflows/check.yml') }}"
+      - name: "Install pinned Rust and fetch locked dependencies"
+        run: |
+          set -eu
+          unset RUSTUP_TOOLCHAIN
+          rustup toolchain install --no-update --no-self-update
+          host=$(rustc --print host-tuple)
+          cargo fetch --locked --target "$host"
+      - name: "Offline namespace check"
+        run: |
+          set -eu
+          unshare --user --map-current-user --net true || { echo "infrastructure: the runner refuses the offline namespace" >&2; exit 1; }
+          probe=$(mktemp); chmod 0000 "$probe"
+          if unshare --user --map-current-user --net cat "$probe" >/dev/null 2>&1; then
+            echo "infrastructure: offline namespace does not deny reads" >&2; rm -f "$probe"; exit 1
+          fi
+          rm -f "$probe"
+      - name: "Rows gate-build test linkage"
+        timeout-minutes: 5
+        run: |
+          unshare --user --map-current-user --net ./scripts/check gate-build test linkage
+
+  gate-slice:
+    needs: "test"
+    runs-on: "depot-ubuntu-24.04"
+    env:
+      CRABINARY_HOST_CLASS: "depot-ubuntu-24.04"
+    steps:
+      - uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: "Base revision"
+        run: |
+          set -eu
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main \
+            || { echo "infrastructure: failed to fetch origin/main" >&2; exit 1; }
+          git rev-parse --verify origin/main >/dev/null \
+            || { echo "infrastructure: origin/main is unavailable" >&2; exit 1; }
+          git merge-base origin/main HEAD >/dev/null \
+            || { echo "infrastructure: HEAD has no merge base with origin/main" >&2; exit 1; }
+          if [ "${{ github.event_name }}" = push ] && [ "${{ github.ref }}" = refs/heads/main ]; then
+            git rev-parse --verify HEAD^1 >/dev/null \
+              || { echo "infrastructure: HEAD^1 is unavailable on a push to main" >&2; exit 1; }
+          fi
+      - name: "Install jq 1.8.2"
+        run: |
+          set -eu
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o "$HOME/.local/bin/jq" "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64"
+          echo "b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f  $HOME/.local/bin/jq" | sha256sum -c -
+          chmod 0755 "$HOME/.local/bin/jq"
+          [ "$(jq --version)" = "jq-1.8.2" ]
+      - name: "Install strace if absent"
+        run: |
+          set -eu
+          if strace --version >/dev/null 2>&1; then
+            exit 0
+          fi
+          mkdir -p "$HOME/.local/bin"
+          tmp_dir=$(mktemp -d)
+          trap 'rm -rf "$tmp_dir"' EXIT
+          curl -fsSL -o "$tmp_dir/strace.deb" "https://archive.ubuntu.com/ubuntu/pool/main/s/strace/strace_6.8-0ubuntu2_amd64.deb"
+          echo "d588810ae26b06fee6678dc81e5b54f6efcde8e718e4589adb4d11d254b9820b  $tmp_dir/strace.deb" | sha256sum -c -
+          dpkg-deb -x "$tmp_dir/strace.deb" "$tmp_dir/root"
+          install -m 0755 "$tmp_dir/root/usr/bin/strace" "$HOME/.local/bin/strace"
+          strace --version >/dev/null 2>&1 || { echo "infrastructure: strace setup failed" >&2; exit 1; }
+      - name: "Restore target cache"
+        if: "github.event_name == 'pull_request'"
+        uses: "actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9" # v6.1.0
+        with:
+          path: "target"
+          key: "target-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.github/workflows/check.yml') }}"
+      - name: "Install pinned Rust and fetch locked dependencies"
+        run: |
+          set -eu
+          unset RUSTUP_TOOLCHAIN
+          rustup toolchain install --no-update --no-self-update
+          host=$(rustc --print host-tuple)
+          cargo fetch --locked --target "$host"
+      - name: "Offline namespace check"
+        run: |
+          set -eu
+          unshare --user --map-current-user --net true || { echo "infrastructure: the runner refuses the offline namespace" >&2; exit 1; }
+          probe=$(mktemp); chmod 0000 "$probe"
+          if unshare --user --map-current-user --net cat "$probe" >/dev/null 2>&1; then
+            echo "infrastructure: offline namespace does not deny reads" >&2; rm -f "$probe"; exit 1
+          fi
+          rm -f "$probe"
+      - name: "Rows gate-build gate-slice"
+        timeout-minutes: 5
+        run: |
+          unshare --user --map-current-user --net ./scripts/check gate-build gate-slice
+
+  full:
+    needs: ["floor", "lint", "test", "gate-slice"]
+    if: "(github.event_name == 'push' && github.ref == 'refs/heads/main') || (github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.base_ref == 'main' && github.head_ref == 'pin-move')"
+    runs-on: "depot-ubuntu-24.04"
+    env:
+      CRABINARY_HOST_CLASS: "depot-ubuntu-24.04"
+    steps:
+      - uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" # v7.0.1
+        with:
+          ref: "${{ github.event_name == 'pull_request' && github.head_ref == 'pin-move' && github.event.pull_request.head.sha || github.sha }}"
+          persist-credentials: false
+          fetch-depth: 0
+      - name: "Verify pin-move head"
+        if: "github.event_name == 'pull_request' && github.head_ref == 'pin-move'"
+        run: |
+          set -eu
+          commit=$(git rev-parse HEAD)
+          tree=$(git rev-parse 'HEAD^{tree}')
+          echo "commit=$commit"
+          echo "tree=$tree"
+          if [ "$commit" != "${{ github.event.pull_request.head.sha }}" ]; then
+            echo "failure: HEAD $commit does not match expected ${{ github.event.pull_request.head.sha }}" >&2
+            exit 1
+          fi
+      - name: "Base revision"
+        run: |
+          set -eu
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main \
+            || { echo "infrastructure: failed to fetch origin/main" >&2; exit 1; }
+          git rev-parse --verify origin/main >/dev/null \
+            || { echo "infrastructure: origin/main is unavailable" >&2; exit 1; }
+          git merge-base origin/main HEAD >/dev/null \
+            || { echo "infrastructure: HEAD has no merge base with origin/main" >&2; exit 1; }
+          if [ "${{ github.event_name }}" = push ] && [ "${{ github.ref }}" = refs/heads/main ]; then
+            git rev-parse --verify HEAD^1 >/dev/null \
+              || { echo "infrastructure: HEAD^1 is unavailable on a push to main" >&2; exit 1; }
+          fi
+      - name: "Install jq 1.8.2"
+        run: |
+          set -eu
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o "$HOME/.local/bin/jq" "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64"
+          echo "b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f  $HOME/.local/bin/jq" | sha256sum -c -
+          chmod 0755 "$HOME/.local/bin/jq"
+          [ "$(jq --version)" = "jq-1.8.2" ]
+      - name: "Install strace if absent"
+        run: |
+          set -eu
+          if strace --version >/dev/null 2>&1; then
+            exit 0
+          fi
+          mkdir -p "$HOME/.local/bin"
+          tmp_dir=$(mktemp -d)
+          trap 'rm -rf "$tmp_dir"' EXIT
+          curl -fsSL -o "$tmp_dir/strace.deb" "https://archive.ubuntu.com/ubuntu/pool/main/s/strace/strace_6.8-0ubuntu2_amd64.deb"
+          echo "d588810ae26b06fee6678dc81e5b54f6efcde8e718e4589adb4d11d254b9820b  $tmp_dir/strace.deb" | sha256sum -c -
+          dpkg-deb -x "$tmp_dir/strace.deb" "$tmp_dir/root"
+          install -m 0755 "$tmp_dir/root/usr/bin/strace" "$HOME/.local/bin/strace"
+          strace --version >/dev/null 2>&1 || { echo "infrastructure: strace setup failed" >&2; exit 1; }
+      - name: "Install hyperfine 2.0.0"
+        run: |
+          set -eu
+          mkdir -p "$HOME/.local/bin"
+          tmp_dir=$(mktemp -d)
+          trap 'rm -rf "$tmp_dir"' EXIT
+          curl -fsSL -o "$tmp_dir/hyperfine.tar.gz" \
+            "https://github.com/sharkdp/hyperfine/releases/download/v2.0.0/hyperfine-v2.0.0-x86_64-unknown-linux-gnu.tar.gz"
+          echo "ae2beda2ac99c098427e4f755244552daf20e514422889cca6d44421e2d93c87  $tmp_dir/hyperfine.tar.gz" | sha256sum -c -
+          tar -xzf "$tmp_dir/hyperfine.tar.gz" -C "$tmp_dir"
+          install -m 0755 "$tmp_dir/hyperfine-v2.0.0-x86_64-unknown-linux-gnu/hyperfine" "$HOME/.local/bin/hyperfine"
+          [ "$(hyperfine --version)" = "hyperfine 2.0.0" ]
+      - name: "Install pinned Rust and fetch locked dependencies"
+        run: |
+          set -eu
+          unset RUSTUP_TOOLCHAIN
+          rustup toolchain install --no-update --no-self-update
+          host=$(rustc --print host-tuple)
+          cargo fetch --locked --target "$host"
+      - name: "Offline namespace check"
+        run: |
+          set -eu
+          unshare --user --map-current-user --net true || { echo "infrastructure: the runner refuses the offline namespace" >&2; exit 1; }
+          probe=$(mktemp); chmod 0000 "$probe"
+          if unshare --user --map-current-user --net cat "$probe" >/dev/null 2>&1; then
+            echo "infrastructure: offline namespace does not deny reads" >&2; rm -f "$probe"; exit 1
+          fi
+          rm -f "$probe"
+      - name: "Rows gate-build cost"
+        timeout-minutes: 23
+        run: |
+          unshare --user --map-current-user --net ./scripts/check gate-build cost
+      - name: "Record S0 measurement"
+        if: "needs.floor.outputs.stage_gate == 'true'"
+        run: |
+          unshare --user --map-current-user --net ./scripts/measure_build record s0
+      - name: "Require measured_at"
+        if: "needs.floor.outputs.stage_gate == 'true'"
+        run: |
+          sed -n '/^\[clean_check\]$/,/^\[/p' crates/gate/measurements/s0.toml \
+            | grep -Eq '^measured_at = "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"$' \
+            || { echo "failed: clean_check.measured_at is missing or invalid" >&2; exit 1; }
+      - name: "Upload S0 measurement"
+        if: "needs.floor.outputs.stage_gate == 'true'"
+        uses: "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9" # v7.0.2
+        with:
+          name: "measurement-s0"
+          path: "crates/gate/measurements/s0.toml"
+          if-no-files-found: "error"
+      - name: "Save target cache"
+        if: "github.event_name == 'push' && github.ref == 'refs/heads/main'"
+        uses: "actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9" # v6.1.0
+        with:
+          path: "target"
+          key: "target-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.github/workflows/check.yml') }}"
+
+  faults:
+    needs: "floor"
+    if: "github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && github.head_ref == 'fault/parity'"
+    runs-on: "depot-ubuntu-24.04"
+    env:
+      CRABINARY_HOST_CLASS: "depot-ubuntu-24.04"
+    strategy:
+      fail-fast: false
+      matrix: "${{ fromJSON(needs.floor.outputs.matrix) }}"
+    steps:
+      - uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: "Base revision"
+        run: |
+          set -eu
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main \
+            || { echo "infrastructure: failed to fetch origin/main" >&2; exit 1; }
+          git rev-parse --verify origin/main >/dev/null \
+            || { echo "infrastructure: origin/main is unavailable" >&2; exit 1; }
+          git merge-base origin/main HEAD >/dev/null \
+            || { echo "infrastructure: HEAD has no merge base with origin/main" >&2; exit 1; }
+          if [ "${{ github.event_name }}" = push ] && [ "${{ github.ref }}" = refs/heads/main ]; then
+            git rev-parse --verify HEAD^1 >/dev/null \
+              || { echo "infrastructure: HEAD^1 is unavailable on a push to main" >&2; exit 1; }
+          fi
+      - name: "Install jq 1.8.2"
+        run: |
+          set -eu
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o "$HOME/.local/bin/jq" "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64"
+          echo "b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f  $HOME/.local/bin/jq" | sha256sum -c -
+          chmod 0755 "$HOME/.local/bin/jq"
+          [ "$(jq --version)" = "jq-1.8.2" ]
+      - name: "Case setup tools"
+        run: |
+          set -eu
+          tmp_dir=$(mktemp -d)
+          trap 'rm -rf "$tmp_dir"' EXIT
+          mkdir -p "$HOME/.local/bin"
+          # Cases whose rows reach sloplint install it.
+          case "${{ matrix.slug }}" in
+            lints-are-errors|sloplint-decides|tests-decide|models-decide|checker-is-the-pinned-one|comparator-sees-a-difference|gate-sees-a-wrong-result|audit-sees-an-advisory|build-is-offline|budget-binds|limit-is-a-failure|rerun-does-not-pass|adapter-digests-agree|no-llvm-in-the-executable)
+              curl -fsSL -o "$tmp_dir/sloplint.tar.gz" \
+                "https://github.com/gosuda/sloplint/releases/download/v0.2.0/sloplint-v0.2.0-x86_64-unknown-linux-gnu.tar.gz"
+              printf '%s  %s\n' \
+                "614d74015d603adc4b34335f61d3d408c5e515f54d5a9a2cd3112d1ee82dfd85" \
+                "$tmp_dir/sloplint.tar.gz" | sha256sum -c -
+              tar -xzf "$tmp_dir/sloplint.tar.gz" -C "$tmp_dir" sloplint
+              install -m 0755 "$tmp_dir/sloplint" "$HOME/.local/bin/sloplint"
+              ;;
+          esac
+          # Cases whose rows reach test need strace.
+          case "${{ matrix.slug }}" in
+            tests-decide|models-decide|checker-is-the-pinned-one|build-is-offline|limit-is-a-failure|rerun-does-not-pass|no-llvm-in-the-executable|comparator-sees-a-difference|gate-sees-a-wrong-result|budget-binds|audit-sees-an-advisory|adapter-digests-agree)
+              if ! strace --version >/dev/null 2>&1; then
+                curl -fsSL -o "$tmp_dir/strace.deb" "https://archive.ubuntu.com/ubuntu/pool/main/s/strace/strace_6.8-0ubuntu2_amd64.deb"
+                echo "d588810ae26b06fee6678dc81e5b54f6efcde8e718e4589adb4d11d254b9820b  $tmp_dir/strace.deb" | sha256sum -c -
+                dpkg-deb -x "$tmp_dir/strace.deb" "$tmp_dir/root"
+                install -m 0755 "$tmp_dir/root/usr/bin/strace" "$HOME/.local/bin/strace"
+              fi
+              strace --version >/dev/null 2>&1 || { echo "infrastructure: strace setup failed" >&2; exit 1; }
+              ;;
+          esac
+          if [ "${{ matrix.slug }}" = budget-binds ]; then
+            curl -fsSL -o "$tmp_dir/hyperfine.tar.gz" \
+              "https://github.com/sharkdp/hyperfine/releases/download/v2.0.0/hyperfine-v2.0.0-x86_64-unknown-linux-gnu.tar.gz"
+            echo "ae2beda2ac99c098427e4f755244552daf20e514422889cca6d44421e2d93c87  $tmp_dir/hyperfine.tar.gz" | sha256sum -c -
+            tar -xzf "$tmp_dir/hyperfine.tar.gz" -C "$tmp_dir"
+            install -m 0755 "$tmp_dir/hyperfine-v2.0.0-x86_64-unknown-linux-gnu/hyperfine" "$HOME/.local/bin/hyperfine"
+            [ "$(hyperfine --version)" = "hyperfine 2.0.0" ]
+          fi
+      - name: "Restore target cache"
+        if: "github.event_name == 'pull_request'"
+        uses: "actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9" # v6.1.0
+        with:
+          path: "target"
+          key: "target-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.github/workflows/check.yml') }}"
+      - name: "Install pinned Rust and fetch locked dependencies"
+        run: |
+          set -eu
+          unset RUSTUP_TOOLCHAIN
+          rustup toolchain install --no-update --no-self-update
+          host=$(rustc --print host-tuple)
+          cargo fetch --locked --target "$host"
+      - name: "Offline namespace check"
+        run: |
+          set -eu
+          unshare --user --map-current-user --net true || { echo "infrastructure: the runner refuses the offline namespace" >&2; exit 1; }
+          probe=$(mktemp); chmod 0000 "$probe"
+          if unshare --user --map-current-user --net cat "$probe" >/dev/null 2>&1; then
+            echo "infrastructure: offline namespace does not deny reads" >&2; rm -f "$probe"; exit 1
+          fi
+          rm -f "$probe"
+      - name: "Build gate"
+        run: |
+          unshare --user --map-current-user --net cargo build -p gate --locked --offline
+      - name: "Run gate fault"
+        timeout-minutes: "${{ matrix.slug == 'budget-binds' && 60 || 23 }}"
+        run: |
+          if [ -n "${{ matrix.state }}" ]; then
+            unshare --user --map-current-user --net ./target/debug/gate fault "${{ matrix.slug }}" "${{ matrix.state }}"
+          else
+            unshare --user --map-current-user --net ./target/debug/gate fault "${{ matrix.slug }}"
+          fi
+
+  rust:
+    runs-on: "depot-ubuntu-24.04"
+    timeout-minutes: 10
+    env:
+      CRABINARY_HOST_CLASS: "depot-ubuntu-24.04"
+    steps:
+      - uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: "Base revision"
+        run: |
+          set -eu
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main \
+            || { echo "infrastructure: failed to fetch origin/main" >&2; exit 1; }
+          git rev-parse --verify origin/main >/dev/null \
+            || { echo "infrastructure: origin/main is unavailable" >&2; exit 1; }
+          git merge-base origin/main HEAD >/dev/null \
+            || { echo "infrastructure: HEAD has no merge base with origin/main" >&2; exit 1; }
+          if [ "${{ github.event_name }}" = push ] && [ "${{ github.ref }}" = refs/heads/main ]; then
+            git rev-parse --verify HEAD^1 >/dev/null \
+              || { echo "infrastructure: HEAD^1 is unavailable on a push to main" >&2; exit 1; }
+          fi
+      - name: "Install jq 1.8.2"
+        run: |
+          set -eu
+          mkdir -p "$HOME/.local/bin"
+          curl -fsSL -o "$HOME/.local/bin/jq" "https://github.com/jqlang/jq/releases/download/jq-1.8.2/jq-linux-amd64"
+          echo "b1c22172dd303f3be49e935aa56aa48a8b7a46e0bc838b4997d3bb451495870f  $HOME/.local/bin/jq" | sha256sum -c -
+          chmod 0755 "$HOME/.local/bin/jq"
+          [ "$(jq --version)" = "jq-1.8.2" ]
+      - name: "Install pinned sloplint"
+        run: |
+          set -eu
+          mkdir -p "$HOME/.local/bin"
+          tmp_dir=$(mktemp -d)
+          trap 'rm -rf "$tmp_dir"' EXIT
+          curl -fsSL -o "$tmp_dir/sloplint.tar.gz" \
+            "https://github.com/gosuda/sloplint/releases/download/v0.2.0/sloplint-v0.2.0-x86_64-unknown-linux-gnu.tar.gz"
+          printf '%s  %s\n' \
+            "614d74015d603adc4b34335f61d3d408c5e515f54d5a9a2cd3112d1ee82dfd85" \
+            "$tmp_dir/sloplint.tar.gz" | sha256sum -c -
+          tar -xzf "$tmp_dir/sloplint.tar.gz" -C "$tmp_dir" sloplint
+          install -m 0755 "$tmp_dir/sloplint" "$HOME/.local/bin/sloplint"
+      - name: "Install strace if absent"
+        run: |
+          set -eu
+          if strace --version >/dev/null 2>&1; then
+            exit 0
+          fi
+          mkdir -p "$HOME/.local/bin"
+          tmp_dir=$(mktemp -d)
+          trap 'rm -rf "$tmp_dir"' EXIT
+          curl -fsSL -o "$tmp_dir/strace.deb" "https://archive.ubuntu.com/ubuntu/pool/main/s/strace/strace_6.8-0ubuntu2_amd64.deb"
+          echo "d588810ae26b06fee6678dc81e5b54f6efcde8e718e4589adb4d11d254b9820b  $tmp_dir/strace.deb" | sha256sum -c -
+          dpkg-deb -x "$tmp_dir/strace.deb" "$tmp_dir/root"
+          install -m 0755 "$tmp_dir/root/usr/bin/strace" "$HOME/.local/bin/strace"
+          strace --version >/dev/null 2>&1 || { echo "infrastructure: strace setup failed" >&2; exit 1; }
+      - name: "Restore target cache"
+        if: "github.event_name == 'pull_request'"
+        uses: "actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9" # v6.1.0
+        with:
+          path: "target"
+          key: "target-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.github/workflows/check.yml') }}"
+      - name: "Prepare pinned Rust and locked dependencies for offline checks"
+        run: |
+          set -eu
+          unset RUSTUP_TOOLCHAIN
+          rustup toolchain install --no-update --no-self-update
+          host=$(rustc --print host-tuple)
+          cargo fetch --locked --target "$host"
+      - name: "Offline namespace check"
+        run: |
+          set -eu
+          unshare --user --map-current-user --net true || { echo "infrastructure: the runner refuses the offline namespace" >&2; exit 1; }
+          probe=$(mktemp); chmod 0000 "$probe"
+          if unshare --user --map-current-user --net cat "$probe" >/dev/null 2>&1; then
+            echo "infrastructure: offline namespace does not deny reads" >&2; rm -f "$probe"; exit 1
+          fi
+          rm -f "$probe"
+      - name: "Rows default"
+        run: |
+          unshare --user --map-current-user --net ./scripts/check
