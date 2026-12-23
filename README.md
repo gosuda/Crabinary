@@ -2,10 +2,15 @@
 
 ## 1. Statement
 
-Crabinary is one executable, `crab`, that is a Rust toolchain for
-unmodified Cargo projects on Linux x86-64: the pinned rustc 1.100.1 is
-the test oracle and the fail-closed fallback, and the product generator
-is one library generator behind one seam (D1, D60). [J.R.R. Tolkien]
+Crabinary is one executable, `crab`, being built as a Rust toolchain
+for unmodified Cargo projects. Its compilation-target contract covers
+Windows, macOS, Linux, Android and iOS on x86 and ARM, plus Wasm. Its
+host contract covers Windows, macOS and Linux on x86-64 and AArch64.
+Linux x86-64 is the bootstrap host and first compilation target; the
+present delivery stage implements only that host. The pinned rustc
+1.100.1 is the test oracle and the fail-closed fallback, and the product
+generator is one library generator behind one seam (D1, D60, D61).
+[J.R.R. Tolkien]
 
 ## 2. Example
 
@@ -50,9 +55,12 @@ The quickstart lands with delivery stage S1: `crab doctor`, then
 
 ## 5. Installation
 
-Linux x86-64. Prerequisites, with versions first: rustup with the
-pinned toolchain 1.100.1 (see `rust-toolchain.toml`), a `cc` driver,
-`readelf`, `timeout`, and `jq` 1.8.2 or later on `PATH`. [Tony Hoare]
+The present bootstrap host is Linux x86-64. Prerequisites, with versions
+first: rustup with the pinned toolchain 1.100.1 (see
+`rust-toolchain.toml`), a `cc` driver, `readelf`, `timeout`, and `jq`
+1.8.2 or later on `PATH`. The cross-platform rows are the target contract
+of [SPEC.md](SPEC.md) decision D61, not a claim that the present S0 tree
+runs on those hosts or yet builds those targets. [Tony Hoare]
 
 ## 6. Usage
 
