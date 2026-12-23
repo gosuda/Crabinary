@@ -21,7 +21,7 @@ use instance::abi::AbiRecords;
 use instance::body::{Body, BodyKind, Code};
 use instance::key::Options;
 use instance::layout::{Layout, Repr, Scalar};
-use instance::mir::{Place, Rvalue, Statement, StatementKind};
+use instance::mir::{Place, Rvalue, SourceLoc, Statement, StatementKind};
 use instance::record::InstanceBody;
 use receipt::capability::{Capability, capability_for_generate_construct};
 
@@ -66,6 +66,7 @@ struct Lowerer<'a> {
     vars: Vec<Option<Variable>>,
     blocks: Vec<Block>,
     ret: Option<Type>,
+    srclocs: Vec<SourceLoc>,
 }
 
 /// Lowers one instance to its code record.
@@ -75,15 +76,9 @@ pub(crate) fn generate(
     options: Options,
 ) -> Lowered<CodeRecord> {
     let body = body.into_body();
-    if options.debug_lines {
-        return Err(capability_for_generate_construct("line-info"));
-    }
     match &body.kind {
         BodyKind::Static(data) => unit::static_record(&body, *data),
-        BodyKind::Function(code) | BodyKind::Shim(code) => {
-            let isa = target_isa(&body, options)?;
-            compile(&body, code, abis, &*isa)
-        }
+        BodyKind::Function(code) | BodyKind::Shim(code) => compile(&body, code, abis, options),
     }
 }
 
@@ -107,9 +102,28 @@ fn target_isa(body: &Body, options: Options) -> Lowered<Arc<dyn TargetIsa>> {
         .map_err(|_| unsupported())
 }
 
-fn compile(body: &Body, code: &Code, abis: AbiRecords, isa: &dyn TargetIsa) -> Lowered<CodeRecord> {
+fn collect_srclocs(code: &Code) -> Vec<SourceLoc> {
+    let mut locs = Vec::new();
+    for block in &code.blocks {
+        for statement in &block.statements {
+            push_srcloc(&mut locs, statement.loc);
+        }
+        push_srcloc(&mut locs, block.terminator.loc);
+    }
+    locs
+}
+
+fn push_srcloc(locs: &mut Vec<SourceLoc>, loc: SourceLoc) {
+    if !locs.contains(&loc) {
+        locs.push(loc);
+    }
+}
+
+fn compile(body: &Body, code: &Code, abis: AbiRecords, options: Options) -> Lowered<CodeRecord> {
+    let isa = target_isa(body, options)?;
     let record = abis.get(code.abi).ok_or_else(unsupported)?;
     let signature = crate::abi::lower(record, &body.layouts)?;
+    let srclocs = collect_srclocs(code);
     let mut func =
         Function::with_name_signature(UserFuncName::user(1, 0), signature.signature.clone());
     let mut frontend = FunctionBuilderContext::new();
@@ -121,18 +135,35 @@ fn compile(body: &Body, code: &Code, abis: AbiRecords, isa: &dyn TargetIsa) -> L
         vars: Vec::new(),
         blocks: Vec::new(),
         ret: signature.ret,
+        srclocs: srclocs.clone(),
     };
     lowerer.declare_locals()?;
     lowerer.entry(&signature)?;
     lowerer.blocks()?;
     lowerer.builder.seal_all_blocks();
     lowerer.builder.finalize(isa.frontend_config());
+    finish_compiled(
+        body,
+        func,
+        &*isa,
+        options.debug_lines.then_some(srclocs.as_slice()),
+    )
+}
+
+fn finish_compiled(
+    body: &Body,
+    func: Function,
+    isa: &dyn TargetIsa,
+    srclocs: Option<&[SourceLoc]>,
+) -> Lowered<CodeRecord> {
     let mut context = Context::for_function(func);
     context
         .compile(isa, &mut ControlPlane::default())
         .map_err(|_| unsupported())?;
     let compiled = context.compiled_code().ok_or_else(unsupported)?;
-    unit::function_record(body, &context.func, compiled)
+    let section_len = u64::try_from(compiled.code_buffer().len()).map_err(|_| unsupported())?;
+    let debug = srclocs.map(|locs| (locs, section_len));
+    unit::function_record(body, &context.func, compiled, debug)
 }
 
 impl Lowerer<'_> {
@@ -185,12 +216,25 @@ impl Lowerer<'_> {
             .map_err(|_| unsupported())
     }
 
+    fn set_source(&mut self, loc: SourceLoc) -> Lowered<()> {
+        let index = self
+            .srclocs
+            .iter()
+            .position(|candidate| *candidate == loc)
+            .ok_or_else(unsupported)?;
+        let bits = u32::try_from(index + 1).map_err(|_| unsupported())?;
+        self.builder
+            .set_srcloc(cranelift_codegen::ir::SourceLoc::new(bits));
+        Ok(())
+    }
+
     fn blocks(&mut self) -> Lowered<()> {
         let code = self.code;
         for (index, block) in code.blocks.iter().enumerate() {
             let target = *self.blocks.get(index).ok_or_else(unsupported)?;
             self.builder.switch_to_block(target);
             lower_statements(self, &block.statements)?;
+            self.set_source(block.terminator.loc)?;
             self.terminator(&block.terminator.kind)?;
         }
         Ok(())
@@ -229,6 +273,7 @@ fn define_params(
 
 fn lower_statements(lowerer: &mut Lowerer<'_>, statements: &[Statement]) -> Lowered<()> {
     for statement in statements {
+        lowerer.set_source(statement.loc)?;
         lowerer.statement(statement)?;
     }
     Ok(())

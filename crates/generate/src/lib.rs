@@ -8,8 +8,11 @@
 #![forbid(unsafe_code)]
 
 mod abi;
+mod lines;
 mod lower;
 mod record;
+#[cfg(test)]
+mod tests;
 
 use instance::abi::AbiRecords;
 use instance::key::Options;

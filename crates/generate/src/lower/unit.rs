@@ -4,6 +4,7 @@ use cranelift_codegen::binemit::Reloc;
 use cranelift_codegen::ir::{ExternalName, Function};
 use cranelift_codegen::{CompiledCode, MachReloc, RelocTarget};
 use instance::body::{Body, Linkage, StaticData, SymbolId, Visibility};
+use instance::mir::SourceLoc;
 use receipt::capability::capability_for_generate_construct;
 
 use super::{Lowered, unsupported};
@@ -60,6 +61,7 @@ pub(super) fn function_record(
     body: &Body,
     func: &Function,
     compiled: &CompiledCode,
+    debug: Option<(&[SourceLoc], u64)>,
 ) -> Lowered<CodeRecord> {
     let section = SectionRecord {
         name: section_name(body, ".text"),
@@ -80,7 +82,11 @@ pub(super) fn function_record(
             addend: reloc.addend,
         });
     }
-    Ok(CodeRecord::new(vec![section], symbols, relocations))
+    let mut sections = vec![section];
+    if let Some((locs, address)) = debug {
+        sections.extend(crate::lines::sections(body, locs, compiled, address)?);
+    }
+    Ok(CodeRecord::new(sections, symbols, relocations))
 }
 
 fn section_name(body: &Body, default_name: &str) -> String {
