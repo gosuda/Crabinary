@@ -19,7 +19,8 @@ pub(crate) fn command(args: &[String]) -> Result<(), Failure> {
         [] => {}
         _ => return Err(Failure::tool("usage: gate docs [--quickstart <project>]")),
     }
-    let root = std::env::current_dir().map_err(|error| Failure::tool(error.to_string()))?;
+    let root =
+        platform::process::working_directory().map_err(|error| Failure::tool(error.to_string()))?;
     let crab = root.join("target/debug/crab");
     if !crab.is_file() {
         return Err(Failure::tool("target/debug/crab is missing"));
@@ -227,7 +228,8 @@ struct QuickRun {
 /// Runs the quickstart block in the project and compares its last command
 /// with pinned `cargo test` on the same project.
 fn quickstart(project: &Path) -> Result<(), Failure> {
-    let root = std::env::current_dir().map_err(|error| Failure::tool(error.to_string()))?;
+    let root =
+        platform::process::working_directory().map_err(|error| Failure::tool(error.to_string()))?;
     let crab = root.join("target/debug/crab");
     if !crab.is_file() {
         return Err(Failure::tool("target/debug/crab is missing"));

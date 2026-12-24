@@ -16,7 +16,7 @@ use std::path::{Path, PathBuf};
 ///
 /// Returns an error when the current directory or user home cannot be determined.
 pub fn cargo_home() -> io::Result<PathBuf> {
-    let cwd = std::env::current_dir()?;
+    let cwd = crate::process::working_directory()?;
     cargo_home_in(
         &cwd,
         std::env::var_os("CARGO_HOME").as_deref(),

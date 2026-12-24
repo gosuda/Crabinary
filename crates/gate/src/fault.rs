@@ -310,7 +310,8 @@ struct Request {
 
 /// Runs one acceptance case against the checkout in the working directory.
 pub(crate) fn command(args: &[String]) -> Result<(), Failure> {
-    let root = std::env::current_dir().map_err(|error| Failure::tool(error.to_string()))?;
+    let root =
+        platform::process::working_directory().map_err(|error| Failure::tool(error.to_string()))?;
     let request = request(&root, args)?;
     let slug = request.case.slug;
     let observed = trial::run(&root, &request).inspect_err(|_| {

@@ -55,7 +55,7 @@ pub fn pinned_toolchain() -> String {
 /// for a relative setting or cannot determine the user home.
 #[must_use]
 pub fn rustup_home() -> Option<PathBuf> {
-    let cwd = std::env::current_dir().ok();
+    let cwd = crate::process::working_directory().ok();
     rustup_home_in(
         cwd.as_deref(),
         std::env::var_os("RUSTUP_HOME").as_deref(),

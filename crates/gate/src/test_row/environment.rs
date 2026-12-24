@@ -186,7 +186,7 @@ struct Setting {
 
 /// The `[env]` tables that apply to the working directory, nearest first.
 fn config_env() -> Result<Vec<Setting>, Failure> {
-    let cwd = std::env::current_dir().map_err(|_| tool())?;
+    let cwd = platform::process::working_directory().map_err(|_| tool())?;
     let home = platform::artifact::cargo_home().ok();
     let files = cwd
         .ancestors()
