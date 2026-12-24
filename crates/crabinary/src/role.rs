@@ -64,20 +64,10 @@ fn chosen_lane() -> u8 {
 }
 
 fn pin_rustc() -> Option<PathBuf> {
-    let rustup_home = std::env::var_os("RUSTUP_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|value| !value.is_empty())
-                .map(|value| PathBuf::from(value).join(".rustup"))
-        })?;
     Some(
-        rustup_home
-            .join("toolchains")
-            .join("1.100.1-x86_64-unknown-linux-gnu")
+        platform::host::pin_in(platform::host::rustup_home()?)
             .join("bin")
-            .join("rustc"),
+            .join(platform::artifact::executable_name("rustc")),
     )
 }
 

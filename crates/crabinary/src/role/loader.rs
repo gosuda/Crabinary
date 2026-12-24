@@ -86,21 +86,16 @@ pub struct Adapter {
     entry: Entry,
 }
 
-fn pin_directory() -> PathBuf {
-    let rustup = std::env::var_os("RUSTUP_HOME").map_or_else(
-        || PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".rustup"),
-        PathBuf::from,
-    );
-    rustup.join("toolchains/1.100.1-x86_64-unknown-linux-gnu")
-}
-
 fn driver_library() -> Option<PathBuf> {
-    let directory = pin_directory().join("lib");
+    let directory = platform::host::pin_directory().join("lib");
     let entries = fs::read_dir(directory).ok()?;
+    let prefix = platform::artifact::pinned_driver_prefix();
     entries.flatten().map(|entry| entry.path()).find(|path| {
         path.file_name().is_some_and(|name| {
             let name = name.to_string_lossy();
-            name.starts_with("librustc_driver-") && name.ends_with(".so") && path.is_file()
+            name.starts_with(&prefix)
+                && name.ends_with(platform::artifact::DYNAMIC_LIBRARY_EXTENSION)
+                && path.is_file()
         })
     })
 }
@@ -213,9 +208,11 @@ impl Adapter {
     pub fn load(store_root: Option<&Path>) -> Result<Adapter, LoadError> {
         open_driver()?;
         let root = store_root.ok_or(LoadError::StoreMissing)?;
-        let path = root
-            .join("adapter")
-            .join(format!("{}.so", crate::ADAPTER_DIGEST));
+        let path = root.join("adapter").join(format!(
+            "{}{}",
+            crate::ADAPTER_DIGEST,
+            platform::artifact::DYNAMIC_LIBRARY_EXTENSION
+        ));
         let entry = verify_and_load(&path)?;
         Ok(Adapter { entry })
     }

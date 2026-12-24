@@ -3,25 +3,24 @@
 use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::fs;
-use std::os::unix::fs::PermissionsExt as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::Command;
 
+use platform::artifact;
+use platform::host;
 use receipt::digest::Digest;
 use receipt::grant::{Grant, GrantTable};
 
-const TOOLCHAIN: &str = "toolchains/1.100.1-x86_64-unknown-linux-gnu";
-
 const COMPONENTS: [&str; 9] = [
-    "rustc-x86_64-unknown-linux-gnu",
-    "cargo-x86_64-unknown-linux-gnu",
-    "rust-std-x86_64-unknown-linux-gnu",
-    "rustc-dev-x86_64-unknown-linux-gnu",
+    "rustc",
+    "cargo",
+    "rust-std",
+    "rustc-dev",
     "rust-src",
-    "llvm-tools-preview-x86_64-unknown-linux-gnu",
-    "clippy-preview-x86_64-unknown-linux-gnu",
-    "rustfmt-preview-x86_64-unknown-linux-gnu",
-    "rust-analyzer-preview-x86_64-unknown-linux-gnu",
+    "llvm-tools-preview",
+    "clippy-preview",
+    "rustfmt-preview",
+    "rust-analyzer-preview",
 ];
 
 /// What `doctor` found.
@@ -77,7 +76,7 @@ pub fn run(table: &GrantTable, grants: &[Grant], effective: &[Grant]) -> Report 
         stdout: grant_lines(table, grants, effective),
         failed: None,
     };
-    check_pin(&mut report, &pin_directory());
+    check_pin(&mut report, &host::pin_directory());
     check_tools(&mut report);
     report
 }
@@ -110,30 +109,29 @@ fn embedded_line(
     format!("embedded adapter {adapter_digest} grants {grants_digest}")
 }
 
-/// The pin below `$RUSTUP_HOME`, else below `$HOME/.rustup`.
-fn pin_directory() -> PathBuf {
-    let rustup = std::env::var_os("RUSTUP_HOME").map_or_else(
-        || PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".rustup"),
-        PathBuf::from,
-    );
-    rustup.join(TOOLCHAIN)
-}
-
 fn check_pin(report: &mut Report, pin: &Path) {
     let lib = pin.join("lib");
     let rustlib = lib.join("rustlib");
-    let target = rustlib.join("x86_64-unknown-linux-gnu");
+    let target = artifact::target_dir(pin, host::HOST_TRIPLE);
     report.item("version", version_state(pin));
     let installed = fs::read_to_string(rustlib.join("components")).unwrap_or_default();
     for component in COMPONENTS {
+        let component = host::component(component);
         let found = installed.lines().any(|line| line == component);
         report.item(&format!("component {component}"), State::present(found));
     }
-    let driver = has_file(&lib, "librustc_driver-", ".so");
+    let driver = has_file(
+        &lib,
+        &artifact::pinned_driver_prefix(),
+        artifact::DYNAMIC_LIBRARY_EXTENSION,
+    );
     report.item("librustc_driver", State::present(driver));
     let std = has_file(&target.join("lib"), "libstd-", ".rlib");
     report.item("std", State::present(std));
-    let linker = target.join("bin/rust-lld").is_file();
+    let linker = target
+        .join("bin")
+        .join(artifact::executable_name("rust-lld"))
+        .is_file();
     report.item("rust-lld", State::present(linker));
 }
 
@@ -151,7 +149,10 @@ fn version_state(pin: &Path) -> State {
     let Some((value, _)) = value else {
         return State::Missing;
     };
-    match first_line(&pin.join("bin/rustc"), "-vV") {
+    match first_line(
+        &pin.join("bin").join(artifact::executable_name("rustc")),
+        "-vV",
+    ) {
         None => State::Missing,
         Some(line) if line.strip_prefix("rustc ") == Some(value) => State::Ok,
         Some(_) => State::Differs,
@@ -169,18 +170,6 @@ fn has_file(directory: &Path, prefix: &str, suffix: &str) -> bool {
     })
 }
 
-/// The first executable file called `tool` on `PATH`.
-fn on_path(tool: &str) -> Option<PathBuf> {
-    let path = std::env::var_os("PATH")?;
-    std::env::split_paths(&path)
-        .map(|directory| directory.join(tool))
-        .find(|candidate| {
-            candidate
-                .metadata()
-                .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-        })
-}
-
 /// Line 1 of standard output, when the program exits 0 and the line is not empty.
 fn first_line(program: &Path, argument: impl AsRef<OsStr>) -> Option<String> {
     let output = Command::new(program).arg(argument).output().ok()?;
@@ -191,10 +180,14 @@ fn first_line(program: &Path, argument: impl AsRef<OsStr>) -> Option<String> {
 
 fn check_tools(report: &mut Report) {
     for tool in ["cc", "readelf"] {
-        report.item(tool, State::present(on_path(tool).is_some()));
+        report.item(
+            tool,
+            State::present(artifact::executable_on_path(tool).is_some()),
+        );
     }
     for tool in ["timeout", "readelf", "jq"] {
-        let line = on_path(tool).and_then(|program| first_line(&program, "--version"));
+        let line = artifact::executable_on_path(tool)
+            .and_then(|program| first_line(&program, "--version"));
         let passed = line
             .as_deref()
             .is_some_and(|line| tool != "jq" || jq_is_recent(line));

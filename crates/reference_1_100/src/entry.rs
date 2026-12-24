@@ -31,20 +31,7 @@ fn append_sysroot(args: &mut Vec<String>) {
         .iter()
         .any(|arg| arg == "--sysroot" || arg.starts_with("--sysroot="))
     {
-        let rustup_home = std::env::var_os("RUSTUP_HOME")
-            .filter(|value| !value.is_empty())
-            .map_or_else(
-                || {
-                    std::path::PathBuf::from(
-                        std::env::var_os("HOME")
-                            .filter(|value| !value.is_empty())
-                            .unwrap_or_default(),
-                    )
-                    .join(".rustup")
-                },
-                std::path::PathBuf::from,
-            );
-        let sysroot = rustup_home.join("toolchains/1.100.1-x86_64-unknown-linux-gnu");
+        let sysroot = platform::host::pin_directory();
         args.push("--sysroot".to_owned());
         args.push(sysroot.to_string_lossy().into_owned());
     }
