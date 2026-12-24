@@ -50,19 +50,14 @@ pub(crate) fn adapter_digest() -> Result<String, Failure> {
     Ok(token.to_owned())
 }
 
-pub(crate) fn packaging_line(table: &[u8]) -> Result<String, Failure> {
-    Ok(format!(
-        "embedded adapter {} grants {}",
-        adapter_digest()?,
-        Digest::of(table).to_hex()
-    ))
-}
-
-pub(crate) fn write_packaging(root: &Path, table: &[u8]) -> Result<(), Failure> {
+/// Writes `target/gate/packaging.txt`, the line that `doctor` must print for
+/// `table` after the rebuild.
+pub(crate) fn write_packaging(root: &Path, adapter: &str, table: &[u8]) -> Result<(), Failure> {
     let directory = root.join("target").join("gate");
     std::fs::create_dir_all(&directory).map_err(|error| Failure::at(&directory, error))?;
     let path = directory.join("packaging.txt");
-    let line = packaging_line(table)?;
+    let grants = Digest::of(table).to_hex();
+    let line = format!("embedded adapter {adapter} grants {grants}");
     std::fs::write(&path, format!("{line}\n")).map_err(|error| Failure::at(&path, error))
 }
 
@@ -205,14 +200,8 @@ impl<S> Gate<S> {
 }
 
 impl Gate<Running> {
-    pub(crate) fn open(capability: Capability, pin: Pin, corpus: &Corpus) -> Gate<Running> {
-        let binding = Binding::new(
-            pin,
-            corpus.manifest,
-            corpus.population,
-            FIXTURE_STAGE_VERSION.to_owned(),
-            FIXTURE_EPOCH,
-        );
+    /// Opens the gate that can earn `binding`.
+    pub(crate) fn open(capability: Capability, binding: Binding, corpus: &Corpus) -> Gate<Running> {
         Gate {
             below_minimum: below_minimum(&capability, &corpus.qualifying),
             remaining: corpus.qualifying.iter().map(|(id, _)| id.clone()).collect(),
@@ -247,4 +236,36 @@ impl Gate<Running> {
         };
         Err(Box::new(self.with(Failed { reason })))
     }
+}
+
+/// The binding of a fixture pass, which reaches only the scratch table.
+pub(crate) fn fixture_binding(pin: Pin, corpus: &Corpus) -> Binding {
+    Binding::new(
+        pin,
+        corpus.manifest,
+        corpus.population,
+        FIXTURE_STAGE_VERSION.to_owned(),
+        FIXTURE_EPOCH,
+    )
+}
+
+/// The one gate run over `pairs`: a pass only for agreement on the whole
+/// qualifying population.
+pub(crate) fn pass(
+    capability: &Capability,
+    binding: Binding,
+    corpus: &Corpus,
+    pairs: &[Pair],
+) -> Result<GatePass, Failure> {
+    let mut gate = Gate::open(capability.clone(), binding, corpus);
+    let differences = differences(pairs);
+    let closed = if differences.is_empty() {
+        for pair in pairs {
+            gate.agree(&pair.id);
+        }
+        gate.close()
+    } else {
+        Err(Box::new(gate.differ(&differences)))
+    };
+    closed.map_err(|failed| Failure::finding(failed.state.reason))
 }

@@ -14,6 +14,7 @@ mod generate;
 mod manifest;
 mod measure;
 mod pin;
+mod promote;
 mod reconcile;
 mod run;
 mod scan_floor;

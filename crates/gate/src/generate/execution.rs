@@ -1,26 +1,29 @@
-//! Forced-lane execution of the generated corpus through the compiler role,
-//! its `.comment` object check and the shared result files of a gate run
-//! (S1 task 17, D20, D51).
+//! Forced-lane execution of the corpus cases through the compiler role, the
+//! `.comment` object check and the shared result files of a gate run (S1 task
+//! 17, D20, D51).
 
-use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::Mutex;
 
 use receipt::canonical;
 use receipt::capability::Capability;
-use receipt::digest::Digest;
-use serde::{Deserialize, Serialize};
 
-use crate::failure::{Failure, read};
+use crate::corpus::{Forced, crate_pair};
+use crate::failure::Failure;
 use crate::generate::comment::{Comment, comment};
-use crate::generate::process::{Scratch, outcome, run, with};
-use crate::manifest::Case;
+use crate::generate::process::{Scratch, bounded, outcome, run};
+use crate::manifest::{Case, Kind};
 use crate::pin;
 use crate::run::{Lane, Outcome, OutcomeKind, Pair};
 
+use cache::Shared;
+
+mod cache;
+#[cfg(test)]
+mod tests;
+
 const SOURCE: &str = "crates/gate/corpus/generated/";
-const CONTROL: [&str; 6] = [
+pub(crate) const CONTROL: [&str; 6] = [
     "CRABINARY_FORCE_LANE",
     "CRABINARY_CANDIDATE_FD",
     "CRABINARY_REPORT_FD",
@@ -29,43 +32,41 @@ const CONTROL: [&str; 6] = [
     "CRABINARY_REQUEST_POLICY",
 ];
 
+/// A toolchain that the environment names for a rustup proxy is not the pin,
+/// so the pinned compiler starts with its own sysroot.
+pub(crate) const PROXY: &str = "RUSTUP_TOOLCHAIN";
+
 /// The pinned compiler and the compiler role executable.
 pub(crate) struct Tools {
     pin: PathBuf,
     role: PathBuf,
+    /// The working directory of the one command of task 17.
+    root: PathBuf,
 }
 
 /// The candidate record of one forced compiler role (D51).
 pub(crate) struct Candidate<'a> {
     pub(crate) tested: &'a Capability,
     pub(crate) permitted: &'a [Capability],
+    /// The directory of the manifest, which holds the corpus sources.
+    pub(crate) corpus: &'a Path,
 }
 
 pub(super) struct Build {
     pub(super) compiler: PathBuf,
     pub(super) lane: Lane,
     pub(super) candidate: Option<Vec<u8>>,
-}
-
-#[derive(PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Key {
-    id: String,
-    digest: Digest,
-    tested: Capability,
-    permitted: Vec<Capability>,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ResultFile {
-    key: Key,
-    reference: Outcome,
-    candidate: Outcome,
+    pub(super) root: PathBuf,
 }
 
 impl Tools {
+    /// The tools for a run whose command starts in the working directory.
     pub(crate) fn detect() -> Result<Tools, Failure> {
+        Tools::in_root(Path::new("."))
+    }
+
+    /// The tools for a run whose command starts in `root`.
+    pub(crate) fn in_root(root: &Path) -> Result<Tools, Failure> {
         let role = std::env::current_exe()
             .map_err(|error| Failure::tool(format!("own executable: {error}")))?
             .parent()
@@ -77,6 +78,7 @@ impl Tools {
         Ok(Tools {
             pin: pin::toolchain()?,
             role,
+            root: root.to_path_buf(),
         })
     }
 
@@ -90,6 +92,7 @@ impl Tools {
             },
             lane,
             candidate: candidate_line,
+            root: self.root.clone(),
         }
     }
 }
@@ -144,24 +147,26 @@ fn compile(build: &Build, seed: u64, out: &Path) -> Result<Outcome, Failure> {
     for name in CONTROL {
         command.env_remove(name);
     }
+    command.current_dir(&build.root);
     if let Some(line) = &build.candidate {
         command
             .env("CRABINARY_ROLE", "compiler")
             .env("CRABINARY_FORCE_LANE", "ProductCode")
             .env("CRABINARY_CANDIDATE_FD", "0");
-        let (status, stderr) = run(&mut command, Some(line))?;
+        let output = run(&mut command, Some(line))?;
         return Ok(outcome(
-            status,
+            output.status,
             build.lane,
-            String::from_utf8_lossy(&stderr).into_owned(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
         ));
     }
-    let (status, stderr) = run(&mut command, None)?;
-    Ok(outcome(
-        status,
-        build.lane,
-        String::from_utf8_lossy(&stderr).into_owned(),
-    ))
+    let output = run(command.env_remove(PROXY), None)?;
+    let text = if output.status.success() {
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    } else {
+        String::from_utf8_lossy(&output.stderr).into_owned()
+    };
+    Ok(outcome(output.status, build.lane, text))
 }
 
 /// The `panic-location` record of a program output: exactly one line with a
@@ -196,9 +201,9 @@ pub(super) fn observe(build: &Build, seed: u64) -> Result<Outcome, Failure> {
         return Ok(observed);
     }
     let binary = scratch.0.join(format!("case_{seed}"));
-    let (status, stdout) = run(&mut Command::new(&binary), None)?;
-    let stdout = String::from_utf8_lossy(&stdout).into_owned();
-    observed = outcome(status, lane, stdout);
+    let output = run(&mut Command::new(&binary), None)?;
+    let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+    observed = outcome(output.status, lane, stdout);
     observed.panic = Some(panic_location(&observed.stdout)?);
     if lane == Lane::ProductCode {
         let named = comment(&scratch.0)?;
@@ -216,54 +221,6 @@ pub(super) fn seed(case: &Case) -> Result<u64, Failure> {
         .unwrap_or_default()
         .parse()
         .map_err(|_| Failure::tool(format!("case {}: no numeric seed", case.id)))
-}
-
-fn decode<T: Serialize + serde::de::DeserializeOwned>(
-    path: &Path,
-    bytes: &[u8],
-) -> Result<T, Failure> {
-    canonical::from_slice(bytes).map_err(|error| Failure::at(path, error))
-}
-
-/// The result-file key of `case` under `candidate`, and the digest name of
-/// the file that holds its qualifying execution.
-fn result_key(case: &Case, candidate: &Candidate<'_>) -> Result<(Key, String), Failure> {
-    let key = Key {
-        id: case.id.clone(),
-        digest: case.digest,
-        tested: candidate.tested.clone(),
-        permitted: candidate.permitted.to_vec(),
-    };
-    let name =
-        Digest::of(&canonical::to_vec(&key).map_err(|error| Failure::tool(error.to_string()))?)
-            .to_hex();
-    Ok((key, name))
-}
-
-/// The execution `results` already holds for `key`, if it holds a qualifying
-/// one under `name`.
-fn cached_pair(
-    case: &Case,
-    key: &Key,
-    name: &str,
-    results: Option<&Path>,
-) -> Result<Option<Pair>, Failure> {
-    let Some(directory) = results else {
-        return Ok(None);
-    };
-    let path = directory.join(name);
-    if !path.exists() {
-        return Ok(None);
-    }
-    let file: ResultFile = decode(&path, &read(&path)?)?;
-    if &file.key != key {
-        return Err(Failure::at(&path, "the result holds another object"));
-    }
-    Ok(Some(Pair {
-        id: case.id.clone(),
-        reference: file.reference,
-        candidate: file.candidate,
-    }))
 }
 
 /// Observes the reference lane of `case`, rejecting a program it rejects.
@@ -286,32 +243,54 @@ fn product_outcome(tools: &Tools, case: &Case, line: Vec<u8>) -> Result<Outcome,
     observe(&tools.build(Lane::ProductCode, Some(line)), seed(case)?)
 }
 
-/// Stores the `reference`/`product` execution of `key` in `results` under
-/// `name`, by writing a temporary file and renaming it into place.
-fn store_result(
-    results: Option<&Path>,
-    name: &str,
-    key: Key,
-    reference: &Outcome,
-    product: &Outcome,
-) -> Result<(), Failure> {
-    let Some(directory) = results else {
-        return Ok(());
+/// Observes both lanes of a generated `case` under the candidate `line`.
+fn generated_outcomes(
+    tools: &Tools,
+    case: &Case,
+    line: Vec<u8>,
+) -> Result<(Outcome, Outcome), Failure> {
+    Ok((
+        reference_outcome(tools, case)?,
+        product_outcome(tools, case, line)?,
+    ))
+}
+
+/// Observes both lanes of a crate `case` under the candidate `line`.
+fn crate_outcomes(
+    tools: &Tools,
+    case: &Case,
+    corpus: &Path,
+    line: &[u8],
+) -> Result<(Outcome, Outcome), Failure> {
+    let Some(lock) = &case.lock else {
+        return Err(Failure::tool(format!("case {}: no lockfile", case.id)));
     };
-    let file = ResultFile {
-        key,
-        reference: reference.clone(),
-        candidate: product.clone(),
+    let forced = Forced {
+        pin: &tools.pin,
+        role: &tools.role,
+        corpus,
+        line,
     };
-    let path = directory.join(name);
-    let temporary = directory.join(format!(".{name}.tmp-{}", std::process::id()));
-    std::fs::write(
-        &temporary,
-        canonical::to_vec(&file).map_err(|error| Failure::at(&path, error))?,
-    )
-    .and_then(|()| std::fs::rename(&temporary, &path))
-    .map_err(|error| Failure::at(&path, error))?;
-    Ok(())
+    crate_pair(&forced, &corpus.join(&case.path), &corpus.join(lock))
+        .map_err(|failure| Failure::tool(format!("case {}: {}", case.id, failure.message)))
+}
+
+/// Executes `case` through both lanes under the candidate `line`, dispatching
+/// on its kind.
+fn executed(
+    tools: &Tools,
+    case: &Case,
+    corpus: &Path,
+    line: Vec<u8>,
+) -> Result<(Outcome, Outcome), Failure> {
+    match case.kind {
+        Kind::Generated => generated_outcomes(tools, case, line),
+        Kind::Crate => crate_outcomes(tools, case, corpus, &line),
+        _ => Err(Failure::tool(format!(
+            "case {}: only crate and generated cases have a forced replay",
+            case.id
+        ))),
+    }
 }
 
 /// Observes both lanes of `case`, or reuses the qualifying execution that
@@ -323,13 +302,14 @@ fn pair(
     results: Option<&Path>,
 ) -> Result<Pair, Failure> {
     let line = candidate.line()?;
-    let (key, name) = result_key(case, candidate)?;
-    if let Some(cached) = cached_pair(case, &key, &name, results)? {
+    let shared = Shared::of(case, candidate, results)?;
+    if let Some(cached) = shared.as_ref().map(Shared::load).transpose()?.flatten() {
         return Ok(cached);
     }
-    let reference = reference_outcome(tools, case)?;
-    let product = product_outcome(tools, case, line)?;
-    store_result(results, &name, key, &reference, &product)?;
+    let (reference, product) = executed(tools, case, candidate.corpus, line)?;
+    if let Some(shared) = shared {
+        shared.store(&reference, &product)?;
+    }
     Ok(Pair {
         id: case.id.clone(),
         reference,
@@ -344,25 +324,8 @@ fn create(results: Option<&Path>) -> Result<(), Failure> {
     Ok(())
 }
 
-fn drain_queue(
-    tools: &Tools,
-    queue: &Mutex<VecDeque<&&Case>>,
-    candidate: &Candidate<'_>,
-    results: Option<&Path>,
-    found: &Mutex<Vec<Pair>>,
-    failed: &Mutex<Vec<Failure>>,
-) {
-    while let Some(case) = with(queue, VecDeque::pop_front) {
-        let seen = pair(tools, case, candidate, results);
-        match seen {
-            Ok(seen) => with(found, |found| found.push(seen)),
-            Err(failure) => with(failed, |failed| failed.push(failure)),
-        }
-    }
-}
-
-/// Observes every generated `cases` in id order with at most `nproc` case
-/// children alive at one time. A difference never stops the other cases.
+/// Observes every crate and generated case of `cases` in id order with at most
+/// `nproc` case children. A difference never stops the other cases.
 pub(crate) fn pairs(
     tools: &Tools,
     cases: &[&Case],
@@ -370,17 +333,7 @@ pub(crate) fn pairs(
     results: Option<&Path>,
 ) -> Result<Vec<Pair>, Failure> {
     create(results)?;
-    let queue = Mutex::new(cases.iter().collect::<VecDeque<_>>());
-    let found = Mutex::new(Vec::new());
-    let failed = Mutex::new(Vec::new());
-    let workers = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
-    std::thread::scope(|scope| {
-        for _ in 0..workers {
-            scope.spawn(|| drain_queue(tools, &queue, candidate, results, &found, &failed));
-        }
-    });
-    with(&failed, Vec::pop).map_or(Ok(()), Err)?;
-    let mut seen = with(&found, std::mem::take);
+    let mut seen = bounded(cases.to_vec(), |case| pair(tools, case, candidate, results))?;
     seen.sort_unstable_by(|left, right| left.id.cmp(&right.id));
     Ok(seen)
 }

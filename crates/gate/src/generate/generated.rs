@@ -13,8 +13,8 @@ mod tests;
 
 pub(crate) const VERSION: u64 = 1;
 const SEEDS: &str = "generated/seeds.txt";
-const CORE: &str = "generate.core";
-const UNWIND: &str = "generate.unwind";
+const CORE: &str = "core";
+const UNWIND: &str = "unwind";
 const MASKS: [(&str, u32); 2] = [("@32@", 32), ("@64@", 64)];
 
 pub(crate) const COMMON: &str = "struct D(u32);impl Drop for D{fn drop(&mut self){println!(\"drop {}\",self.0);}}fn main(){let a=@32@u32;let b=@32@u32;let c=@64@u64;println!(\"{} {} {}\",a.wrapping_add(b),a.wrapping_mul(b),c.rotate_left(a&63));println!(\"{}\",((a as f64+1.0)/(b as f64+1.0)).to_bits());std::panic::set_hook(Box::new(|info|{if let Some(p)=info.location(){println!(\"panic-location\\t{}\\t{}\\t{}\",p.file(),p.line(),p.column());}}));let e=std::panic::catch_unwind(||{let _a=D(a);let _b=D(b);panic!(\"caught\")}).unwrap_err();println!(\"{}\",e.downcast_ref::<&str>().unwrap());probe();}";
@@ -134,10 +134,14 @@ fn capability(name: &str) -> Result<Capability, Failure> {
 
 /// The distinct labels of the program of seed `seed`, sorted by name bytes.
 pub(crate) fn capabilities(seed: u64) -> Result<Vec<Capability>, Failure> {
-    let probe = probe(seed).0;
-    let mut names = [CORE, UNWIND, probe];
-    names.sort_unstable();
-    names.into_iter().map(capability).collect()
+    let mut labels = vec![
+        capability(CORE)?,
+        capability(UNWIND)?,
+        capability(probe(seed).0)?,
+    ];
+    labels.sort_unstable();
+    labels.dedup();
+    Ok(labels)
 }
 
 /// The manifest case of the program of seed `seed`.

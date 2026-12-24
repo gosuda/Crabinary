@@ -43,6 +43,7 @@ fn request<'a>(scratch: &'a Scratch, names: &[&str], verify_authority: bool) -> 
         pin: pin(),
         withdraw: names.iter().map(|name| name.parse().unwrap()).collect(),
         verify_authority,
+        adapter: None,
     }
 }
 
@@ -91,4 +92,33 @@ fn check_verification_reports_a_change_and_keeps_the_committed_files() {
     let failure = reconcile(&request(&scratch, &[], true)).unwrap_err();
     assert_eq!(failure.code, 1);
     assert_eq!(scratch.read(TABLE), before);
+}
+
+#[test]
+fn a_withdrawal_removes_only_the_changed_row_and_writes_the_packaging_line() {
+    check_a_withdrawal_removes_only_the_changed_row_and_writes_the_packaging_line();
+}
+
+fn check_a_withdrawal_removes_only_the_changed_row_and_writes_the_packaging_line() {
+    let scratch = tree();
+    let epochs = scratch.read(EPOCHS);
+    let mut request = request(&scratch, &[], false);
+    request.adapter = Some("adapter".to_owned());
+    let lines = reconcile(&request).unwrap();
+    assert_eq!(lines, [format!("removed {}", row("syntax.a", 1))]);
+    let left = table(&[row("syntax.b", 1), row("syntax.c", 1)]);
+    assert_eq!(scratch.read(TABLE), left.as_bytes());
+    assert_eq!(scratch.read(EPOCHS), epochs);
+    let digest = Digest::of(left.as_bytes()).to_hex();
+    let packaging = format!("embedded adapter adapter grants {digest}\n");
+    assert_eq!(
+        scratch.read("target/gate/packaging.txt"),
+        packaging.as_bytes()
+    );
+    std::fs::remove_file(scratch.path().join("target/gate/packaging.txt")).unwrap();
+    assert_eq!(reconcile(&request).unwrap(), Vec::<String>::new());
+    assert_eq!(
+        scratch.read("target/gate/packaging.txt"),
+        packaging.as_bytes()
+    );
 }

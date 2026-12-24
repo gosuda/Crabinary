@@ -1,9 +1,15 @@
 //! `gate corpus reference`: the run of the pinned tools over the frozen crate
 //! corpus, before any candidate run (D39).
 
+mod order;
 mod output;
 mod package;
+mod record;
+mod replay;
 mod run;
+#[cfg(test)]
+pub(crate) use record::write_script;
+pub(crate) use replay::{Forced, crate_pair};
 #[cfg(test)]
 mod tests;
 

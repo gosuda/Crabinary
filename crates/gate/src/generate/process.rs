@@ -1,20 +1,28 @@
 //! Child processes of a forced-lane case: one private directory, the status
 //! classes of S0 task 9 and the wall time limit.
 
+use std::collections::VecDeque;
+use std::io::Read;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::failure::Failure;
 use crate::run::{Lane, Outcome, OutcomeKind};
 
+#[cfg(test)]
+mod tests;
+
 const LIMIT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(20);
 
-/// A private directory below `TMPDIR` that lives as long as one build.
-pub(super) struct Scratch(pub(super) PathBuf);
+/// A private directory below `TMPDIR` that lives as long as one build. Each
+/// directory is unique within the process.
+pub(crate) struct Scratch(pub(crate) PathBuf);
 
 impl Drop for Scratch {
     fn drop(&mut self) {
@@ -23,9 +31,11 @@ impl Drop for Scratch {
 }
 
 impl Scratch {
-    pub(super) fn new(tag: &str) -> Result<Scratch, Failure> {
+    pub(crate) fn new(tag: &str) -> Result<Scratch, Failure> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let path =
-            std::env::temp_dir().join(format!("gate-generated-{}-{tag}", std::process::id()));
+            std::env::temp_dir().join(format!("gate-generated-{}-{tag}-{n}", std::process::id()));
         std::fs::create_dir_all(&path).map_err(|error| Failure::at(&path, error))?;
         Ok(Scratch(path))
     }
@@ -44,7 +54,7 @@ pub(super) fn with<T, R>(locked: &Mutex<T>, action: impl FnOnce(&mut T) -> R) ->
 /// The outcome of a process: a zero status is `ok`, a signal is `timeout`,
 /// a nonzero status is `crash`, and status 101 of the compiler role is a
 /// capability miss under a forced lane.
-pub(super) fn outcome(status: std::process::ExitStatus, lane: Lane, stdout: String) -> Outcome {
+pub(crate) fn outcome(status: std::process::ExitStatus, lane: Lane, stdout: String) -> Outcome {
     let kind = match (status.success(), status.code()) {
         (true, _) => OutcomeKind::Ok,
         (false, Some(101)) => OutcomeKind::Fallback,
@@ -85,9 +95,9 @@ fn spawn_child(
     Ok(child)
 }
 
-/// Polls `child` until it exits or `LIMIT` elapses, returning whether it
+/// Polls `child` until it exits or `limit` elapses, returning whether it
 /// exited in time.
-fn wait_for_exit(child: &mut Child, program: &Path) -> Result<bool, Failure> {
+fn wait_for_exit(child: &mut Child, program: &Path, limit: Duration) -> Result<bool, Failure> {
     let start = Instant::now();
     loop {
         let status = child
@@ -95,28 +105,106 @@ fn wait_for_exit(child: &mut Child, program: &Path) -> Result<bool, Failure> {
             .map_err(|error| Failure::at(program, error))?;
         match status {
             Some(_) => return Ok(true),
-            None if start.elapsed() >= LIMIT => return Ok(false),
+            None if start.elapsed() >= limit => return Ok(false),
             None => std::thread::sleep(POLL),
         }
     }
 }
 
+fn reader(pipe: Option<impl Read + Send + 'static>) -> JoinHandle<std::io::Result<Vec<u8>>> {
+    std::thread::spawn(move || {
+        let mut captured = Vec::new();
+        if let Some(mut pipe) = pipe {
+            pipe.read_to_end(&mut captured)?;
+        }
+        Ok(captured)
+    })
+}
+
+fn joined(
+    handle: JoinHandle<std::io::Result<Vec<u8>>>,
+    program: &Path,
+) -> Result<Vec<u8>, Failure> {
+    handle
+        .join()
+        .map_err(|_| Failure::at(program, "output reader panicked"))?
+        .map_err(|error| Failure::at(program, error))
+}
+
 /// Starts `command` with `input` on its standard input, or without one, and
-/// returns its status and standard output. A process that outlives `LIMIT` is
-/// killed.
-pub(super) fn run(
+/// returns its status, standard output and standard error within `LIMIT`.
+pub(crate) fn run(command: &mut Command, input: Option<&[u8]>) -> Result<Output, Failure> {
+    run_within(command, input, LIMIT)
+}
+
+/// Starts `command` with `input` on its standard input, or without one, and
+/// returns its status, standard output and standard error. A process that
+/// outlives `limit` is killed. Standard output and standard error are drained
+/// on reader threads while waiting, so a chatty child cannot block on a full
+/// pipe.
+pub(crate) fn run_within(
     command: &mut Command,
     input: Option<&[u8]>,
-) -> Result<(std::process::ExitStatus, Vec<u8>), Failure> {
+    limit: Duration,
+) -> Result<Output, Failure> {
     let program = command.get_program().to_owned();
     let program = Path::new(&program);
     let mut child = spawn_child(command, input, program)?;
-    let ended = wait_for_exit(&mut child, program)?;
+    let stdout_reader = reader(child.stdout.take());
+    let stderr_reader = reader(child.stderr.take());
+    let ended = wait_for_exit(&mut child, program, limit)?;
     if !ended {
         child.kill().map_err(|error| Failure::at(program, error))?;
     }
-    let output = child
-        .wait_with_output()
-        .map_err(|error| Failure::at(program, error))?;
-    Ok((output.status, output.stdout))
+    let status = child.wait().map_err(|error| Failure::at(program, error))?;
+    Ok(Output {
+        status,
+        stdout: joined(stdout_reader, program)?,
+        stderr: joined(stderr_reader, program)?,
+    })
+}
+
+fn drain<T, R>(
+    queue: &Mutex<VecDeque<(usize, T)>>,
+    work: &(impl Fn(T) -> Result<R, Failure> + Sync),
+    found: &Mutex<Vec<(usize, R)>>,
+    failed: &Mutex<Vec<(usize, Failure)>>,
+) {
+    while let Some((index, item)) = with(queue, VecDeque::pop_front) {
+        match work(item) {
+            Ok(value) => with(found, |found| found.push((index, value))),
+            Err(error) => with(failed, |failed| failed.push((index, error))),
+        }
+    }
+}
+
+/// Runs `work` on every item with at most `nproc` workers at a time and
+/// returns each result at the position of its item, whatever order the
+/// workers end in. A failure of one item never stops the others; after every
+/// item ended, the failure of the earliest item is returned.
+pub(crate) fn bounded<T, R>(
+    items: Vec<T>,
+    work: impl Fn(T) -> Result<R, Failure> + Sync,
+) -> Result<Vec<R>, Failure>
+where
+    T: Send,
+    R: Send,
+{
+    let queue = Mutex::new(items.into_iter().enumerate().collect::<VecDeque<_>>());
+    let found = Mutex::new(Vec::new());
+    let failed = Mutex::new(Vec::new());
+    let workers = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| drain(&queue, &work, &found, &failed));
+        }
+    });
+    let mut failed = with(&failed, std::mem::take);
+    failed.sort_unstable_by_key(|(index, _)| *index);
+    if let Some((_, failure)) = failed.into_iter().next() {
+        return Err(failure);
+    }
+    let mut found = with(&found, std::mem::take);
+    found.sort_unstable_by_key(|(index, _)| *index);
+    Ok(found.into_iter().map(|(_, value)| value).collect())
 }

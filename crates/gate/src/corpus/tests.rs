@@ -134,7 +134,13 @@ fn assert_failed_listed_test_is_unstable() {
     let (scratch, executable) = counting_executable();
     let mut tests = Vec::new();
     let launch = || Command::new(&executable.path);
-    super::run::listed(&executable, &launch, &mut tests).unwrap();
+    super::run::listed(
+        &executable,
+        &launch,
+        super::run::Attempts::Classified,
+        &mut tests,
+    )
+    .unwrap();
 
     assert_eq!(tests.len(), 1);
     assert_eq!(tests[0].outcome, "unstable");
@@ -152,7 +158,12 @@ fn a_failed_custom_harness_that_passes_on_one_unchanged_rerun_is_unstable() {
 
 fn assert_failed_custom_harness_is_unstable() {
     let (scratch, executable) = counting_executable();
-    let test = super::run::whole(&executable, &mut Command::new(&executable.path)).unwrap();
+    let test = super::run::whole(
+        &executable,
+        &mut Command::new(&executable.path),
+        super::run::Attempts::Classified,
+    )
+    .unwrap();
 
     assert_eq!(test.outcome, "unstable");
     assert_eq!(test.status, 101);

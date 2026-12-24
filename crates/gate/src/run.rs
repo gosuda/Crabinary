@@ -1,5 +1,6 @@
 //! What `gate run` checks and selects before a comparison.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use receipt::canonical;
@@ -8,17 +9,19 @@ use receipt::grant::Binding;
 use receipt::keys::Pin;
 use serde::{Deserialize, Serialize};
 
-use crate::compare::{Corpus, Gate, GatePass, below_minimum, differences};
-use crate::failure::{Failure, read};
+use crate::compare::{Corpus, GatePass, below_minimum, differences, fixture_binding, pass};
+use crate::failure::Failure;
 use crate::generate::execution;
 use crate::manifest::{Case, Kind, Listed, Manifest, Population, listed};
-use crate::reconcile;
+use crate::{promote, reconcile};
 
 #[cfg(test)]
 mod tests;
 
 const SLICE: usize = 24;
-/// The scratch table of a fixture `GatePass`, beside its manifest.
+const SHIPPED: &str = "crates/gate/corpus/manifest.json";
+/// The scratch table of a `GatePass` outside the shipped corpus, beside its
+/// manifest.
 const SCRATCH_TABLE: &str = "grants.json";
 
 pub(crate) struct Request<'a> {
@@ -82,9 +85,11 @@ pub(crate) struct Prepared {
     pub(crate) pairs: Vec<Pair>,
     /// The size of the qualifying population, when only a slice of it runs.
     sliced_from: Option<usize>,
-    corpus: Corpus,
+    pub(crate) corpus: Corpus,
     /// The directory of the manifest.
     directory: PathBuf,
+    /// Whether the manifest is the shipped corpus of the tree.
+    shipped: bool,
 }
 
 impl Prepared {
@@ -148,32 +153,39 @@ fn fixture_pairs(manifest: &Manifest, selected: &[&Case]) -> Result<Vec<Pair>, F
     selected.iter().map(load).collect()
 }
 
-/// The outcomes of the generated cases of a shipped corpus, observed in both
-/// lanes of a forced run through the compiler role (S1 task 17).
-fn live_pairs(request: &Request<'_>, selected: &[&Case]) -> Result<Vec<Pair>, Failure> {
-    let mut cases = Vec::new();
-    for case in selected {
-        if case.kind != Kind::Generated {
-            return Err(Failure::tool(format!(
-                "case {}: only generated cases have a forced replay",
-                case.id
-            )));
-        }
-        cases.push(*case);
+/// The outcomes of the crate and generated cases of a shipped corpus, observed in both
+/// lanes of a forced run through the compiler role (S1 task 17). The permitted
+/// set of each case is the set of capabilities that it declares (D20).
+fn live_pairs(
+    request: &Request<'_>,
+    corpus: &Path,
+    selected: &[&Case],
+) -> Result<Vec<Pair>, Failure> {
+    if selected.is_empty() {
+        return Ok(Vec::new());
     }
-    let permitted = vec![request.capability.clone()];
-    let candidate = execution::Candidate {
-        tested: &request.capability,
-        permitted: &permitted,
-    };
+    let mut groups: BTreeMap<Vec<Capability>, Vec<&Case>> = BTreeMap::new();
+    for case in selected {
+        let mut permitted = case.capabilities.clone();
+        permitted.sort_unstable();
+        permitted.dedup();
+        groups.entry(permitted).or_default().push(*case);
+    }
+    let tools = execution::Tools::detect()?;
     let name = String::from(request.capability.clone());
-    execution::pairs(
-        &execution::Tools::detect()?,
-        &cases,
-        &candidate,
-        request.results.as_deref(),
-    )
-    .map_err(|failure| Failure::tool(format!("{name}: {}", failure.message)))
+    let mut pairs = Vec::with_capacity(selected.len());
+    for (permitted, cases) in &groups {
+        let candidate = execution::Candidate {
+            tested: &request.capability,
+            permitted,
+            corpus,
+        };
+        let group = execution::pairs(&tools, cases, &candidate, request.results.as_deref())
+            .map_err(|failure| Failure::tool(format!("{name}: {}", failure.message)))?;
+        pairs.extend(group);
+    }
+    pairs.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+    Ok(pairs)
 }
 
 fn outcomes(
@@ -183,9 +195,7 @@ fn outcomes(
 ) -> Result<Vec<Pair>, Failure> {
     match (&manifest.outcomes, request.capability.owner()) {
         (Some(_), _) => fixture_pairs(manifest, selected),
-        (None, Owner::Generate) if selected.iter().any(|case| case.kind == Kind::Generated) => {
-            live_pairs(request, selected)
-        }
+        (None, Owner::Generate) => live_pairs(request, manifest.directory(), selected),
         (None, _) => Err(Failure::tool(
             "no outcome source: the manifest has no outcomes",
         )),
@@ -260,49 +270,31 @@ pub(crate) fn prepare(request: &Request<'_>) -> Result<Prepared, Failure> {
                 .collect(),
         },
         directory: manifest.directory().to_path_buf(),
+        shipped: request.root.join(SHIPPED).canonicalize().ok()
+            == Some(resolved(&request.manifest)?),
     })
-}
-
-#[derive(Deserialize, Serialize)]
-struct CommittedRow {
-    binding: Binding,
-    capability: Capability,
-}
-
-#[derive(Deserialize, Serialize)]
-struct CommittedTable {
-    rows: Vec<CommittedRow>,
 }
 
 /// The binding of the row in the private copy of the committed table (D40).
 /// Only a capability with such a row is qualified in verification.
 fn committed_binding(request: &Request<'_>) -> Result<Binding, Failure> {
     let path = reconcile::private_table(request.root)?;
-    let table: CommittedTable =
-        canonical::from_slice(&read(&path)?).map_err(|error| Failure::at(&path, error))?;
-    table
-        .rows
-        .into_iter()
-        .find(|row| row.capability == request.capability)
-        .map(|row| row.binding)
+    reconcile::load_table(&path)?
+        .remove(&request.capability)
         .ok_or_else(|| {
             let name = String::from(request.capability.clone());
             Failure::tool(format!("{name} has no committed row to verify"))
         })
 }
 
-fn pass(request: &Request<'_>, prepared: &Prepared, pin: Pin) -> Result<GatePass, Failure> {
-    let mut gate = Gate::open(request.capability.clone(), pin, &prepared.corpus);
-    let differences = differences(&prepared.pairs);
-    let closed = if differences.is_empty() {
-        for pair in &prepared.pairs {
-            gate.agree(&pair.id);
-        }
-        gate.close()
-    } else {
-        Err(Box::new(gate.differ(&differences)))
-    };
-    closed.map_err(|failed| Failure::finding(failed.state.reason))
+fn fixture_pass(request: &Request<'_>, prepared: &Prepared, pin: Pin) -> Result<GatePass, Failure> {
+    let binding = fixture_binding(pin, &prepared.corpus);
+    pass(
+        &request.capability,
+        binding,
+        &prepared.corpus,
+        &prepared.pairs,
+    )
 }
 
 /// Compares the prepared outcomes and applies the result of the mode.
@@ -312,10 +304,11 @@ pub(crate) fn judge(
     prepared: &Prepared,
     pin: impl FnOnce() -> Result<Pin, Failure>,
 ) -> Result<(), Failure> {
-    match request.mode {
-        Mode::NoPromote => no_difference(prepared),
-        Mode::Promote => write_scratch_table(request, prepared, pin()?),
-        Mode::VerifyAuthority => verify_authority(request, prepared, pin()?),
+    match (request.mode, prepared.shipped) {
+        (Mode::NoPromote, _) => no_difference(prepared),
+        (Mode::Promote, false) => write_scratch_table(request, prepared, pin()?),
+        (Mode::VerifyAuthority, false) => verify_authority(request, prepared, pin()?),
+        (mode, true) => promote::shipped(request, prepared, pin()?, mode == Mode::VerifyAuthority),
     }
 }
 
@@ -332,14 +325,14 @@ fn write_scratch_table(
     prepared: &Prepared,
     pin: Pin,
 ) -> Result<(), Failure> {
-    let table = pass(request, prepared, pin)?.table()?;
+    let table = fixture_pass(request, prepared, pin)?.table()?;
     let path = prepared.directory.join(SCRATCH_TABLE);
     std::fs::write(&path, table).map_err(|error| Failure::at(&path, error))
 }
 
 fn verify_authority(request: &Request<'_>, prepared: &Prepared, pin: Pin) -> Result<(), Failure> {
     let committed = committed_binding(request)?;
-    if *pass(request, prepared, pin)?.binding() != committed {
+    if *fixture_pass(request, prepared, pin)?.binding() != committed {
         return Err(Failure::finding(
             "the committed grant row differs from the gate pass",
         ));

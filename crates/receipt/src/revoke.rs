@@ -289,5 +289,39 @@ pub(crate) fn lookup_with(authority: Option<&Path>, grants: &[Grant]) -> Lookup 
     lookup_at(authority, grants)
 }
 
+/// Reads the revocation ledger under the shared lock.
+///
+/// Returns an empty set when the ledger is absent, and `None` when the
+/// authority is unresolved, the ledger is unreadable or unparseable, or
+/// the shared lock cannot be taken (fail-closed, D20).
+#[must_use]
+pub fn revoked() -> Option<Revoked> {
+    let authority = authority_dir();
+    revoked_with(authority.as_deref())
+}
+
+/// Looks up the revoked grant identities under an optional authority directory.
+///
+/// `None` gives `None`.
+pub(crate) fn revoked_with(authority: Option<&Path>) -> Option<Revoked> {
+    let authority = authority?;
+    revoked_at(authority)
+}
+
+fn revoked_at(authority: &Path) -> Option<Revoked> {
+    ensure_dir(authority).ok()?;
+    let lock = open_lock(authority).ok()?;
+    lock.lock_shared().ok()?;
+    let ledger = authority.join("revocations");
+    let bytes = match std::fs::read(&ledger) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Some(Revoked::new());
+        }
+        Err(_) => return None,
+    };
+    parse_ledger(&bytes).ok()
+}
+
 #[cfg(test)]
 mod tests;

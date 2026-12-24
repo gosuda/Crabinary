@@ -4,7 +4,8 @@ use receipt::capability::Capability;
 
 use crate::failure::Failure;
 use crate::{
-    corpus, docs, fault, measure, pin, reconcile, run, scan_floor, scan_manifests, test_row,
+    compare, corpus, docs, fault, measure, pin, reconcile, run, scan_floor, scan_manifests,
+    test_row,
 };
 
 const USAGE: &str = "usage: gate run [--no-promote | --verify-authority] [--results <directory>] \
@@ -105,8 +106,9 @@ fn run_command(args: &[String]) -> Result<(), Failure> {
     run::judge(&request, &prepared, pin::current)
 }
 
+/// The capabilities to withdraw and whether to verify the authority files.
 /// Reconciliation never qualifies or promotes, so `--withdraw-only` adds nothing.
-fn reconcile_command(args: &[String]) -> Result<(), Failure> {
+fn reconcile_args(args: &[String]) -> Result<(Vec<Capability>, bool), Failure> {
     let mut withdraw = Vec::new();
     let mut verify_authority = false;
     for arg in args {
@@ -117,11 +119,25 @@ fn reconcile_command(args: &[String]) -> Result<(), Failure> {
             name => withdraw.push(capability(name)?),
         }
     }
+    Ok((withdraw, verify_authority))
+}
+
+/// The digest of the packaging line. It is read before any change, so that a
+/// bad one changes nothing.
+fn packaging_adapter() -> Result<Option<String>, Failure> {
+    std::env::var_os("CRABINARY_ADAPTER_PATH")
+        .map(|_| compare::adapter_digest())
+        .transpose()
+}
+
+fn reconcile_command(args: &[String]) -> Result<(), Failure> {
+    let (withdraw, verify_authority) = reconcile_args(args)?;
     let request = reconcile::Request {
         root: Path::new("."),
         pin: pin::current()?,
         withdraw,
         verify_authority,
+        adapter: packaging_adapter()?,
     };
     for line in reconcile::reconcile(&request)? {
         println!("{line}");
