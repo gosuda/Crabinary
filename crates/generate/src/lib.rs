@@ -4,8 +4,8 @@
 //! to a [`CodeRecord`]. It reads only its three arguments. A construct
 //! without a lowering returns `Err(capability)` naming the owning
 //! `generate.*` capability, never a panic. Object emission covers the
-//! little-endian 64-bit ELF rows; another object format is unsupported rather
-//! than emitted as ELF.
+//! supported little-endian 64-bit ELF, Mach-O and x86-64 COFF rows; another
+//! object format is unsupported rather than emitted as the host format.
 
 #![forbid(unsafe_code)]
 
@@ -14,15 +14,17 @@ mod lower;
 mod record;
 #[cfg(test)]
 mod tests;
+mod write;
 
 use instance::abi::AbiRecords;
 use instance::key::Options;
 use instance::record::InstanceBody;
 use receipt::capability::Capability;
 pub use record::{
-    CodeRecord, RecordError, RelocKind, RelocationRecord, SectionKind, SectionRecord, SymbolKind,
-    SymbolLinkage, SymbolRecord,
+    CodeRecord, RelocKind, RelocationRecord, SectionKind, SectionRecord, SymbolKind, SymbolLinkage,
+    SymbolRecord,
 };
+pub use write::RecordError;
 
 /// Lowers one instance to relocatable machine code (S1 task 14).
 ///

@@ -50,7 +50,7 @@ pub(super) fn static_record(
         (SectionKind::ReadOnlyData, ".rodata")
     };
     let section = SectionRecord {
-        name: section_name(body, default_name),
+        name: section_name(body, default_name, format)?,
         kind,
         align: memory.align.max(1),
         bytes: memory.bytes.clone(),
@@ -72,7 +72,7 @@ pub(super) fn function_record(
     format: ObjectFormat,
 ) -> Lowered<CodeRecord> {
     let section = SectionRecord {
-        name: section_name(body, ".text"),
+        name: section_name(body, ".text", format)?,
         kind: SectionKind::Text,
         align: TEXT_ALIGN,
         bytes: compiled.code_buffer().to_vec(),
@@ -93,10 +93,14 @@ pub(super) fn function_record(
     Ok(CodeRecord::new(format, vec![section], symbols, relocations))
 }
 
-fn section_name(body: &Body, default_name: &str) -> String {
-    body.section
+fn section_name(body: &Body, default_name: &str, format: ObjectFormat) -> Lowered<String> {
+    if body.section.is_some() && format.is_macho() {
+        return Err(unsupported());
+    }
+    Ok(body
+        .section
         .clone()
-        .unwrap_or_else(|| default_name.to_string())
+        .unwrap_or_else(|| default_name.to_string()))
 }
 
 fn defined_symbol(body: &Body, kind: SymbolKind, section: &SectionRecord) -> Lowered<SymbolRecord> {
