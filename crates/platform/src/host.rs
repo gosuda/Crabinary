@@ -1,5 +1,6 @@
 //! Host identity and pinned-toolchain layout.
 
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 /// The pinned Rust release of the product.
@@ -40,15 +41,44 @@ pub fn pinned_toolchain() -> String {
     format!("{PIN_VERSION}-{HOST_TRIPLE}")
 }
 
-/// The rustup home below `$RUSTUP_HOME`, else `$HOME/.rustup`.
+/// The rustup home below `$RUSTUP_HOME`, else the user's `.rustup` directory.
+///
+/// Rustup preserves a nonempty absolute `RUSTUP_HOME`, resolves a nonempty
+/// relative `RUSTUP_HOME` from the current working directory, and otherwise uses
+/// `.rustup` inside the user home directory:
+/// <https://github.com/rust-lang/cargo/blob/75508e48b607ef099c71f8d8dd618afd1841688a/crates/home/src/env.rs#L100-L113>
+/// Pinned Rust 1.100.1 defines the user home as `HOME` or the user database on
+/// Unix and `USERPROFILE` or `GetUserProfileDirectory` on Windows:
+/// <https://doc.rust-lang.org/1.100.1/std/env/fn.home_dir.html>
+///
+/// The result is `None` when the host cannot supply the current directory needed
+/// for a relative setting or cannot determine the user home.
 #[must_use]
 pub fn rustup_home() -> Option<PathBuf> {
-    if let Some(value) = std::env::var_os("RUSTUP_HOME").filter(|value| !value.is_empty()) {
-        return Some(PathBuf::from(value));
+    let cwd = std::env::current_dir().ok();
+    rustup_home_in(
+        cwd.as_deref(),
+        std::env::var_os("RUSTUP_HOME").as_deref(),
+        std::env::home_dir().as_deref(),
+    )
+}
+
+fn rustup_home_in(
+    cwd: Option<&Path>,
+    configured: Option<&OsStr>,
+    home: Option<&Path>,
+) -> Option<PathBuf> {
+    match configured.filter(|configured| !configured.is_empty()) {
+        Some(configured) => {
+            let configured = PathBuf::from(configured);
+            if configured.is_absolute() {
+                Some(configured)
+            } else {
+                cwd.map(|cwd| cwd.join(configured))
+            }
+        }
+        None => home.map(|home| home.join(".rustup")),
     }
-    std::env::var_os("HOME")
-        .filter(|value| !value.is_empty())
-        .map(|home| PathBuf::from(home).join(".rustup"))
 }
 
 /// The pin directory. When neither home variable is set, the relative
@@ -127,5 +157,89 @@ mod tests {
     fn check_rust_src_has_no_host_suffix() {
         assert_eq!(component("rust-src"), "rust-src");
         assert_eq!(component("rustc"), format!("rustc-{HOST_TRIPLE}"));
+    }
+
+    fn absolute() -> &'static Path {
+        #[cfg(windows)]
+        return Path::new("C:\\rustup-home");
+        #[cfg(not(windows))]
+        return Path::new("/rustup-home");
+    }
+
+    fn cwd() -> &'static Path {
+        #[cfg(windows)]
+        return Path::new("C:\\work");
+        #[cfg(not(windows))]
+        return Path::new("/work");
+    }
+
+    fn home() -> &'static Path {
+        #[cfg(windows)]
+        return Path::new("C:\\Users\\test");
+        #[cfg(not(windows))]
+        return Path::new("/home/test");
+    }
+
+    #[test]
+    fn absolute_rustup_home_is_preserved() {
+        check_absolute_rustup_home_is_preserved();
+    }
+
+    fn check_absolute_rustup_home_is_preserved() {
+        let found = rustup_home_in(Some(cwd()), Some(absolute().as_os_str()), Some(home()));
+        assert_eq!(found.as_deref(), Some(absolute()));
+    }
+
+    #[test]
+    fn relative_rustup_home_is_resolved_from_the_working_directory() {
+        check_relative_rustup_home_is_resolved_from_the_working_directory();
+    }
+
+    fn check_relative_rustup_home_is_resolved_from_the_working_directory() {
+        let found = rustup_home_in(
+            Some(cwd()),
+            Some(std::ffi::OsStr::new("store")),
+            Some(home()),
+        );
+        assert_eq!(found, Some(cwd().join("store")));
+    }
+
+    #[test]
+    fn relative_rustup_home_without_a_working_directory_is_unknown() {
+        check_relative_rustup_home_without_a_working_directory_is_unknown();
+    }
+
+    fn check_relative_rustup_home_without_a_working_directory_is_unknown() {
+        let found = rustup_home_in(None, Some(std::ffi::OsStr::new("store")), Some(home()));
+        assert_eq!(found, None);
+    }
+
+    #[test]
+    fn empty_rustup_home_falls_back_to_the_user_home() {
+        check_empty_rustup_home_falls_back_to_the_user_home();
+    }
+
+    fn check_empty_rustup_home_falls_back_to_the_user_home() {
+        let found = rustup_home_in(Some(cwd()), Some(std::ffi::OsStr::new("")), Some(home()));
+        assert_eq!(found, Some(home().join(".rustup")));
+    }
+
+    #[test]
+    fn missing_rustup_home_falls_back_to_the_user_home() {
+        check_missing_rustup_home_falls_back_to_the_user_home();
+    }
+
+    fn check_missing_rustup_home_falls_back_to_the_user_home() {
+        let found = rustup_home_in(Some(cwd()), None, Some(home()));
+        assert_eq!(found, Some(home().join(".rustup")));
+    }
+
+    #[test]
+    fn missing_rustup_home_without_a_user_home_is_unknown() {
+        check_missing_rustup_home_without_a_user_home_is_unknown();
+    }
+
+    fn check_missing_rustup_home_without_a_user_home_is_unknown() {
+        assert_eq!(rustup_home_in(Some(cwd()), None, None), None);
     }
 }
