@@ -194,10 +194,17 @@ jobs:
           set -eu
           unset RUSTUP_TOOLCHAIN
           rustup toolchain install --no-update --no-self-update
-          rustup target add x86_64-pc-windows-msvc
           host=$(rustc --print host-tuple)
           cargo fetch --locked --target "$host"
-          cargo fetch --locked --target x86_64-pc-windows-msvc
+          for target in \
+            aarch64-unknown-linux-gnu \
+            x86_64-apple-darwin \
+            aarch64-apple-darwin \
+            x86_64-pc-windows-msvc \
+            aarch64-pc-windows-msvc; do
+            rustup target add "$target"
+            cargo fetch --locked --target "$target"
+          done
       - name: "Offline namespace check"
         run: |
           set -eu
@@ -219,14 +226,22 @@ jobs:
         timeout-minutes: 5
         run: |
           scripts/offline ./scripts/check gate-build lint sloplint
-      - name: "Windows x86-64 typecheck"
+      - name: "Host-matrix typechecks"
         timeout-minutes: 4
         run: |
           set -eu
           adapter="$PWD/target/adapter/reference_1_100.so"
           [ -f "$adapter" ] || { echo "infrastructure: adapter artifact is missing" >&2; exit 1; }
           [ -f "$adapter.sha256" ] || { echo "infrastructure: adapter digest is missing" >&2; exit 1; }
-          CRABINARY_ADAPTER_PATH="$adapter" scripts/offline cargo check --workspace --exclude reference_1_100 --target x86_64-pc-windows-msvc --locked --offline
+          for target in \
+            aarch64-unknown-linux-gnu \
+            x86_64-apple-darwin \
+            aarch64-apple-darwin \
+            x86_64-pc-windows-msvc \
+            aarch64-pc-windows-msvc; do
+            echo "typecheck $target"
+            CRABINARY_ADAPTER_PATH="$adapter" scripts/offline cargo check --workspace --exclude reference_1_100 --target "$target" --locked --offline
+          done
       - name: "Read adapter digest"
         id: adapter_digest
         run: |
