@@ -182,10 +182,10 @@ fn build_digest(fixture: &Path, home: &Path) -> io::Result<String> {
 }
 
 fn check_a_changed_home_rebuilds_the_embedded_pin() -> io::Result<()> {
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    let fixture = write_fixture(root)?;
-    let first_home = fake_home(root, "first", FIRST_VERSION)?;
-    let second_home = fake_home(root, "second", SECOND_VERSION)?;
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("changed-home");
+    let fixture = write_fixture(&root)?;
+    let first_home = fake_home(&root, "first", FIRST_VERSION)?;
+    let second_home = fake_home(&root, "second", SECOND_VERSION)?;
     assert_eq!(
         build_digest(&fixture, &first_home)?,
         Digest::of(FIRST_VERSION).to_hex()
@@ -198,9 +198,9 @@ fn check_a_changed_home_rebuilds_the_embedded_pin() -> io::Result<()> {
 }
 
 fn check_an_empty_rustup_home_falls_back_to_the_user_home() -> io::Result<()> {
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    let fixture = write_fixture(root)?;
-    let home = fake_home(root, "home", FIRST_VERSION)?;
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("empty-rustup-home");
+    let fixture = write_fixture(&root)?;
+    let home = fake_home(&root, "home", FIRST_VERSION)?;
     let output = build_with_rustup_home(&fixture, &home, Some(Path::new("")))?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
