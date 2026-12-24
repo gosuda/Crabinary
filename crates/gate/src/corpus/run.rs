@@ -1,10 +1,10 @@
 //! One corpus case: unpack, build with pinned Cargo, run each test alone.
 
 use std::collections::BTreeSet;
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output};
 
+use platform::process::exit_code;
 use serde::Serialize;
 
 use super::output::{Build, Executable, listed_tests, outcome};
@@ -82,8 +82,7 @@ impl Drop for Scratch {
 }
 
 fn status_code(status: ExitStatus) -> i32 {
-    let signalled = || status.signal().map(|signal| 128 + signal);
-    status.code().or_else(signalled).unwrap_or(-1)
+    exit_code(status)
 }
 
 fn output(command: &mut Command) -> Result<Output, Failure> {

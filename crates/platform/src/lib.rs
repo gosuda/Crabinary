@@ -1,7 +1,8 @@
 //! The host portability seam of D61.
 //!
 //! S1 places host identity, pin layout, host-artifact naming, executable
-//! discovery and process inspection, isolation and termination primitives here.
+//! discovery, process inspection, isolation, termination, exit classification
+//! and deadline execution primitives here.
 //! Supervision policy, slot locks, file events and target readiness probes
 //! enter with the crates that own those behaviors. Callers pass
 //! compilation-target triples themselves; this crate never substitutes the
