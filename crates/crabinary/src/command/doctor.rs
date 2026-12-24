@@ -8,6 +8,7 @@ use std::process::Command;
 
 use platform::artifact;
 use platform::host;
+use platform::readiness;
 use receipt::digest::Digest;
 use receipt::grant::{Grant, GrantTable};
 
@@ -110,28 +111,20 @@ fn embedded_line(
 }
 
 fn check_pin(report: &mut Report, pin: &Path) {
-    let lib = pin.join("lib");
-    let rustlib = lib.join("rustlib");
-    let target = artifact::target_dir(pin, host::HOST_TRIPLE);
     report.item("version", version_state(pin));
-    let installed = fs::read_to_string(rustlib.join("components")).unwrap_or_default();
+    let installed = readiness::installed_components(pin);
     for component in COMPONENTS {
         let component = host::component(component);
-        let found = installed.lines().any(|line| line == component);
+        let found = installed.iter().any(|line| line == &component);
         report.item(&format!("component {component}"), State::present(found));
     }
-    let driver = has_file(
-        &lib,
-        &artifact::pinned_driver_prefix(),
-        artifact::DYNAMIC_LIBRARY_EXTENSION,
+    report.item(
+        "librustc_driver",
+        State::present(readiness::pinned_driver_present(pin)),
     );
-    report.item("librustc_driver", State::present(driver));
-    let std = has_file(&target.join("lib"), "libstd-", ".rlib");
+    let std = readiness::target_stdlib_present(pin, host::HOST_TRIPLE);
     report.item("std", State::present(std));
-    let linker = target
-        .join("bin")
-        .join(artifact::executable_name("rust-lld"))
-        .is_file();
+    let linker = readiness::host_rust_lld_present(pin);
     report.item("rust-lld", State::present(linker));
 }
 
@@ -157,17 +150,6 @@ fn version_state(pin: &Path) -> State {
         Some(line) if line.strip_prefix("rustc ") == Some(value) => State::Ok,
         Some(_) => State::Differs,
     }
-}
-
-fn has_file(directory: &Path, prefix: &str, suffix: &str) -> bool {
-    let Ok(entries) = fs::read_dir(directory) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
-        let name = entry.file_name();
-        let name = name.to_string_lossy();
-        name.starts_with(prefix) && name.ends_with(suffix) && entry.path().is_file()
-    })
 }
 
 /// Line 1 of standard output, when the program exits 0 and the line is not empty.
