@@ -3,7 +3,6 @@
 //! names one (S1 task 17).
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
@@ -20,19 +19,7 @@ pub(crate) enum Comment {
 
 /// The strings of the `.comment` section of `object`.
 fn strings(object: &Path) -> Result<Vec<String>, Failure> {
-    let output = Command::new("readelf")
-        .args(["-p", ".comment"])
-        .arg(object)
-        .output()
-        .map_err(|error| Failure::at(object, error))?;
-    if !output.status.success() {
-        return Err(Failure::at(object, output.status));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| line.split_once(']').map(|(_, text)| text.trim().to_owned()))
-        .filter(|text| !text.is_empty())
-        .collect())
+    platform::object::elf_comment_strings(object).map_err(|error| Failure::at(object, error))
 }
 
 fn objects(out: &Path) -> Result<Vec<PathBuf>, Failure> {
