@@ -8,10 +8,12 @@ use std::process::Command;
 mod deadline;
 mod descriptor;
 mod exit;
+mod tls;
 
 pub use deadline::command_with_deadline;
 pub use descriptor::descriptor_path;
 pub use exit::{ExitKind, exit_code, exit_kind};
+pub use tls::{configure_glibc_optional_static_tls, glibc_optional_static_tls_reexec_required};
 
 /// A host process identifier.
 pub type ProcessId = u32;

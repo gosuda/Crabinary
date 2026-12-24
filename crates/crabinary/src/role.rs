@@ -109,25 +109,19 @@ fn version_status(args: &[OsString]) -> Option<u8> {
 }
 
 fn needs_reexec() -> bool {
-    let has_tls_tunable = std::env::var_os("GLIBC_TUNABLES").is_some_and(|value| {
-        value
-            .to_string_lossy()
-            .contains("glibc.rtld.optional_static_tls")
-    });
     let has_reexec =
         std::env::var_os("CRABINARY_TLS_REEXEC").as_deref() == Some(std::ffi::OsStr::new("1"));
-    !has_tls_tunable && !has_reexec
+    platform::process::glibc_optional_static_tls_reexec_required() && !has_reexec
 }
 
 fn reexec(args: &[OsString]) -> u8 {
     let Ok(exe) = std::env::current_exe() else {
         return 101;
     };
-    let status = std::process::Command::new(&exe)
-        .args(args)
-        .env("GLIBC_TUNABLES", "glibc.rtld.optional_static_tls=65536")
-        .env("CRABINARY_TLS_REEXEC", "1")
-        .status();
+    let mut command = std::process::Command::new(&exe);
+    command.args(args).env("CRABINARY_TLS_REEXEC", "1");
+    platform::process::configure_glibc_optional_static_tls(&mut command);
+    let status = command.status();
     match status {
         Ok(status) => match status.code() {
             Some(code) => u8::try_from(code).unwrap_or(101),
