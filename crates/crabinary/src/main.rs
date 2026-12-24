@@ -52,7 +52,8 @@ fn run(args: &[OsString]) -> io::Result<u8> {
         }
         cli::Invocation::Doctor => doctor(pin),
         cli::Invocation::Cargo => {
-            let explicit = cargo::explicit_compilation_target(args);
+            let environment_target = std::env::var_os("CARGO_BUILD_TARGET");
+            let explicit = cargo::requested_compilation_target(args, environment_target.as_deref());
             if let Some(target) = explicit
                 .as_deref()
                 .filter(|target| !cargo::matrix_row(target))

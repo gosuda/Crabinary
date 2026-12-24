@@ -1,6 +1,6 @@
 //! Running the five S1 Cargo commands through the compiler role.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::process::Command;
 
 const REMOVED_VARIABLES: [&str; 6] = [
@@ -11,6 +11,17 @@ const REMOVED_VARIABLES: [&str; 6] = [
     "CRABINARY_REPORT_FD",
     "CRABINARY_REQUEST_POLICY",
 ];
+
+/// The compilation target requested by Cargo's command line or
+/// `CARGO_BUILD_TARGET` environment variable. The command line wins.
+#[must_use]
+pub fn requested_compilation_target(
+    args: &[OsString],
+    environment_target: Option<&OsStr>,
+) -> Option<String> {
+    explicit_compilation_target(args)
+        .or_else(|| environment_target.map(|target| target.to_string_lossy().into_owned()))
+}
 
 /// The explicitly requested compilation target, if one appears before `--`.
 #[must_use]
@@ -89,44 +100,75 @@ pub fn run(args: &[OsString], policy: Option<&str>) -> std::io::Result<u8> {
 mod tests {
     use std::ffi::OsString;
 
-    use super::explicit_compilation_target;
+    use super::requested_compilation_target;
 
     fn words(words: &[&str]) -> Vec<OsString> {
         words.iter().map(OsString::from).collect()
     }
 
     #[test]
-    fn explicit_compilation_target_is_the_last_target_before_double_dash() {
-        check_explicit_compilation_target_is_the_last_target_before_double_dash();
+    fn the_command_line_target_is_the_last_target_before_double_dash() {
+        check_the_command_line_target_is_the_last_target_before_double_dash();
     }
 
-    fn check_explicit_compilation_target_is_the_last_target_before_double_dash() {
-        assert_eq!(explicit_compilation_target(&words(&["build"])), None);
+    fn check_the_command_line_target_is_the_last_target_before_double_dash() {
+        assert_eq!(requested_compilation_target(&words(&["build"]), None), None);
         assert_eq!(
-            explicit_compilation_target(&words(&[
-                "build",
-                "--target",
-                "aarch64-unknown-linux-gnu"
-            ])),
+            requested_compilation_target(
+                &words(&["build", "--target", "aarch64-unknown-linux-gnu"]),
+                None,
+            ),
             Some("aarch64-unknown-linux-gnu".to_owned())
         );
         assert_eq!(
-            explicit_compilation_target(&words(&[
-                "build",
-                "--target=x86_64-unknown-linux-gnu",
-                "--target",
-                "aarch64-unknown-linux-gnu",
-            ])),
+            requested_compilation_target(
+                &words(&[
+                    "build",
+                    "--target=x86_64-unknown-linux-gnu",
+                    "--target",
+                    "aarch64-unknown-linux-gnu",
+                ]),
+                None,
+            ),
             Some("aarch64-unknown-linux-gnu".to_owned())
         );
         assert_eq!(
-            explicit_compilation_target(&words(&[
-                "run",
-                "--",
-                "--target",
-                "aarch64-unknown-linux-gnu",
-            ])),
+            requested_compilation_target(
+                &words(&["run", "--", "--target", "aarch64-unknown-linux-gnu"]),
+                None,
+            ),
             None
+        );
+    }
+
+    #[test]
+    fn the_environment_target_applies_only_without_a_command_line_target() {
+        check_the_environment_target_applies_only_without_a_command_line_target();
+    }
+
+    fn check_the_environment_target_applies_only_without_a_command_line_target() {
+        let environment = Some(std::ffi::OsStr::new("aarch64-unknown-linux-gnu"));
+        assert_eq!(
+            requested_compilation_target(&words(&["build"]), environment),
+            Some("aarch64-unknown-linux-gnu".to_owned())
+        );
+        assert_eq!(
+            requested_compilation_target(
+                &words(&["build", "--target", "x86_64-unknown-linux-gnu"]),
+                environment,
+            ),
+            Some("x86_64-unknown-linux-gnu".to_owned())
+        );
+        assert_eq!(
+            requested_compilation_target(
+                &words(&["run", "--", "--target", "x86_64-unknown-linux-gnu"]),
+                environment,
+            ),
+            Some("aarch64-unknown-linux-gnu".to_owned())
+        );
+        assert_eq!(
+            requested_compilation_target(&words(&["build"]), Some(std::ffi::OsStr::new(""))),
+            Some(String::new())
         );
     }
 
