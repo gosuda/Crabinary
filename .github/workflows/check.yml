@@ -220,6 +220,16 @@ jobs:
           tar -xJf "$tmp_dir/wasmtime.tar.xz" -C "$tmp_dir" wasmtime-v52.0.1-x86_64-linux/wasmtime
           install -m 0755 "$tmp_dir/wasmtime-v52.0.1-x86_64-linux/wasmtime" "$HOME/.local/bin/wasmtime"
           [ "$(wasmtime --version)" = "wasmtime 52.0.1 (f2806c6e8 2026-12-22)" ]
+      - name: "Install i686 Linux multilib"
+        run: |
+          set -eu
+          sudo apt-get update -qq
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends gcc-multilib
+          tmp_dir=$(mktemp -d)
+          trap 'rm -rf "$tmp_dir"' EXIT
+          printf 'int main(void) { return 0; }\n' > "$tmp_dir/probe.c"
+          cc -m32 "$tmp_dir/probe.c" -o "$tmp_dir/probe"
+          "$tmp_dir/probe"
       - name: "Restore target cache"
         if: "github.event_name == 'pull_request'"
         uses: "actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9" # v6.1.0
@@ -307,6 +317,12 @@ jobs:
           done > "$fixture/.cargo/config.toml"
           cd "$fixture"
           artifacts="$fixture/artifacts"
+          assert_i686_executable() {
+            [ -x "$1" ] || return 1
+            [ "$(od -An -tx1 -N4 "$1" | tr -d ' \n')" = "7f454c46" ] || return 1
+            [ "$(od -An -tx1 -j4 -N1 "$1" | tr -d ' \n')" = "01" ] || return 1
+            [ "$(od -An -tx1 -j18 -N2 "$1" | tr -d ' \n')" = "0300" ]
+          }
           for target in $COMPILATION_TARGETS; do
             echo "crab check $target"
             env CARGO="$sysroot/bin/cargo" "$repo/scripts/offline" "$repo/target/debug/crab" check --target "$target"
@@ -340,6 +356,22 @@ jobs:
           executable=target/x86_64-unknown-linux-gnu/debug/crossprobe
           [ -x "$executable" ] || { echo "failed: no native Linux target executable" >&2; exit 1; }
           grep -q '^ok$' "$run_output" || { echo "failed: native Linux target run output" >&2; exit 1; }
+          echo "crab build i686-unknown-linux-gnu"
+          env CARGO="$sysroot/bin/cargo" "$repo/scripts/offline" "$repo/target/debug/crab" build --target i686-unknown-linux-gnu
+          i686_executable=target/i686-unknown-linux-gnu/debug/crossprobe
+          assert_i686_executable "$i686_executable" || { echo "failed: invalid i686 Linux target executable" >&2; exit 1; }
+          rm -rf target/i686-unknown-linux-gnu
+          echo "crab run i686-unknown-linux-gnu"
+          i686_output="$fixture/i686-run-output"
+          if env CARGO="$sysroot/bin/cargo" "$repo/scripts/offline" "$repo/target/debug/crab" run --target i686-unknown-linux-gnu >"$i686_output" 2>&1; then
+            cat "$i686_output"
+          else
+            cat "$i686_output" >&2
+            echo "failed: i686 Linux target run" >&2
+            exit 1
+          fi
+          grep -q '^ok$' "$i686_output" || { echo "failed: i686 Linux target run output" >&2; exit 1; }
+          assert_i686_executable "$i686_executable" || { echo "failed: no i686 Linux target executable" >&2; exit 1; }
           for target in wasm32-wasip1 wasm32-wasip2 wasm32-wasip3; do
             echo "crab run $target"
             wasi_output="$fixture/wasi-run-output-$target"
