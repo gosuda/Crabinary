@@ -226,6 +226,7 @@ jobs:
           sudo apt-get update -qq
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends gcc-multilib
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends gcc-arm-linux-gnueabihf libc6-dev-armhf-cross
           tmp_dir=$(mktemp -d)
           trap 'rm -rf "$tmp_dir"' EXIT
           printf 'int main(void) { return 0; }\n' > "$tmp_dir/probe.c"
@@ -233,6 +234,8 @@ jobs:
           "$tmp_dir/probe-i686"
           aarch64-linux-gnu-gcc "$tmp_dir/probe.c" -o "$tmp_dir/probe-aarch64"
           qemu-aarch64 -L /usr/aarch64-linux-gnu "$tmp_dir/probe-aarch64"
+          arm-linux-gnueabihf-gcc "$tmp_dir/probe.c" -o "$tmp_dir/probe-armv7"
+          qemu-arm -L /usr/arm-linux-gnueabihf "$tmp_dir/probe-armv7"
       - name: "Restore target cache"
         if: "github.event_name == 'pull_request'"
         uses: "actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9" # v6.1.0
@@ -323,10 +326,19 @@ jobs:
           exec qemu-aarch64 -L /usr/aarch64-linux-gnu "$@"
           EOF
           chmod +x "$fixture/run-aarch64"
+          cat > "$fixture/run-armv7" <<'EOF'
+          #!/bin/sh
+          if [ -n "${CRAB_ARMV7_RUNNER_PROOF:-}" ]; then
+            printf '%s\n' "$1" > "$CRAB_ARMV7_RUNNER_PROOF"
+          fi
+          exec qemu-arm -L /usr/arm-linux-gnueabihf "$@"
+          EOF
+          chmod +x "$fixture/run-armv7"
           for target in wasm32-wasip1 wasm32-wasip2 wasm32-wasip3; do
             printf '[target.%s]\nrunner = "%s/run-wasi"\n\n' "$target" "$fixture"
           done > "$fixture/.cargo/config.toml"
           printf '[target.aarch64-unknown-linux-gnu]\nlinker = "aarch64-linux-gnu-gcc"\nrunner = "%s/run-aarch64"\n\n' "$fixture" >> "$fixture/.cargo/config.toml"
+          printf '[target.armv7-unknown-linux-gnueabihf]\nlinker = "arm-linux-gnueabihf-gcc"\nrunner = "%s/run-armv7"\n\n' "$fixture" >> "$fixture/.cargo/config.toml"
           cd "$fixture"
           artifacts="$fixture/artifacts"
           assert_elf_executable() {
@@ -404,6 +416,26 @@ jobs:
           assert_elf_executable "$aarch64_executable" 02 b700 || { echo "failed: no AArch64 Linux target executable" >&2; exit 1; }
           [ -s "$aarch64_proof" ] || { echo "failed: AArch64 runner did not start" >&2; exit 1; }
           [ "$(cat "$aarch64_proof")" = "target/aarch64-unknown-linux-gnu/debug/crossprobe" ] || { echo "failed: AArch64 runner target artifact" >&2; exit 1; }
+          echo "crab build armv7-unknown-linux-gnueabihf"
+          env CARGO="$sysroot/bin/cargo" "$repo/scripts/offline" "$repo/target/debug/crab" build --target armv7-unknown-linux-gnueabihf
+          armv7_executable=target/armv7-unknown-linux-gnueabihf/debug/crossprobe
+          assert_elf_executable "$armv7_executable" 01 2800 || { echo "failed: invalid ARMv7 Linux target executable" >&2; exit 1; }
+          rm -rf target/armv7-unknown-linux-gnueabihf
+          echo "crab run armv7-unknown-linux-gnueabihf"
+          armv7_output="$fixture/armv7-run-output"
+          armv7_proof="$fixture/armv7-runner-proof"
+          rm -f "$armv7_proof"
+          if env CARGO="$sysroot/bin/cargo" CRAB_ARMV7_RUNNER_PROOF="$armv7_proof" "$repo/scripts/offline" "$repo/target/debug/crab" run --target armv7-unknown-linux-gnueabihf >"$armv7_output" 2>&1; then
+            cat "$armv7_output"
+          else
+            cat "$armv7_output" >&2
+            echo "failed: ARMv7 Linux target run" >&2
+            exit 1
+          fi
+          grep -q '^ok$' "$armv7_output" || { echo "failed: ARMv7 Linux target run output" >&2; exit 1; }
+          assert_elf_executable "$armv7_executable" 01 2800 || { echo "failed: no ARMv7 Linux target executable" >&2; exit 1; }
+          [ -s "$armv7_proof" ] || { echo "failed: ARMv7 runner did not start" >&2; exit 1; }
+          [ "$(cat "$armv7_proof")" = "target/armv7-unknown-linux-gnueabihf/debug/crossprobe" ] || { echo "failed: ARMv7 runner target artifact" >&2; exit 1; }
           for target in wasm32-wasip1 wasm32-wasip2 wasm32-wasip3; do
             echo "crab run $target"
             wasi_output="$fixture/wasi-run-output-$target"
