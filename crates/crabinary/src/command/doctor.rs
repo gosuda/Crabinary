@@ -137,11 +137,8 @@ fn check_tools(report: &mut Report) {
             State::present(artifact::executable_on_path(tool).is_some()),
         );
     }
-    let search_path = std::env::var_os("PATH");
     for tool in ["timeout", "readelf", "jq"] {
-        let line = search_path
-            .as_deref()
-            .and_then(|path| readiness::tool_version_line_in_path(tool, path));
+        let line = readiness::tool_version_line(tool);
         let passed = line
             .as_deref()
             .is_some_and(|line| tool != "jq" || jq_is_recent(line));
