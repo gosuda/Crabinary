@@ -49,6 +49,7 @@ pub(crate) fn search_paths(
     dependency_outputs: &BTreeSet<PathBuf>,
     sysroot_target_libdir: &Path,
     inherited: Option<&OsStr>,
+    fallback_dirs: impl IntoIterator<Item = PathBuf>,
 ) -> Vec<PathBuf> {
     let native: BTreeSet<PathBuf> = native.into_iter().collect();
     let mut paths: Vec<PathBuf> = native
@@ -67,10 +68,14 @@ pub(crate) fn search_paths(
         .into_iter()
         .flatten()
         .collect();
+    let inherited_empty = inherited.is_empty();
     if inherited.starts_with(&paths) {
         inherited
     } else {
         paths.extend(inherited);
+        if inherited_empty {
+            paths.extend(fallback_dirs);
+        }
         paths
     }
 }
@@ -170,7 +175,8 @@ mod tests {
                 &root,
                 &dependencies,
                 &generated[3],
-                Some(OsStr::new("/inherited"))
+                Some(OsStr::new("/inherited")),
+                []
             ),
             [generated.clone(), vec!["/inherited".into()]].concat()
         );
@@ -181,9 +187,46 @@ mod tests {
                 &root,
                 &dependencies,
                 &generated[3],
-                Some(&inherited_text)
+                Some(&inherited_text),
+                []
             ),
             inherited
+        );
+    }
+
+    #[test]
+    fn fallback_dirs_apply_only_to_an_empty_inherited_library_path() {
+        check_fallback_dirs_apply_only_to_an_empty_inherited_library_path();
+    }
+
+    fn check_fallback_dirs_apply_only_to_an_empty_inherited_library_path() {
+        let root = PathBuf::from("/target/debug");
+        let native = PathBuf::from("/target/debug/build/pkg/hash/out");
+        let sysroot = PathBuf::from("/pin/lib/rustlib/x86_64-unknown-linux-gnu/lib");
+        let generated = vec![native.clone(), root.clone(), sysroot.clone()];
+        let fallback = PathBuf::from("/fallback");
+
+        assert_eq!(
+            search_paths(
+                [native.clone()],
+                &root,
+                &BTreeSet::new(),
+                &sysroot,
+                None,
+                [fallback.clone()]
+            ),
+            [generated.clone(), vec![fallback.clone()]].concat()
+        );
+        assert_eq!(
+            search_paths(
+                [native],
+                &root,
+                &BTreeSet::new(),
+                &sysroot,
+                Some(OsStr::new("/inherited")),
+                [fallback]
+            ),
+            [generated, vec!["/inherited".into()]].concat()
         );
     }
 

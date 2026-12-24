@@ -20,6 +20,44 @@ pub const DYNAMIC_LIBRARY_EXTENSION: &str = ".dylib";
 #[cfg(target_os = "windows")]
 pub const DYNAMIC_LIBRARY_EXTENSION: &str = ".dll";
 
+/// The environment variable Cargo uses for dynamic-library search paths on this host.
+#[cfg(all(unix, not(target_os = "macos")))]
+pub const DYNAMIC_LIBRARY_PATH_VARIABLE: &str = "LD_LIBRARY_PATH";
+/// The environment variable Cargo uses for dynamic-library search paths on this host.
+///
+/// The fallback variable does not override a library's install path and avoids
+/// the system dynamic-library lookup cost of `DYLD_LIBRARY_PATH`.
+#[cfg(target_os = "macos")]
+pub const DYNAMIC_LIBRARY_PATH_VARIABLE: &str = "DYLD_FALLBACK_LIBRARY_PATH";
+/// The environment variable Cargo uses for dynamic-library search paths on this host.
+#[cfg(windows)]
+pub const DYNAMIC_LIBRARY_PATH_VARIABLE: &str = "PATH";
+
+/// The loader default directories preserved when Cargo sets an empty macOS fallback path.
+#[must_use]
+pub fn dynamic_library_fallback_dirs() -> Vec<PathBuf> {
+    let home = std::env::var_os("HOME");
+    dynamic_library_fallback_dirs_in(home.as_deref().map(Path::new))
+}
+
+fn dynamic_library_fallback_dirs_in(home: Option<&Path>) -> Vec<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let mut dirs = Vec::new();
+        if let Some(home) = home {
+            dirs.push(home.join("lib"));
+        }
+        dirs.push(PathBuf::from("/usr/local/lib"));
+        dirs.push(PathBuf::from("/usr/lib"));
+        dirs
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = home;
+        Vec::new()
+    }
+}
+
 /// The file-name prefix of the pinned compiler driver library.
 #[must_use]
 pub fn pinned_driver_prefix() -> String {
@@ -171,6 +209,42 @@ mod tests {
         assert_eq!(DYNAMIC_LIBRARY_EXTENSION, ".dylib");
         #[cfg(target_os = "windows")]
         assert_eq!(DYNAMIC_LIBRARY_EXTENSION, ".dll");
+    }
+
+    #[test]
+    fn dynamic_library_path_variable_matches_cargo_host_rules() {
+        check_dynamic_library_path_variable_matches_cargo_host_rules();
+    }
+
+    fn check_dynamic_library_path_variable_matches_cargo_host_rules() {
+        #[cfg(target_os = "linux")]
+        assert_eq!(DYNAMIC_LIBRARY_PATH_VARIABLE, "LD_LIBRARY_PATH");
+        #[cfg(target_os = "macos")]
+        assert_eq!(DYNAMIC_LIBRARY_PATH_VARIABLE, "DYLD_FALLBACK_LIBRARY_PATH");
+        #[cfg(windows)]
+        assert_eq!(DYNAMIC_LIBRARY_PATH_VARIABLE, "PATH");
+    }
+
+    #[test]
+    fn dynamic_library_fallback_dirs_match_the_host_loader_rules() {
+        check_dynamic_library_fallback_dirs_match_the_host_loader_rules();
+    }
+
+    fn check_dynamic_library_fallback_dirs_match_the_host_loader_rules() {
+        #[cfg(target_os = "macos")]
+        assert_eq!(
+            dynamic_library_fallback_dirs_in(Some(Path::new("/home/user"))),
+            [
+                PathBuf::from("/home/user/lib"),
+                PathBuf::from("/usr/local/lib"),
+                PathBuf::from("/usr/lib")
+            ]
+        );
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(
+            dynamic_library_fallback_dirs_in(Some(Path::new("/home/user"))),
+            Vec::<PathBuf>::new()
+        );
     }
 
     #[test]

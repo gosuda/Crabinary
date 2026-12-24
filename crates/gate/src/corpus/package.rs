@@ -189,5 +189,6 @@ pub(super) fn library_path(
         &dependencies,
         pin_libraries,
         inherited,
+        platform::artifact::dynamic_library_fallback_dirs(),
     ))
 }
