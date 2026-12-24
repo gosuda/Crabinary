@@ -22,8 +22,11 @@ pub mod key;
 pub mod restart;
 
 pub use error::StoreError;
+
+#[cfg(test)]
+mod test_codec;
 pub use key::{RecordKey, RecordKind, s1_unit_key};
-pub use restart::{CapabilityMiss, digest_of, sort_entries, sources_match};
+pub use restart::{CapabilityMiss, PathCodec, digest_of, sort_entries, sources_match};
 
 use receipt::digest::Digest;
 use std::fs::File;
@@ -38,15 +41,17 @@ const HEADER_LEN: usize = 5 + 1 + 8;
 /// Records live below `instance/` and `restart/`; per-key lock files live
 /// below `locks/` and are never the record file itself.
 #[derive(Clone, Debug)]
-pub struct Store {
+pub struct Store<'a> {
     root: PathBuf,
+    path_codec: &'a dyn PathCodec,
 }
 
-impl Store {
-    /// A store below `root`. Directories are created on publication.
+impl<'a> Store<'a> {
+    /// A store below `root` using `path_codec` for restart source paths.
+    /// Directories are created on publication.
     #[must_use]
-    pub fn new(root: PathBuf) -> Store {
-        Store { root }
+    pub fn new(root: PathBuf, path_codec: &'a dyn PathCodec) -> Store<'a> {
+        Store { root, path_codec }
     }
 
     /// The store root directory.
@@ -110,7 +115,7 @@ impl Store {
         let path = self.restart_path(key)?;
         match read_verified(&path, key)? {
             None => Ok(None),
-            Some(payload) => match restart::decode(&payload) {
+            Some(payload) => match restart::decode(&payload, self.path_codec) {
                 Some(entries)
                     if entries
                         .iter()
@@ -150,8 +155,8 @@ impl Store {
             Err(error) => return Err(error),
         };
         entries.push(entry);
-        sort_entries(&mut entries);
-        self.publish_locked(key, &restart::encode(&entries))?;
+        sort_entries(&mut entries, self.path_codec);
+        self.publish_locked(key, &restart::encode(&entries, self.path_codec))?;
         Ok(entries)
     }
 

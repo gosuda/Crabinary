@@ -4,7 +4,7 @@ use crate::scan_floor::names::seeds;
 
 const RECEIPT: &str = "crates/receipt/src/lib.rs";
 
-const SEEDS: [(&str, &str, &str); 27] = [
+const SEEDS: [(&str, &str, &str); 28] = [
     ("unsafe", RECEIPT, "fn f() { unsafe { g() } }\n"),
     ("ignore", RECEIPT, "#[ignore]\nfn f() {}\n"),
     ("proptest-config", RECEIPT, seeds::CASE_LITERAL),
@@ -100,13 +100,18 @@ const SEEDS: [(&str, &str, &str); 27] = [
         "use std::os::unix::fs::OpenOptionsExt;\n",
     ),
     (
-        "receipt-os-string",
+        "os-string",
         "crates/receipt/src/request.rs",
         "use std::os::unix::ffi::OsStrExt;\n",
     ),
+    (
+        "os-string",
+        "crates/store/src/restart.rs",
+        "use std::os::unix::ffi::OsStringExt;\n",
+    ),
 ];
 
-const PERMITTED: [(&str, &str); 21] = [
+const PERMITTED: [(&str, &str); 22] = [
     (
         RECEIPT,
         "#[cfg(test)]\nmod tests { fn f() { Grant::parse(t, p, e); CandidateView::new(a); } }\n",
@@ -181,6 +186,10 @@ const PERMITTED: [(&str, &str); 21] = [
     (
         "crates/receipt/src/request.rs",
         "fn f(value: &std::ffi::OsStr) { value.as_encoded_bytes(); }\n",
+    ),
+    (
+        "crates/platform/src/fs/path_encoding.rs",
+        "use std::os::unix::ffi::OsStringExt;\n",
     ),
 ];
 

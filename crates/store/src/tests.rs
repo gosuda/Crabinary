@@ -1,15 +1,16 @@
 use super::{RecordKey, RecordKind, Store};
 use crate::restart::CapabilityMiss;
+use crate::test_codec::TEST_PATH_CODEC;
 use proptest::prelude::*;
 use receipt::digest::Digest;
 use receipt::keys::UnitKey;
 use std::path::PathBuf;
 
-fn temp_store(tag: &str) -> (Store, PathBuf) {
+fn temp_store(tag: &str) -> (Store<'static>, PathBuf) {
     let root =
         std::env::temp_dir().join(format!("crabinary-store-test-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
-    (Store::new(root.clone()), root)
+    (Store::new(root.clone(), &TEST_PATH_CODEC), root)
 }
 
 fn miss(unit: &UnitKey, capability: &str, source: &str) -> CapabilityMiss {
