@@ -1,7 +1,11 @@
 //! Host filesystem primitives.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+
+mod temporary;
+
+pub use temporary::{set_child_temporary_root, temporary_root};
 
 /// Marks `path` executable on this host.
 ///
@@ -116,47 +120,6 @@ pub fn null_device() -> &'static Path {
     }
 }
 
-/// The absolute host directory below which callers create temporary descendants.
-///
-/// An absolute host temporary-directory setting is preserved. On Unix a
-/// relative setting falls back to a fixed host root because a relative value
-/// would resolve differently in a child with another working directory. Other
-/// hosts resolve a relative value by their own path rules.
-///
-/// # Errors
-///
-/// Returns the host error when a relative non-Unix temporary directory cannot
-/// be made absolute.
-pub fn temporary_root() -> io::Result<PathBuf> {
-    let base = std::env::temp_dir();
-    if base.is_absolute() {
-        return Ok(base);
-    }
-    #[cfg(unix)]
-    {
-        Ok(relative_temporary_root(&base))
-    }
-    #[cfg(not(unix))]
-    {
-        relative_temporary_root(&base)
-    }
-}
-
-#[cfg(unix)]
-fn relative_temporary_root(base: &Path) -> PathBuf {
-    let _ = base;
-    #[cfg(target_os = "android")]
-    let root = "/data/local/tmp";
-    #[cfg(not(target_os = "android"))]
-    let root = "/tmp";
-    PathBuf::from(root)
-}
-
-#[cfg(not(unix))]
-fn relative_temporary_root(base: &Path) -> io::Result<PathBuf> {
-    std::path::absolute(base)
-}
-
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
@@ -165,7 +128,7 @@ mod tests {
     #[cfg(unix)]
     use super::{make_directory_private, mark_executable, symlink};
 
-    use super::{null_device, temporary_root};
+    use super::{null_device, set_child_temporary_root, temporary_root};
 
     #[test]
     fn the_public_temporary_root_is_absolute() {
@@ -215,14 +178,14 @@ mod tests {
 
     #[cfg(unix)]
     fn probe_temporary_root(setting: &Path) -> String {
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
             .arg("fs::tests::the_temporary_root_preserves_absolute_settings_and_never_leaks_relative_ones")
             .arg("--exact")
             .arg("--nocapture")
-            .env("TMPDIR", setting)
-            .env("PLATFORM_TEMPORARY_ROOT_PROBE", "1")
-            .output()
-            .unwrap();
+            .env("PLATFORM_TEMPORARY_ROOT_PROBE", "1");
+        set_child_temporary_root(&mut command, setting).unwrap();
+        let output = command.output().unwrap();
         assert!(output.status.success());
         let stdout = String::from_utf8(output.stdout).unwrap();
         let root = stdout

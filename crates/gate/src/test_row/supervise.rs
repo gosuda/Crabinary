@@ -109,10 +109,10 @@ fn launch_command(
         .current_dir(exe.manifest_dir())
         .env_remove("CRABINARY_TEST_EXECUTABLE")
         .envs(exe.env.iter().map(|(name, value)| (name, value)))
-        .env("TMPDIR", run_dir)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    platform::fs::set_child_temporary_root(&mut command, run_dir).map_err(|_| tool())?;
     platform::process::isolate_child(&mut command).map_err(|_| tool())?;
     for (name, value) in exe.bin_env() {
         command.env(name, value);
