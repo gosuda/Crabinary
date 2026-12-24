@@ -12,21 +12,27 @@ const REMOVED_VARIABLES: [&str; 6] = [
     "CRABINARY_REQUEST_POLICY",
 ];
 
-/// The compilation target requested by Cargo's command line or
+/// The compilation targets requested by Cargo's command line or
 /// `CARGO_BUILD_TARGET` environment variable. The command line wins.
 #[must_use]
-pub fn requested_compilation_target(
+pub fn requested_compilation_targets(
     args: &[OsString],
     environment_target: Option<&OsStr>,
-) -> Option<String> {
-    explicit_compilation_target(args)
-        .or_else(|| environment_target.map(|target| target.to_string_lossy().into_owned()))
+) -> Vec<String> {
+    let targets = explicit_compilation_targets(args);
+    if !targets.is_empty() {
+        return targets;
+    }
+    environment_target
+        .map(|target| target.to_string_lossy().into_owned())
+        .into_iter()
+        .collect()
 }
 
-/// The explicitly requested compilation target, if one appears before `--`.
+/// The explicitly requested compilation targets before `--`, in command-line order.
 #[must_use]
-pub fn explicit_compilation_target(args: &[OsString]) -> Option<String> {
-    let mut target = None;
+fn explicit_compilation_targets(args: &[OsString]) -> Vec<String> {
+    let mut targets = Vec::new();
     let mut index = 0;
     while index < args.len() {
         let word = args[index].to_str();
@@ -34,16 +40,20 @@ pub fn explicit_compilation_target(args: &[OsString]) -> Option<String> {
             break;
         }
         if word == Some("--target") {
-            target = args.get(index + 1).and_then(|value| value.to_str());
+            targets.extend(
+                args.get(index + 1)
+                    .and_then(|value| value.to_str())
+                    .map(str::to_owned),
+            );
             index += 2;
             continue;
         }
         if let Some(value) = word.and_then(|word| word.strip_prefix("--target=")) {
-            target = Some(value);
+            targets.push(value.to_owned());
         }
         index += 1;
     }
-    target.map(str::to_owned)
+    targets
 }
 
 /// Whether `target` is one compilation-target row of the D61 matrix.
@@ -100,28 +110,31 @@ pub fn run(args: &[OsString], policy: Option<&str>) -> std::io::Result<u8> {
 mod tests {
     use std::ffi::OsString;
 
-    use super::requested_compilation_target;
+    use super::requested_compilation_targets;
 
     fn words(words: &[&str]) -> Vec<OsString> {
         words.iter().map(OsString::from).collect()
     }
 
     #[test]
-    fn the_command_line_target_is_the_last_target_before_double_dash() {
-        check_the_command_line_target_is_the_last_target_before_double_dash();
+    fn command_line_targets_keep_their_order_before_double_dash() {
+        check_command_line_targets_keep_their_order_before_double_dash();
     }
 
-    fn check_the_command_line_target_is_the_last_target_before_double_dash() {
-        assert_eq!(requested_compilation_target(&words(&["build"]), None), None);
+    fn check_command_line_targets_keep_their_order_before_double_dash() {
         assert_eq!(
-            requested_compilation_target(
+            requested_compilation_targets(&words(&["build"]), None),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            requested_compilation_targets(
                 &words(&["build", "--target", "aarch64-unknown-linux-gnu"]),
                 None,
             ),
-            Some("aarch64-unknown-linux-gnu".to_owned())
+            ["aarch64-unknown-linux-gnu".to_owned()]
         );
         assert_eq!(
-            requested_compilation_target(
+            requested_compilation_targets(
                 &words(&[
                     "build",
                     "--target=x86_64-unknown-linux-gnu",
@@ -130,14 +143,17 @@ mod tests {
                 ]),
                 None,
             ),
-            Some("aarch64-unknown-linux-gnu".to_owned())
+            [
+                "x86_64-unknown-linux-gnu".to_owned(),
+                "aarch64-unknown-linux-gnu".to_owned(),
+            ]
         );
         assert_eq!(
-            requested_compilation_target(
+            requested_compilation_targets(
                 &words(&["run", "--", "--target", "aarch64-unknown-linux-gnu"]),
                 None,
             ),
-            None
+            Vec::<String>::new()
         );
     }
 
@@ -149,26 +165,26 @@ mod tests {
     fn check_the_environment_target_applies_only_without_a_command_line_target() {
         let environment = Some(std::ffi::OsStr::new("aarch64-unknown-linux-gnu"));
         assert_eq!(
-            requested_compilation_target(&words(&["build"]), environment),
-            Some("aarch64-unknown-linux-gnu".to_owned())
+            requested_compilation_targets(&words(&["build"]), environment),
+            ["aarch64-unknown-linux-gnu".to_owned()]
         );
         assert_eq!(
-            requested_compilation_target(
+            requested_compilation_targets(
                 &words(&["build", "--target", "x86_64-unknown-linux-gnu"]),
                 environment,
             ),
-            Some("x86_64-unknown-linux-gnu".to_owned())
+            ["x86_64-unknown-linux-gnu".to_owned()]
         );
         assert_eq!(
-            requested_compilation_target(
+            requested_compilation_targets(
                 &words(&["run", "--", "--target", "x86_64-unknown-linux-gnu"]),
                 environment,
             ),
-            Some("aarch64-unknown-linux-gnu".to_owned())
+            ["aarch64-unknown-linux-gnu".to_owned()]
         );
         assert_eq!(
-            requested_compilation_target(&words(&["build"]), Some(std::ffi::OsStr::new(""))),
-            Some(String::new())
+            requested_compilation_targets(&words(&["build"]), Some(std::ffi::OsStr::new(""))),
+            [String::new()]
         );
     }
 
