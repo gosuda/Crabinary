@@ -103,6 +103,19 @@ pub fn symlink(original: &Path, link: &Path) -> io::Result<()> {
     ))
 }
 
+/// The host device that discards writes and yields end-of-file on reads.
+#[must_use]
+pub fn null_device() -> &'static Path {
+    #[cfg(unix)]
+    {
+        Path::new("/dev/null")
+    }
+    #[cfg(windows)]
+    {
+        Path::new("NUL")
+    }
+}
+
 /// The absolute host directory below which callers create temporary descendants.
 ///
 /// An absolute host temporary-directory setting is preserved. On Unix a
@@ -152,7 +165,7 @@ mod tests {
     #[cfg(unix)]
     use super::{make_directory_private, mark_executable, symlink};
 
-    use super::temporary_root;
+    use super::{null_device, temporary_root};
 
     #[test]
     fn the_public_temporary_root_is_absolute() {
@@ -217,6 +230,17 @@ mod tests {
             .find_map(|line| line.strip_prefix("root="))
             .unwrap();
         root.to_owned()
+    }
+
+    #[test]
+    fn the_null_device_discards_writes_and_stays_empty() {
+        check_the_null_device_discards_writes_and_stays_empty();
+    }
+
+    fn check_the_null_device_discards_writes_and_stays_empty() {
+        assert_eq!(std::fs::read(null_device()).unwrap(), b"");
+        std::fs::write(null_device(), b"discarded").unwrap();
+        assert_eq!(std::fs::read(null_device()).unwrap(), b"");
     }
 
     #[cfg(unix)]

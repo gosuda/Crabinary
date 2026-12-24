@@ -62,7 +62,7 @@ impl Repo {
         let mut command = Command::new("git");
         scrub_git_env(&mut command);
         let status = command
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .env("GIT_CONFIG_GLOBAL", platform::fs::null_device())
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .arg("-C")
             .arg(self.path())
@@ -71,9 +71,12 @@ impl Repo {
                 "-c",
                 "commit.gpgsign=false",
                 "-c",
-                "core.hooksPath=/dev/null",
+                &format!("core.hooksPath={}", platform::fs::null_device().display()),
                 "-c",
-                "core.excludesFile=/dev/null",
+                &format!(
+                    "core.excludesFile={}",
+                    platform::fs::null_device().display()
+                ),
             ])
             .args(args)
             .status();

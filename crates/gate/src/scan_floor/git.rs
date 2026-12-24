@@ -16,17 +16,14 @@ pub(super) fn run(root: &Path, args: &[&str]) -> Result<String, Failure> {
             command.env_remove(&name);
         }
     }
+    let null_device = platform::fs::null_device();
+    let excludes = format!("core.excludesFile={}", null_device.display());
     let output = command
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", null_device)
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .arg("-C")
         .arg(root)
-        .args([
-            "-c",
-            "core.quotepath=off",
-            "-c",
-            "core.excludesFile=/dev/null",
-        ])
+        .args(["-c", "core.quotepath=off", "-c", excludes.as_str()])
         .args(args)
         .output()
         .map_err(|error| failure(error.to_string()))?;
