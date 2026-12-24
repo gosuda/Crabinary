@@ -12,7 +12,6 @@ use receipt::keys::Pin;
 #[path = "src/binding_inputs.rs"]
 mod binding_inputs;
 
-const TOOLCHAIN: &str = "toolchains/1.100.1-x86_64-unknown-linux-gnu";
 const CORPUS: &str = "../gate/corpus";
 
 fn variable(name: &str) -> Result<PathBuf, String> {
@@ -21,16 +20,14 @@ fn variable(name: &str) -> Result<PathBuf, String> {
 }
 
 fn toolchain() -> Result<PathBuf, String> {
-    let home = match variable("RUSTUP_HOME") {
-        Ok(home) => home,
-        Err(_) => variable("HOME")?.join(".rustup"),
-    };
-    Ok(home.join(TOOLCHAIN))
+    let home =
+        platform::host::rustup_home().ok_or_else(|| "rustup home is unavailable".to_owned())?;
+    Ok(platform::host::pin_in(home))
 }
 
 /// The pin digest: the SHA-256 of the output of `PIN/bin/rustc -vV`.
 fn pin_digest() -> Result<Digest, String> {
-    let rustc = toolchain()?.join("bin/rustc");
+    let rustc = platform::artifact::toolchain_executable(&toolchain()?, "rustc");
     let output = Command::new(&rustc)
         .arg("-vV")
         .output()
@@ -145,6 +142,7 @@ fn main() -> Result<(), String> {
     }
     println!("cargo:rerun-if-env-changed=RUSTUP_HOME");
     println!("cargo:rerun-if-env-changed=HOME");
+    println!("cargo:rerun-if-env-changed=USERPROFILE");
     println!("cargo:rerun-if-env-changed=CRABINARY_ADAPTER_PATH");
     println!("cargo:rerun-if-changed=grants.json");
     let pin = pin_digest()?;

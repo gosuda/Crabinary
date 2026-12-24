@@ -84,8 +84,9 @@ fn write_package(repository: &Path, package: &Path) -> io::Result<()> {
         package.join("Cargo.toml"),
         format!(
             "[package]\nname = \"home-cache-probe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n\
-             [build-dependencies]\nreceipt = {{ path = \"{}\" }}\n",
-            repository.join("crates/receipt").display()
+             [build-dependencies]\nreceipt = {{ path = \"{}\" }}\nplatform = {{ path = \"{}\" }}\n",
+            repository.join("crates/receipt").display(),
+            repository.join("crates/platform").display()
         ),
     )
 }
@@ -120,16 +121,28 @@ fn write_fixture(root: &Path) -> io::Result<PathBuf> {
 }
 
 fn build(fixture: &Path, home: &Path) -> io::Result<Output> {
+    build_with_rustup_home(fixture, home, None)
+}
+
+fn build_with_rustup_home(
+    fixture: &Path,
+    home: &Path,
+    rustup_home: Option<&Path>,
+) -> io::Result<Output> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    Command::new(cargo)
+    let mut command = Command::new(cargo);
+    command
         .args(["build", "--offline"])
         .current_dir(fixture.join("crates/crabinary"))
         .env("HOME", home)
         .env("CARGO_NET_OFFLINE", "true")
         .env("CARGO_TARGET_DIR", fixture.join("target"))
         .env("RUSTC", real_rustc()?)
-        .env_remove("RUSTUP_HOME")
-        .output()
+        .env_remove("RUSTUP_HOME");
+    if let Some(rustup_home) = rustup_home {
+        command.env("RUSTUP_HOME", rustup_home);
+    }
+    command.output()
 }
 
 fn package_binding(package: &Path) -> io::Result<Option<PathBuf>> {
@@ -182,6 +195,25 @@ fn check_a_changed_home_rebuilds_the_embedded_pin() -> io::Result<()> {
         Digest::of(SECOND_VERSION).to_hex()
     );
     Ok(())
+}
+
+fn check_an_empty_rustup_home_falls_back_to_the_user_home() -> io::Result<()> {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let fixture = write_fixture(root)?;
+    let home = fake_home(root, "home", FIRST_VERSION)?;
+    let output = build_with_rustup_home(&fixture, &home, Some(Path::new("")))?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        pin_digest(&binding_text(&fixture)?)?,
+        Digest::of(FIRST_VERSION).to_hex()
+    );
+    Ok(())
+}
+
+#[test]
+fn an_empty_rustup_home_falls_back_to_the_user_home() -> io::Result<()> {
+    check_an_empty_rustup_home_falls_back_to_the_user_home()
 }
 
 #[test]
