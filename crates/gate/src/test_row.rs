@@ -230,7 +230,7 @@ struct Run {
     status: ExitStatus,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
-    left: Vec<i32>,
+    left: Vec<u32>,
 }
 
 impl Run {
