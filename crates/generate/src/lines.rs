@@ -5,11 +5,12 @@ use std::path::Path;
 use cranelift_codegen::CompiledCode;
 use cranelift_codegen::ir::MaybeRelSourceLoc;
 use gimli::write::{
-    Address, AttributeValue, DwarfUnit, FileId, LineProgram, LineString, RelocationTarget, Sections,
+    Address, AttributeValue, DwarfUnit, FileId, LineProgram, LineString, Range, RangeList,
+    RelocationTarget, Sections,
 };
 use gimli::{
-    DW_AT_comp_dir, DW_AT_high_pc, DW_AT_low_pc, DW_AT_name, Encoding, Format, LineEncoding,
-    SectionId,
+    DW_AT_comp_dir, DW_AT_high_pc, DW_AT_low_pc, DW_AT_name, DW_AT_ranges, Encoding, Format,
+    LineEncoding, SectionId,
 };
 use instance::body::Body;
 use instance::mir::SourceLoc;
@@ -20,10 +21,10 @@ use crate::lower::{Lowered, unsupported};
 use crate::object::ObjectBuilder;
 use crate::record::{RelocationRecord, SectionKind};
 
-/// The line rows of one function: its source positions, its code and the
+/// One emitted code section: its source positions, its code and the
 /// symbol that marks its first byte.
 #[derive(Clone, Copy)]
-pub(crate) struct LineInput<'a> {
+pub(crate) struct CodeSection<'a> {
     pub(crate) body: &'a Body,
     pub(crate) srclocs: &'a [SourceLoc],
     pub(crate) compiled: &'a CompiledCode,
@@ -73,10 +74,10 @@ fn add_row(program: &mut LineProgram, address: u64, file: FileId, loc: (u32, u32
     program.generate_row();
 }
 
-fn add_compiled_rows(program: &mut LineProgram, input: LineInput<'_>, files: &[FileId]) {
+fn add_compiled_rows(program: &mut LineProgram, section: &CodeSection<'_>, files: &[FileId]) {
     let mut emitted = false;
-    for source in input.compiled.buffer.get_srclocs_sorted() {
-        let Some(loc) = source_of(input.srclocs, source.loc) else {
+    for source in section.compiled.buffer.get_srclocs_sorted() {
+        let Some(loc) = source_of(section.srclocs, source.loc) else {
             continue;
         };
         let file = usize::try_from(loc.file)
@@ -95,7 +96,7 @@ fn add_compiled_rows(program: &mut LineProgram, input: LineInput<'_>, files: &[F
     if !emitted {
         add_row(program, 0, files[0], (1, 1));
     }
-    program.end_sequence(input.compiled.buffer.data().len() as u64);
+    program.end_sequence(section.compiled.buffer.data().len() as u64);
 }
 
 fn source_of(srclocs: &[SourceLoc], loc: MaybeRelSourceLoc) -> Option<SourceLoc> {
@@ -104,7 +105,12 @@ fn source_of(srclocs: &[SourceLoc], loc: MaybeRelSourceLoc) -> Option<SourceLoc>
     srclocs.get(index).copied()
 }
 
-fn program(input: LineInput<'_>, encoding: Encoding, source: &str, dir: &str) -> LineProgram {
+fn program(
+    sections: &[CodeSection<'_>],
+    encoding: Encoding,
+    source: &str,
+    dir: &str,
+) -> LineProgram {
     let mut program = LineProgram::new(
         encoding,
         LineEncoding::default(),
@@ -113,50 +119,79 @@ fn program(input: LineInput<'_>, encoding: Encoding, source: &str, dir: &str) ->
         LineString::String(source.as_bytes().to_vec()),
         None,
     );
-    let files = add_files(&mut program, &input.body.files);
-    program.begin_sequence(Some(Address::Symbol {
-        symbol: 0,
-        addend: 0,
-    }));
-    add_compiled_rows(&mut program, input, &files);
+    let files = add_files(&mut program, &sections[0].body.files);
+    for (index, section) in sections.iter().enumerate() {
+        program.begin_sequence(Some(Address::Symbol {
+            symbol: index,
+            addend: 0,
+        }));
+        add_compiled_rows(&mut program, section, &files);
+    }
     program
 }
 
-fn dwarf_unit(input: LineInput<'_>) -> DwarfUnit {
+fn dwarf_unit(sections: &[CodeSection<'_>]) -> DwarfUnit {
     let encoding = Encoding {
         format: Format::Dwarf32,
         version: 4,
         address_size: 8,
     };
-    let source = fallback_source(&input.body.files);
+    let source = fallback_source(&sections[0].body.files);
     let dir = compile_directory(&source);
-    let program = program(input, encoding, &source, &dir);
+    let program = program(sections, encoding, &source, &dir);
     let mut dwarf = DwarfUnit::new(encoding);
     let name = dwarf.strings.add(source.into_bytes());
     let dir = dwarf.strings.add(dir.into_bytes());
+    let ranges = if sections.len() == 1 {
+        None
+    } else {
+        Some(
+            dwarf.unit.ranges.add(RangeList(
+                sections
+                    .iter()
+                    .enumerate()
+                    .map(|(index, section)| Range::StartLength {
+                        begin: Address::Symbol {
+                            symbol: index,
+                            addend: 0,
+                        },
+                        length: section.compiled.buffer.data().len() as u64,
+                    })
+                    .collect(),
+            )),
+        )
+    };
     let root = dwarf.unit.root();
     let entry = dwarf.unit.get_mut(root);
     entry.set(DW_AT_name, AttributeValue::StringRef(name));
     entry.set(DW_AT_comp_dir, AttributeValue::StringRef(dir));
-    let start = Address::Symbol {
-        symbol: 0,
-        addend: 0,
-    };
-    entry.set(DW_AT_low_pc, AttributeValue::Address(start));
-    let length = input.compiled.buffer.data().len() as u64;
-    entry.set(DW_AT_high_pc, AttributeValue::Udata(length));
+    if let Some(ranges) = ranges {
+        entry.set(DW_AT_ranges, AttributeValue::RangeListRef(ranges));
+    } else {
+        let start = Address::Symbol {
+            symbol: 0,
+            addend: 0,
+        };
+        entry.set(DW_AT_low_pc, AttributeValue::Address(start));
+        let length = sections[0].compiled.buffer.data().len() as u64;
+        entry.set(DW_AT_high_pc, AttributeValue::Udata(length));
+    }
     dwarf.unit.line_program = program;
     dwarf
 }
 
-/// Adds the debug sections of one function with their relocations.
-pub(crate) fn append(object: &mut ObjectBuilder, input: LineInput<'_>) -> Lowered<()> {
-    let mut sections = Sections::new(RelocWriter::new());
-    dwarf_unit(input)
-        .write(&mut sections)
+/// Adds the debug sections of the emitted code sections with their relocations.
+pub(crate) fn append(object: &mut ObjectBuilder, sections: &[CodeSection<'_>]) -> Lowered<()> {
+    if sections.is_empty() {
+        return Ok(());
+    }
+    let functions: Vec<usize> = sections.iter().map(|section| section.function).collect();
+    let mut debug_sections = Sections::new(RelocWriter::new());
+    dwarf_unit(sections)
+        .write(&mut debug_sections)
         .map_err(|_| capability_for_generate_construct("line-info"))?;
     let mut written = Vec::new();
-    sections
+    debug_sections
         .for_each(|id, writer| {
             if !writer.data.slice().is_empty() {
                 written.push((id, writer.clone()));
@@ -169,7 +204,7 @@ pub(crate) fn append(object: &mut ObjectBuilder, input: LineInput<'_>) -> Lowere
         .map(|(id, writer)| add_section(object, *id, writer))
         .collect();
     for ((_, writer), (_, section, _)) in written.iter().zip(&labels) {
-        relocate(object, writer, *section, (&labels, input.function))?;
+        relocate(object, writer, *section, (&labels, &functions))?;
     }
     Ok(())
 }
@@ -193,11 +228,13 @@ fn relocate(
     object: &mut ObjectBuilder,
     writer: &RelocWriter,
     section: usize,
-    targets: (&[(SectionId, usize, usize)], usize),
+    targets: (&[(SectionId, usize, usize)], &[usize]),
 ) -> Lowered<()> {
     for relocation in &writer.relocations {
         let symbol = match relocation.target {
-            RelocationTarget::Symbol(_) => targets.1,
+            RelocationTarget::Symbol(index) => {
+                targets.1.get(index).copied().ok_or_else(unsupported)?
+            }
             RelocationTarget::Section(id) => section_label(targets.0, id)?,
         };
         object.relocate(RelocationRecord {

@@ -114,13 +114,12 @@ fn push_srcloc(locs: &mut Vec<SourceLoc>, loc: SourceLoc) {
     }
 }
 
-fn compile(
+fn compile_to_context(
     body: &Body,
     code: &Code,
     abis: AbiRecords,
     isa: &dyn TargetIsa,
-    debug_lines: bool,
-) -> Lowered<CodeRecord> {
+) -> Lowered<(Context, Vec<&'static str>, Vec<SourceLoc>)> {
     if abis.get(code.abi).ok_or_else(unsupported)?.variadic {
         return Err(capability_for_generate_construct("c-variadic-call"));
     }
@@ -149,6 +148,17 @@ fn compile(
     context
         .compile(isa, &mut ControlPlane::default())
         .map_err(|_| unsupported())?;
+    Ok((context, runtime, srclocs))
+}
+
+fn compile(
+    body: &Body,
+    code: &Code,
+    abis: AbiRecords,
+    isa: &dyn TargetIsa,
+    debug_lines: bool,
+) -> Lowered<CodeRecord> {
+    let (context, runtime, srclocs) = compile_to_context(body, code, abis, isa)?;
     let compiled = context.compiled_code().ok_or_else(unsupported)?;
     let lines = debug_lines.then_some(srclocs.as_slice());
     unit::function_record(
@@ -161,6 +171,53 @@ fn compile(
         },
         isa,
     )
+}
+
+#[cfg(test)]
+fn compile_one(
+    body: &Body,
+    abi: AbiRecords,
+    isa: &dyn TargetIsa,
+) -> Lowered<(Context, Vec<&'static str>, Vec<SourceLoc>)> {
+    match &body.kind {
+        BodyKind::Function(code) | BodyKind::Shim(code) => compile_to_context(body, code, abi, isa),
+        BodyKind::Static(_) => Err(unsupported()),
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn generate_many(
+    items: Vec<(InstanceBody, AbiRecords)>,
+    options: Options,
+) -> Lowered<CodeRecord> {
+    if items.is_empty() {
+        return Err(unsupported());
+    }
+    let mut bodies = Vec::with_capacity(items.len());
+    let mut abis = Vec::with_capacity(items.len());
+    for (body, abi) in items {
+        bodies.push(body.into_body());
+        abis.push(abi);
+    }
+    let first = bodies.first().ok_or_else(unsupported)?;
+    let isa = isa::target_isa(first, options)?;
+    let mut compiled_items = Vec::with_capacity(bodies.len());
+    for (body, abi) in bodies.iter().zip(abis) {
+        compiled_items.push(compile_one(body, abi, &*isa)?);
+    }
+    let mut functions = Vec::with_capacity(compiled_items.len());
+    for (body, (context, runtime, srclocs)) in bodies.iter().zip(&compiled_items) {
+        let compiled = context.compiled_code().ok_or_else(unsupported)?;
+        let lines = options.debug_lines.then_some(srclocs.as_slice());
+        functions.push(unit::Function {
+            body,
+            func: &context.func,
+            compiled,
+            runtime,
+            lines,
+        });
+    }
+    unit::functions_record(&functions, &*isa)
 }
 
 impl Lowerer<'_> {

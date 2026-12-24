@@ -13,7 +13,7 @@ use instance::mir::SourceLoc;
 use receipt::capability::capability_for_generate_construct;
 
 use super::{Lowered, unsupported};
-use crate::lines::LineInput;
+use crate::lines::CodeSection;
 use crate::object::ObjectBuilder;
 use crate::record::{
     CodeRecord, RelocKind, RelocationRecord, SectionKind, SymbolKind, SymbolLinkage, SymbolRecord,
@@ -210,20 +210,58 @@ pub(super) fn static_record(body: &Body, data: StaticData) -> Lowered<CodeRecord
 }
 
 pub(super) fn function_record(function: &Function<'_>, isa: &dyn TargetIsa) -> Lowered<CodeRecord> {
-    let body = function.body;
-    let compiled = function.compiled;
+    functions_record(std::slice::from_ref(function), isa)
+}
+
+pub(super) fn functions_record(
+    functions: &[Function<'_>],
+    isa: &dyn TargetIsa,
+) -> Lowered<CodeRecord> {
+    if functions.is_empty() {
+        return Err(unsupported());
+    }
     let mut object = ObjectBuilder::default();
-    let text = object.section(
-        section_name(body, ".text"),
-        SectionKind::Text,
-        TEXT_ALIGN,
-        compiled.code_buffer().to_vec(),
-    );
-    define(&mut object, body, SymbolKind::Function, text);
-    let label = object.label(".Lcrabinary_func".to_owned(), text);
-    let data = allocations(&mut object, body, None)?;
-    for reloc in compiled.buffer.relocs() {
-        let (symbol, kind) = referenced(&mut object, function, &data, reloc)?;
+    let mut line_sections = Vec::with_capacity(functions.len());
+    for (index, function) in functions.iter().enumerate() {
+        let body = function.body;
+        let compiled = function.compiled;
+        let text = object.section(
+            section_name(body, ".text"),
+            SectionKind::Text,
+            TEXT_ALIGN,
+            compiled.code_buffer().to_vec(),
+        );
+        define(&mut object, body, SymbolKind::Function, text);
+        let label_name = if functions.len() == 1 {
+            ".Lcrabinary_func".to_owned()
+        } else {
+            format!(".Lcrabinary_func_{index}")
+        };
+        let label = object.label(label_name, text);
+        let data = allocations(&mut object, body, None)?;
+        relocate_all(&mut object, function, &data, text)?;
+        crate::unwind::append(&mut object, isa, compiled, label)?;
+        if let Some(srclocs) = function.lines {
+            line_sections.push(CodeSection {
+                body,
+                srclocs,
+                compiled,
+                function: label,
+            });
+        }
+    }
+    crate::lines::append(&mut object, &line_sections)?;
+    Ok(object.finish())
+}
+
+fn relocate_all(
+    object: &mut ObjectBuilder,
+    function: &Function<'_>,
+    data: &Data<'_>,
+    text: usize,
+) -> Lowered<()> {
+    for reloc in function.compiled.buffer.relocs() {
+        let (symbol, kind) = referenced(object, function, data, reloc)?;
         object.relocate(RelocationRecord {
             section: text,
             offset: u64::from(reloc.offset),
@@ -232,17 +270,7 @@ pub(super) fn function_record(function: &Function<'_>, isa: &dyn TargetIsa) -> L
             addend: reloc.addend,
         });
     }
-    crate::unwind::append(&mut object, isa, compiled, label)?;
-    if let Some(srclocs) = function.lines {
-        let input = LineInput {
-            body,
-            srclocs,
-            compiled,
-            function: label,
-        };
-        crate::lines::append(&mut object, input)?;
-    }
-    Ok(object.finish())
+    Ok(())
 }
 
 fn referenced(
