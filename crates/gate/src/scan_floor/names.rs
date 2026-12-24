@@ -17,6 +17,7 @@ const MAIN: &str = "crates/crabinary/src/main.rs";
 const BUILD: &str = "crates/crabinary/build.rs";
 const ROLE: &str = "crates/crabinary/src/role.rs";
 const PLATFORM_FS: &str = "crates/platform/src/fs.rs";
+const PLATFORM_FS_MODULE: &str = "crates/platform/src/fs/";
 
 pub(super) fn check(file: &File<'_>, listed: &Listed, findings: &mut Vec<Finding>) {
     lowered_cases(file, findings);
@@ -91,7 +92,8 @@ fn starts_with(tokens: &[Token<'_>], head: &[&str]) -> bool {
 /// The host temporary-directory primitive is confined to its platform owner.
 fn temporary_roots(file: &File<'_>, findings: &mut Vec<Finding>) {
     for token in &file.code {
-        if token.is("temp_dir") && file.path != PLATFORM_FS && !file.is_test(token) {
+        let owned = file.path == PLATFORM_FS || file.path.starts_with(PLATFORM_FS_MODULE);
+        if token.is("temp_dir") && !owned && !file.is_test(token) {
             let message = "temp_dir outside platform::fs";
             findings.push(Finding::new(
                 "temporary-root",

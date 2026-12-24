@@ -61,7 +61,7 @@ const SEEDS: [(&str, &str, &str); 18] = [
     ),
 ];
 
-const PERMITTED: [(&str, &str); 9] = [
+const PERMITTED: [(&str, &str); 10] = [
     (
         RECEIPT,
         "#[cfg(test)]\nmod tests { fn f() { Grant::parse(t, p, e); CandidateView::new(a); } }\n",
@@ -83,6 +83,10 @@ const PERMITTED: [(&str, &str); 9] = [
     ),
     (
         "crates/platform/src/fs.rs",
+        "fn f() { std::env::temp_dir(); }\n",
+    ),
+    (
+        "crates/platform/src/fs/temporary.rs",
         "fn f() { std::env::temp_dir(); }\n",
     ),
     (
