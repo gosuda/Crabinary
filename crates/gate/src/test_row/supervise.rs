@@ -72,7 +72,10 @@ fn fresh_run_dir() -> Result<PathBuf, Failure> {
     let n = NEXT.fetch_add(1, Ordering::Relaxed) + 1;
     let base = platform::fs::temporary_root()
         .map_err(|error| Failure::tool(format!("temporary directory: {error}")))?;
-    Ok(base.join(format!("crabinary-test-run-{}-{n}", std::process::id())))
+    Ok(base.join(format!(
+        "crabinary-test-run-{}-{n}",
+        platform::process::current_process_id()
+    )))
 }
 
 fn take_pipe(

@@ -304,7 +304,10 @@ fn store_result(
         candidate: product.clone(),
     };
     let path = directory.join(name);
-    let temporary = directory.join(format!(".{name}.tmp-{}", std::process::id()));
+    let temporary = directory.join(format!(
+        ".{name}.tmp-{}",
+        platform::process::current_process_id()
+    ));
     std::fs::write(
         &temporary,
         canonical::to_vec(&file).map_err(|error| Failure::at(&path, error))?,

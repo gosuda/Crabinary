@@ -27,6 +27,7 @@ pub(super) fn check(file: &File<'_>, listed: &Listed, findings: &mut Vec<Finding
     host_primitives(file, findings);
     store_directory_lookups(file, findings);
     authority_directory_lookups(file, findings);
+    process_identity_lookups(file, findings);
     calls(file, findings);
     words(file, findings);
     attributes(file, listed, findings);
@@ -140,6 +141,33 @@ fn authority_directory_lookups(file: &File<'_>, findings: &mut Vec<Finding>) {
         "authority-directory lookup outside platform::fs",
         findings,
     );
+}
+
+/// Lookup of the current process identifier is confined to platform.
+fn process_identity_lookups(file: &File<'_>, findings: &mut Vec<Finding>) {
+    let owned = file.path == PLATFORM_PROCESS || file.path.starts_with(PLATFORM_PROCESS_MODULE);
+    if owned {
+        return;
+    }
+    for (at, token) in file.code.iter().enumerate() {
+        if file.is_test(token) || !process_identity_at(file, at) {
+            continue;
+        }
+        findings.push(Finding::new(
+            "process-identity",
+            file.path,
+            token.line,
+            "process identity lookup outside platform::process",
+        ));
+    }
+}
+
+fn process_identity_at(file: &File<'_>, at: usize) -> bool {
+    at >= 6
+        && starts_with(
+            &file.code[at - 6..=at],
+            &["std", ":", ":", "process", ":", ":", "id"],
+        )
 }
 
 fn variable_lookups(
