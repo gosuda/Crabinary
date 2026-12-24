@@ -16,10 +16,12 @@ const TABLE_FILE: &str = "grants.json";
 const MAIN: &str = "crates/crabinary/src/main.rs";
 const BUILD: &str = "crates/crabinary/build.rs";
 const ROLE: &str = "crates/crabinary/src/role.rs";
+const PLATFORM_FS: &str = "crates/platform/src/fs.rs";
 
 pub(super) fn check(file: &File<'_>, listed: &Listed, findings: &mut Vec<Finding>) {
     lowered_cases(file, findings);
     table_literals(file, findings);
+    temporary_roots(file, findings);
     calls(file, findings);
     words(file, findings);
     attributes(file, listed, findings);
@@ -84,6 +86,21 @@ fn ends_with(tokens: &[Token<'_>], tail: &[&str]) -> bool {
 
 fn starts_with(tokens: &[Token<'_>], head: &[&str]) -> bool {
     tokens.len() >= head.len() && tokens.iter().zip(head).all(|(t, text)| t.is(text))
+}
+
+/// The host temporary-directory primitive is confined to its platform owner.
+fn temporary_roots(file: &File<'_>, findings: &mut Vec<Finding>) {
+    for token in &file.code {
+        if token.is("temp_dir") && file.path != PLATFORM_FS && !file.is_test(token) {
+            let message = "temp_dir outside platform::fs";
+            findings.push(Finding::new(
+                "temporary-root",
+                file.path,
+                token.line,
+                message,
+            ));
+        }
+    }
 }
 
 /// The constructors and the decoder that only named places may use.

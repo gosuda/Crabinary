@@ -4,7 +4,7 @@ use crate::scan_floor::names::seeds;
 
 const RECEIPT: &str = "crates/receipt/src/lib.rs";
 
-const SEEDS: [(&str, &str, &str); 17] = [
+const SEEDS: [(&str, &str, &str); 18] = [
     ("unsafe", RECEIPT, "fn f() { unsafe { g() } }\n"),
     ("ignore", RECEIPT, "#[ignore]\nfn f() {}\n"),
     ("proptest-config", RECEIPT, seeds::CASE_LITERAL),
@@ -54,9 +54,14 @@ const SEEDS: [(&str, &str, &str); 17] = [
         RECEIPT,
         "#[test]\nfn f() { let a = 1; check(a); }\n",
     ),
+    (
+        "temporary-root",
+        RECEIPT,
+        "fn f() { std::env::temp_dir(); }\n",
+    ),
 ];
 
-const PERMITTED: [(&str, &str); 7] = [
+const PERMITTED: [(&str, &str); 9] = [
     (
         RECEIPT,
         "#[cfg(test)]\nmod tests { fn f() { Grant::parse(t, p, e); CandidateView::new(a); } }\n",
@@ -75,6 +80,14 @@ const PERMITTED: [(&str, &str); 7] = [
     (
         "crates/gate/corpus/fixtures/asm.rs",
         "fn f() { unsafe { asm!(\"\") } }\n",
+    ),
+    (
+        "crates/platform/src/fs.rs",
+        "fn f() { std::env::temp_dir(); }\n",
+    ),
+    (
+        RECEIPT,
+        "#[cfg(test)]\nmod tests { fn f() { use std::env::temp_dir; temp_dir(); } }\n",
     ),
 ];
 
