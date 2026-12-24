@@ -1,5 +1,6 @@
 //! `gate docs`: the generated blocks equal the executable output.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -273,10 +274,8 @@ fn run_line(line: &str, crab: &Path, dir: &Path, root: &Path) -> Result<QuickRun
         Path::new(program)
     };
     let debug = root.join("target/debug");
-    let path = match std::env::var_os("PATH") {
-        Some(old) => format!("{}:{}", debug.display(), old.to_string_lossy()),
-        None => debug.display().to_string(),
-    };
+    let path = platform::artifact::executable_search_path_with_first(&debug)
+        .map_err(|error| Failure::tool(format!("executable search path: {error}")))?;
     capture(line, program_path, args, dir, Some(&path))
 }
 
@@ -286,7 +285,7 @@ fn capture(
     program: &Path,
     args: &[&str],
     dir: &Path,
-    path: Option<&str>,
+    path: Option<&OsStr>,
 ) -> Result<QuickRun, Failure> {
     let mut command = Command::new(program);
     command.args(args).current_dir(dir);
