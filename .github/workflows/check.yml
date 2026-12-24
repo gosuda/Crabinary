@@ -85,12 +85,12 @@ jobs:
              && [ "$(git rev-parse HEAD)" = "${{ github.sha }}" ] \
              && [ ! -e crates/gate/measurements/s0.toml ] \
              && [ "$(git rev-list --parents -n 1 HEAD | wc -w)" -eq 3 ] \
-             && [ "$(git log -1 --format=%s HEAD)" = "$STAGE_GATE_SUBJECT" ] \
-             && git diff --no-ext-diff HEAD^1 HEAD -- .github/workflows/check.yml \
-                | grep -Eq "^\+ +STAGE_GATE_ID: \"$STAGE_GATE_ID\"\$" \
-             && git diff --no-ext-diff HEAD^1 HEAD -- .github/workflows/check.yml \
-                | grep -Eq "^\+ +STAGE_GATE_PR: \"$STAGE_GATE_PR\"\$"; then
-            run=true
+             && [ "$(git log -1 --format=%s HEAD)" = "$STAGE_GATE_SUBJECT" ]; then
+            stage_diff=$(git diff --no-ext-diff HEAD^1 HEAD -- .github/workflows/check.yml)
+            if grep -Eq "^\+ +STAGE_GATE_ID: \"$STAGE_GATE_ID\"\$" <<< "$stage_diff" \
+               && grep -Eq "^\+ +STAGE_GATE_PR: \"$STAGE_GATE_PR\"\$" <<< "$stage_diff"; then
+              run=true
+            fi
           fi
           echo "run=$run" >> "$GITHUB_OUTPUT"
       - name: "Install jq 1.8.2"
@@ -601,8 +601,8 @@ jobs:
       - name: "Require measured_at"
         if: "needs.floor.outputs.stage_gate == 'true'"
         run: |
-          sed -n '/^\[clean_check\]$/,/^\[/p' crates/gate/measurements/s0.toml \
-            | grep -Eq '^measured_at = "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"$' \
+          measurement=$(sed -n '/^\[clean_check\]$/,/^\[/p' crates/gate/measurements/s0.toml)
+          grep -Eq '^measured_at = "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"$' <<< "$measurement" \
             || { echo "failed: clean_check.measured_at is missing or invalid" >&2; exit 1; }
       - name: "Upload S0 measurement"
         if: "needs.floor.outputs.stage_gate == 'true'"
