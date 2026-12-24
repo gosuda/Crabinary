@@ -11,14 +11,8 @@ workspace = true
 
 [dependencies]
 instance = { path = "../instance" }
-cranelift-codegen = { version = "=0.139.0", default-features = false, features = ["std", "unwind", "x86", "arm64"] }
+cranelift-codegen = { version = "=0.139.0", default-features = false, features = ["std", "x86", "arm64"] }
 cranelift-frontend = { version = "=0.139.0", default-features = false, features = ["std"] }
-cranelift-module = { version = "=0.139.0", default-features = false, features = ["std"] }
-cranelift-object = { version = "=0.139.0", default-features = false, features = ["unwind"] }
-gimli = { version = "=0.33.0", features = ["write"] }
 receipt = { path = "../receipt" }
-object = { version = "=0.40.0", default-features = false, features = ["read_core", "elf", "write", "std"] }
+object = { version = "=0.40.0", default-features = false, features = ["read_core", "write_std", "elf", "macho", "pe", "std"] }
 target-lexicon = "=0.13.6"
-
-[dev-dependencies]
-proptest = "1.12.0"
