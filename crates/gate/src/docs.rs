@@ -1,7 +1,7 @@
 //! `gate docs`: the generated blocks equal the executable output.
 
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -184,7 +184,8 @@ fn create_fixture(env: &FixtureEnv) -> Result<(), Failure> {
     let toolchains = env.rustup.join("toolchains");
     create(&toolchains)?;
     let link = toolchains.join(platform::host::pinned_toolchain());
-    symlink(pin_directory()?, &link).map_err(|error| Failure::at(&link, error.to_string()))
+    let target = pin_directory()?;
+    platform::fs::symlink(&target, &link).map_err(|error| Failure::at(&link, error.to_string()))
 }
 
 /// Runs `crab doctor` in the healthy fixture and returns its standard output.

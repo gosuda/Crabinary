@@ -201,7 +201,7 @@ pub(super) fn symlinked_source() {
     repo.write("elsewhere.rs", "fn f() { todo!() }\n");
     repo.write(RECEIPT, "fn f() {}\n");
     let link = repo.path().join("crates/receipt/src/linked.rs");
-    let linked = std::os::unix::fs::symlink(repo.path().join("elsewhere.rs"), link);
+    let linked = platform::fs::symlink(&repo.path().join("elsewhere.rs"), &link);
     assert!(linked.is_ok(), "{linked:?}");
     repo.tool_error("crates/receipt/src/linked.rs");
 }
