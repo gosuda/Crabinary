@@ -281,13 +281,9 @@ fn discard_capture(capture: &mut Option<loader::CapturedStderr>) {
     }
 }
 
-fn settle_capture(capture: &mut Option<loader::CapturedStderr>, status: u8) {
+fn flush_capture(capture: &mut Option<loader::CapturedStderr>) {
     if let Some(captured) = capture.take() {
-        if status == 0 {
-            captured.flush();
-        } else {
-            captured.restore();
-        }
+        captured.flush();
     }
 }
 
@@ -329,7 +325,7 @@ fn finish_role(
     if let Some((capability, sources)) = outcome.miss {
         return handle_miss(args, pipes, store_root, &capability, &sources);
     }
-    settle_capture(&mut capture, status);
+    flush_capture(&mut capture);
     if status == 0 && !pipes.forced {
         let restart = pipes.restart.as_ref();
         let store_failure = std::env::var("CRABINARY_STORE_FAILURE")

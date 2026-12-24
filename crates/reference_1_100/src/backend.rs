@@ -3,35 +3,52 @@
 //! `ReferenceCode` leaves the pinned backend selected by the compiler. The
 //! product lane projects the monomorphic items to B5 and asks the role to
 //! verify and generate each instance through the callback table. The
-//! resulting objects are linked by the pinned shared link code.
+//! allocator shim and the `main` wrapper that the reference backend would
+//! emit are synthesized as B5 instances too. The resulting objects are linked
+//! by the pinned shared link code.
 
+extern crate rustc_abi;
+extern crate rustc_ast;
 extern crate rustc_codegen_ssa;
 extern crate rustc_driver;
+extern crate rustc_hir;
 extern crate rustc_interface;
 extern crate rustc_middle;
 extern crate rustc_session;
 extern crate rustc_span;
+extern crate rustc_structures;
+extern crate rustc_symbol_mangling;
+extern crate rustc_target;
+
+mod module;
+mod shim;
+mod start;
+mod synth;
 
 use std::any::Any;
 use std::path::Path;
 use std::process::Command;
 
+use instance::body::{Linkage, Visibility};
 use instance::key::{OptLevel, Options};
-use instance::verify::verify;
+use instance::record::RawInstance;
 use receipt::digest::Digest;
 use receipt::keys::Pin;
 use rustc_codegen_ssa::target_features::internal_target_features;
 use rustc_codegen_ssa::traits::CodegenBackend;
-use rustc_codegen_ssa::{CompiledModule, CompiledModules, CrateInfo, ModuleKind, TargetConfig};
+use rustc_codegen_ssa::{CompiledModules, CrateInfo, TargetConfig};
 use rustc_interface::interface::Config;
 use rustc_middle::dep_graph::WorkProductMap;
 use rustc_middle::ty::TyCtxt;
-use rustc_session::config::{OutputFilenames, OutputType};
+use rustc_session::config::OutputFilenames;
 use rustc_session::{EarlySession, IncrCompSession, Session};
 use rustc_span::fatal_error::FatalError;
 
-use crate::entry::{CallbackFns, invoke_callback};
+use crate::entry::CallbackFns;
 use crate::project::project_crate;
+
+use self::module::{ProductContext, product_module, raise_miss};
+use self::synth::Template;
 
 /// The generation lane selected before analysis (D24).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -158,109 +175,28 @@ fn source_files(tcx: TyCtxt<'_>) -> Vec<String> {
         .collect()
 }
 
-fn raise_miss(fns: CallbackFns, capability: &str, sources: &[String]) -> ! {
-    let mut request = Vec::new();
-    request.extend_from_slice(
-        &u32::try_from(capability.len())
-            .unwrap_or(u32::MAX)
-            .to_le_bytes(),
-    );
-    request.extend_from_slice(capability.as_bytes());
-    request.extend_from_slice(
-        &u32::try_from(sources.len())
-            .unwrap_or(u32::MAX)
-            .to_le_bytes(),
-    );
-    for source in sources {
-        request.extend_from_slice(
-            &u32::try_from(source.len())
-                .unwrap_or(u32::MAX)
-                .to_le_bytes(),
-        );
-        request.extend_from_slice(source.as_bytes());
+/// Every instance of the crate: the projected items plus the functions the
+/// reference backend synthesizes. Each instance is its own object, so a
+/// symbol local to a codegen unit must be visible to the other objects.
+fn crate_instances(tcx: TyCtxt<'_>, pin: Pin) -> Option<Vec<RawInstance>> {
+    let mut instances = project_crate(tcx, pin).ok()?;
+    for raw in &mut instances {
+        if raw.body.linkage == Linkage::Internal {
+            raw.body.linkage = Linkage::External;
+            raw.body.visibility = Visibility::Hidden;
+        }
     }
-    let _ = invoke_callback(fns.report_miss, &request);
-    FatalError.raise()
-}
-
-fn encode_generate_request(
-    required: &[receipt::capability::Capability],
-    options: Options,
-    raw: &[u8],
-) -> Vec<u8> {
-    let mut request = vec![
-        match options.opt_level {
-            OptLevel::None => 0,
-            OptLevel::Speed => 1,
-        },
-        u8::from(options.debug_lines),
-        u8::from(options.enable_verifier),
-        u8::from(options.regalloc_checker),
-    ];
-    request.extend_from_slice(
-        &u32::try_from(required.len())
-            .unwrap_or(u32::MAX)
-            .to_le_bytes(),
-    );
-    for capability in required {
-        let text = String::from(capability.clone());
-        let bytes = text.as_bytes();
-        request.extend_from_slice(&u32::try_from(bytes.len()).unwrap_or(u32::MAX).to_le_bytes());
-        request.extend_from_slice(bytes);
-    }
-    request.extend_from_slice(raw);
-    request
-}
-
-struct ProductContext<'tcx> {
-    fns: CallbackFns,
-    pin: Pin,
-    options: crate::detect::SessionOptions,
-    generated: Options,
-    tcx: TyCtxt<'tcx>,
-}
-
-fn product_module(
-    context: &ProductContext<'_>,
-    raw: instance::record::RawInstance,
-    index: usize,
-) -> CompiledModule {
-    let sources = raw.body.files.clone();
-    let bytes = raw.encode();
-    if invoke_callback(context.fns.verify, &bytes).is_err() {
-        raise_miss(context.fns, "generate.unknown", &sources);
-    }
-    let Ok((body, abis)) = verify(raw, &context.pin) else {
-        raise_miss(context.fns, "generate.unknown", &sources);
+    let Some(first) = instances.first() else {
+        return Some(instances);
     };
-    let required = crate::detect::required_capabilities(&context.options, &[body], &[abis]);
-    let request = encode_generate_request(&required, context.generated, &bytes);
-    let Ok(object) = invoke_callback(context.fns.generate, &request) else {
-        raise_miss(context.fns, "generate.unknown", &sources);
+    let template = Template {
+        pin,
+        target: first.body.target.clone(),
+        file: source_files(tcx).into_iter().next()?,
     };
-    let name = format!("crabinary{index}");
-    let path = context
-        .tcx
-        .output_filenames(())
-        .temp_path_for_cgu(OutputType::Object, &name);
-    if let Some(parent) = path.parent()
-        && std::fs::create_dir_all(parent).is_err()
-    {
-        raise_miss(context.fns, "generate.unknown", &sources);
-    }
-    if std::fs::write(&path, object).is_err() {
-        raise_miss(context.fns, "generate.unknown", &sources);
-    }
-    CompiledModule {
-        name,
-        kind: ModuleKind::Regular,
-        object: Some(path),
-        global_asm_object: None,
-        dwarf_object: None,
-        bytecode: None,
-        assembly: None,
-        llvm_ir: None,
-    }
+    instances.extend(shim::instances(tcx, &template)?);
+    instances.extend(start::instances(tcx, &template)?);
+    Some(instances)
 }
 
 struct ProductBackend {
@@ -305,7 +241,7 @@ impl CodegenBackend for ProductBackend {
     }
 
     fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {
-        let Ok(instances) = project_crate(tcx, self.pin) else {
+        let Some(instances) = crate_instances(tcx, self.pin) else {
             let sources = source_files(tcx);
             raise_miss(self.fns, "generate.unknown", &sources);
         };

@@ -180,11 +180,6 @@ impl CapturedStderr {
     pub fn flush(self) {
         self.finish(true);
     }
-
-    /// Restores stderr without flushing the captured output.
-    pub fn restore(self) {
-        self.finish(false);
-    }
 }
 
 impl Drop for CapturedStderr {
