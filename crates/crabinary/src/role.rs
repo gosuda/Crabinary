@@ -64,11 +64,10 @@ fn chosen_lane() -> u8 {
 }
 
 fn pin_rustc() -> Option<PathBuf> {
-    Some(
-        platform::host::pin_in(platform::host::rustup_home()?)
-            .join("bin")
-            .join(platform::artifact::executable_name("rustc")),
-    )
+    Some(platform::artifact::toolchain_executable(
+        &platform::host::pin_in(platform::host::rustup_home()?),
+        "rustc",
+    ))
 }
 
 fn version_text() -> Option<String> {

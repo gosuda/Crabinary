@@ -86,7 +86,7 @@ impl Tools {
             compiler: if role {
                 self.role.clone()
             } else {
-                self.pin.join("bin/rustc")
+                platform::artifact::toolchain_executable(&self.pin, "rustc")
             },
             lane,
             candidate: candidate_line,

@@ -34,7 +34,7 @@ struct PackageData {
 /// Fills the `env` of each executable.
 pub(super) fn apply(executables: &mut [Executable]) -> Result<(), Failure> {
     let sysroot = sysroot()?;
-    let cargo = sysroot.join("bin/cargo");
+    let cargo = platform::artifact::toolchain_executable(&sysroot, "cargo");
     let config = config_env()?;
     let mut packages = BTreeMap::new();
     for exe in executables {

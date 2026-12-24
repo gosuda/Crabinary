@@ -126,7 +126,8 @@ impl Tools {
     fn build(&self, package: &Package, scratch: &Path) -> Result<Output, Failure> {
         let vendor = sonic_rs::to_string(&self.vendor.display().to_string())
             .map_err(|error| Failure::at(&self.vendor, error))?;
-        let mut command = Command::new(self.pin.join("bin/cargo"));
+        let mut command =
+            Command::new(platform::artifact::toolchain_executable(&self.pin, "cargo"));
         command
             .args(["test", "--no-run", "--locked", "--offline"])
             .arg("--message-format=json")
@@ -136,8 +137,14 @@ impl Tools {
             .current_dir(&package.root)
             .env("CARGO_HOME", scratch.join("home"))
             .env("CARGO_TARGET_DIR", scratch.join("target"))
-            .env("RUSTC", self.pin.join("bin/rustc"))
-            .env("RUSTDOC", self.pin.join("bin/rustdoc"))
+            .env(
+                "RUSTC",
+                platform::artifact::toolchain_executable(&self.pin, "rustc"),
+            )
+            .env(
+                "RUSTDOC",
+                platform::artifact::toolchain_executable(&self.pin, "rustdoc"),
+            )
             .env("RUSTC_WRAPPER", "")
             .env("RUSTC_WORKSPACE_WRAPPER", "");
         for name in INHERITED {
@@ -180,7 +187,9 @@ impl Tools {
         let mut env = package.test_env(build, executable);
         env.push((
             "CARGO".to_owned(),
-            self.pin.join("bin/cargo").display().to_string(),
+            platform::artifact::toolchain_executable(&self.pin, "cargo")
+                .display()
+                .to_string(),
         ));
         let launch = || {
             let mut command = Command::new(&executable.path);

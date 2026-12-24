@@ -309,7 +309,7 @@ fn capture(
 
 /// Runs pinned `cargo test` in the project.
 fn run_pinned(dir: &Path) -> Result<QuickRun, Failure> {
-    let cargo = crate::pin::toolchain()?.join("bin/cargo");
+    let cargo = platform::artifact::toolchain_executable(&crate::pin::toolchain()?, "cargo");
     capture("cargo test", &cargo, &["test"], dir, None)
 }
 
