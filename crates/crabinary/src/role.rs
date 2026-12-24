@@ -153,7 +153,7 @@ pub fn run(args: &[OsString]) -> u8 {
         eprintln!("crab: EffectFailed: empty generator stage version: rebuild the workspace");
         return 101;
     }
-    let store_root = store::Store::resolve_dir();
+    let store_root = platform::fs::store_directory();
     let adapter = match load_adapter(store_root.as_deref()) {
         Ok(adapter) => adapter,
         Err(status) => return status,

@@ -3,8 +3,10 @@
 use std::io;
 use std::path::Path;
 
+mod store_directory;
 mod temporary;
 
+pub use store_directory::store_directory;
 pub use temporary::{set_child_temporary_root, temporary_root};
 
 /// Marks `path` executable on this host.
