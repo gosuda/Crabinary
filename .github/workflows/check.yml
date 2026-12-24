@@ -248,7 +248,7 @@ jobs:
           set -eu
           adapter="$PWD/target/adapter/reference_1_100.so"
           sysroot=$(rustc --print sysroot)
-          CRABINARY_ADAPTER_PATH="$adapter" scripts/offline "$sysroot/bin/cargo" build -p crabinary --locked --offline
+          CRABINARY_ADAPTER_PATH="$adapter" RUSTC="$sysroot/bin/rustc" scripts/offline "$sysroot/bin/cargo" build -p crabinary --locked --offline
           repo=$PWD
           fixture=$(mktemp -d)
           trap 'rm -rf "$fixture"' EXIT
