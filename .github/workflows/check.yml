@@ -242,6 +242,29 @@ jobs:
             echo "typecheck $target"
             CRABINARY_ADAPTER_PATH="$adapter" scripts/offline cargo check --workspace --exclude reference_1_100 --target "$target" --locked --offline
           done
+      - name: "AArch64 Linux check through crab"
+        timeout-minutes: 2
+        run: |
+          set -eu
+          adapter="$PWD/target/adapter/reference_1_100.so"
+          sysroot=$(rustc --print sysroot)
+          CRABINARY_ADAPTER_PATH="$adapter" scripts/offline "$sysroot/bin/cargo" build -p crabinary --locked --offline
+          repo=$PWD
+          fixture=$(mktemp -d)
+          trap 'rm -rf "$fixture"' EXIT
+          mkdir "$fixture/src"
+          printf '[package]\nname = "crossprobe"\nversion = "0.1.0"\nedition = "2021"\n' > "$fixture/Cargo.toml"
+          printf 'pub fn value() -> u64 { 42 }\n' > "$fixture/src/lib.rs"
+          cd "$fixture"
+          env CARGO="$sysroot/bin/cargo" "$repo/scripts/offline" "$repo/target/debug/crab" check --target aarch64-unknown-linux-gnu
+          artifacts="$fixture/artifacts"
+          target_output=target/aarch64-unknown-linux-gnu/debug
+          [ -d "$target_output" ] || { echo "failed: no AArch64 target output" >&2; exit 1; }
+          find "$target_output" -type f -name 'libcrossprobe-*.rmeta' -print > "$artifacts"
+          [ -s "$artifacts" ] || { echo "failed: no AArch64 metadata artifact" >&2; exit 1; }
+          while IFS= read -r artifact; do
+            [ -s "$artifact" ] || { echo "failed: empty AArch64 metadata artifact" >&2; exit 1; }
+          done < "$artifacts"
       - name: "Read adapter digest"
         id: adapter_digest
         run: |
