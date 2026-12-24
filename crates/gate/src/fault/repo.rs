@@ -19,7 +19,7 @@ pub(super) fn child(program: impl AsRef<std::ffi::OsStr>, dir: &Path) -> Command
     command.env_remove("CARGO_TARGET_DIR");
     command.env_remove("GITHUB_EVENT_NAME");
     command
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", platform::fs::null_device())
         .env("GIT_CONFIG_NOSYSTEM", "1");
     command
 }
@@ -45,9 +45,11 @@ fn success(command: &mut Command) -> Result<Vec<u8>, Failure> {
 /// The NUL-separated paths of one `git` listing of the checkout.
 pub(super) fn list(root: &Path, args: &[&str]) -> Result<BTreeSet<String>, Failure> {
     let mut command = child("git", root);
-    command
-        .args(["-c", "core.excludesFile=/dev/null"])
-        .args(args);
+    let excludes = format!(
+        "core.excludesFile={}",
+        platform::fs::null_device().display()
+    );
+    command.args(["-c", excludes.as_str()]).args(args);
     let bytes = success(&mut command)?;
     Ok(bytes
         .split(|byte| *byte == 0)
@@ -61,7 +63,7 @@ pub(super) fn git(copy: &Path, args: &[&str]) -> Result<String, Failure> {
     let mut command = child("git", copy);
     command
         .args(args)
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", platform::fs::null_device())
         .env("GIT_CONFIG_NOSYSTEM", "1")
         .env("GIT_AUTHOR_NAME", "gate")
         .env("GIT_AUTHOR_EMAIL", "gate@invalid")
