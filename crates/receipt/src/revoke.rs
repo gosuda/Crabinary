@@ -53,14 +53,6 @@ pub struct Lookup {
 /// The second element is canonical binding bytes (D51 order, Binding has no Ord).
 pub type Revoked = BTreeSet<(Capability, Vec<u8>)>;
 
-fn authority_dir() -> Option<PathBuf> {
-    if let Some(state) = std::env::var_os("XDG_STATE_HOME").filter(|value| !value.is_empty()) {
-        return Some(PathBuf::from(state).join("crabinary/authority"));
-    }
-    let home = std::env::var_os("HOME").filter(|value| !value.is_empty())?;
-    Some(PathBuf::from(home).join(".local/state/crabinary/authority"))
-}
-
 fn owned_by(uid: u32, euid: u32) -> bool {
     uid == euid
 }
@@ -131,14 +123,20 @@ fn sync_dir(authority: &Path) -> Result<(), RevokeError> {
         .map_err(|_| failure(authority, "sync-directory"))
 }
 
-/// Appends one revocation for the exact grant identity and syncs it (D20).
+/// Appends one revocation for the exact grant identity under `authority` and syncs it (D20).
+/// `None` is an unresolved authority.
 ///
 /// # Errors
 ///
-/// Returns the failed authority path and operation.
-pub fn revoke(capability: &Capability, binding: &Binding) -> Result<(), RevokeError> {
-    let authority = authority_dir().ok_or_else(|| failure(Path::new(""), "create"))?;
-    revoke_at(&authority, capability, binding)
+/// Returns the failed authority path and operation. An unresolved authority is
+/// a `create` failure with an empty path.
+pub fn revoke_in(
+    authority: Option<&Path>,
+    capability: &Capability,
+    binding: &Binding,
+) -> Result<(), RevokeError> {
+    let authority = authority.ok_or_else(|| failure(Path::new(""), "create"))?;
+    revoke_at(authority, capability, binding)
 }
 
 fn revoke_at(
@@ -267,19 +265,10 @@ fn read_ledger(authority: &Path, grants: &[Grant]) -> Lookup {
 
 /// Reads the ledger under the shared lock and returns the effective grants.
 ///
-/// Fail-closed: an unresolved authority, an unreadable or unparseable ledger
-/// or a failed lock gives no grant (D20).
+/// `None` gives the unresolved digest and no grants. Fail-closed: an
+/// unreadable or unparseable ledger or a failed lock gives no grant (D20).
 #[must_use]
-pub fn lookup(grants: &[Grant]) -> Lookup {
-    let authority = authority_dir();
-    lookup_with(authority.as_deref(), grants)
-}
-
-/// Looks up the effective grants under an optional authority directory.
-///
-/// `None` gives the unresolved digest and no grants.
-#[must_use]
-pub(crate) fn lookup_with(authority: Option<&Path>, grants: &[Grant]) -> Lookup {
+pub fn lookup_in(authority: Option<&Path>, grants: &[Grant]) -> Lookup {
     let Some(authority) = authority else {
         return Lookup {
             effective: Vec::new(),

@@ -84,7 +84,10 @@ fn version_text() -> Option<String> {
 fn request_policy() -> Option<String> {
     match std::env::var("CRABINARY_REQUEST_POLICY") {
         Ok(value) if !value.is_empty() => Some(value),
-        _ => crate::policy::compute(&[]).ok(),
+        _ => {
+            let authority = platform::fs::authority_directory();
+            crate::policy::compute(authority.as_deref(), &[]).ok()
+        }
     }
 }
 

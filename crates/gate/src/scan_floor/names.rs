@@ -26,6 +26,7 @@ pub(super) fn check(file: &File<'_>, listed: &Listed, findings: &mut Vec<Finding
     table_literals(file, findings);
     host_primitives(file, findings);
     store_directory_lookups(file, findings);
+    authority_directory_lookups(file, findings);
     calls(file, findings);
     words(file, findings);
     attributes(file, listed, findings);
@@ -117,9 +118,37 @@ const HOST_PRIMITIVES: [(&str, &str, &str, &str, &str); 3] = [
 ];
 
 const STORE_DIRECTORY_VARIABLES: [&str; 2] = ["\"CRABINARY_STORE\"", "\"XDG_CACHE_HOME\""];
+const AUTHORITY_DIRECTORY_VARIABLES: [&str; 1] = ["\"XDG_STATE_HOME\""];
 
 /// Lookup of the store override and Linux cache variable is confined to platform.
 fn store_directory_lookups(file: &File<'_>, findings: &mut Vec<Finding>) {
+    variable_lookups(
+        file,
+        &STORE_DIRECTORY_VARIABLES,
+        "store-directory",
+        "store-directory lookup outside platform::fs",
+        findings,
+    );
+}
+
+/// Lookup of the Linux state variable is confined to platform.
+fn authority_directory_lookups(file: &File<'_>, findings: &mut Vec<Finding>) {
+    variable_lookups(
+        file,
+        &AUTHORITY_DIRECTORY_VARIABLES,
+        "authority-directory",
+        "authority-directory lookup outside platform::fs",
+        findings,
+    );
+}
+
+fn variable_lookups(
+    file: &File<'_>,
+    variables: &[&str],
+    rule: &'static str,
+    message: &'static str,
+    findings: &mut Vec<Finding>,
+) {
     let owned = file.path == PLATFORM_FS || file.path.starts_with(PLATFORM_FS_MODULE);
     if owned {
         return;
@@ -130,16 +159,10 @@ fn store_directory_lookups(file: &File<'_>, findings: &mut Vec<Finding>) {
         }
         let variable = file.literal.get(at + 2);
         let lookup = file.literal.get(at + 1).is_some_and(|token| token.is("("))
-            && variable.is_some_and(|token| {
-                token.kind == Kind::Str && STORE_DIRECTORY_VARIABLES.contains(&token.text)
-            });
+            && variable
+                .is_some_and(|token| token.kind == Kind::Str && variables.contains(&token.text));
         if lookup {
-            findings.push(Finding::new(
-                "store-directory",
-                file.path,
-                token.line,
-                "store-directory lookup outside platform::fs",
-            ));
+            findings.push(Finding::new(rule, file.path, token.line, message));
         }
     }
 }

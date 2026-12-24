@@ -109,7 +109,8 @@ fn expected_bindings(
 fn policy_snapshot(pin: Pin, target: &str) -> Option<String> {
     let expected = expected_bindings(EXPECTED, target).ok()?;
     let grants = Grant::parse(GRANTS, &pin, &expected).ok()?;
-    policy::compute(&grants).ok()
+    let authority = platform::fs::authority_directory();
+    policy::compute(authority.as_deref(), &grants).ok()
 }
 
 /// Runs `doctor`: 0 without a finding, 1 with one (D50).
@@ -117,7 +118,8 @@ fn doctor(pin: Pin) -> io::Result<u8> {
     let expected = expected_bindings(EXPECTED, BOOTSTRAP_TARGET)?;
     let grants = Grant::parse(GRANTS, &pin, &expected).map_err(io::Error::other)?;
     let table = canonical::from_slice(GRANTS).map_err(io::Error::other)?;
-    let effective = receipt::revoke::lookup(&grants).effective;
+    let authority = platform::fs::authority_directory();
+    let effective = receipt::revoke::lookup_in(authority.as_deref(), &grants).effective;
     let report = command::doctor::run(&table, &grants, &effective);
     let line = receipt_line("doctor", &[], pin)?;
     print!("{}", report.stdout);

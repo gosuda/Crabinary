@@ -3,9 +3,11 @@
 use std::io;
 use std::path::Path;
 
+mod authority_directory;
 mod store_directory;
 mod temporary;
 
+pub use authority_directory::authority_directory;
 pub use store_directory::store_directory;
 pub use temporary::{set_child_temporary_root, temporary_root};
 
