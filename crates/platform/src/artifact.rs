@@ -3,6 +3,10 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+mod search_path;
+
+pub use search_path::executable_search_path_with_first;
+
 /// The prefix of a dynamic library file stem on this host.
 #[cfg(unix)]
 pub const DYNAMIC_LIBRARY_PREFIX: &str = "lib";
