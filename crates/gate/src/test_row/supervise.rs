@@ -37,7 +37,7 @@ pub(super) fn invoke_timed(exe: &Executable, args: &[String]) -> Result<Run, Fai
 }
 
 fn invoke(exe: &Executable, args: &[String], launch: Launch) -> Result<Run, Failure> {
-    let run_dir = fresh_run_dir();
+    let run_dir = fresh_run_dir()?;
     std::fs::create_dir_all(&run_dir).map_err(|error| Failure::at(&run_dir, error))?;
     let mut command = launch_command(exe, args, launch, &run_dir)?;
     let mut child = command
@@ -67,19 +67,12 @@ struct Done {
     stderr: Vec<u8>,
 }
 
-fn temp_base() -> PathBuf {
-    let dir = std::env::temp_dir();
-    if dir.is_absolute() {
-        dir
-    } else {
-        PathBuf::from("/tmp")
-    }
-}
-
-fn fresh_run_dir() -> PathBuf {
+fn fresh_run_dir() -> Result<PathBuf, Failure> {
     static NEXT: AtomicU32 = AtomicU32::new(0);
     let n = NEXT.fetch_add(1, Ordering::Relaxed) + 1;
-    temp_base().join(format!("crabinary-test-run-{}-{n}", std::process::id()))
+    let base = platform::fs::temporary_root()
+        .map_err(|error| Failure::tool(format!("temporary directory: {error}")))?;
+    Ok(base.join(format!("crabinary-test-run-{}-{n}", std::process::id())))
 }
 
 fn take_pipe(

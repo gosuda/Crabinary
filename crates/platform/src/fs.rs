@@ -1,7 +1,7 @@
 //! Host filesystem primitives.
 
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// Marks `path` executable on this host.
 ///
@@ -103,13 +103,121 @@ pub fn symlink(original: &Path, link: &Path) -> io::Result<()> {
     ))
 }
 
+/// The absolute host directory below which callers create temporary descendants.
+///
+/// An absolute host temporary-directory setting is preserved. On Unix a
+/// relative setting falls back to a fixed host root because a relative value
+/// would resolve differently in a child with another working directory. Other
+/// hosts resolve a relative value by their own path rules.
+///
+/// # Errors
+///
+/// Returns the host error when a relative non-Unix temporary directory cannot
+/// be made absolute.
+pub fn temporary_root() -> io::Result<PathBuf> {
+    let base = std::env::temp_dir();
+    if base.is_absolute() {
+        return Ok(base);
+    }
+    #[cfg(unix)]
+    {
+        Ok(relative_temporary_root(&base))
+    }
+    #[cfg(not(unix))]
+    {
+        relative_temporary_root(&base)
+    }
+}
+
+#[cfg(unix)]
+fn relative_temporary_root(base: &Path) -> PathBuf {
+    let _ = base;
+    #[cfg(target_os = "android")]
+    let root = "/data/local/tmp";
+    #[cfg(not(target_os = "android"))]
+    let root = "/tmp";
+    PathBuf::from(root)
+}
+
+#[cfg(not(unix))]
+fn relative_temporary_root(base: &Path) -> io::Result<PathBuf> {
+    std::path::absolute(base)
+}
+
 #[cfg(test)]
 mod tests {
     #[cfg(unix)]
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
 
     #[cfg(unix)]
     use super::{make_directory_private, mark_executable, symlink};
+
+    use super::temporary_root;
+
+    #[test]
+    fn the_public_temporary_root_is_absolute() {
+        check_the_public_temporary_root_is_absolute();
+    }
+
+    fn check_the_public_temporary_root_is_absolute() {
+        assert!(temporary_root().unwrap().is_absolute());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_temporary_root_preserves_absolute_settings_and_never_leaks_relative_ones() {
+        run_the_temporary_root_preserves_absolute_settings_and_never_leaks_relative_ones();
+    }
+
+    #[cfg(unix)]
+    fn run_the_temporary_root_preserves_absolute_settings_and_never_leaks_relative_ones() {
+        if std::env::var_os("PLATFORM_TEMPORARY_ROOT_PROBE").is_some() {
+            println!("root={}", temporary_root().unwrap().display());
+            return;
+        }
+        check_the_temporary_root_preserves_absolute_settings_and_never_leaks_relative_ones();
+    }
+
+    #[cfg(unix)]
+    fn check_the_temporary_root_preserves_absolute_settings_and_never_leaks_relative_ones() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        #[cfg(target_os = "android")]
+        let host_root = Path::new("/data/local/tmp");
+        #[cfg(not(target_os = "android"))]
+        let host_root = Path::new("/tmp");
+        let absolute = host_root.join(format!("platform-temp-setting-{unique}"));
+        let absolute_root = probe_temporary_root(&absolute);
+        let relative_root = probe_temporary_root(Path::new("relative-temp"));
+
+        assert_eq!(absolute_root, absolute.as_os_str().to_str().unwrap());
+        assert!(Path::new(&relative_root).is_absolute());
+        #[cfg(target_os = "android")]
+        assert_eq!(relative_root, "/data/local/tmp");
+        #[cfg(not(target_os = "android"))]
+        assert_eq!(relative_root, "/tmp");
+    }
+
+    #[cfg(unix)]
+    fn probe_temporary_root(setting: &Path) -> String {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .arg("fs::tests::the_temporary_root_preserves_absolute_settings_and_never_leaks_relative_ones")
+            .arg("--exact")
+            .arg("--nocapture")
+            .env("TMPDIR", setting)
+            .env("PLATFORM_TEMPORARY_ROOT_PROBE", "1")
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        let stdout = String::from_utf8(output.stdout).unwrap();
+        let root = stdout
+            .lines()
+            .find_map(|line| line.strip_prefix("root="))
+            .unwrap();
+        root.to_owned()
+    }
 
     #[cfg(unix)]
     #[test]
