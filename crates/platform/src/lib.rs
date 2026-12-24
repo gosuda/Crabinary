@@ -2,10 +2,9 @@
 //!
 //! S1 places host identity, pin layout, host-artifact naming, artifact storage
 //! identity, executable discovery, process inspection, isolation, termination,
-//! descriptor paths, exit classification, deadline execution and filesystem
-//! primitives here.
-//! Supervision policy, slot locks, file events and target readiness probes
-//! enter with the crates that own those behaviors. Callers pass
+//! descriptor paths, exit classification, deadline execution, filesystem
+//! primitives and target readiness probes here. Supervision policy, slot locks
+//! and file events enter with the crates that own those behaviors. Callers pass
 //! compilation-target triples themselves; this crate never substitutes the
 //! host triple for one.
 
@@ -19,3 +18,5 @@ pub mod fs;
 pub mod host;
 /// Host process identity, inspection, isolation and termination.
 pub mod process;
+/// Pin and compilation-target readiness probes.
+pub mod readiness;
