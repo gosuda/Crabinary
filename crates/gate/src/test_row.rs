@@ -201,13 +201,10 @@ fn report_failed(exe: &Executable, run: &Run) {
 }
 
 fn status_text(status: ExitStatus) -> String {
-    use std::os::unix::process::ExitStatusExt;
-    match status.code() {
-        Some(code) => code.to_string(),
-        None => match status.signal() {
-            Some(signal) => format!("signal {signal}"),
-            None => "unknown".to_owned(),
-        },
+    match platform::process::exit_kind(status) {
+        platform::process::ExitKind::Code(code) => code.to_string(),
+        platform::process::ExitKind::Signal(signal) => format!("signal {signal}"),
+        platform::process::ExitKind::Unknown => "unknown".to_owned(),
     }
 }
 

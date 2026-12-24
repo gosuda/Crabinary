@@ -7,6 +7,12 @@ use std::path::Path;
 use std::path::PathBuf;
 use std::process::Command;
 
+mod deadline;
+mod exit;
+
+pub use deadline::command_with_deadline;
+pub use exit::{ExitKind, exit_code, exit_kind};
+
 /// A host process identifier.
 pub type ProcessId = u32;
 /// The identifier of the isolation unit that a host gives a process tree.

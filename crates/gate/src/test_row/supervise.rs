@@ -108,11 +108,8 @@ fn launch_command(
 ) -> Result<Command, Failure> {
     let mut command = match launch {
         Launch::Plain => Command::new(&exe.path),
-        Launch::Timed => {
-            let mut timed = Command::new("timeout");
-            timed.arg("10").arg(&exe.path);
-            timed
-        }
+        Launch::Timed => platform::process::command_with_deadline(exe.path.as_os_str(), 10)
+            .map_err(|_| tool())?,
     };
     command
         .args(args)

@@ -1,11 +1,12 @@
 //! Child processes of a forced-lane case: one private directory, the status
 //! classes of S0 task 9 and the wall time limit.
 
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+use platform::process::{ExitKind, exit_code, exit_kind};
 
 use crate::failure::Failure;
 use crate::run::{Lane, Outcome, OutcomeKind};
@@ -45,16 +46,13 @@ pub(super) fn with<T, R>(locked: &Mutex<T>, action: impl FnOnce(&mut T) -> R) ->
 /// a nonzero status is `crash`, and status 101 of the compiler role is a
 /// capability miss under a forced lane.
 pub(super) fn outcome(status: std::process::ExitStatus, lane: Lane, stdout: String) -> Outcome {
-    let kind = match (status.success(), status.code()) {
-        (true, _) => OutcomeKind::Ok,
-        (false, Some(101)) => OutcomeKind::Fallback,
-        (false, Some(_)) => OutcomeKind::Crash,
-        (false, None) => OutcomeKind::Timeout,
+    let kind = match exit_kind(status) {
+        ExitKind::Code(0) => OutcomeKind::Ok,
+        ExitKind::Code(101) => OutcomeKind::Fallback,
+        ExitKind::Code(_) => OutcomeKind::Crash,
+        ExitKind::Signal(_) | ExitKind::Unknown => OutcomeKind::Timeout,
     };
-    let code = status
-        .code()
-        .or_else(|| status.signal().map(|signal| 128 + signal))
-        .unwrap_or(-1);
+    let code = exit_code(status);
     Outcome {
         exit_status: code,
         kind,
@@ -119,4 +117,46 @@ pub(super) fn run(
         .wait_with_output()
         .map_err(|error| Failure::at(program, error))?;
     Ok((output.status, output.stdout))
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(target_os = "linux")]
+    use super::*;
+
+    #[cfg(target_os = "linux")]
+    fn shell_status(arguments: &[&str]) -> std::process::ExitStatus {
+        Command::new("sh")
+            .args(arguments)
+            .status()
+            .expect("the shell status probe runs")
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_signalled_child_is_a_timeout_outcome() {
+        check_a_signalled_child_is_a_timeout_outcome();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_a_signalled_child_is_a_timeout_outcome() {
+        let status = shell_status(&["-c", "kill -TERM $$"]);
+        let found = outcome(status, Lane::ReferenceCode, String::new());
+        assert_eq!(found.kind, OutcomeKind::Timeout);
+        assert_eq!(found.exit_status, 143);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn status_101_is_a_capability_fallback_outcome() {
+        check_status_101_is_a_capability_fallback_outcome();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_status_101_is_a_capability_fallback_outcome() {
+        let status = shell_status(&["-c", "exit 101"]);
+        let found = outcome(status, Lane::ReferenceCode, String::new());
+        assert_eq!(found.kind, OutcomeKind::Fallback);
+        assert_eq!(found.exit_status, 101);
+    }
 }
