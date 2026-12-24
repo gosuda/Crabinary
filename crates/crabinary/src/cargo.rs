@@ -68,7 +68,7 @@ pub fn matrix_row(target: &str) -> bool {
 /// Runs the requested Cargo command with `crab` as `RUSTC`.
 /// The D51 policy snapshot is set when computable.
 pub fn run(args: &[OsString], policy: Option<&str>) -> std::io::Result<u8> {
-    let crab = std::env::current_exe()?;
+    let crab = platform::process::current_executable()?;
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut child = Command::new(cargo);
     child.args(args);

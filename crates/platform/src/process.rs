@@ -39,6 +39,15 @@ pub struct Process {
     pub user: Option<UserId>,
 }
 
+/// The executable running this process.
+///
+/// # Errors
+///
+/// Returns the host error that prevented the lookup.
+pub fn current_executable() -> io::Result<PathBuf> {
+    std::env::current_exe()
+}
+
 #[cfg(unix)]
 /// Places the child of `command` in a new process group.
 ///
@@ -281,6 +290,18 @@ fn unsupported() -> io::Error {
 mod tests {
     #[cfg(target_os = "linux")]
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_current_executable_is_the_process_executable() {
+        check_the_current_executable_is_the_process_executable();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_the_current_executable_is_the_process_executable() {
+        let expected = std::fs::read_link("/proc/self/exe").unwrap();
+        assert_eq!(current_executable().unwrap(), expected);
+    }
 
     #[test]
     #[cfg(target_os = "linux")]

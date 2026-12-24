@@ -18,11 +18,13 @@ const BUILD: &str = "crates/crabinary/build.rs";
 const ROLE: &str = "crates/crabinary/src/role.rs";
 const PLATFORM_FS: &str = "crates/platform/src/fs.rs";
 const PLATFORM_FS_MODULE: &str = "crates/platform/src/fs/";
+const PLATFORM_PROCESS: &str = "crates/platform/src/process.rs";
+const PLATFORM_PROCESS_MODULE: &str = "crates/platform/src/process/";
 
 pub(super) fn check(file: &File<'_>, listed: &Listed, findings: &mut Vec<Finding>) {
     lowered_cases(file, findings);
     table_literals(file, findings);
-    temporary_roots(file, findings);
+    host_primitives(file, findings);
     calls(file, findings);
     words(file, findings);
     attributes(file, listed, findings);
@@ -89,14 +91,28 @@ fn starts_with(tokens: &[Token<'_>], head: &[&str]) -> bool {
     tokens.len() >= head.len() && tokens.iter().zip(head).all(|(t, text)| t.is(text))
 }
 
-/// The host temporary-directory primitive is confined to its platform owner.
-fn temporary_roots(file: &File<'_>, findings: &mut Vec<Finding>) {
+/// Host path and process-identity primitives are confined to their platform owners.
+fn host_primitives(file: &File<'_>, findings: &mut Vec<Finding>) {
     for token in &file.code {
-        let owned = file.path == PLATFORM_FS || file.path.starts_with(PLATFORM_FS_MODULE);
-        if token.is("temp_dir") && !owned && !file.is_test(token) {
+        if file.is_test(token) {
+            continue;
+        }
+        let temporary = file.path == PLATFORM_FS || file.path.starts_with(PLATFORM_FS_MODULE);
+        if token.is("temp_dir") && !temporary {
             let message = "temp_dir outside platform::fs";
             findings.push(Finding::new(
                 "temporary-root",
+                file.path,
+                token.line,
+                message,
+            ));
+        }
+        let process =
+            file.path == PLATFORM_PROCESS || file.path.starts_with(PLATFORM_PROCESS_MODULE);
+        if token.is("current_exe") && !process {
+            let message = "current_exe outside platform::process";
+            findings.push(Finding::new(
+                "current-executable",
                 file.path,
                 token.line,
                 message,

@@ -66,7 +66,7 @@ struct ResultFile {
 
 impl Tools {
     pub(crate) fn detect() -> Result<Tools, Failure> {
-        let role = std::env::current_exe()
+        let role = platform::process::current_executable()
             .map_err(|error| Failure::tool(format!("own executable: {error}")))?
             .parent()
             .unwrap_or(Path::new("/"))
