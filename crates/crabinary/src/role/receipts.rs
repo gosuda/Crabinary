@@ -39,6 +39,7 @@ struct UnitContext<'a> {
     package: &'a str,
     manifest_dir: &'a str,
     capability: Option<&'a Capability>,
+    store_failure: Option<&'a str>,
     unit_key: UnitKey,
 }
 
@@ -81,6 +82,10 @@ fn build_receipt(
         receipt
     } else {
         receipt.with_debug("lines".to_owned())
+    };
+    let receipt = match context.store_failure {
+        Some(path) => receipt.with_store_failure(path.to_owned()),
+        None => receipt,
     };
     Ok(receipt
         .with_unit_identity(
@@ -126,6 +131,7 @@ pub fn record(
     lane: u8,
     elapsed_us: u64,
     capability: Option<&Capability>,
+    store_failure: Option<&str>,
 ) -> Result<(), RecordError> {
     let Some(receipts) = std::env::var_os("CRABINARY_RECEIPTS") else {
         return Ok(());
@@ -151,6 +157,7 @@ pub fn record(
         package: &package,
         manifest_dir: &manifest,
         capability,
+        store_failure,
         unit_key,
     };
     record_unit(&context, lane, elapsed_us)

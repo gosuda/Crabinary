@@ -3,8 +3,10 @@
 pub mod loader;
 
 mod callbacks;
+mod install;
 mod lane;
 mod receipts;
+mod report;
 
 use std::ffi::{OsString, c_int};
 use std::io::Write as _;
@@ -15,7 +17,6 @@ use receipt::capability::{Capability, CapabilityMiss};
 use receipt::digest::Digest;
 use receipt::keys::{Pin, UnitKey};
 use receipt::lane::{GenerationLane, LaneReason};
-use serde::Serialize;
 
 use callbacks::RoleState;
 use loader::Adapter;
@@ -124,78 +125,48 @@ fn load_adapter(store_root: Option<&Path>) -> Result<Adapter, u8> {
     }
 }
 
-#[derive(Serialize)]
-struct SourceLine {
-    digest: String,
-    path: String,
-}
-
-#[derive(Serialize)]
-struct MissBody {
-    capability: String,
-    sources: Vec<SourceLine>,
-    unit_key: String,
-}
-
-#[derive(Serialize)]
-struct MissLine {
-    miss: MissBody,
-}
-
-fn miss_line(capability: &Capability, sources: &[(PathBuf, Digest)], unit_key: UnitKey) -> Vec<u8> {
-    let sources = sources
-        .iter()
-        .map(|(path, digest)| SourceLine {
-            digest: digest.to_hex(),
-            path: path.to_string_lossy().into_owned(),
-        })
-        .collect();
-    let report = MissLine {
-        miss: MissBody {
-            capability: String::from(capability.clone()),
-            sources,
-            unit_key: unit_key.digest().to_hex(),
-        },
-    };
-    receipt::canonical::to_line(&report).unwrap_or_default()
-}
-
-fn write_report(report_fd: c_int, bytes: &[u8]) -> bool {
-    if report_fd < 0 {
-        return std::io::stderr().write_all(bytes).is_ok();
-    }
-    loader::write_descriptor(report_fd, bytes)
-}
-
 fn persist_miss(
     store_root: Option<&Path>,
     unit_key: UnitKey,
     capability: &Capability,
     sources: &[(PathBuf, Digest)],
-) {
+) -> Option<String> {
     if std::env::var_os("CRABINARY_ADAPTER_COPY").is_some() {
-        return;
+        return None;
     }
-    let Some(root) = store_root else {
-        return;
-    };
+    let root = store_root?;
     let store = store::Store::new(root.to_path_buf());
     let key = store::RecordKey::new(store::RecordKind::Restart, unit_key.digest());
     let entry = CapabilityMiss::new(unit_key, capability.clone(), sources.to_vec());
-    let _ = store.record_miss(key, entry);
+    match store.record_miss(key, entry) {
+        Ok(_) => {}
+        Err(error) => {
+            return Some(error.path().map_or_else(
+                || root.to_string_lossy().into_owned(),
+                |path| path.to_string_lossy().into_owned(),
+            ));
+        }
+    }
+    None
 }
 
-fn restart_child(args: &[OsString], capability: &Capability) -> u8 {
+fn restart_child(args: &[OsString], capability: &Capability, store_failure: Option<&str>) -> u8 {
     let Ok(exe) = std::env::current_exe() else {
         return 101;
     };
-    let status = Command::new(exe)
+    let mut command = Command::new(exe);
+    command
         .args(args)
         .env("CRABINARY_RESTART", String::from(capability.clone()))
         .env_remove("CRABINARY_FORCE_LANE")
         .env_remove("CRABINARY_CANDIDATE_FD")
-        .env_remove("CRABINARY_REPORT_FD")
-        .status();
+        .env_remove("CRABINARY_REPORT_FD");
+    if let Some(path) = store_failure {
+        command.env("CRABINARY_STORE_FAILURE", path);
+    } else {
+        command.env_remove("CRABINARY_STORE_FAILURE");
+    }
+    let status = command.status();
     exit_code(&status)
 }
 
@@ -267,13 +238,24 @@ fn run_role(args: &[OsString]) -> u8 {
         forced: decision.forced,
     };
     let start = std::time::Instant::now();
-    let code = invoke_role(args, decision.lane, &pipes);
+    let (code, capture) = invoke_role(args, decision.lane, &pipes);
     let elapsed_micros = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
     let status = u8::try_from(code).unwrap_or(101);
-    finish_role(args, status, elapsed_micros, &pipes, store_root.as_deref())
+    finish_role(
+        args,
+        status,
+        elapsed_micros,
+        &pipes,
+        store_root.as_deref(),
+        capture,
+    )
 }
 
-fn invoke_role(args: &[OsString], lane: u8, pipes: &RolePipes) -> c_int {
+fn invoke_role(
+    args: &[OsString],
+    lane: u8,
+    pipes: &RolePipes,
+) -> (c_int, Option<loader::CapturedStderr>) {
     let mut full_args = Vec::with_capacity(args.len() + 1);
     full_args.push(
         std::env::current_exe()
@@ -282,9 +264,50 @@ fn invoke_role(args: &[OsString], lane: u8, pipes: &RolePipes) -> c_int {
             .unwrap_or_default(),
     );
     full_args.extend(args.iter().cloned());
-    pipes
+    let capture = if lane == 0 {
+        loader::CapturedStderr::begin()
+    } else {
+        None
+    };
+    let code = pipes
         .adapter
-        .invoke(&full_args, lane, &pipes.table, pipes.report_fd)
+        .invoke(&full_args, lane, &pipes.table, pipes.report_fd);
+    (code, capture)
+}
+
+fn discard_capture(capture: &mut Option<loader::CapturedStderr>) {
+    if let Some(captured) = capture.take() {
+        captured.discard();
+    }
+}
+
+fn settle_capture(capture: &mut Option<loader::CapturedStderr>, status: u8) {
+    if let Some(captured) = capture.take() {
+        if status == 0 {
+            captured.flush();
+        } else {
+            captured.restore();
+        }
+    }
+}
+
+fn handle_miss(
+    args: &[OsString],
+    pipes: &RolePipes,
+    store_root: Option<&Path>,
+    capability: &Capability,
+    sources: &[(PathBuf, Digest)],
+) -> u8 {
+    if pipes.forced || pipes.report_fd >= 0 {
+        let line = report::miss_line(capability, sources, pipes.unit_key);
+        let _ = report::write_report(pipes.report_fd, &line);
+        return 101;
+    }
+    if pipes.restart.is_some() {
+        return 101;
+    }
+    let store_failure = persist_miss(store_root, pipes.unit_key, capability, sources);
+    restart_child(args, capability, store_failure.as_deref())
 }
 
 fn finish_role(
@@ -293,27 +316,32 @@ fn finish_role(
     elapsed_micros: u64,
     pipes: &RolePipes,
     store_root: Option<&Path>,
+    mut capture: Option<loader::CapturedStderr>,
 ) -> u8 {
     let outcome = callbacks::outcome();
+    if outcome.error.is_some() || outcome.miss.is_some() {
+        discard_capture(&mut capture);
+    }
     if let Some(error) = outcome.error {
         eprintln!("crab: EffectFailed: {error}: check the effect receipt");
         return 101;
     }
     if let Some((capability, sources)) = outcome.miss {
-        if pipes.forced || pipes.report_fd >= 0 {
-            let line = miss_line(&capability, &sources, pipes.unit_key);
-            let _ = write_report(pipes.report_fd, &line);
-            return 101;
-        }
-        if pipes.restart.is_some() {
-            return 101;
-        }
-        persist_miss(store_root, pipes.unit_key, &capability, &sources);
-        return restart_child(args, &capability);
+        return handle_miss(args, pipes, store_root, &capability, &sources);
     }
+    settle_capture(&mut capture, status);
     if status == 0 && !pipes.forced {
         let restart = pipes.restart.as_ref();
-        if let Err(error) = receipts::record(args, pipes.lane, elapsed_micros, restart) {
+        let store_failure = std::env::var("CRABINARY_STORE_FAILURE")
+            .ok()
+            .filter(|value| !value.is_empty());
+        if let Err(error) = receipts::record(
+            args,
+            pipes.lane,
+            elapsed_micros,
+            restart,
+            store_failure.as_deref(),
+        ) {
             eprintln!("{}", receipts::diagnostic(&error));
             return 101;
         }

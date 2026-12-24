@@ -92,9 +92,13 @@ fn set_miss(capability: Capability, body: &Body) {
 }
 
 fn sources_of(body: &Body) -> Vec<(PathBuf, Digest)> {
+    sources_of_files(&body.files)
+}
+
+fn sources_of_files(files: &[String]) -> Vec<(PathBuf, Digest)> {
     let cwd = std::env::current_dir().unwrap_or_default();
     let mut sources = Vec::new();
-    for file in &body.files {
+    for file in files {
         let path = PathBuf::from(file);
         let path = if path.is_absolute() {
             path
@@ -115,6 +119,23 @@ fn parse_capability(text: &str) -> Option<Capability> {
     text.parse::<Capability>().ok()
 }
 
+fn parse_miss(bytes: &[u8]) -> Option<(Capability, Vec<String>)> {
+    let mut at = 0;
+    let capability = parse_capability(std::str::from_utf8(take_bytes(bytes, &mut at)?).ok()?)?;
+    let count = usize::try_from(take_u32(bytes, &mut at)?).ok()?;
+    let sources = parse_sources(bytes, &mut at, count)?;
+    Some((capability, sources))
+}
+
+fn parse_sources(bytes: &[u8], at: &mut usize, count: usize) -> Option<Vec<String>> {
+    let mut sources = Vec::with_capacity(count.min(1 << 16));
+    for _ in 0..count {
+        let source = std::str::from_utf8(take_bytes(bytes, at)?).ok()?;
+        sources.push(source.to_owned());
+    }
+    Some(sources)
+}
+
 struct GenerateRequest<'a> {
     options: Options,
     required: Vec<Capability>,
@@ -126,6 +147,14 @@ fn take_u32(bytes: &[u8], at: &mut usize) -> Option<u32> {
     let value = u32::from_le_bytes(bytes.get(*at..end)?.try_into().ok()?);
     *at = end;
     Some(value)
+}
+
+fn take_bytes<'a>(bytes: &'a [u8], at: &mut usize) -> Option<&'a [u8]> {
+    let len = usize::try_from(take_u32(bytes, at)?).ok()?;
+    let end = (*at).checked_add(len)?;
+    let slice = bytes.get(*at..end)?;
+    *at = end;
+    Some(slice)
 }
 
 fn parse_options(bytes: &[u8]) -> Option<Options> {
@@ -298,12 +327,10 @@ pub(crate) extern "C" fn report_miss_callback(
     reply: *mut Reply,
 ) -> i32 {
     catch(|| {
-        let Some(text) =
-            request_bytes(request, request_len).and_then(|bytes| std::str::from_utf8(bytes).ok())
-        else {
+        let Some(bytes) = request_bytes(request, request_len) else {
             return 2;
         };
-        let Some(capability) = parse_capability(text) else {
+        let Some((capability, sources)) = parse_miss(bytes) else {
             return 2;
         };
         let mut guard = lock();
@@ -312,6 +339,7 @@ pub(crate) extern "C" fn report_miss_callback(
         };
         if state_value.miss.is_none() {
             state_value.miss = Some(capability);
+            state_value.sources = sources_of_files(&sources);
         }
         drop(guard);
         respond(reply, Vec::new())

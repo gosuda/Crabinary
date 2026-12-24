@@ -144,8 +144,42 @@ fn product_target_config(sess: &EarlySession) -> TargetConfig {
     }
 }
 
-fn raise_miss(fns: CallbackFns, capability: &str) -> ! {
-    let _ = invoke_callback(fns.report_miss, capability.as_bytes());
+fn source_files(tcx: TyCtxt<'_>) -> Vec<String> {
+    tcx.sess
+        .source_map()
+        .files()
+        .iter()
+        .map(|file| {
+            file.name
+                .prefer_remapped_unconditionally()
+                .to_string_lossy()
+                .into_owned()
+        })
+        .collect()
+}
+
+fn raise_miss(fns: CallbackFns, capability: &str, sources: &[String]) -> ! {
+    let mut request = Vec::new();
+    request.extend_from_slice(
+        &u32::try_from(capability.len())
+            .unwrap_or(u32::MAX)
+            .to_le_bytes(),
+    );
+    request.extend_from_slice(capability.as_bytes());
+    request.extend_from_slice(
+        &u32::try_from(sources.len())
+            .unwrap_or(u32::MAX)
+            .to_le_bytes(),
+    );
+    for source in sources {
+        request.extend_from_slice(
+            &u32::try_from(source.len())
+                .unwrap_or(u32::MAX)
+                .to_le_bytes(),
+        );
+        request.extend_from_slice(source.as_bytes());
+    }
+    let _ = invoke_callback(fns.report_miss, &request);
     FatalError.raise()
 }
 
@@ -191,17 +225,18 @@ fn product_module(
     raw: instance::record::RawInstance,
     index: usize,
 ) -> CompiledModule {
+    let sources = raw.body.files.clone();
     let bytes = raw.encode();
     if invoke_callback(context.fns.verify, &bytes).is_err() {
-        raise_miss(context.fns, "generate.unknown");
+        raise_miss(context.fns, "generate.unknown", &sources);
     }
     let Ok((body, abis)) = verify(raw, &context.pin) else {
-        raise_miss(context.fns, "generate.unknown");
+        raise_miss(context.fns, "generate.unknown", &sources);
     };
     let required = crate::detect::required_capabilities(&context.options, &[body], &[abis]);
     let request = encode_generate_request(&required, context.generated, &bytes);
     let Ok(object) = invoke_callback(context.fns.generate, &request) else {
-        raise_miss(context.fns, "generate.unknown");
+        raise_miss(context.fns, "generate.unknown", &sources);
     };
     let name = format!("crabinary{index}");
     let path = context
@@ -211,10 +246,10 @@ fn product_module(
     if let Some(parent) = path.parent()
         && std::fs::create_dir_all(parent).is_err()
     {
-        raise_miss(context.fns, "generate.unknown");
+        raise_miss(context.fns, "generate.unknown", &sources);
     }
     if std::fs::write(&path, object).is_err() {
-        raise_miss(context.fns, "generate.unknown");
+        raise_miss(context.fns, "generate.unknown", &sources);
     }
     CompiledModule {
         name,
@@ -271,7 +306,8 @@ impl CodegenBackend for ProductBackend {
 
     fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {
         let Ok(instances) = project_crate(tcx, self.pin) else {
-            raise_miss(self.fns, "generate.unknown");
+            let sources = source_files(tcx);
+            raise_miss(self.fns, "generate.unknown", &sources);
         };
         let context = ProductContext {
             fns: self.fns,

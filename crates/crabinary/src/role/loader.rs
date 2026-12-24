@@ -3,11 +3,9 @@
 
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::fs::{self, File};
-use std::io::{Read as _, Write as _};
+use std::io::{Read as _, Seek as _};
 use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
-
-use receipt::digest::Digest;
 
 /// One callback of the compiler adapter.
 pub type Callback = extern "C" fn(
@@ -103,6 +101,108 @@ pub fn write_descriptor(fd: c_int, bytes: &[u8]) -> bool {
     true
 }
 
+/// Stderr redirected to a temporary file until captured output is flushed or discarded.
+pub struct CapturedStderr {
+    saved: c_int,
+    file: File,
+    path: PathBuf,
+}
+
+fn create_temp_file(directory: &Path) -> Option<(PathBuf, File)> {
+    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let path = directory.join(format!("crabinary-stderr-{}-{id}.tmp", std::process::id()));
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .ok()?;
+    Some((path, file))
+}
+
+impl CapturedStderr {
+    /// Redirects stderr to a unique temporary file, if possible.
+    pub fn begin() -> Option<Self> {
+        let (path, file) = create_temp_file(&std::env::temp_dir())?;
+        // SAFETY: STDERR_FILENO is the process stderr descriptor to duplicate.
+        let saved = unsafe { libc::dup(libc::STDERR_FILENO) };
+        if saved < 0 {
+            let _ = fs::remove_file(&path);
+            return None;
+        }
+        let target = file.as_raw_fd();
+        // SAFETY: `saved` and `target` are valid open descriptors for this redirection.
+        let redirected = unsafe { libc::dup2(target, libc::STDERR_FILENO) };
+        if redirected < 0 {
+            // SAFETY: `saved` is a valid owned descriptor to close on this path.
+            unsafe {
+                libc::close(saved);
+            }
+            let _ = fs::remove_file(&path);
+            return None;
+        }
+        Some(Self { saved, file, path })
+    }
+
+    /// Restores stderr, optionally flushing the captured output to it.
+    pub fn finish(mut self, flush: bool) {
+        // SAFETY: `saved` is a valid duplicated stderr descriptor to restore onto STDERR_FILENO.
+        unsafe {
+            libc::dup2(self.saved, libc::STDERR_FILENO);
+        }
+        // SAFETY: `saved` is valid, owned here, and unused after this close.
+        unsafe {
+            libc::close(self.saved);
+        }
+        self.saved = -1;
+        if flush {
+            self.write_captured();
+        }
+        let _ = fs::remove_file(&self.path);
+    }
+
+    fn write_captured(&self) {
+        let mut bytes = Vec::new();
+        if (&self.file).seek(std::io::SeekFrom::Start(0)).is_ok()
+            && (&self.file).read_to_end(&mut bytes).is_ok()
+        {
+            let _ = write_descriptor(libc::STDERR_FILENO, &bytes);
+        }
+    }
+
+    /// Discards the captured output and restores stderr.
+    pub fn discard(self) {
+        self.finish(false);
+    }
+
+    /// Flushes the captured output to stderr and restores stderr.
+    pub fn flush(self) {
+        self.finish(true);
+    }
+
+    /// Restores stderr without flushing the captured output.
+    pub fn restore(self) {
+        self.finish(false);
+    }
+}
+
+impl Drop for CapturedStderr {
+    fn drop(&mut self) {
+        if self.saved >= 0 {
+            // SAFETY: `saved` is a valid duplicated stderr descriptor to restore onto STDERR_FILENO.
+            unsafe {
+                libc::dup2(self.saved, libc::STDERR_FILENO);
+            }
+            // SAFETY: `saved` is valid, owned here, and unused after this close.
+            unsafe {
+                libc::close(self.saved);
+            }
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// The entry context of the adapter.
 #[repr(C)]
 pub struct EntryContext {
@@ -146,33 +246,9 @@ pub struct Adapter {
     entry: Entry,
 }
 
-fn pin_directory() -> PathBuf {
-    let rustup = std::env::var_os("RUSTUP_HOME").map_or_else(
-        || PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".rustup"),
-        PathBuf::from,
-    );
-    rustup.join("toolchains/1.100.1-x86_64-unknown-linux-gnu")
-}
-
-fn driver_library() -> Option<PathBuf> {
-    let directory = pin_directory().join("lib");
-    let entries = fs::read_dir(directory).ok()?;
-    entries.flatten().map(|entry| entry.path()).find(|path| {
-        path.file_name().is_some_and(|name| {
-            let name = name.to_string_lossy();
-            name.starts_with("librustc_driver-") && name.ends_with(".so") && path.is_file()
-        })
-    })
-}
-
-fn cstring(path: &Path) -> Result<CString, LoadError> {
-    CString::new(path.as_os_str().as_encoded_bytes())
-        .map_err(|_| LoadError::StoreWriteFailed(path.to_path_buf()))
-}
-
 fn open_driver() -> Result<(), LoadError> {
-    let path = driver_library().ok_or(LoadError::AdapterDamaged)?;
-    let name = cstring(&path)?;
+    let path = super::install::driver_library().ok_or(LoadError::AdapterDamaged)?;
+    let name = super::install::cstring(&path)?;
     // SAFETY: the path is a nul-terminated absolute library path and dlopen has no Rust aliasing requirement.
     let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
     if handle.is_null() {
@@ -181,49 +257,12 @@ fn open_driver() -> Result<(), LoadError> {
     Ok(())
 }
 
-fn digest_of(bytes: &[u8]) -> String {
-    Digest::of(bytes).to_hex()
-}
-
-fn write_replacement(path: &Path, bytes: &[u8]) -> Result<(), LoadError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| LoadError::StoreWriteFailed(path.into()))?;
-    fs::create_dir_all(parent).map_err(|_| LoadError::StoreWriteFailed(parent.into()))?;
-    let temp = parent.join(format!(
-        ".{}.{}.tmp",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("adapter"),
-        std::process::id()
-    ));
-    let result = (|| -> std::io::Result<()> {
-        let mut file = File::create(&temp)?;
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        fs::rename(&temp, path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-        return Err(LoadError::StoreWriteFailed(path.into()));
-    }
-    Ok(())
-}
-
-fn read_file(path: &Path) -> std::io::Result<(File, Vec<u8>)> {
-    let mut file = File::open(path)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok((file, bytes))
-}
-
 fn open_adapter(path: &Path) -> Result<(File, Vec<u8>), LoadError> {
-    match read_file(path) {
+    match super::install::read_file(path) {
         Ok(result) => Ok(result),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            write_replacement(path, crate::ADAPTER_BYTES)?;
-            read_file(path).map_err(|_| LoadError::StoreWriteFailed(path.into()))
+            super::install::write_replacement(path, crate::ADAPTER_BYTES)?;
+            super::install::read_file(path).map_err(|_| LoadError::StoreWriteFailed(path.into()))
         }
         Err(_) => Err(LoadError::StoreWriteFailed(path.into())),
     }
@@ -231,12 +270,12 @@ fn open_adapter(path: &Path) -> Result<(File, Vec<u8>), LoadError> {
 
 fn verify_and_load(path: &Path) -> Result<Entry, LoadError> {
     let (file, bytes) = open_adapter(path)?;
-    if digest_of(&bytes) != crate::ADAPTER_DIGEST {
+    if super::install::digest_of(&bytes) != crate::ADAPTER_DIGEST {
         drop(file);
-        write_replacement(path, crate::ADAPTER_BYTES)?;
-        let (file, bytes) =
-            read_file(path).map_err(|_| LoadError::StoreWriteFailed(path.into()))?;
-        if digest_of(&bytes) != crate::ADAPTER_DIGEST {
+        super::install::write_replacement(path, crate::ADAPTER_BYTES)?;
+        let (file, bytes) = super::install::read_file(path)
+            .map_err(|_| LoadError::StoreWriteFailed(path.into()))?;
+        if super::install::digest_of(&bytes) != crate::ADAPTER_DIGEST {
             drop(file);
             return Err(LoadError::AdapterDamaged);
         }

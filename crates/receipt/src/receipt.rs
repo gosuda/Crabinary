@@ -136,6 +136,8 @@ pub struct Receipt<O: Origin> {
     outputs: Vec<OutputFile>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     ignored_wrappers: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    store_failure: Option<String>,
 }
 
 impl<O: Origin> Receipt<O> {
@@ -173,6 +175,7 @@ impl<O: Origin> Receipt<O> {
             stdlib: Vec::new(),
             outputs: Vec::new(),
             ignored_wrappers: Vec::new(),
+            store_failure: None,
         }
     }
 
@@ -266,6 +269,12 @@ impl<O: Origin> Receipt<O> {
         &self.ignored_wrappers
     }
 
+    /// The store failure path recorded by a unit receipt.
+    #[must_use]
+    pub fn store_failure(&self) -> Option<&str> {
+        self.store_failure.as_deref()
+    }
+
     /// Names the unit package, target and profile.
     #[must_use]
     pub fn with_unit_identity(
@@ -327,6 +336,13 @@ impl<O: Origin> Receipt<O> {
     #[must_use]
     pub fn with_ignored_wrappers(mut self, ignored_wrappers: Vec<String>) -> Receipt<O> {
         self.ignored_wrappers = ignored_wrappers;
+        self
+    }
+
+    /// Records the store failure path.
+    #[must_use]
+    pub fn with_store_failure(mut self, path: String) -> Receipt<O> {
+        self.store_failure = Some(path);
         self
     }
 }
