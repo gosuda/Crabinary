@@ -3,8 +3,6 @@
 use std::ffi::OsString;
 use std::process::Command;
 
-use receipt::grant::BOOTSTRAP_TARGET;
-
 const REMOVED_VARIABLES: [&str; 6] = [
     "CRABINARY_FORCE_LANE",
     "CRABINARY_CANDIDATE_FD",
@@ -14,11 +12,9 @@ const REMOVED_VARIABLES: [&str; 6] = [
     "CRABINARY_REQUEST_POLICY",
 ];
 
-/// The compilation target of the Cargo request. Cargo passes an explicit
-/// `--target` through to the compiler role; an absent value is the bootstrap
-/// host target of S1.
+/// The explicitly requested compilation target, if one appears before `--`.
 #[must_use]
-pub fn compilation_target(args: &[OsString]) -> String {
+pub fn explicit_compilation_target(args: &[OsString]) -> Option<String> {
     let mut target = None;
     let mut index = 0;
     while index < args.len() {
@@ -36,7 +32,7 @@ pub fn compilation_target(args: &[OsString]) -> String {
         }
         index += 1;
     }
-    target.unwrap_or(BOOTSTRAP_TARGET).to_owned()
+    target.map(str::to_owned)
 }
 
 /// Runs the requested Cargo command with `crab` as `RUSTC`.
@@ -63,42 +59,44 @@ pub fn run(args: &[OsString], policy: Option<&str>) -> std::io::Result<u8> {
 mod tests {
     use std::ffi::OsString;
 
-    use receipt::grant::BOOTSTRAP_TARGET;
-
-    use super::compilation_target;
+    use super::explicit_compilation_target;
 
     fn words(words: &[&str]) -> Vec<OsString> {
         words.iter().map(OsString::from).collect()
     }
 
     #[test]
-    fn compilation_target_is_the_last_explicit_target_or_the_bootstrap_target() {
-        check_compilation_target_is_the_last_explicit_target_or_the_bootstrap_target();
+    fn explicit_compilation_target_is_the_last_target_before_double_dash() {
+        check_explicit_compilation_target_is_the_last_target_before_double_dash();
     }
 
-    fn check_compilation_target_is_the_last_explicit_target_or_the_bootstrap_target() {
-        assert_eq!(compilation_target(&words(&["build"])), BOOTSTRAP_TARGET);
+    fn check_explicit_compilation_target_is_the_last_target_before_double_dash() {
+        assert_eq!(explicit_compilation_target(&words(&["build"])), None);
         assert_eq!(
-            compilation_target(&words(&["build", "--target", "aarch64-unknown-linux-gnu"])),
-            "aarch64-unknown-linux-gnu"
+            explicit_compilation_target(&words(&[
+                "build",
+                "--target",
+                "aarch64-unknown-linux-gnu"
+            ])),
+            Some("aarch64-unknown-linux-gnu".to_owned())
         );
         assert_eq!(
-            compilation_target(&words(&[
+            explicit_compilation_target(&words(&[
                 "build",
                 "--target=x86_64-unknown-linux-gnu",
                 "--target",
                 "aarch64-unknown-linux-gnu",
             ])),
-            "aarch64-unknown-linux-gnu"
+            Some("aarch64-unknown-linux-gnu".to_owned())
         );
         assert_eq!(
-            compilation_target(&words(&[
+            explicit_compilation_target(&words(&[
                 "run",
                 "--",
                 "--target",
                 "aarch64-unknown-linux-gnu",
             ])),
-            BOOTSTRAP_TARGET
+            None
         );
     }
 }
