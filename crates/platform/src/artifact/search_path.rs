@@ -19,6 +19,12 @@ pub fn executable_search_path_with_first(
     executable_search_path_with_inherited(first, std::env::var_os("PATH").as_deref())
 }
 
+/// The entries of one host `PATH`-list value.
+#[must_use]
+pub fn search_path_entries(value: &OsStr) -> Vec<PathBuf> {
+    std::env::split_paths(value).collect()
+}
+
 /// The host dynamic-library search path formed from `paths`.
 ///
 /// Cargo passes dynamic-library entries through `std::env::join_paths`, the
@@ -43,7 +49,7 @@ fn executable_search_path_with_inherited(
 ) -> Result<OsString, std::env::JoinPathsError> {
     let mut paths = vec![first.to_path_buf()];
     if let Some(inherited) = inherited {
-        paths.extend(std::env::split_paths(inherited));
+        paths.extend(search_path_entries(inherited));
     }
     std::env::join_paths(paths)
 }
@@ -116,6 +122,31 @@ mod tests {
         #[cfg(windows)]
         let first = Path::new("bad\"path");
         assert!(executable_search_path_with_inherited(first, None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn search_path_entries_preserve_empty_and_nonunicode_entries() {
+        check_search_path_entries_preserve_empty_and_nonunicode_entries();
+    }
+
+    #[cfg(unix)]
+    fn check_search_path_entries_preserve_empty_and_nonunicode_entries() {
+        let mut raw = b"/bin::/opt".to_vec();
+        raw.push(0xff);
+        let raw = OsString::from_vec(raw);
+        let entries = search_path_entries(&raw);
+
+        let mut nonunicode = b"/opt".to_vec();
+        nonunicode.push(0xff);
+        assert_eq!(
+            entries,
+            [
+                PathBuf::from("/bin"),
+                PathBuf::new(),
+                PathBuf::from(OsString::from_vec(nonunicode)),
+            ]
+        );
     }
 
     #[cfg(unix)]
