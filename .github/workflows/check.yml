@@ -277,9 +277,28 @@ jobs:
           repo=$PWD
           fixture=$(mktemp -d)
           trap 'rm -rf "$fixture"' EXIT
-          mkdir "$fixture/src"
+          mkdir "$fixture/src" "$fixture/.cargo"
           printf '[package]\nname = "crossprobe"\nversion = "0.1.0"\nedition = "2021"\n' > "$fixture/Cargo.toml"
           printf 'pub fn value() -> u64 { 42 }\n' > "$fixture/src/lib.rs"
+          cat > "$fixture/run-wasi.mjs" <<'EOF'
+          #!/usr/bin/env node
+          import fs from 'node:fs';
+          import { WASI } from 'node:wasi';
+
+          const file = process.argv[2];
+          if (process.env.CRAB_WASI_RUNNER_PROOF) {
+            fs.writeFileSync(process.env.CRAB_WASI_RUNNER_PROOF, `${file}\n`);
+          }
+          const wasi = new WASI({ version: 'preview1', args: [file], env: {}, returnOnExit: true });
+          const bytes = fs.readFileSync(file);
+          const module = await WebAssembly.compile(bytes);
+          const instance = await WebAssembly.instantiate(module, {
+            wasi_snapshot_preview1: wasi.wasiImport,
+          });
+          process.exitCode = wasi.start(instance);
+          EOF
+          chmod +x "$fixture/run-wasi.mjs"
+          printf '[target.wasm32-wasip1]\nrunner = "%s/run-wasi.mjs"\n' "$fixture" > "$fixture/.cargo/config.toml"
           cd "$fixture"
           artifacts="$fixture/artifacts"
           for target in $COMPILATION_TARGETS; do
@@ -315,6 +334,19 @@ jobs:
           executable=target/x86_64-unknown-linux-gnu/debug/crossprobe
           [ -x "$executable" ] || { echo "failed: no native Linux target executable" >&2; exit 1; }
           grep -q '^ok$' "$run_output" || { echo "failed: native Linux target run output" >&2; exit 1; }
+          echo "crab run wasm32-wasip1"
+          wasi_output="$fixture/wasi-run-output"
+          wasi_proof="$fixture/wasi-runner-proof"
+          if env CARGO="$sysroot/bin/cargo" CRAB_WASI_RUNNER_PROOF="$wasi_proof" "$repo/scripts/offline" "$repo/target/debug/crab" run --target wasm32-wasip1 >"$wasi_output" 2>&1; then
+            cat "$wasi_output"
+          else
+            cat "$wasi_output" >&2
+            echo "failed: Wasm WASI target run" >&2
+            exit 1
+          fi
+          grep -q '^ok$' "$wasi_output" || { echo "failed: Wasm WASI target run output" >&2; exit 1; }
+          [ -s "$wasi_proof" ] || { echo "failed: Wasm WASI runner did not start" >&2; exit 1; }
+          [ "$(cat "$wasi_proof")" = "target/wasm32-wasip1/debug/crossprobe.wasm" ] || { echo "failed: Wasm WASI runner target artifact" >&2; exit 1; }
       - name: "Read adapter digest"
         id: adapter_digest
         run: |
