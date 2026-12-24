@@ -132,7 +132,7 @@ fn doctor(pin: Pin) -> io::Result<u8> {
 /// The receipt line of a command that ran no unit and wrote no receipt file.
 /// It discovers no project: the invocation directory stands for the workspace.
 fn receipt_line(command: &str, args: &[OsString], pin: Pin) -> io::Result<String> {
-    let cwd = std::env::current_dir()?;
+    let cwd = platform::process::working_directory()?;
     let request_digest = RequestDigest::of(&CommandRequest {
         command,
         args,

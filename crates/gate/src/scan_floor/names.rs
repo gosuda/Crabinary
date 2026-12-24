@@ -91,33 +91,48 @@ fn starts_with(tokens: &[Token<'_>], head: &[&str]) -> bool {
     tokens.len() >= head.len() && tokens.iter().zip(head).all(|(t, text)| t.is(text))
 }
 
+const HOST_PRIMITIVES: [(&str, &str, &str, &str, &str); 3] = [
+    (
+        "temp_dir",
+        "temporary-root",
+        PLATFORM_FS,
+        PLATFORM_FS_MODULE,
+        "temp_dir outside platform::fs",
+    ),
+    (
+        "current_exe",
+        "current-executable",
+        PLATFORM_PROCESS,
+        PLATFORM_PROCESS_MODULE,
+        "current_exe outside platform::process",
+    ),
+    (
+        "current_dir",
+        "working-directory",
+        PLATFORM_PROCESS,
+        PLATFORM_PROCESS_MODULE,
+        "current_dir outside platform::process",
+    ),
+];
+
 /// Host path and process-identity primitives are confined to their platform owners.
 fn host_primitives(file: &File<'_>, findings: &mut Vec<Finding>) {
-    for token in &file.code {
-        if file.is_test(token) {
+    for (at, token) in file.code.iter().enumerate() {
+        let current_dir_method = token.is("current_dir") && at > 0 && file.code[at - 1].is(".");
+        if file.is_test(token) || current_dir_method {
             continue;
         }
-        let temporary = file.path == PLATFORM_FS || file.path.starts_with(PLATFORM_FS_MODULE);
-        if token.is("temp_dir") && !temporary {
-            let message = "temp_dir outside platform::fs";
-            findings.push(Finding::new(
-                "temporary-root",
-                file.path,
-                token.line,
-                message,
-            ));
+        confined_host_primitive(file, token, findings);
+    }
+}
+
+fn confined_host_primitive(file: &File<'_>, token: &Token<'_>, findings: &mut Vec<Finding>) {
+    for (name, rule, owner_file, owner_module, message) in HOST_PRIMITIVES {
+        let owned = file.path == owner_file || file.path.starts_with(owner_module);
+        if !token.is(name) || owned {
+            continue;
         }
-        let process =
-            file.path == PLATFORM_PROCESS || file.path.starts_with(PLATFORM_PROCESS_MODULE);
-        if token.is("current_exe") && !process {
-            let message = "current_exe outside platform::process";
-            findings.push(Finding::new(
-                "current-executable",
-                file.path,
-                token.line,
-                message,
-            ));
-        }
+        findings.push(Finding::new(rule, file.path, token.line, message));
     }
 }
 
