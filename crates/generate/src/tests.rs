@@ -90,11 +90,31 @@ fn fixture() -> (RawInstance, Pin) {
     )
 }
 
+fn has_source_line(stdout: &str) -> bool {
+    stdout.lines().any(|line| {
+        let mut tokens = line.split_whitespace();
+        tokens.next() == Some("src/main.rs") && tokens.next() == Some("7")
+    })
+}
+
+fn check_decodedline(stdout: &[u8]) -> io::Result<()> {
+    let stdout = String::from_utf8_lossy(stdout);
+    if !has_source_line(&stdout) {
+        return Err(io::Error::other(format!(
+            "--debug-dump=decodedline output has no src/main.rs line 7:\n{stdout}"
+        )));
+    }
+    Ok(())
+}
+
 fn check_readelf_dumps(path: &std::path::Path) -> io::Result<()> {
     for dump in ["--debug-dump=decodedline", "--debug-dump=info"] {
         let output = Command::new("readelf").arg(dump).arg(path).output()?;
         if !output.status.success() {
             return Err(io::Error::other(String::from_utf8_lossy(&output.stderr)));
+        }
+        if dump == "--debug-dump=decodedline" {
+            check_decodedline(&output.stdout)?;
         }
     }
     Ok(())
