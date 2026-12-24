@@ -120,7 +120,7 @@ fn the_library_path_drops_native_directories_outside_the_target() {
 
 fn assert_the_library_path_drops_native_directories_outside_the_target() {
     let build = Build::parse(MESSAGES).unwrap();
-    let path = library_path(&build, Path::new("/t"), Path::new("/pin/lib"), None);
+    let path = library_path(&build, Path::new("/t"), Path::new("/pin/lib"), None).unwrap();
     let expected = ["/t/debug/build/a/out", "/t/debug", "/pin/lib"];
     assert_eq!(path, expected.map(PathBuf::from));
 }

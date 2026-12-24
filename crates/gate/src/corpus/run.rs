@@ -156,7 +156,7 @@ impl Tools {
             &scratch.join("target"),
             &platform::artifact::target_library_dir(&self.pin, receipt::grant::BOOTSTRAP_TARGET),
             std::env::var_os("LD_LIBRARY_PATH").as_deref(),
-        );
+        )?;
         let libraries = crate::cargo_compat::join_paths(&libraries)?;
         for executable in build.executables.iter().filter(|found| found.test) {
             self.execute(package, &build, executable, &libraries, &mut run.tests)?;

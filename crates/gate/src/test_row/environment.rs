@@ -82,7 +82,7 @@ pub(super) fn search_path(
 ) -> Result<OsString, Failure> {
     let build_root = cargo_compat::artifact_root(&exe.path)?;
     let artifact_root = target.join("debug");
-    let dependencies = cargo_compat::dependency_outputs(&build_root, &exe.dylib_files);
+    let dependencies = cargo_compat::dependency_outputs(&build_root, &exe.dylib_files)?;
     let paths = cargo_compat::search_paths(
         exe.native.iter().cloned(),
         &artifact_root,

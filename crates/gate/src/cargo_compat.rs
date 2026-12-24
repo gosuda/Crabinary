@@ -84,7 +84,7 @@ pub(crate) fn join_paths(paths: &[PathBuf]) -> Result<OsString, Failure> {
 pub(crate) fn dependency_outputs(
     artifact_root: &Path,
     dylib_files: &BTreeSet<PathBuf>,
-) -> BTreeSet<PathBuf> {
+) -> Result<BTreeSet<PathBuf>, Failure> {
     let mut outputs = BTreeSet::new();
     for file in dylib_files {
         let Some(parent) = file.parent() else {
@@ -94,35 +94,55 @@ pub(crate) fn dependency_outputs(
             outputs.insert(parent.to_path_buf());
             continue;
         }
-        outputs.extend(unit_output_of_uplifted(artifact_root, file));
-    }
-    outputs
-}
-
-fn unit_output_of_uplifted(artifact_root: &Path, file: &Path) -> Option<PathBuf> {
-    use std::os::unix::fs::MetadataExt;
-
-    let name = file.file_name()?;
-    let metadata = std::fs::metadata(file).ok()?;
-    let wanted = (metadata.dev(), metadata.ino());
-    let build = artifact_root.join("build");
-    std::fs::read_dir(build)
-        .ok()?
-        .flatten()
-        .find_map(|package| unit_output_in_package(&package.path(), name, wanted))
-}
-
-fn unit_output_in_package(package: &Path, name: &OsStr, wanted: (u64, u64)) -> Option<PathBuf> {
-    use std::os::unix::fs::MetadataExt;
-
-    for unit in std::fs::read_dir(package).ok()?.flatten() {
-        let out = unit.path().join("out");
-        let metadata = std::fs::metadata(out.join(name)).ok();
-        if metadata.is_some_and(|metadata| (metadata.dev(), metadata.ino()) == wanted) {
-            return Some(out);
+        if let Some(out) = unit_output_of_uplifted(artifact_root, file)? {
+            outputs.insert(out);
         }
     }
-    None
+    Ok(outputs)
+}
+
+fn unit_output_of_uplifted(artifact_root: &Path, file: &Path) -> Result<Option<PathBuf>, Failure> {
+    let Some(name) = file.file_name() else {
+        return Ok(None);
+    };
+    let Ok(metadata) = std::fs::metadata(file) else {
+        return Ok(None);
+    };
+    let wanted =
+        platform::artifact::file_identity(&metadata).map_err(|error| Failure::at(file, error))?;
+    let build = artifact_root.join("build");
+    let Ok(packages) = std::fs::read_dir(build) else {
+        return Ok(None);
+    };
+    for package in packages.flatten() {
+        if let Some(out) = unit_output_in_package(&package.path(), name, wanted)? {
+            return Ok(Some(out));
+        }
+    }
+    Ok(None)
+}
+
+fn unit_output_in_package(
+    package: &Path,
+    name: &OsStr,
+    wanted: platform::artifact::FileIdentity,
+) -> Result<Option<PathBuf>, Failure> {
+    let Ok(units) = std::fs::read_dir(package) else {
+        return Ok(None);
+    };
+    for unit in units.flatten() {
+        let out = unit.path().join("out");
+        let candidate = out.join(name);
+        let Ok(metadata) = std::fs::metadata(&candidate) else {
+            continue;
+        };
+        let identity = platform::artifact::file_identity(&metadata)
+            .map_err(|error| Failure::at(&candidate, error))?;
+        if identity == wanted {
+            return Ok(Some(out));
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -184,6 +204,9 @@ mod tests {
         std::fs::hard_link(&unit, &uplifted).unwrap();
 
         let files = BTreeSet::from([uplifted]);
-        assert_eq!(dependency_outputs(&root, &files), BTreeSet::from([out]));
+        assert_eq!(
+            dependency_outputs(&root, &files).unwrap(),
+            BTreeSet::from([out])
+        );
     }
 }
