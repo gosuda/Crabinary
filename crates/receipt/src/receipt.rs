@@ -128,6 +128,8 @@ pub struct Receipt<O: Origin> {
     lto: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     linker: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    debug: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     stdlib: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -167,6 +169,7 @@ impl<O: Origin> Receipt<O> {
             lto_requested: None,
             lto: None,
             linker: None,
+            debug: None,
             stdlib: Vec::new(),
             outputs: Vec::new(),
             ignored_wrappers: Vec::new(),
@@ -239,6 +242,12 @@ impl<O: Origin> Receipt<O> {
         self.linker.as_deref()
     }
 
+    /// The debug section kind emitted for the unit.
+    #[must_use]
+    pub fn debug(&self) -> Option<&str> {
+        self.debug.as_deref()
+    }
+
     /// The prebuilt standard library rlibs named by a unit receipt.
     #[must_use]
     pub fn stdlib(&self) -> &[String] {
@@ -290,6 +299,13 @@ impl<O: Origin> Receipt<O> {
     #[must_use]
     pub fn with_linker(mut self, linker: String) -> Receipt<O> {
         self.linker = Some(linker);
+        self
+    }
+
+    /// Records the emitted debug section kind.
+    #[must_use]
+    pub fn with_debug(mut self, debug: String) -> Receipt<O> {
+        self.debug = Some(debug);
         self
     }
 

@@ -75,11 +75,17 @@ fn build_receipt(
         Ok(value) if !value.is_empty() => value,
         _ => crate::policy::compute(&[]).map_err(|_| at(context.receipts))?,
     };
+    let profile = profile_facts(context.args);
+    let receipt = if profile.debuginfo() == "0" {
+        receipt
+    } else {
+        receipt.with_debug("lines".to_owned())
+    };
     Ok(receipt
         .with_unit_identity(
             context.package.to_owned(),
             context.crate_name.to_owned(),
-            profile_facts(context.args),
+            profile,
         )
         .with_policy(policy)
         .with_lto(requested.as_str().to_owned(), performed.as_str().to_owned())
