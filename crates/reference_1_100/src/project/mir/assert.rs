@@ -1,7 +1,9 @@
 //! Assertion terminator lowering: branch on the condition and call the panic lang item.
 
 use rustc_attr_ir::LangItem;
-use rustc_middle::mir::{AssertKind, AssertMessage, Body as MirBody};
+use rustc_middle::mir::{
+    AssertKind, AssertMessage, Body as MirBody, TerminatorKind as MirTerminatorKind,
+};
 use rustc_middle::ty;
 
 use instance::body::SymbolKind;
@@ -87,6 +89,29 @@ impl<'tcx> Projection<'tcx> {
                 vec![self.operand(tables, body, source)?, location],
             )),
             msg => Ok((msg.panic_function(), vec![location])),
+        }
+    }
+
+    pub(super) fn special_terminator_kind(
+        &mut self,
+        tables: &mut super::super::Tables,
+        kind: &MirTerminatorKind<'tcx>,
+    ) -> Result<TerminatorKind, ProjectError> {
+        match kind {
+            MirTerminatorKind::UnwindTerminate(reason) => {
+                Ok(TerminatorKind::Abort(Projection::symbol_id(
+                    tables,
+                    self.terminate_symbol(*reason),
+                    SymbolKind::Function,
+                    false,
+                )))
+            }
+            MirTerminatorKind::Yield { .. } | MirTerminatorKind::CoroutineDrop => {
+                Err(ProjectError::Unsupported("coroutine"))
+            }
+            MirTerminatorKind::TailCall { .. } => Err(ProjectError::Unsupported("tail-call")),
+            MirTerminatorKind::InlineAsm { .. } => Err(ProjectError::Unsupported("inline-asm")),
+            _ => Err(ProjectError::Unsupported("MIR terminator")),
         }
     }
 }

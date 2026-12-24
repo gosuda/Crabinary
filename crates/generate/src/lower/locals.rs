@@ -89,6 +89,7 @@ impl Marks {
             | Rvalue::Unary { operand, .. } => self.operand(operand),
             Rvalue::Binary { left, right, .. } => self.operands([left, right]),
             Rvalue::Aggregate { fields, .. } => self.operands(fields),
+            Rvalue::WidePointer { data, metadata } => self.operands([data, metadata]),
             Rvalue::ThreadLocalAddress(_) => {}
         }
     }

@@ -44,6 +44,24 @@ impl Lowerer<'_> {
     fn rvalue(&mut self, value: &Rvalue, dest: LayoutId) -> Lowered<Val> {
         match value {
             Rvalue::Use(operand) => self.operand(operand).map(|(value, _)| value),
+            Rvalue::AddressOf(place) => self.address_of(place, dest),
+            Rvalue::ThreadLocalAddress(symbol) => {
+                self.thread_local_address(*symbol).map(Val::Scalar)
+            }
+            Rvalue::Discriminant(place) => self.discriminant(place, dest),
+            Rvalue::WidePointer { data, metadata } => self.wide_pointer(dest, data, metadata),
+            Rvalue::Aggregate {
+                variant,
+                fields,
+                union_field: _,
+            } => self.aggregate(dest, *variant, fields),
+            Rvalue::Repeat { value, count } => self.repeat(dest, value, *count),
+            _ => self.arithmetic_rvalue(dest, value),
+        }
+    }
+
+    fn arithmetic_rvalue(&mut self, _dest: LayoutId, value: &Rvalue) -> Lowered<Val> {
+        match value {
             Rvalue::Cast {
                 kind,
                 operand,
@@ -51,17 +69,7 @@ impl Lowerer<'_> {
             } => self.cast(*kind, operand, *layout),
             Rvalue::Binary { op, left, right } => self.binary(*op, left, right),
             Rvalue::Unary { op, operand } => self.unary(*op, operand),
-            Rvalue::AddressOf(place) => self.address_of(place, dest),
-            Rvalue::ThreadLocalAddress(symbol) => {
-                self.thread_local_address(*symbol).map(Val::Scalar)
-            }
-            Rvalue::Discriminant(place) => self.discriminant(place, dest),
-            Rvalue::Aggregate {
-                variant,
-                fields,
-                union_field: _,
-            } => self.aggregate(dest, *variant, fields),
-            Rvalue::Repeat { value, count } => self.repeat(dest, value, *count),
+            _ => Err(unsupported()),
         }
     }
 

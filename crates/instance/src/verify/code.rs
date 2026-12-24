@@ -91,7 +91,8 @@ impl<'a> Checker<'a> {
 
     fn set_discriminant(&self, place: &Place, variant: u32) -> Result<(), VerifyError> {
         let id = self.types.place(place)?;
-        let fits = match &layout(&self.types.body.layouts, id)?.variants {
+        let layout = layout(&self.types.body.layouts, id)?;
+        let fits = match &layout.variants {
             Variants::Empty => false,
             Variants::Single { .. } => true,
             Variants::Multiple { variants, .. } => {

@@ -1,7 +1,7 @@
 //! MIR call target resolution and call ABI projection.
 
 use rustc_hir::def_id::DefId;
-use rustc_middle::mir::{Body as MirBody, ConstOperand, Operand as MirOperand};
+use rustc_middle::mir::{Body as MirBody, ConstOperand, Operand as MirOperand, Place as MirPlace};
 use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::{self, Ty, TyCtxt, TypingEnv};
 
@@ -45,19 +45,31 @@ impl<'tcx> Projection<'tcx> {
         match func {
             MirOperand::Constant(constant) => self.constant_callee(tables, (constant, extra)),
             MirOperand::Copy(place) | MirOperand::Move(place) => {
-                let pointer = self.place(tables, body, place)?;
-                let ty = place_type(body, place)?;
-                let abi = self.indirect_abi(tables, (ty, extra))?;
-                Ok(Resolved::Known {
-                    callee: Callee::Indirect {
-                        pointer: Operand::Copy(pointer),
-                        abi,
-                    },
-                    tracked: false,
-                })
+                self.place_operand_callee(tables, body, (place, extra))
             }
             MirOperand::RuntimeChecks(_) => Err(ProjectError::Unsupported("runtime checks callee")),
         }
+    }
+
+    fn place_operand_callee(
+        &mut self,
+        tables: &mut super::super::Tables,
+        body: &MirBody<'tcx>,
+        (place, extra): (&MirPlace<'tcx>, &'tcx ty::List<Ty<'tcx>>),
+    ) -> Result<Resolved<'tcx>, ProjectError> {
+        let pointer = self.place(tables, body, place)?;
+        let ty = place_type(body, place)?;
+        if let ty::FnDef(def, args) = ty.kind() {
+            return self.fn_def_callee(tables, (*def, *args, extra));
+        }
+        let abi = self.indirect_abi(tables, (ty, extra))?;
+        Ok(Resolved::Known {
+            callee: Callee::Indirect {
+                pointer: Operand::Copy(pointer),
+                abi,
+            },
+            tracked: false,
+        })
     }
 
     fn constant_callee(
@@ -110,6 +122,15 @@ impl<'tcx> Projection<'tcx> {
             .ok()
             .flatten()
             .ok_or_else(|| ProjectError::Reference("unresolved callee".to_owned()))?;
+        if matches!(instance.def, ty::InstanceKind::LlvmIntrinsic(..)) {
+            let name = self.tcx.symbol_name(instance).name.to_string();
+            return self
+                .intrinsic_callee(tables, args, name)
+                .map(|callee| Resolved::Known {
+                    callee,
+                    tracked: false,
+                });
+        }
         let tracked = instance.def.requires_caller_location(self.tcx);
         if let ty::InstanceKind::Virtual(_, slot) = instance.def {
             return Ok(Resolved::Virtual {

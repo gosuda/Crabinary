@@ -4,6 +4,7 @@ use rustc_abi::{FieldIdx, VariantIdx};
 use rustc_middle::mir::{Body as MirBody, Local, Place as MirPlace, PlaceElem};
 use rustc_middle::ty::Ty;
 
+use instance::layout::{Fields, Layout, LayoutId, Variants};
 use instance::mir::{LocalId, Place, Projection as B5Projection, ProjectionKind};
 
 use super::super::error::ProjectError;
@@ -96,24 +97,42 @@ impl<'tcx> Projection<'tcx> {
         place: &MirPlace<'tcx>,
     ) -> Result<Place, ProjectError> {
         let mut current = body.local_decls[place.local].ty;
+        let mut current_layout = self.layout_id(&mut tables.layouts, current)?;
         let mut projection = Vec::with_capacity(place.projection.len());
         for elem in place.projection {
             let (kind, next) = projection_step(current, &elem)?;
-            let layout = match kind {
-                ProjectionKind::Downcast(variant) => self.variant_layout_id(
-                    &mut tables.layouts,
-                    next,
-                    rustc_abi::VariantIdx::from_u32(variant),
-                )?,
-                _ => self.layout_id(&mut tables.layouts, next)?,
+            let layout_from_current = usize::try_from(current_layout.0)
+                .ok()
+                .and_then(|index| tables.layouts.get(index))
+                .and_then(|layout| derived_layout(layout, current_layout, kind));
+            let layout = match layout_from_current {
+                Some(layout) => layout,
+                None => self.missing_layout(tables, next, kind)?,
             };
             projection.push(B5Projection { kind, layout });
+            current_layout = layout;
             current = next;
         }
         Ok(Place {
             local: local_id(place.local)?,
             projection,
         })
+    }
+
+    fn missing_layout(
+        &mut self,
+        tables: &mut super::super::Tables,
+        next: Ty<'tcx>,
+        kind: ProjectionKind,
+    ) -> Result<LayoutId, ProjectError> {
+        match kind {
+            ProjectionKind::Downcast(variant) => self.variant_layout_id(
+                &mut tables.layouts,
+                next,
+                rustc_abi::VariantIdx::from_u32(variant),
+            ),
+            _ => self.layout_id(&mut tables.layouts, next),
+        }
     }
 }
 
@@ -125,6 +144,45 @@ fn projection_step<'tcx>(
         return result;
     }
     indexed_step(current, elem)
+}
+
+fn field_layout(layout: &Layout, field: u32) -> Option<LayoutId> {
+    let index = usize::try_from(field).ok()?;
+    match &layout.fields {
+        Fields::Offsets(fields) => fields.get(index).map(|field| field.layout),
+        Fields::Union(members) => members.get(index).copied(),
+        _ => None,
+    }
+}
+
+fn element_layout(layout: &Layout) -> Option<LayoutId> {
+    match &layout.fields {
+        Fields::Array { element, .. } => Some(*element),
+        _ => None,
+    }
+}
+
+fn variant_layout(layout: &Layout, current_layout: LayoutId, variant: u32) -> Option<LayoutId> {
+    let index = usize::try_from(variant).ok()?;
+    match &layout.variants {
+        Variants::Multiple { variants, .. } => variants.get(index).map(|variant| variant.layout),
+        Variants::Single { index, .. } => (variant == *index).then_some(current_layout),
+        Variants::Empty => None,
+    }
+}
+
+fn derived_layout(
+    layout: &Layout,
+    current_layout: LayoutId,
+    kind: ProjectionKind,
+) -> Option<LayoutId> {
+    match kind {
+        ProjectionKind::Field(field) => field_layout(layout, field),
+        ProjectionKind::Deref => layout.pointee,
+        ProjectionKind::Index(_) | ProjectionKind::ConstantIndex { .. } => element_layout(layout),
+        ProjectionKind::Downcast(variant) => variant_layout(layout, current_layout, variant),
+        ProjectionKind::Subslice { .. } => None,
+    }
 }
 
 pub(super) fn place_type<'tcx>(

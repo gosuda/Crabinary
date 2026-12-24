@@ -142,8 +142,8 @@ fn aggregate_parts(kind: &AggregateKind<'_>) -> Result<(u32, Option<u32>), Proje
         | AggregateKind::Tuple
         | AggregateKind::Closure(_, _)
         | AggregateKind::Coroutine(_, _)
-        | AggregateKind::CoroutineClosure(_, _)
-        | AggregateKind::RawPtr(_, _) => Ok((0, None)),
+        | AggregateKind::CoroutineClosure(_, _) => Ok((0, None)),
+        AggregateKind::RawPtr(_, _) => Err(ProjectError::Unsupported("raw pointer aggregate")),
     }
 }
 
@@ -280,6 +280,15 @@ impl<'tcx> Projection<'tcx> {
         kind: &AggregateKind<'tcx>,
         fields: &[MirOperand<'tcx>],
     ) -> Result<Rvalue, ProjectError> {
+        if matches!(
+            kind,
+            AggregateKind::Coroutine(_, _) | AggregateKind::CoroutineClosure(_, _)
+        ) {
+            return Err(ProjectError::Unsupported("coroutine"));
+        }
+        if let AggregateKind::RawPtr(_, _) = kind {
+            return self.raw_pointer_rvalue(tables, body, fields);
+        }
         let (variant, union_field) = aggregate_parts(kind)?;
         let values = fields
             .iter()
@@ -289,6 +298,21 @@ impl<'tcx> Projection<'tcx> {
             variant,
             union_field,
             fields: values,
+        })
+    }
+
+    fn raw_pointer_rvalue(
+        &mut self,
+        tables: &mut super::super::Tables,
+        body: &MirBody<'tcx>,
+        fields: &[MirOperand<'tcx>],
+    ) -> Result<Rvalue, ProjectError> {
+        let [data, metadata] = fields else {
+            return Err(ProjectError::Unsupported("raw pointer aggregate"));
+        };
+        Ok(Rvalue::WidePointer {
+            data: self.operand(tables, body, data)?,
+            metadata: self.operand(tables, body, metadata)?,
         })
     }
 

@@ -116,16 +116,82 @@ impl<'tcx> Projection<'tcx> {
         body: &MirBody<'tcx>,
         coercion: Coercion<'_, 'tcx>,
     ) -> Result<Rvalue, ProjectError> {
-        let (Some(source), Some(target)) =
-            (pointee_ty(coercion.source), pointee_ty(coercion.target))
+        let data = self.operand(tables, body, coercion.operand)?;
+        let metadata = self.unsize_metadata(tables, coercion.source, coercion.target)?;
+        Ok(match metadata {
+            Some(metadata) => Rvalue::WidePointer { data, metadata },
+            None => Rvalue::Use(data),
+        })
+    }
+
+    fn unsize_metadata(
+        &mut self,
+        tables: &mut super::super::Tables,
+        source: Ty<'tcx>,
+        target: Ty<'tcx>,
+    ) -> Result<Option<Operand>, ProjectError> {
+        if let (Some(source), Some(target)) =
+            (pointee_ty(self.tcx, source), pointee_ty(self.tcx, target))
+        {
+            return self.metadata_for_tails(tables, source, target);
+        }
+        let (ty::Adt(source_def, source_args), ty::Adt(target_def, target_args)) =
+            (*source.kind(), *target.kind())
         else {
-            return Err(ProjectError::Unsupported("unsize of a non-pointer"));
+            return Err(ProjectError::Unsupported("unsizing"));
         };
+        if source_def != target_def || source_def.is_enum() {
+            return Err(ProjectError::Unsupported("unsizing"));
+        }
+        let (source_field, target_field) =
+            self.unique_field_pair(source_def, source_args, target_args)?;
+        self.unsize_metadata(tables, source_field, target_field)
+    }
+
+    fn unique_field_pair(
+        &self,
+        source_def: ty::AdtDef<'tcx>,
+        source_args: ty::GenericArgsRef<'tcx>,
+        target_args: ty::GenericArgsRef<'tcx>,
+    ) -> Result<(Ty<'tcx>, Ty<'tcx>), ProjectError> {
+        let typing_env = TypingEnv::fully_monomorphized();
+        let fields = source_def
+            .all_fields()
+            .map(|field| {
+                let source_field = self
+                    .tcx
+                    .normalize_erasing_regions(typing_env, field.ty(self.tcx, source_args));
+                let size = self
+                    .tcx
+                    .layout_of(typing_env.as_query_input(source_field))
+                    .map_err(|_| ProjectError::Unsupported("unsizing"))?
+                    .size
+                    .bytes();
+                let target_field = self
+                    .tcx
+                    .normalize_erasing_regions(typing_env, field.ty(self.tcx, target_args));
+                Ok((source_field, target_field, size))
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut fields = fields.into_iter().filter(|(_, _, size)| *size != 0);
+        let (source_field, target_field, _) =
+            fields.next().ok_or(ProjectError::Unsupported("unsizing"))?;
+        if fields.next().is_some() {
+            return Err(ProjectError::Unsupported("unsizing"));
+        }
+        Ok((source_field, target_field))
+    }
+
+    fn metadata_for_tails(
+        &mut self,
+        tables: &mut super::super::Tables,
+        source: Ty<'tcx>,
+        target: Ty<'tcx>,
+    ) -> Result<Option<Operand>, ProjectError> {
         let typing_env = TypingEnv::fully_monomorphized();
         let (source, target) = self
             .tcx
             .struct_lockstep_tails_for_codegen(source, target, typing_env);
-        let data = self.operand(tables, body, coercion.operand)?;
         match (source.kind(), target.kind()) {
             (ty::Array(_, length), ty::Slice(_)) => {
                 let length = length
@@ -133,17 +199,17 @@ impl<'tcx> Projection<'tcx> {
                     .ok_or(ProjectError::Unsupported("generic array length"))?;
                 let length = ConstScalar::Int(u128::from(length));
                 let metadata = self.scalar_operand(tables, self.tcx.types.usize, length)?;
-                Ok(wide_pointer(data, metadata))
+                Ok(Some(metadata))
             }
             (ty::Dynamic(from, _), ty::Dynamic(to, _))
                 if from.principal_def_id() == to.principal_def_id() =>
             {
-                Ok(Rvalue::Use(data))
+                Ok(None)
             }
             (ty::Dynamic(..), ty::Dynamic(..)) => Err(ProjectError::Unsupported("trait upcasting")),
             (_, ty::Dynamic(predicates, _)) => {
                 let metadata = self.vtable_pointer(tables, source, predicates)?;
-                Ok(wide_pointer(data, metadata))
+                Ok(Some(metadata))
             }
             _ => Err(ProjectError::Unsupported("unsizing")),
         }
@@ -166,13 +232,5 @@ impl<'tcx> Projection<'tcx> {
         };
         let pointer = Ty::new_imm_ptr(self.tcx, self.tcx.types.u8);
         self.scalar_operand(tables, pointer, value)
-    }
-}
-
-fn wide_pointer(data: Operand, metadata: Operand) -> Rvalue {
-    Rvalue::Aggregate {
-        variant: 0,
-        union_field: None,
-        fields: vec![data, metadata],
     }
 }

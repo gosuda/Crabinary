@@ -330,7 +330,11 @@ impl<'tcx> Projection<'tcx> {
             MirTerminatorKind::UnwindResume => Ok(TerminatorKind::Resume),
             MirTerminatorKind::Return => Ok(TerminatorKind::Return),
             MirTerminatorKind::Unreachable => Ok(TerminatorKind::Unreachable),
-            _ => Err(ProjectError::Unsupported("MIR terminator")),
+            MirTerminatorKind::FalseEdge { real_target, .. }
+            | MirTerminatorKind::FalseUnwind { real_target, .. } => {
+                Ok(TerminatorKind::Goto(block_id(*real_target)?))
+            }
+            other => self.special_terminator_kind(tables, other),
         }
     }
 

@@ -106,17 +106,25 @@ impl<'a> Types<'a> {
                 .symbol(*symbol)
                 .and_then(|()| self.layout(dest))
                 .and_then(|layout| require(layout.pointee.is_some(), dest)),
-            Rvalue::Cast {
-                operand, layout, ..
-            } => self.cast(dest, operand, *layout),
-            Rvalue::Binary { op, left, right } => self.binary(dest, *op, left, right),
-            Rvalue::Unary { op, operand } => self.unary(dest, *op, operand),
             Rvalue::Discriminant(place) => self.discriminant(dest, place),
+            Rvalue::WidePointer { data, metadata } => self.wide_pointer(dest, data, metadata),
             Rvalue::Aggregate {
                 variant,
                 union_field,
                 fields,
             } => self.aggregate(dest, *variant, *union_field, fields),
+            _ => self.checked_rvalue(dest, value),
+        }
+    }
+
+    fn checked_rvalue(&self, dest: LayoutId, value: &Rvalue) -> Result<(), VerifyError> {
+        match value {
+            Rvalue::Cast {
+                operand, layout, ..
+            } => self.cast(dest, operand, *layout),
+            Rvalue::Binary { op, left, right } => self.binary(dest, *op, left, right),
+            Rvalue::Unary { op, operand } => self.unary(dest, *op, operand),
+            _ => Err(VerifyError::Projection(dest)),
         }
     }
 
@@ -211,14 +219,14 @@ impl<'a> Types<'a> {
         operands: &[Operand],
     ) -> Result<(), VerifyError> {
         let target = self.layout(dest)?;
-        if target.pointee.is_some() {
-            return self.wide_pointer(dest, operands);
-        }
         if dead_variant(target, variant) {
             return Ok(());
         }
-        let id = variant_layout(dest, target, variant).ok_or(VerifyError::Variant(dest))?;
-        self.variant_operands(dest, (&self.layout(id)?.fields, union_field), operands)
+        let Some(id) = variant_layout(dest, target, variant) else {
+            return Err(VerifyError::Variant(dest));
+        };
+        let layout = self.layout(id)?;
+        self.variant_operands(dest, (&layout.fields, union_field), operands)
     }
 
     /// One operand per field of the variant layout.
@@ -244,13 +252,17 @@ impl<'a> Types<'a> {
         }
     }
 
-    fn wide_pointer(&self, dest: LayoutId, operands: &[Operand]) -> Result<(), VerifyError> {
-        let [data, metadata] = operands else {
-            return Err(VerifyError::Variant(dest));
-        };
+    fn wide_pointer(
+        &self,
+        dest: LayoutId,
+        data: &Operand,
+        metadata: &Operand,
+    ) -> Result<(), VerifyError> {
+        require(self.layout(dest)?.pointee.is_some(), dest)?;
         self.operand(metadata)?;
         let data = self.operand(data)?;
-        require(self.layout(data)?.pointee.is_some(), dest)
+        require(self.layout(data)?.pointee.is_some(), dest)?;
+        Ok(())
     }
 
     fn members(
@@ -357,7 +369,8 @@ fn field(fields: &Fields, index: u32) -> Option<LayoutId> {
 
 /// Whether the layout proves the variant uninhabited: another variant is the only one. Code that downcasts to it is unreachable.
 fn dead_variant(layout: &Layout, variant: u32) -> bool {
-    matches!(layout.variants, Variants::Single { index, .. } if index != variant)
+    matches!(layout.variants, Variants::Empty)
+        || matches!(layout.variants, Variants::Single { index, .. } if index != variant)
 }
 
 /// The layout of one variant: itself for a single-variant type.

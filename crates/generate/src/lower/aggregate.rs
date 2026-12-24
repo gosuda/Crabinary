@@ -24,21 +24,32 @@ impl Lowerer<'_> {
     ) -> Lowered<Val> {
         let layout = self.layout(dest)?;
         let address = self.slot(layout.size, layout.align)?;
-        if layout.pointee.is_some() {
-            self.pointer_parts(address, dest, fields)?;
-        } else {
-            self.variant_fields(address, dest, variant, fields)?;
-            self.set_tag(address, dest, variant)?;
-        }
+        self.variant_fields(address, dest, variant, fields)?;
+        self.set_tag(address, dest, variant)?;
         self.load(address, dest)
     }
 
-    fn pointer_parts(&mut self, address: Value, dest: LayoutId, parts: &[Operand]) -> Lowered<()> {
-        let [data, meta] = parts else {
-            return Err(unsupported());
-        };
+    pub(super) fn wide_pointer(
+        &mut self,
+        dest: LayoutId,
+        data: &Operand,
+        metadata: &Operand,
+    ) -> Lowered<Val> {
+        let layout = self.layout(dest)?;
+        let address = self.slot(layout.size, layout.align)?;
+        self.pointer_parts(address, dest, data, metadata)?;
+        self.load(address, dest)
+    }
+
+    fn pointer_parts(
+        &mut self,
+        address: Value,
+        dest: LayoutId,
+        data: &Operand,
+        metadata: &Operand,
+    ) -> Lowered<()> {
         let data = self.value(data)?;
-        let value = match self.operand(meta)?.0 {
+        let value = match self.operand(metadata)?.0 {
             Val::None => Val::Scalar(data),
             Val::Scalar(meta) => Val::Pair(data, meta),
             Val::Pair(..) | Val::Memory(_) => return Err(unsupported()),

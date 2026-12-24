@@ -7,7 +7,7 @@ pub mod layout;
 pub mod mir;
 mod params;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use rustc_hir::def_id::DefId;
 use rustc_middle::mono::{MonoItem, MonoItemData, Visibility as RefVisibility};
@@ -40,6 +40,7 @@ pub(super) struct Tables {
 pub(super) struct Projection<'tcx> {
     pub tcx: TyCtxt<'tcx>,
     pub pin: Pin,
+    pub layout_cache: HashMap<rustc_middle::ty::Ty<'tcx>, instance::layout::LayoutId>,
 }
 
 fn linkage_of(linkage: rustc_attr_ir::Linkage) -> Result<Linkage, ProjectError> {
@@ -68,7 +69,11 @@ fn visibility_of(visibility: RefVisibility) -> Visibility {
 
 impl<'tcx> Projection<'tcx> {
     fn new(tcx: TyCtxt<'tcx>, pin: Pin) -> Projection<'tcx> {
-        Projection { tcx, pin }
+        Projection {
+            tcx,
+            pin,
+            layout_cache: HashMap::new(),
+        }
     }
 
     fn target(&self) -> TargetDescriptor {
@@ -105,7 +110,7 @@ impl<'tcx> Projection<'tcx> {
         match item {
             MonoItem::Fn(instance) => self.project_fn(tables, instance, data),
             MonoItem::Static(did) => self.project_static(tables, did, data),
-            MonoItem::GlobalAsm(_) => Err(ProjectError::Unsupported("global assembly item")),
+            MonoItem::GlobalAsm(_) => Err(ProjectError::Unsupported("global-asm")),
         }
     }
 
@@ -223,6 +228,7 @@ pub fn project_crate(tcx: TyCtxt<'_>, pin: Pin) -> Result<Vec<RawInstance>, Proj
     }
     let mut instances = Vec::with_capacity(items.len());
     for (item, data) in items.into_values() {
+        projection.layout_cache.clear();
         let mut tables = Tables::default();
         instances.push(projection.project_item(&mut tables, item, data)?);
     }

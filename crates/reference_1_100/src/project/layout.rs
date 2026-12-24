@@ -5,7 +5,7 @@ use rustc_abi::{
     VariantIdx, Variants as AbiVariants,
 };
 use rustc_middle::ty::layout::{LayoutCx, TyAndLayout};
-use rustc_middle::ty::{self, Ty, TypingEnv};
+use rustc_middle::ty::{self, Ty, TyCtxt, TypingEnv};
 
 use instance::layout::{
     Field, Fields, Layout, LayoutId, Repr, Scalar, TagEncoding, Tail, Variant, Variants,
@@ -44,10 +44,25 @@ fn tail_of(ty: Ty<'_>) -> Tail {
     }
 }
 
-pub(super) fn pointee_ty(ty: Ty<'_>) -> Option<Ty<'_>> {
+pub(super) fn pointee_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
     match *ty.kind() {
         ty::Ref(_, inner, _) | ty::RawPtr(inner, _) => Some(inner),
         ty::Adt(def, args) if def.is_box() => Some(args.type_at(0)),
+        ty::Adt(def, _) if !def.is_enum() => {
+            let cx = LayoutCx::new(tcx, TypingEnv::fully_monomorphized());
+            let tl = tcx
+                .layout_of(TypingEnv::fully_monomorphized().as_query_input(ty))
+                .ok()?;
+            let mut fields = (0..def.non_enum_variant().fields.len())
+                .map(|index| tl.field(&cx, index))
+                .filter(|field| field.size.bytes() != 0);
+            let first = fields.next()?;
+            if fields.next().is_some() {
+                return None;
+            }
+            pointee_ty(tcx, first.ty)
+        }
+        ty::Pat(inner, _) => pointee_ty(tcx, inner),
         _ => None,
     }
 }
@@ -133,15 +148,31 @@ impl<'tcx> Projection<'tcx> {
         ty: Ty<'tcx>,
         active: &mut Vec<Ty<'tcx>>,
     ) -> Result<LayoutId, ProjectError> {
+        if let Some(&cached) = self.layout_cache.get(&ty) {
+            return Ok(cached);
+        }
         let cx = LayoutCx::new(self.tcx, TypingEnv::fully_monomorphized());
         let tl = self
             .tcx
             .layout_of(TypingEnv::fully_monomorphized().as_query_input(ty))
             .map_err(|error| ProjectError::Reference(format!("layout of {ty}: {error:?}")))?;
+        let reserved_index = layouts.len();
+        let reserved = LayoutId(reserved_index.try_into().unwrap_or(u32::MAX));
+        layouts.push(Layout {
+            size: u64::MAX,
+            align: u64::MAX,
+            repr: Repr::Memory(Tail::Sized),
+            fields: Fields::Primitive,
+            variants: Variants::Empty,
+            pointee: None,
+        });
+        let _ = self.layout_cache.insert(ty, reserved);
         active.push(ty);
         let built = self.build_layout(layouts, &tl, &cx, active);
         active.pop();
-        Ok(Self::store_layout(layouts, built?))
+        let built = built?;
+        layouts[reserved_index] = built;
+        Ok(reserved)
     }
 
     fn store_layout(layouts: &mut Vec<Layout>, layout: Layout) -> LayoutId {
@@ -177,49 +208,13 @@ impl<'tcx> Projection<'tcx> {
         })
     }
 
-    fn build_direct_layout(
-        &mut self,
-        layouts: &mut Vec<Layout>,
-        tl: &TyAndLayout<'tcx>,
-        cx: &LayoutCx<'tcx>,
-        active: &mut Vec<Ty<'tcx>>,
-    ) -> Result<Layout, ProjectError> {
-        let fields = if matches!(*tl.ty.kind(), ty::Dynamic(..)) {
-            Fields::Primitive
-        } else {
-            self.fields_shape(layouts, tl, cx, active)?
-        };
-        let variants = self.variants_shape(layouts, tl, cx, active)?;
-        let repr = repr_of(tl.backend_repr, tl.ty)?;
-        Ok(Layout {
-            size: tl.size.bytes(),
-            align: tl.align.abi.bytes(),
-            repr,
-            fields,
-            variants,
-            pointee: None,
-        })
-    }
-
-    fn store_field_layout(
-        &mut self,
-        layouts: &mut Vec<Layout>,
-        tl: &TyAndLayout<'tcx>,
-        cx: &LayoutCx<'tcx>,
-        active: &mut Vec<Ty<'tcx>>,
-    ) -> Result<LayoutId, ProjectError> {
-        let layout = self.build_direct_layout(layouts, tl, cx, active)?;
-        Ok(Self::store_layout(layouts, layout))
-    }
-
     fn pointee_layout(
         &mut self,
         layouts: &mut Vec<Layout>,
         ty: Ty<'tcx>,
         active: &mut Vec<Ty<'tcx>>,
     ) -> Result<Option<LayoutId>, ProjectError> {
-        match pointee_ty(ty) {
-            Some(inner) if active.contains(&inner) => Ok(None),
+        match pointee_ty(self.tcx, ty) {
             Some(inner) => Ok(Some(self.layout_id_inner(layouts, inner, active)?)),
             None => Ok(None),
         }
@@ -233,11 +228,7 @@ impl<'tcx> Projection<'tcx> {
     ) -> Result<LayoutId, ProjectError> {
         let (tl, cx, active) = scope;
         let field_tl = tl.field(cx, index);
-        if active.contains(&field_tl.ty) {
-            self.store_field_layout(layouts, &field_tl, cx, active)
-        } else {
-            self.layout_id_inner(layouts, field_tl.ty, active)
-        }
+        self.layout_id_inner(layouts, field_tl.ty, active)
     }
 
     fn offset_field(

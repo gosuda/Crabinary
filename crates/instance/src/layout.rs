@@ -1,6 +1,8 @@
 //! Layout records. The producer records one layout per monomorphic,
 //! region-erased type, so two equal types have equal records.
 
+use std::collections::BTreeSet;
+
 use crate::wire::{wire_enum, wire_newtype, wire_struct};
 
 /// The index of a layout in the [`LayoutTable`] of a body.
@@ -21,7 +23,133 @@ impl LayoutTable {
     /// Whether the two indices name the same type at machine level.
     #[must_use]
     pub fn compatible(&self, left: LayoutId, right: LayoutId) -> bool {
-        left == right || matches!((self.get(left), self.get(right)), (Some(a), Some(b)) if a == b)
+        self.same(left, right, &mut BTreeSet::new())
+    }
+
+    fn same(&self, left: LayoutId, right: LayoutId, seen: &mut BTreeSet<(u32, u32)>) -> bool {
+        if left == right {
+            return true;
+        }
+        if !seen.insert((left.0, right.0)) {
+            return true;
+        }
+        let (Some(left_layout), Some(right_layout)) = (self.get(left), self.get(right)) else {
+            return false;
+        };
+        left_layout.size == right_layout.size
+            && left_layout.align == right_layout.align
+            && left_layout.repr == right_layout.repr
+            && self.fields_same(&left_layout.fields, &right_layout.fields, seen)
+            && self.variants_same(&left_layout.variants, &right_layout.variants, seen)
+            && self.pointee_same(left_layout.pointee, right_layout.pointee, seen)
+    }
+
+    fn pointee_same(
+        &self,
+        left: Option<LayoutId>,
+        right: Option<LayoutId>,
+        seen: &mut BTreeSet<(u32, u32)>,
+    ) -> bool {
+        match (left, right) {
+            (None, None) => true,
+            (Some(left_pointee), Some(right_pointee)) => {
+                self.same(left_pointee, right_pointee, seen)
+            }
+            _ => false,
+        }
+    }
+
+    fn fields_same(&self, left: &Fields, right: &Fields, seen: &mut BTreeSet<(u32, u32)>) -> bool {
+        match (left, right) {
+            (Fields::Primitive, Fields::Primitive) => true,
+            (Fields::Union(left_members), Fields::Union(right_members)) => {
+                left_members.len() == right_members.len()
+                    && left_members.iter().zip(right_members.iter()).all(
+                        |(&left_member, &right_member)| self.same(left_member, right_member, seen),
+                    )
+            }
+            (
+                Fields::Array {
+                    element: left_element,
+                    stride: left_stride,
+                    count: left_count,
+                },
+                Fields::Array {
+                    element: right_element,
+                    stride: right_stride,
+                    count: right_count,
+                },
+            ) => {
+                left_stride == right_stride
+                    && left_count == right_count
+                    && self.same(*left_element, *right_element, seen)
+            }
+            (Fields::Offsets(left_fields), Fields::Offsets(right_fields)) => {
+                left_fields.len() == right_fields.len()
+                    && left_fields.iter().zip(right_fields.iter()).all(
+                        |(left_field, right_field)| self.offset_same(left_field, right_field, seen),
+                    )
+            }
+            _ => false,
+        }
+    }
+
+    fn offset_same(&self, left: &Field, right: &Field, seen: &mut BTreeSet<(u32, u32)>) -> bool {
+        left.offset == right.offset && self.same(left.layout, right.layout, seen)
+    }
+
+    fn variants_same(
+        &self,
+        left: &Variants,
+        right: &Variants,
+        seen: &mut BTreeSet<(u32, u32)>,
+    ) -> bool {
+        match (left, right) {
+            (Variants::Empty, Variants::Empty) => true,
+            (
+                Variants::Single {
+                    index: left_index,
+                    discriminant: left_discriminant,
+                },
+                Variants::Single {
+                    index: right_index,
+                    discriminant: right_discriminant,
+                },
+            ) => left_index == right_index && left_discriminant == right_discriminant,
+            (
+                Variants::Multiple {
+                    tag: left_tag,
+                    tag_offset: left_tag_offset,
+                    encoding: left_encoding,
+                    variants: left_variants,
+                },
+                Variants::Multiple {
+                    tag: right_tag,
+                    tag_offset: right_tag_offset,
+                    encoding: right_encoding,
+                    variants: right_variants,
+                },
+            ) => {
+                left_tag == right_tag
+                    && left_tag_offset == right_tag_offset
+                    && left_encoding == right_encoding
+                    && left_variants.len() == right_variants.len()
+                    && left_variants
+                        .iter()
+                        .zip(right_variants.iter())
+                        .all(|pair| self.variant_same(pair.0, pair.1, seen))
+            }
+            _ => false,
+        }
+    }
+
+    fn variant_same(
+        &self,
+        left: &Variant,
+        right: &Variant,
+        seen: &mut BTreeSet<(u32, u32)>,
+    ) -> bool {
+        left.discriminant == right.discriminant && self.same(left.layout, right.layout, seen)
     }
 }
 
