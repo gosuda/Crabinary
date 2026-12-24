@@ -2,7 +2,6 @@
 
 use std::ffi::OsString;
 use std::io::{self, ErrorKind};
-use std::os::unix::ffi::OsStrExt;
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -56,7 +55,11 @@ impl RequestDigest {
     ///
     /// A path cannot be canonicalized.
     pub fn of(request: &CommandRequest<'_>) -> io::Result<RequestDigest> {
-        let args = request.args.iter().map(|arg| hex(arg.as_bytes())).collect();
+        let args = request
+            .args
+            .iter()
+            .map(|arg| hex(arg.as_encoded_bytes()))
+            .collect();
         let encoded = Encoded {
             args,
             command: request.command,
@@ -88,7 +91,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn path_hex(path: &Path) -> io::Result<String> {
-    Ok(hex(canonicalize(path)?.as_os_str().as_bytes()))
+    Ok(hex(canonicalize(path)?.as_os_str().as_encoded_bytes()))
 }
 
 /// Canonicalizes the longest existing ancestor and appends the normalized suffix.
