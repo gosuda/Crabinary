@@ -33,7 +33,7 @@ impl Lowerer<'_> {
             TerminatorKind::Return => self.return_local(),
             TerminatorKind::Unreachable => self.trap(),
             TerminatorKind::Resume => Err(capability_for_generate_construct("unwind")),
-            TerminatorKind::Abort(_) => Err(capability_for_generate_construct("call")),
+            TerminatorKind::Abort(_) => Err(capability_for_generate_construct("unknown")),
             TerminatorKind::Call {
                 callee,
                 args,
@@ -117,7 +117,7 @@ impl Lowerer<'_> {
             Callee::Intrinsic { name, .. } if name.starts_with("atomic_") => {
                 return Err(capability_for_generate_construct("atomic"));
             }
-            Callee::Indirect { .. } => return Err(capability_for_generate_construct("call")),
+            Callee::Indirect { .. } => return Err(capability_for_generate_construct("unknown")),
             Callee::Intrinsic { .. } => return Err(unsupported()),
         };
         let (function, signature) = self.import(symbol, abi)?;
@@ -135,7 +135,7 @@ impl Lowerer<'_> {
                 return Err(capability_for_generate_construct("thread-local"));
             }
             SymbolKind::Function | SymbolKind::Data => {
-                return Err(capability_for_generate_construct("global-access"));
+                return Err(capability_for_generate_construct("unknown"));
             }
         }
         let record = self.abis.get(abi).ok_or_else(unsupported)?;
