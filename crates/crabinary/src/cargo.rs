@@ -35,6 +35,36 @@ pub fn explicit_compilation_target(args: &[OsString]) -> Option<String> {
     target.map(str::to_owned)
 }
 
+/// Whether `target` is one compilation-target row of the D61 matrix.
+#[must_use]
+pub fn matrix_row(target: &str) -> bool {
+    matches!(
+        target,
+        "i686-pc-windows-msvc"
+            | "x86_64-pc-windows-msvc"
+            | "aarch64-pc-windows-msvc"
+            | "x86_64-apple-darwin"
+            | "aarch64-apple-darwin"
+            | "i686-unknown-linux-gnu"
+            | "x86_64-unknown-linux-gnu"
+            | "armv7-unknown-linux-gnueabihf"
+            | "aarch64-unknown-linux-gnu"
+            | "i686-linux-android"
+            | "x86_64-linux-android"
+            | "armv7-linux-androideabi"
+            | "aarch64-linux-android"
+            | "x86_64-apple-ios"
+            | "aarch64-apple-ios"
+            | "aarch64-apple-ios-sim"
+            | "wasm32-unknown-unknown"
+            | "wasm32-unknown-emscripten"
+            | "wasm32-wasip1"
+            | "wasm32-wasip1-threads"
+            | "wasm32-wasip2"
+            | "wasm32-wasip3"
+    )
+}
+
 /// Runs the requested Cargo command with `crab` as `RUSTC`.
 /// The D51 policy snapshot is set when computable.
 pub fn run(args: &[OsString], policy: Option<&str>) -> std::io::Result<u8> {
@@ -98,5 +128,50 @@ mod tests {
             ])),
             None
         );
+    }
+
+    #[test]
+    fn target_matrix_admits_the_d61_rows_and_refuses_near_neighbors() {
+        check_target_matrix_admits_the_d61_rows_and_refuses_near_neighbors();
+    }
+
+    fn check_target_matrix_admits_the_d61_rows_and_refuses_near_neighbors() {
+        for row in [
+            "i686-pc-windows-msvc",
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+            "x86_64-apple-darwin",
+            "aarch64-apple-darwin",
+            "i686-unknown-linux-gnu",
+            "x86_64-unknown-linux-gnu",
+            "armv7-unknown-linux-gnueabihf",
+            "aarch64-unknown-linux-gnu",
+            "i686-linux-android",
+            "x86_64-linux-android",
+            "armv7-linux-androideabi",
+            "aarch64-linux-android",
+            "x86_64-apple-ios",
+            "aarch64-apple-ios",
+            "aarch64-apple-ios-sim",
+            "wasm32-unknown-unknown",
+            "wasm32-unknown-emscripten",
+            "wasm32-wasip1",
+            "wasm32-wasip1-threads",
+            "wasm32-wasip2",
+            "wasm32-wasip3",
+        ] {
+            assert!(super::matrix_row(row), "{row}");
+        }
+        for foreign in [
+            "riscv64gc-unknown-linux-gnu",
+            "x86_64-unknown-linux-musl",
+            "aarch64-pc-windows-gnullvm",
+            "wasm64-unknown-unknown",
+            "i686-apple-darwin",
+            "armv7s-apple-ios",
+            "aarch64-apple-ios-macabi",
+        ] {
+            assert!(!super::matrix_row(foreign), "{foreign}");
+        }
     }
 }

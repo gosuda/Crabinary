@@ -55,10 +55,14 @@ pub enum RefusalKind {
     Deferred,
 }
 
+pub(crate) fn escaped(text: &str) -> String {
+    text.replace('\r', "\\r").replace('\n', "\\n")
+}
+
 impl Refusal {
     /// The `crab: <name>: <cause>: <next action>` line with its line feed.
     pub fn diagnostic(&self) -> String {
-        let command = self.command.replace('\r', "\\r").replace('\n', "\\n");
+        let command = escaped(&self.command);
         let (name, cause) = match self.kind {
             RefusalKind::UnknownCommand => ("UnknownCommand", command),
             RefusalKind::FlagGrammar => ("FlagGrammar", format!("invalid arguments for {command}")),

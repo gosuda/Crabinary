@@ -100,6 +100,50 @@ fn every_refusal_prints_its_diagnostic_and_one_receipt_and_writes_no_file() -> i
     check_every_refusal_prints_its_diagnostic_and_one_receipt_and_writes_no_file()
 }
 
+fn check_a_foreign_target_is_refused_before_cargo_starts() -> io::Result<()> {
+    let cwd = empty_directory("foreign-target")?;
+    let marker = cwd.join("cargo-started");
+    let cargo = cwd.join("cargo");
+    fs::write(
+        &cargo,
+        "#!/bin/sh\nprintf started > \"$FOREIGN_TARGET_MARKER\"\n",
+    )?;
+    let mut permissions = fs::metadata(&cargo)?.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(0o755);
+    }
+    fs::set_permissions(&cargo, permissions)?;
+
+    let output = Command::new(env!("CARGO_BIN_EXE_crab"))
+        .args(["build", "--target", "riscv64gc-unknown-linux-gnu"])
+        .current_dir(&cwd)
+        .env("CARGO", &cargo)
+        .env("FOREIGN_TARGET_MARKER", &marker)
+        .output()?;
+
+    assert_eq!(output.status.code(), Some(101));
+    assert_eq!(output.stdout, b"");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let receipt = stderr
+        .strip_prefix(
+            "crab: ForeignTarget: riscv64gc-unknown-linux-gnu is outside the compilation-target matrix: use a target triple of the D61 matrix\n",
+        )
+        .and_then(|rest| rest.strip_suffix('\n'))
+        .ok_or_else(|| io::Error::other(format!("unexpected stderr: {stderr}")))?;
+    assert!(!receipt.contains('\n'), "{stderr}");
+    assert_eq!(canonical_by_jq(receipt)?, receipt, "{stderr}");
+    assert!(!marker.exists());
+    assert_eq!(fs::read_dir(&cwd)?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_foreign_target_is_refused_before_cargo_starts() -> io::Result<()> {
+    check_a_foreign_target_is_refused_before_cargo_starts()
+}
+
 fn check_the_receipt_pin_is_the_digest_of_the_pinned_rustc_version() -> io::Result<()> {
     let rustup = match std::env::var_os("RUSTUP_HOME") {
         Some(rustup_home) => PathBuf::from(rustup_home),
