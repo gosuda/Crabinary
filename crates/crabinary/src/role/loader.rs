@@ -43,6 +43,66 @@ pub struct Reply {
     pub len: usize,
 }
 
+/// Returns the borrowed request bytes for a callback, if present.
+pub fn request_bytes<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {
+    if len == 0 {
+        return Some(&[]);
+    }
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: the adapter provides `ptr` as valid for `len` reads for the
+    // duration of the callback that received it, and the non-null pointer
+    // has `u8` alignment, so it can be borrowed as a byte slice.
+    Some(unsafe { std::slice::from_raw_parts(ptr, len) })
+}
+
+/// Writes the borrowed reply bytes into `reply`.
+pub fn set_reply(reply: *mut Reply, bytes: &[u8]) {
+    if reply.is_null() {
+        return;
+    }
+    // SAFETY: the adapter provides `reply` as valid for writes for the
+    // duration of the callback that received it, so assigning its fields
+    // through the non-null pointer is sound while `bytes` remains borrowed.
+    unsafe {
+        (*reply).ptr = bytes.as_ptr();
+        (*reply).len = bytes.len();
+    }
+}
+
+/// Writes all of `bytes` to `fd`, retrying after interruption.
+///
+/// Returns `false` if `fd` is negative or if writing fails.
+pub fn write_descriptor(fd: c_int, bytes: &[u8]) -> bool {
+    if fd < 0 {
+        return false;
+    }
+    let mut remaining = bytes;
+    while !remaining.is_empty() {
+        let ptr = remaining.as_ptr().cast::<c_void>();
+        let len = remaining.len();
+        // SAFETY: ptr is valid for len readable bytes and fd was checked non-negative.
+        let written = unsafe { libc::write(fd, ptr, len) };
+        let interrupted =
+            written < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR);
+        if interrupted {
+            continue;
+        }
+        if written < 0 {
+            return false;
+        }
+        let Ok(written) = usize::try_from(written) else {
+            return false;
+        };
+        if written == 0 || written > remaining.len() {
+            return false;
+        }
+        remaining = &remaining[written..];
+    }
+    true
+}
+
 /// The entry context of the adapter.
 #[repr(C)]
 pub struct EntryContext {

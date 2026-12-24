@@ -7,7 +7,7 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 use receipt::canonical;
-use receipt::capability::Uses;
+use receipt::capability::{Capability, Uses};
 use receipt::digest::Digest;
 use receipt::keys::{Pin, UnitKey};
 use receipt::receipt::{Receipt, ReceiptId};
@@ -38,6 +38,7 @@ struct UnitContext<'a> {
     crate_name: &'a str,
     package: &'a str,
     manifest_dir: &'a str,
+    capability: Option<&'a Capability>,
     unit_key: UnitKey,
 }
 
@@ -48,7 +49,7 @@ fn build_receipt(
     outputs: Vec<receipt::receipt::OutputFile>,
     source: Option<receipt::snapshot::Snapshot<Saved>>,
 ) -> Result<Receipt<Saved>, RecordError> {
-    let (front, generation) = lane_parts(lane, context.receipts)?;
+    let (front, generation) = lane_parts(lane, context.receipts, context.capability)?;
     let args_text: Vec<String> = context
         .args
         .iter()
@@ -107,8 +108,25 @@ fn record_unit(context: &UnitContext<'_>, lane: u8, elapsed_us: u64) -> Result<(
     write_index(context, &outputs)
 }
 
+/// Computes the unit key for `args` under `pin`, if the current directory is available.
+pub fn unit_key_of(args: &[OsString], pin: Pin) -> Option<UnitKey> {
+    let cwd = std::env::current_dir().ok()?;
+    let grants = Digest::of(crate::GRANTS);
+    Some(store::s1_unit_key(
+        &arg_bytes(args),
+        &cwd,
+        grants,
+        pin.digest(),
+    ))
+}
+
 /// Writes the unit receipt and output index entries of a succeeded role.
-pub fn record(args: &[OsString], lane: u8, elapsed_us: u64) -> Result<(), RecordError> {
+pub fn record(
+    args: &[OsString],
+    lane: u8,
+    elapsed_us: u64,
+    capability: Option<&Capability>,
+) -> Result<(), RecordError> {
     let Some(receipts) = std::env::var_os("CRABINARY_RECEIPTS") else {
         return Ok(());
     };
@@ -132,6 +150,7 @@ pub fn record(args: &[OsString], lane: u8, elapsed_us: u64) -> Result<(), Record
         crate_name: &name,
         package: &package,
         manifest_dir: &manifest,
+        capability,
         unit_key,
     };
     record_unit(&context, lane, elapsed_us)

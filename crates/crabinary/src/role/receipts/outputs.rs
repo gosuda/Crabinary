@@ -231,6 +231,7 @@ pub(super) fn manifest_dir(receipts: &Path) -> Result<String, RecordError> {
 pub(super) fn lane_parts(
     lane: u8,
     receipts: &Path,
+    capability: Option<&Capability>,
 ) -> Result<(FrontLane, GenerationLane), RecordError> {
     let front_reason = LaneReason::new("reference-front").ok_or_else(|| at(receipts))?;
     let front = FrontLane::ReferenceFront {
@@ -240,9 +241,11 @@ pub(super) fn lane_parts(
         return Ok((front, GenerationLane::ProductCode));
     }
     let reason = LaneReason::new("reference").ok_or_else(|| at(receipts))?;
-    let capability = std::env::var("CRABINARY_RESTART")
-        .ok()
-        .and_then(|text| text.parse::<Capability>().ok());
+    let capability = capability.cloned().or_else(|| {
+        std::env::var("CRABINARY_RESTART")
+            .ok()
+            .and_then(|text| text.parse::<Capability>().ok())
+    });
     Ok((front, GenerationLane::ReferenceCode { reason, capability }))
 }
 
