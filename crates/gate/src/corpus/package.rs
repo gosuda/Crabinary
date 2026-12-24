@@ -175,19 +175,19 @@ pub(super) fn library_path(
     target: &Path,
     pin_libraries: &Path,
     inherited: Option<&OsStr>,
-) -> Vec<PathBuf> {
+) -> Result<Vec<PathBuf>, Failure> {
     let artifact_root = target.join("debug");
     let native = build
         .scripts
         .iter()
         .flat_map(|script| &script.linked_paths)
         .map(PathBuf::from);
-    let dependencies = cargo_compat::dependency_outputs(&artifact_root, &build.dylib_files);
-    cargo_compat::search_paths(
+    let dependencies = cargo_compat::dependency_outputs(&artifact_root, &build.dylib_files)?;
+    Ok(cargo_compat::search_paths(
         native,
         &artifact_root,
         &dependencies,
         pin_libraries,
         inherited,
-    )
+    ))
 }

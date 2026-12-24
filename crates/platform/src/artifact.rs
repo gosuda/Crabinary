@@ -1,5 +1,6 @@
 //! Host artifact names, executable discovery and target-library layout.
 
+use std::io;
 use std::path::{Path, PathBuf};
 
 /// The prefix of a dynamic library file stem on this host.
@@ -87,6 +88,45 @@ fn candidates(directory: &Path, tool: &str) -> Vec<PathBuf> {
     }
 }
 
+/// The host storage identity of one artifact.
+///
+/// Values compare metadata snapshots of live files on one host. The host may
+/// reuse one value after unlinking.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct FileIdentity {
+    device: u64,
+    node: u64,
+}
+
+#[cfg(unix)]
+/// The storage identity described by `metadata`.
+///
+/// # Errors
+///
+/// Returns `Unsupported` on a host with no stable file-identity implementation.
+pub fn file_identity(metadata: &std::fs::Metadata) -> io::Result<FileIdentity> {
+    use std::os::unix::fs::MetadataExt as _;
+
+    Ok(FileIdentity {
+        device: metadata.dev(),
+        node: metadata.ino(),
+    })
+}
+
+#[cfg(not(unix))]
+/// The storage identity described by `metadata`.
+///
+/// # Errors
+///
+/// Returns `Unsupported` on a host with no stable file-identity implementation.
+pub fn file_identity(metadata: &std::fs::Metadata) -> io::Result<FileIdentity> {
+    let _ = metadata;
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "unsupported host operation",
+    ))
+}
+
 /// The first executable called `tool` on `PATH`.
 #[must_use]
 pub fn executable_on_path(tool: &str) -> Option<PathBuf> {
@@ -165,5 +205,39 @@ mod tests {
             Some(executable)
         );
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hard_linked_artifacts_share_identity_and_copies_do_not() {
+        check_hard_linked_artifacts_share_identity_and_copies_do_not();
+    }
+
+    #[cfg(unix)]
+    fn check_hard_linked_artifacts_share_identity_and_copies_do_not() {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "platform-identity-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let original = root.join("original.so");
+        let linked = root.join("linked.so");
+        let copied = root.join("copied.so");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::write(&original, b"same").unwrap();
+        std::fs::hard_link(&original, &linked).unwrap();
+        std::fs::write(&copied, b"same").unwrap();
+
+        let identity = |path: &Path| file_identity(&path.metadata().unwrap()).unwrap();
+        let original_identity = identity(&original);
+        let linked_identity = identity(&linked);
+        let copied_identity = identity(&copied);
+
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(original_identity, linked_identity);
+        assert_ne!(original_identity, copied_identity);
     }
 }
