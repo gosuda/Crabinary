@@ -30,7 +30,7 @@ pub(super) fn check(file: &File<'_>, listed: &Listed, findings: &mut Vec<Finding
     authority_directory_lookups(file, findings);
     process_identity_lookups(file, findings);
     unix_fs_trait_uses(file, findings);
-    receipt_os_string_uses(file, findings);
+    os_string_uses(file, findings);
     calls(file, findings);
     words(file, findings);
     attributes(file, listed, findings);
@@ -201,9 +201,9 @@ fn unix_fs_trait_uses(file: &File<'_>, findings: &mut Vec<Finding>) {
 
 const OS_STRING_TRAITS: [&str; 2] = ["OsStrExt", "OsStringExt"];
 
-/// The universal receipt leaf does not use OS-specific string encodings.
-fn receipt_os_string_uses(file: &File<'_>, findings: &mut Vec<Finding>) {
-    if !file.path.starts_with("crates/receipt/src/") {
+/// OS-specific string extension traits are confined to platform.
+fn os_string_uses(file: &File<'_>, findings: &mut Vec<Finding>) {
+    if file.path.starts_with(PLATFORM_SOURCE) {
         return;
     }
     for token in &file.code {
@@ -211,10 +211,10 @@ fn receipt_os_string_uses(file: &File<'_>, findings: &mut Vec<Finding>) {
             continue;
         }
         findings.push(Finding::new(
-            "receipt-os-string",
+            "os-string",
             file.path,
             token.line,
-            "OS-specific string extension in receipt",
+            "OS-specific string extension outside platform",
         ));
     }
 }

@@ -119,7 +119,6 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 fn canonical_path(path: &std::path::Path) -> Vec<u8> {
-    use std::os::unix::ffi::OsStrExt as _;
     let mut ancestor = path;
     loop {
         if let Ok(canonical) = ancestor.canonicalize() {
@@ -127,7 +126,7 @@ fn canonical_path(path: &std::path::Path) -> Vec<u8> {
         }
         match ancestor.parent() {
             Some(parent) => ancestor = parent,
-            None => return path.as_os_str().as_bytes().to_vec(),
+            None => return path.as_os_str().as_encoded_bytes().to_vec(),
         }
     }
 }
@@ -137,19 +136,22 @@ fn with_suffix(
     path: &std::path::Path,
     ancestor: &std::path::Path,
 ) -> Vec<u8> {
-    use std::os::unix::ffi::OsStrExt as _;
     let suffix = path
         .strip_prefix(ancestor)
         .unwrap_or(path)
         .as_os_str()
-        .as_bytes();
-    join_suffix(canonical.as_os_str().as_bytes(), suffix)
+        .as_encoded_bytes();
+    join_suffix(canonical.as_os_str().as_encoded_bytes(), suffix)
 }
 
 fn join_suffix(canonical: &[u8], suffix: &[u8]) -> Vec<u8> {
     let mut out = canonical.to_vec();
-    if out.last() != Some(&b'/') && !suffix.is_empty() {
-        out.push(b'/');
+    let mut separator = [0; 4];
+    let separator = std::path::MAIN_SEPARATOR
+        .encode_utf8(&mut separator)
+        .as_bytes();
+    if !out.ends_with(separator) && !suffix.is_empty() {
+        out.extend_from_slice(separator);
     }
     out.extend_from_slice(suffix);
     out
