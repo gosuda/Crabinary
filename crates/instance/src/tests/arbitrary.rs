@@ -37,6 +37,7 @@ fn scalar() -> impl Strategy<Value = Scalar> {
         (any::<u16>(), any::<bool>()).prop_map(|(bits, signed)| Scalar::Int { bits, signed }),
         any::<u16>().prop_map(|bits| Scalar::Float { bits }),
         Just(Scalar::Pointer),
+        Just(Scalar::Bool),
     ]
 }
 

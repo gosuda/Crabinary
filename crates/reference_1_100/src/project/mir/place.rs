@@ -99,7 +99,14 @@ impl<'tcx> Projection<'tcx> {
         let mut projection = Vec::with_capacity(place.projection.len());
         for elem in place.projection {
             let (kind, next) = projection_step(current, &elem)?;
-            let layout = self.layout_id(&mut tables.layouts, next)?;
+            let layout = match kind {
+                ProjectionKind::Downcast(variant) => self.variant_layout_id(
+                    &mut tables.layouts,
+                    next,
+                    rustc_abi::VariantIdx::from_u32(variant),
+                )?,
+                _ => self.layout_id(&mut tables.layouts, next)?,
+            };
             projection.push(B5Projection { kind, layout });
             current = next;
         }

@@ -1,4 +1,4 @@
-//! The `generate` seam over Cranelift (D1, S1 task 14).
+//! The `generate` seam over Cranelift (D1, S1 tasks 14 and 15).
 //!
 //! [`generate`] lowers one verified instance body with its call ABI records
 //! to a [`CodeRecord`]. It reads only its three arguments. A construct
@@ -8,11 +8,15 @@
 #![forbid(unsafe_code)]
 
 mod abi;
+mod dwarf;
+mod emit;
 mod lines;
 mod lower;
+mod object;
 mod record;
 #[cfg(test)]
 mod tests;
+mod unwind;
 
 use instance::abi::AbiRecords;
 use instance::key::Options;
@@ -23,7 +27,7 @@ pub use record::{
     SymbolLinkage, SymbolRecord,
 };
 
-/// Lowers one instance to relocatable machine code (S1 task 14).
+/// Lowers one instance to relocatable machine code (S1 tasks 14 and 15).
 ///
 /// `body` must come from `instance::verify`; its type makes an unverified
 /// body unrepresentable here. Unsupported constructs return the capability

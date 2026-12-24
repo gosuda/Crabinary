@@ -152,8 +152,8 @@ fn is_joined_instrument_coverage(arg: &str) -> bool {
     arg.starts_with("-Cinstrument-coverage") || arg.starts_with("--codegen-instrument-coverage")
 }
 
-/// The capability of one intrinsic call. An intrinsic without a lowering
-/// maps to `generate.unknown`, never to a run-time trap (D45).
+/// The capability of one intrinsic call. `generate` rejects an intrinsic
+/// without a lowering as `generate.unknown`, never as a run-time trap (D45).
 #[must_use]
 pub fn intrinsic_capability(name: &str) -> Capability {
     if let Some(rest) = name.strip_prefix("llvm.x86.") {
@@ -168,7 +168,7 @@ pub fn intrinsic_capability(name: &str) -> Capability {
     if name.contains("coroutine") {
         return capability_for_generate_construct("coroutine");
     }
-    capability_for_generate_construct("unknown")
+    capability_for_generate_construct("call")
 }
 
 /// Whether a scalar is a 128-bit integer.

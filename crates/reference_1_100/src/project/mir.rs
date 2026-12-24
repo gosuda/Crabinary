@@ -2,7 +2,7 @@
 
 use rustc_middle::mir::{
     AssertMessage, BasicBlock, Body as MirBody, ConstOperand, Operand as MirOperand,
-    Place as MirPlace, Statement as MirStatement, StatementKind as MirStatementKind, SwitchTargets,
+    Statement as MirStatement, StatementKind as MirStatementKind, SwitchTargets,
     Terminator as MirTerminator, TerminatorKind as MirTerminatorKind,
     UnwindAction as MirUnwindAction, UnwindTerminateReason,
 };
@@ -14,7 +14,10 @@ use instance::mir::{Block, BlockId, LocalId, Operand, SourceLoc, Statement, Stat
 use instance::terminator::{SwitchCase, Terminator, TerminatorKind, UnwindAction};
 
 mod assert;
+mod call;
 mod callee;
+mod coercion;
+mod dispatch;
 mod drop_term;
 mod place;
 mod value;
@@ -39,28 +42,13 @@ pub(super) fn push_local(
     Ok(index)
 }
 
-fn terminate_symbol(reason: UnwindTerminateReason) -> &'static str {
-    match reason {
-        UnwindTerminateReason::Abi => "panic_cannot_unwind",
-        UnwindTerminateReason::InCleanup => "panic_in_cleanup",
-    }
-}
-
-struct CallParts<'a, 'tcx> {
-    func: &'a MirOperand<'tcx>,
-    args: &'a [rustc_span::Spanned<MirOperand<'tcx>>],
-    destination: &'a MirPlace<'tcx>,
-    target: &'a Option<rustc_middle::mir::BasicBlock>,
-    unwind: &'a MirUnwindAction,
-}
-
 struct AssertTerm<'a, 'tcx> {
     cond: &'a MirOperand<'tcx>,
     expected: bool,
     msg: &'a AssertMessage<'tcx>,
     target: &'a BasicBlock,
     unwind: &'a MirUnwindAction,
-    span: Span,
+    info: rustc_middle::mir::SourceInfo,
     loc: SourceLoc,
 }
 
@@ -69,6 +57,22 @@ struct BlockContext<'a> {
     panic_local: LocalId,
     pending_blocks: Vec<Block>,
     next_block_id: u32,
+    caller: Option<LocalId>,
+    cleanup: bool,
+    live: bool,
+}
+
+impl BlockContext<'_> {
+    /// Appends a block after the MIR blocks.
+    fn push_block(&mut self, block: Block) -> Result<BlockId, ProjectError> {
+        let id = BlockId(self.next_block_id);
+        self.next_block_id = self
+            .next_block_id
+            .checked_add(1)
+            .ok_or(ProjectError::Unsupported("too many blocks"))?;
+        self.pending_blocks.push(block);
+        Ok(id)
+    }
 }
 
 impl<'tcx> Projection<'tcx> {
@@ -76,7 +80,9 @@ impl<'tcx> Projection<'tcx> {
     pub(super) fn convert_code(
         &mut self,
         tables: &mut super::Tables,
+        instance: rustc_middle::ty::Instance<'tcx>,
         body: &MirBody<'tcx>,
+        caller: Option<LocalId>,
     ) -> Result<(Vec<LayoutId>, u32, Vec<Block>), ProjectError> {
         let mut locals = Vec::with_capacity(body.local_decls.len());
         for decl in &body.local_decls {
@@ -90,13 +96,37 @@ impl<'tcx> Projection<'tcx> {
             panic_local: LocalId(panic_index),
             pending_blocks: Vec::new(),
             next_block_id: narrow_u32(body.basic_blocks.len())?,
+            caller,
+            cleanup: false,
+            live: true,
         };
         let mut blocks = Vec::with_capacity(body.basic_blocks.len());
-        for block in body.basic_blocks.iter() {
+        let reachable =
+            rustc_middle::mir::traversal::mono_reachable_as_bitset(body, self.tcx, instance);
+        for (index, block) in body.basic_blocks.iter_enumerated() {
+            context.live = reachable.contains(index);
             blocks.push(self.block(tables, body, block, &mut context)?);
         }
         blocks.extend(context.pending_blocks);
         Ok((locals, arg_count, blocks))
+    }
+
+    /// A block that no monomorphization of this body reaches. The reference
+    /// collector skips its callees, so none of its content is projected.
+    fn unreachable_block(
+        &mut self,
+        tables: &mut super::Tables,
+        block: &rustc_middle::mir::BasicBlockData<'tcx>,
+    ) -> Result<Block, ProjectError> {
+        let span = block.terminator().source_info.span;
+        Ok(Block {
+            statements: Vec::new(),
+            terminator: Terminator {
+                loc: self.source_loc(tables, span)?,
+                kind: TerminatorKind::Unreachable,
+            },
+            cleanup: block.is_cleanup,
+        })
     }
 
     fn block(
@@ -106,6 +136,9 @@ impl<'tcx> Projection<'tcx> {
         block: &rustc_middle::mir::BasicBlockData<'tcx>,
         context: &mut BlockContext<'_>,
     ) -> Result<Block, ProjectError> {
+        if !context.live {
+            return self.unreachable_block(tables, block);
+        }
         let mut statements: Vec<Statement> = block
             .statements
             .iter()
@@ -118,9 +151,13 @@ impl<'tcx> Projection<'tcx> {
             .terminator
             .as_ref()
             .ok_or(ProjectError::Unsupported("missing MIR terminator"))?;
+        context.cleanup = block.is_cleanup;
         let (prefix, terminator) = match &terminator.kind {
             MirTerminatorKind::Drop { .. } => {
-                self.drop_terminator(tables, body, terminator, context.locals)?
+                self.drop_terminator(tables, body, terminator, context)?
+            }
+            MirTerminatorKind::Call { .. } => {
+                self.call_terminator(tables, body, terminator, context)?
             }
             _ => (
                 Vec::new(),
@@ -233,8 +270,9 @@ impl<'tcx> Projection<'tcx> {
             MirOperand::Constant(constant) => {
                 Ok(Operand::Constant(self.const_id(tables, constant)?))
             }
-            MirOperand::RuntimeChecks(_) => {
-                Err(ProjectError::Unsupported("runtime checks operand"))
+            MirOperand::RuntimeChecks(checks) => {
+                let value = checks.value(self.tcx.sess);
+                Ok(Operand::Constant(self.bool_constant(tables, value)?))
             }
         }
     }
@@ -269,7 +307,7 @@ impl<'tcx> Projection<'tcx> {
                 msg,
                 target,
                 unwind,
-                span: terminator.source_info.span,
+                info: terminator.source_info,
                 loc,
             };
             return self.assert_terminator(tables, body, &term, context);
@@ -292,23 +330,6 @@ impl<'tcx> Projection<'tcx> {
             MirTerminatorKind::UnwindResume => Ok(TerminatorKind::Resume),
             MirTerminatorKind::Return => Ok(TerminatorKind::Return),
             MirTerminatorKind::Unreachable => Ok(TerminatorKind::Unreachable),
-            MirTerminatorKind::Call {
-                func,
-                args,
-                destination,
-                target,
-                unwind,
-                ..
-            } => {
-                let parts = CallParts {
-                    func,
-                    args,
-                    destination,
-                    target,
-                    unwind,
-                };
-                self.call(tables, body, &parts)
-            }
             _ => Err(ProjectError::Unsupported("MIR terminator")),
         }
     }
@@ -335,27 +356,8 @@ impl<'tcx> Projection<'tcx> {
         })
     }
 
-    fn call(
-        &mut self,
-        tables: &mut super::Tables,
-        body: &MirBody<'tcx>,
-        parts: &CallParts<'_, 'tcx>,
-    ) -> Result<TerminatorKind, ProjectError> {
-        let callee = self.callee(tables, body, parts.func)?;
-        let mut operands = Vec::with_capacity(parts.args.len());
-        for arg in parts.args {
-            operands.push(self.operand(tables, body, &arg.node)?);
-        }
-        Ok(TerminatorKind::Call {
-            callee,
-            args: operands,
-            destination: self.place(tables, body, parts.destination)?,
-            target: parts.target.map(block_id).transpose()?,
-            unwind: Self::unwind_action(tables, *parts.unwind)?,
-        })
-    }
-
     pub(super) fn unwind_action(
+        &self,
         tables: &mut super::Tables,
         action: MirUnwindAction,
     ) -> Result<UnwindAction, ProjectError> {
@@ -366,11 +368,19 @@ impl<'tcx> Projection<'tcx> {
             MirUnwindAction::Terminate(reason) => {
                 Ok(UnwindAction::Terminate(Projection::symbol_id(
                     tables,
-                    terminate_symbol(reason).to_owned(),
+                    self.terminate_symbol(reason),
                     SymbolKind::Function,
                     false,
                 )))
             }
         }
+    }
+
+    fn terminate_symbol(&self, reason: UnwindTerminateReason) -> String {
+        let def_id = self
+            .tcx
+            .require_lang_item(reason.lang_item(), rustc_span::DUMMY_SP);
+        let instance = rustc_middle::ty::Instance::mono(self.tcx, def_id);
+        self.tcx.symbol_name(instance).name.to_owned()
     }
 }

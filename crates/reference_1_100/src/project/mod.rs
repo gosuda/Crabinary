@@ -5,6 +5,7 @@ pub mod constant;
 mod error;
 pub mod layout;
 pub mod mir;
+mod params;
 
 use std::collections::BTreeMap;
 
@@ -151,12 +152,15 @@ impl<'tcx> Projection<'tcx> {
             .map_err(|error| ProjectError::Reference(format!("function ABI: {error:?}")))?;
         let abi_id = self.abi_id(&mut tables.layouts, &mut tables.abis, abi)?;
         let mir = self.tcx.instance_mir(instance.def);
-        let body = instance.instantiate_mir_and_normalize_erasing_regions(
+        let mut body = instance.instantiate_mir_and_normalize_erasing_regions(
             self.tcx,
             typing_env,
             ty::EarlyBinder::bind(self.tcx, mir.clone()),
         );
-        let (locals, arg_count, blocks) = self.convert_code(tables, &body)?;
+        let tracked = instance.def.requires_caller_location(self.tcx);
+        let caller = params::abi_params(self.tcx, &mut body, tracked)
+            .map(|local| instance::mir::LocalId(local.as_u32()));
+        let (locals, arg_count, blocks) = self.convert_code(tables, instance, &body, caller)?;
         let code = Code {
             abi: abi_id,
             locals,

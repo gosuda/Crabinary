@@ -74,7 +74,7 @@ pub enum Tail {
 /// A primitive machine value.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Scalar {
-    /// An integer, `bool` or `char`.
+    /// An integer or `char`.
     Int {
         /// The width: 8, 16, 32, 64 or 128.
         bits: u16,
@@ -88,6 +88,9 @@ pub enum Scalar {
     },
     /// A data or function address.
     Pointer,
+    /// An 8-bit value that holds only 0 or 1: `bool`, or a niche tag with
+    /// that range.
+    Bool,
 }
 
 /// Field placement.
@@ -196,6 +199,7 @@ wire_enum!(Scalar {
     0 => Int { bits, signed },
     1 => Float { bits },
     2 => Pointer,
+    3 => Bool,
 });
 wire_enum!(Fields {
     0 => Primitive,

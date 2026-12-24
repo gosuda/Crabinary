@@ -1,3 +1,7 @@
+mod exec;
+mod fixture;
+mod programs;
+
 use std::io;
 use std::process::Command;
 

@@ -5,7 +5,7 @@ use rustc_middle::mir::{AssertKind, AssertMessage, Body as MirBody};
 use rustc_middle::ty;
 
 use instance::body::SymbolKind;
-use instance::mir::{Block, BlockId, Operand};
+use instance::mir::{Block, Operand};
 use instance::terminator::{Callee, SwitchCase, Terminator, TerminatorKind};
 
 use super::super::Projection;
@@ -21,21 +21,13 @@ impl<'tcx> Projection<'tcx> {
         context: &mut BlockContext<'_>,
     ) -> Result<Terminator, ProjectError> {
         let cond = self.operand(tables, body, term.cond)?;
-        let location_ty = self.tcx.caller_location_ty();
-        let location =
-            rustc_middle::mir::Const::Val(self.tcx.span_as_caller_location(term.span), location_ty);
-        let location = Operand::Constant(self.constant_id(tables, location)?);
+        let location = self.location_at(tables, body, (term.info, context.caller))?;
         let (lang_item, args) = self.assert_call(tables, body, term.msg, location)?;
-        let def_id = self.tcx.require_lang_item(lang_item, term.span);
+        let def_id = self.tcx.require_lang_item(lang_item, term.info.span);
         let symbol = self.symbol_for_def(tables, def_id, SymbolKind::Function);
         let abi = self.fn_abi(tables, ty::Instance::mono(self.tcx, def_id))?;
-        let unwind = Self::unwind_action(tables, *term.unwind)?;
-        let panic_block = BlockId(context.next_block_id);
-        context.next_block_id = context
-            .next_block_id
-            .checked_add(1)
-            .ok_or(ProjectError::Unsupported("too many blocks"))?;
-        context.pending_blocks.push(Block {
+        let unwind = self.unwind_action(tables, *term.unwind)?;
+        let panic_block = context.push_block(Block {
             statements: Vec::new(),
             terminator: Terminator {
                 loc: term.loc,
@@ -51,7 +43,7 @@ impl<'tcx> Projection<'tcx> {
                 },
             },
             cleanup: false,
-        });
+        })?;
         let target = block_id(*term.target)?;
         Ok(Terminator {
             loc: term.loc,

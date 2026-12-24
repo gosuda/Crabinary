@@ -12,6 +12,7 @@ use instance::mir::{BinaryOp, Operand, Rvalue, UnaryOp};
 
 use super::super::Projection;
 use super::super::error::ProjectError;
+use super::coercion::Coercion;
 
 fn binop_add(op: BinOp) -> Option<BinaryOp> {
     Some(match op {
@@ -183,6 +184,20 @@ impl<'tcx> Projection<'tcx> {
         body: &MirBody<'tcx>,
         (operand, ty, kind): (&MirOperand<'tcx>, &Ty<'tcx>, CastKind),
     ) -> Result<Rvalue, ProjectError> {
+        if let CastKind::PointerCoercion(coercion, _) = kind
+            && let Some(rvalue) = self.coercion_rvalue(
+                tables,
+                body,
+                coercion,
+                Coercion {
+                    operand,
+                    source: operand.ty(body, self.tcx),
+                    target: *ty,
+                },
+            )?
+        {
+            return Ok(rvalue);
+        }
         let Some(kind) = cast_kind(kind) else {
             return Ok(Rvalue::Use(self.operand(tables, body, operand)?));
         };

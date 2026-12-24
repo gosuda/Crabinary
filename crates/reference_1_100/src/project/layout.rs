@@ -21,6 +21,9 @@ type Scope<'a, 'tcx> = (
 );
 
 fn scalar_of(abi: AbiScalar) -> Scalar {
+    if abi.is_bool() {
+        return Scalar::Bool;
+    }
     match abi.primitive() {
         Primitive::Int(integer, signed) => Scalar::Int {
             bits: integer.size().bits().try_into().unwrap_or(128),
@@ -41,7 +44,7 @@ fn tail_of(ty: Ty<'_>) -> Tail {
     }
 }
 
-fn pointee_ty(ty: Ty<'_>) -> Option<Ty<'_>> {
+pub(super) fn pointee_ty(ty: Ty<'_>) -> Option<Ty<'_>> {
     match *ty.kind() {
         ty::Ref(_, inner, _) | ty::RawPtr(inner, _) => Some(inner),
         ty::Adt(def, args) if def.is_box() => Some(args.type_at(0)),
@@ -103,6 +106,25 @@ impl<'tcx> Projection<'tcx> {
         ty: Ty<'tcx>,
     ) -> Result<LayoutId, ProjectError> {
         self.layout_id_inner(layouts, ty, &mut Vec::new())
+    }
+
+    /// The layout of one variant of `ty`: the type itself when it is the only variant; an uninhabited variant of a single-variant type keeps its own fields.
+    pub(super) fn variant_layout_id(
+        &mut self,
+        layouts: &mut Vec<Layout>,
+        ty: Ty<'tcx>,
+        variant: VariantIdx,
+    ) -> Result<LayoutId, ProjectError> {
+        let cx = LayoutCx::new(self.tcx, TypingEnv::fully_monomorphized());
+        let tl = self
+            .tcx
+            .layout_of(TypingEnv::fully_monomorphized().as_query_input(ty))
+            .map_err(|error| ProjectError::Reference(format!("layout of {ty}: {error:?}")))?;
+        if matches!(tl.variants, AbiVariants::Single { index } if index == variant) {
+            return self.layout_id(layouts, ty);
+        }
+        let layout = tl.for_variant(&cx, variant);
+        self.build_layout_variant(layouts, &layout, &cx, &mut vec![ty])
     }
 
     fn layout_id_inner(

@@ -93,7 +93,7 @@ impl<'a> Checker<'a> {
         let id = self.types.place(place)?;
         let fits = match &layout(&self.types.body.layouts, id)?.variants {
             Variants::Empty => false,
-            Variants::Single { index, .. } => *index == variant,
+            Variants::Single { .. } => true,
             Variants::Multiple { variants, .. } => {
                 usize::try_from(variant).is_ok_and(|variant| variant < variants.len())
             }

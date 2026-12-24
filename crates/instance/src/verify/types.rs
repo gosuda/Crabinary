@@ -58,21 +58,26 @@ impl<'a> Types<'a> {
         let base_layout = self.layout(base)?;
         self.layout(step.layout)?;
         self.index_local(step.kind)?;
-        let fits = match step.kind {
+        if self.step_fits((base, base_layout), step) {
+            Ok(step.layout)
+        } else {
+            Err(VerifyError::Projection(base))
+        }
+    }
+
+    /// Whether the layout of one projection step follows from its base.
+    fn step_fits(&self, (base, base_layout): (LayoutId, &Layout), step: Projection) -> bool {
+        match step.kind {
             ProjectionKind::Deref => self.is(base_layout.pointee, step.layout),
             ProjectionKind::Field(index) => self.is(field(&base_layout.fields, index), step.layout),
             ProjectionKind::Downcast(variant) => {
-                self.is(variant_layout(base, base_layout, variant), step.layout)
+                dead_variant(base_layout, variant)
+                    || self.is(variant_layout(base, base_layout, variant), step.layout)
             }
             ProjectionKind::Index(_) | ProjectionKind::ConstantIndex { .. } => {
                 self.is(element(&base_layout.fields), step.layout)
             }
             ProjectionKind::Subslice { .. } => element(&base_layout.fields).is_some(),
-        };
-        if fits {
-            Ok(step.layout)
-        } else {
-            Err(VerifyError::Projection(base))
         }
     }
 
@@ -167,10 +172,11 @@ impl<'a> Types<'a> {
     }
 
     fn scalar_bits(&self, dest: LayoutId, width: u16) -> Result<(), VerifyError> {
-        let fits = matches!(
-            self.layout(dest)?.repr,
-            Repr::Scalar(Scalar::Int { bits, .. }) if bits == width
-        );
+        let fits = match self.layout(dest)?.repr {
+            Repr::Scalar(Scalar::Int { bits, .. }) => bits == width,
+            Repr::Scalar(Scalar::Bool) => width == 8,
+            _ => false,
+        };
         require(fits, dest)
     }
 
@@ -208,8 +214,20 @@ impl<'a> Types<'a> {
         if target.pointee.is_some() {
             return self.wide_pointer(dest, operands);
         }
+        if dead_variant(target, variant) {
+            return Ok(());
+        }
         let id = variant_layout(dest, target, variant).ok_or(VerifyError::Variant(dest))?;
-        let fields = &self.layout(id)?.fields;
+        self.variant_operands(dest, (&self.layout(id)?.fields, union_field), operands)
+    }
+
+    /// One operand per field of the variant layout.
+    fn variant_operands(
+        &self,
+        dest: LayoutId,
+        (fields, union_field): (&Fields, Option<u32>),
+        operands: &[Operand],
+    ) -> Result<(), VerifyError> {
         match (fields, union_field) {
             (Fields::Union(_), Some(index)) => {
                 self.members(dest, &[field(fields, index)], operands)
@@ -335,6 +353,11 @@ fn field(fields: &Fields, index: u32) -> Option<LayoutId> {
         Fields::Offsets(members) => members.get(index).map(|field| field.layout),
         Fields::Primitive | Fields::Array { .. } => None,
     }
+}
+
+/// Whether the layout proves the variant uninhabited: another variant is the only one. Code that downcasts to it is unreachable.
+fn dead_variant(layout: &Layout, variant: u32) -> bool {
+    matches!(layout.variants, Variants::Single { index, .. } if index != variant)
 }
 
 /// The layout of one variant: itself for a single-variant type.

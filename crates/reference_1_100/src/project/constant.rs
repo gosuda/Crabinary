@@ -1,5 +1,7 @@
 //! Constant, allocation and static projection from the pinned const evaluator.
 
+extern crate rustc_span;
+
 use std::collections::BTreeMap;
 
 use rustc_hir::def_id::DefId;
@@ -9,6 +11,7 @@ use rustc_middle::mir::interpret::{
     AllocId as RefAllocId, Allocation as RefAllocation, GlobalAlloc, Scalar as MirScalar,
 };
 use rustc_middle::ty::{self, Ty, TyCtxt, TypingEnv};
+use rustc_span::DUMMY_SP;
 
 use instance::body::SymbolKind;
 use instance::constant::{
@@ -60,24 +63,47 @@ impl<'tcx> Projection<'tcx> {
             MirConst::Ty(_, inner) => self.ty_const_value(tables, inner)?,
             MirConst::Val(value, _) => self.mir_const_value(tables, value)?,
             MirConst::Unevaluated(..) => {
-                return Err(ProjectError::Unsupported("unevaluated constant"));
+                let evaluated = self.evaluate(value)?;
+                self.mir_const_value(tables, evaluated)?
             }
         };
         let constant = Constant {
             layout,
             value: const_value,
         };
+        Ok(Projection::intern_constant(tables, constant))
+    }
+
+    pub(super) fn intern_constant(tables: &mut super::Tables, constant: Constant) -> ConstId {
         if let Some(index) = tables
             .constants
             .iter()
             .position(|existing| *existing == constant)
         {
-            return Ok(ConstId(index.try_into().unwrap_or(u32::MAX)));
+            return ConstId(index.try_into().unwrap_or(u32::MAX));
         }
         tables.constants.push(constant);
-        Ok(ConstId(
-            (tables.constants.len() - 1).try_into().unwrap_or(u32::MAX),
+        ConstId((tables.constants.len() - 1).try_into().unwrap_or(u32::MAX))
+    }
+
+    /// A `bool` constant for a session runtime check.
+    pub(super) fn bool_constant(
+        &mut self,
+        tables: &mut super::Tables,
+        value: bool,
+    ) -> Result<ConstId, ProjectError> {
+        let layout = self.layout_id(&mut tables.layouts, self.tcx.types.bool)?;
+        let value = ConstValue::Scalar(ConstScalar::Int(u128::from(value)));
+        Ok(Projection::intern_constant(
+            tables,
+            Constant { layout, value },
         ))
+    }
+
+    fn evaluate(&self, value: MirConst<'tcx>) -> Result<MirValue, ProjectError> {
+        value
+            .eval(self.tcx, TypingEnv::fully_monomorphized(), DUMMY_SP)
+            .map_err(|error| ProjectError::Reference(format!("constant {value}: {error:?}")))
     }
 
     fn ty_const_value(
@@ -132,15 +158,25 @@ impl<'tcx> Projection<'tcx> {
     ) -> Result<ConstValue, ProjectError> {
         Ok(match scalar {
             MirScalar::Int(int) => ConstValue::Scalar(ConstScalar::Int(int.to_bits(int.size()))),
-            MirScalar::Ptr(ptr, _) => {
-                let (provenance, offset) = ptr.into_raw_parts();
-                let target =
-                    self.relocation_target(tables, &mut BTreeMap::new(), provenance.alloc_id())?;
-                let addend = i64::try_from(offset.bytes())
-                    .map_err(|_| ProjectError::Unsupported("pointer offset"))?;
-                ConstValue::Scalar(ConstScalar::Pointer { target, addend })
-            }
+            MirScalar::Ptr(ptr, _) => self.pointer_scalar(tables, ptr)?,
         })
+    }
+
+    /// A pointer into an allocation; a `TypeId` offset has no relocation.
+    fn pointer_scalar(
+        &mut self,
+        tables: &mut super::Tables,
+        ptr: rustc_middle::mir::interpret::Pointer,
+    ) -> Result<ConstValue, ProjectError> {
+        let (provenance, offset) = ptr.into_raw_parts();
+        let target = self.relocation_target(tables, &mut BTreeMap::new(), provenance.alloc_id())?;
+        let Some(target) = target else {
+            let value = ConstScalar::Int(u128::from(offset.bytes()));
+            return Ok(ConstValue::Scalar(value));
+        };
+        let addend = i64::try_from(offset.bytes())
+            .map_err(|_| ProjectError::Unsupported("pointer offset"))?;
+        Ok(ConstValue::Scalar(ConstScalar::Pointer { target, addend }))
     }
 
     fn const_value(
@@ -208,12 +244,12 @@ impl<'tcx> Projection<'tcx> {
     ) -> Result<(), ProjectError> {
         let mut relocations = Vec::new();
         for (offset, provenance) in raw.provenance().ptrs().iter() {
-            let target = self.relocation_target(tables, seen, provenance.alloc_id())?;
-            relocations.push(Relocation {
-                offset: offset.bytes(),
-                target,
-                addend: 0,
-            });
+            relocations.extend(self.relocation(
+                tables,
+                seen,
+                offset.bytes(),
+                provenance.alloc_id(),
+            )?);
         }
         if let Some(slot) = usize::try_from(local.0)
             .ok()
@@ -222,6 +258,22 @@ impl<'tcx> Projection<'tcx> {
             slot.relocations = relocations;
         }
         Ok(())
+    }
+
+    /// The relocation at `offset`, or `None` for a `TypeId` chunk.
+    fn relocation(
+        &mut self,
+        tables: &mut super::Tables,
+        seen: &mut BTreeMap<u64, AllocId>,
+        offset: u64,
+        alloc_id: rustc_middle::mir::interpret::AllocId,
+    ) -> Result<Option<Relocation>, ProjectError> {
+        let target = self.relocation_target(tables, seen, alloc_id)?;
+        Ok(target.map(|target| Relocation {
+            offset,
+            target,
+            addend: 0,
+        }))
     }
 
     /// Converts a reference allocation into `tables.allocations`.
@@ -253,29 +305,40 @@ impl<'tcx> Projection<'tcx> {
         Ok(local)
     }
 
+    /// The symbol or allocation a pointer names. A type id segment has no target:
+    /// its offset holds the hash bytes.
     fn relocation_target(
         &mut self,
         tables: &mut super::Tables,
         seen: &mut BTreeMap<u64, AllocId>,
         target: RefAllocId,
-    ) -> Result<RelocTarget, ProjectError> {
+    ) -> Result<Option<RelocTarget>, ProjectError> {
         match self.tcx.global_alloc(target) {
-            GlobalAlloc::Memory(_) => Ok(RelocTarget::Alloc(
+            GlobalAlloc::Memory(_) => Ok(Some(RelocTarget::Alloc(
                 self.allocation_id(tables, seen, target)?,
-            )),
+            ))),
             GlobalAlloc::Function { instance } => {
                 let name = self.tcx.symbol_name(instance).name.to_owned();
                 let id = Projection::symbol_id(tables, name, SymbolKind::Function, false);
-                Ok(RelocTarget::Symbol(id))
+                Ok(Some(RelocTarget::Symbol(id)))
             }
             GlobalAlloc::Static(did) => {
                 let instance = ty::Instance::mono(self.tcx, did);
                 let name = self.tcx.symbol_name(instance).name.to_owned();
                 let kind = symbol_kind(self.tcx, target)?;
                 let id = Projection::symbol_id(tables, name, kind, false);
-                Ok(RelocTarget::Symbol(id))
+                Ok(Some(RelocTarget::Symbol(id)))
             }
-            _ => Err(ProjectError::Unsupported("global relocation target")),
+            GlobalAlloc::VTable(ty, predicates) => {
+                let principal = predicates
+                    .principal()
+                    .map(|principal| self.tcx.instantiate_bound_regions_with_erased(principal));
+                let vtable = self.tcx.vtable_allocation((ty, principal));
+                Ok(Some(RelocTarget::Alloc(
+                    self.allocation_id(tables, seen, vtable)?,
+                )))
+            }
+            GlobalAlloc::TypeId { .. } => Ok(None),
         }
     }
 
