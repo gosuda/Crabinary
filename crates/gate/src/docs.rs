@@ -155,7 +155,9 @@ fn fixture_env(repo: &Path) -> Result<FixtureEnv, Failure> {
         .duration_since(UNIX_EPOCH)
         .map_err(|error| Failure::tool(error.to_string()))?
         .as_nanos();
-    let root = std::env::temp_dir().join(format!("crabinary-docs-{}-{stamp}", std::process::id()));
+    let root = platform::fs::temporary_root()
+        .map_err(|error| Failure::tool(format!("temporary root: {error}")))?
+        .join(format!("crabinary-docs-{}-{stamp}", std::process::id()));
     let env = FixtureEnv {
         fixture: repo.join("crates/gate/cases/doctor_healthy"),
         home: root.join("home"),

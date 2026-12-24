@@ -67,7 +67,9 @@ impl Scratch {
     fn new(name: &std::ffi::OsStr) -> Result<Scratch, Failure> {
         let mut unique = std::ffi::OsString::from(format!("gate-corpus-{}-", std::process::id()));
         unique.push(name);
-        let path = std::env::temp_dir().join(unique);
+        let root = platform::fs::temporary_root()
+            .map_err(|error| Failure::tool(format!("temporary root: {error}")))?;
+        let path = root.join(unique);
         std::fs::create_dir(&path).map_err(|error| Failure::at(&path, error))?;
         Ok(Scratch(path))
     }
