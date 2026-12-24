@@ -91,7 +91,8 @@ pub(super) fn search_path(
         std::env::var_os(platform::artifact::DYNAMIC_LIBRARY_PATH_VARIABLE).as_deref(),
         platform::artifact::dynamic_library_fallback_dirs(),
     );
-    cargo_compat::join_paths(&paths)
+    platform::artifact::dynamic_library_search_path(&paths)
+        .map_err(|error| Failure::tool(format!("library path: {error}")))
 }
 
 fn target_directory(metadata: &sonic_rs::Object) -> Result<PathBuf, Failure> {
