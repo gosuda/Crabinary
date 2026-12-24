@@ -47,7 +47,9 @@ fn call_conv(convention: Convention) -> Lowered<CallConv> {
         Convention::Rust | Convention::C | Convention::Cold | Convention::SysV64 => {
             Ok(CallConv::SystemV)
         }
-        Convention::PreserveNone | Convention::Win64 => Err(unsupported()),
+        Convention::PreserveNone | Convention::Win64 => {
+            Err(capability_for_generate_construct("call"))
+        }
     }
 }
 
@@ -56,11 +58,11 @@ fn register(arg: &ArgAbi, layouts: &LayoutTable) -> Lowered<Option<AbiParam>> {
         PassMode::Ignore => return Ok(None),
         PassMode::Direct(extension) => extension,
         PassMode::Pair(..) | PassMode::Cast { .. } | PassMode::Indirect { .. } => {
-            return Err(unsupported());
+            return Err(capability_for_generate_construct("aggregate"));
         }
     };
     let layout = layouts.get(arg.layout).ok_or_else(unsupported)?;
-    let ty = scalar_type(layout)?.ok_or_else(unsupported)?;
+    let ty = scalar_type(layout)?.ok_or_else(|| capability_for_generate_construct("aggregate"))?;
     let param = AbiParam::new(ty);
     Ok(Some(match extension {
         Extension::Zero if ty.is_int() => param.uext(),
