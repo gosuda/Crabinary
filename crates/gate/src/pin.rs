@@ -8,8 +8,8 @@ use crate::failure::Failure;
 
 /// The directory of the pinned toolchain.
 pub(crate) fn toolchain() -> Result<PathBuf, Failure> {
-    let home = platform::host::rustup_home()
-        .ok_or_else(|| Failure::tool("neither RUSTUP_HOME nor HOME is set"))?;
+    let home =
+        platform::host::rustup_home().ok_or_else(|| Failure::tool("rustup home is unavailable"))?;
     Ok(platform::host::pin_in(home))
 }
 

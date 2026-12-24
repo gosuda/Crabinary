@@ -140,10 +140,10 @@ impl FixtureEnv {
     }
 }
 
-/// The canonical pin below `$RUSTUP_HOME`, else below `$HOME/.rustup`.
+/// The canonical pin below the host rustup home.
 fn pin_directory() -> Result<PathBuf, Failure> {
     let Some(rustup) = platform::host::rustup_home() else {
-        return Err(Failure::tool("HOME is unset"));
+        return Err(Failure::tool("rustup home is unavailable"));
     };
     let path = platform::host::pin_in(rustup);
     Ok(fs::canonicalize(path.clone()).unwrap_or(path))

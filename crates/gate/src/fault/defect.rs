@@ -161,9 +161,7 @@ fn link_llvm(copy: &Path) -> Result<String, Failure> {
 
 fn pin_lib() -> Result<String, Failure> {
     let Some(home) = platform::host::rustup_home() else {
-        return Err(Failure::tool(
-            "infrastructure: neither RUSTUP_HOME nor HOME is set",
-        ));
+        return Err(Failure::tool("infrastructure: rustup home is unavailable"));
     };
     let lib = platform::host::pin_in(home).join("lib");
     Ok(lib.to_string_lossy().into_owned())
