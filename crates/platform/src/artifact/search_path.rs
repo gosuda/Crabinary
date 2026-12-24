@@ -1,5 +1,5 @@
 use std::ffi::{OsStr, OsString};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// The host executable search path with `first` before every inherited `PATH` entry.
 ///
@@ -19,6 +19,24 @@ pub fn executable_search_path_with_first(
     executable_search_path_with_inherited(first, std::env::var_os("PATH").as_deref())
 }
 
+/// The host dynamic-library search path formed from `paths`.
+///
+/// Cargo passes dynamic-library entries through `std::env::join_paths`, the
+/// host `PATH`-list serializer, before setting the host dynamic-library
+/// variable:
+/// <https://github.com/rust-lang/cargo/blob/75508e48b607ef099c71f8d8dd618afd1841688a/crates/cargo-util/src/paths.rs#L15-L35>
+/// <https://github.com/rust-lang/cargo/blob/75508e48b607ef099c71f8d8dd618afd1841688a/src/compiler/compilation.rs#L432-L434>
+///
+/// # Errors
+///
+/// Returns `JoinPathsError` when a component is invalid in the host `PATH` form
+/// or the host has no `PATH`-like variable.
+pub fn dynamic_library_search_path(
+    paths: &[PathBuf],
+) -> Result<OsString, std::env::JoinPathsError> {
+    std::env::join_paths(paths)
+}
+
 fn executable_search_path_with_inherited(
     first: &Path,
     inherited: Option<&OsStr>,
@@ -34,6 +52,8 @@ fn executable_search_path_with_inherited(
 mod tests {
     #[cfg(unix)]
     use std::os::unix::ffi::OsStringExt as _;
+
+    use std::path::PathBuf;
 
     use super::*;
 
@@ -96,5 +116,40 @@ mod tests {
         #[cfg(windows)]
         let first = Path::new("bad\"path");
         assert!(executable_search_path_with_inherited(first, None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dynamic_library_search_paths_preserve_empty_and_nonunicode_entries() {
+        check_dynamic_library_search_paths_preserve_empty_and_nonunicode_entries();
+    }
+
+    #[cfg(unix)]
+    fn check_dynamic_library_search_paths_preserve_empty_and_nonunicode_entries() {
+        let mut nonunicode = b"/lib".to_vec();
+        nonunicode.push(0xff);
+        let paths = vec![
+            PathBuf::from("/first"),
+            PathBuf::new(),
+            PathBuf::from(OsString::from_vec(nonunicode)),
+        ];
+        let found = dynamic_library_search_path(&paths).unwrap();
+
+        let mut expected = b"/first::/lib".to_vec();
+        expected.push(0xff);
+        assert_eq!(found.into_vec(), expected);
+    }
+
+    #[test]
+    fn dynamic_library_search_paths_reject_a_host_separator_inside_a_component() {
+        check_dynamic_library_search_paths_reject_a_host_separator_inside_a_component();
+    }
+
+    fn check_dynamic_library_search_paths_reject_a_host_separator_inside_a_component() {
+        #[cfg(unix)]
+        let component = PathBuf::from("/bad:path");
+        #[cfg(windows)]
+        let component = PathBuf::from("bad\"path");
+        assert!(dynamic_library_search_path(&[component]).is_err());
     }
 }

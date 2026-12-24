@@ -166,7 +166,8 @@ impl Tools {
             &platform::artifact::target_library_dir(&self.pin, receipt::grant::BOOTSTRAP_TARGET),
             std::env::var_os(platform::artifact::DYNAMIC_LIBRARY_PATH_VARIABLE).as_deref(),
         )?;
-        let libraries = crate::cargo_compat::join_paths(&libraries)?;
+        let libraries = platform::artifact::dynamic_library_search_path(&libraries)
+            .map_err(|error| Failure::tool(format!("library path: {error}")))?;
         for executable in build.executables.iter().filter(|found| found.test) {
             self.execute(package, &build, executable, &libraries, &mut run.tests)?;
         }

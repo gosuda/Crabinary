@@ -1,7 +1,7 @@
 //! The test executable environment of the pinned Cargo layout.
 
 use std::collections::BTreeSet;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use crate::failure::Failure;
@@ -78,10 +78,6 @@ pub(crate) fn search_paths(
         }
         paths
     }
-}
-
-pub(crate) fn join_paths(paths: &[PathBuf]) -> Result<OsString, Failure> {
-    std::env::join_paths(paths).map_err(|error| Failure::tool(format!("library path: {error}")))
 }
 
 /// Output directories of Rust `dylib` units, reconstructing the unit output
