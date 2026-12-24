@@ -41,15 +41,48 @@ pub(super) fn quickstart(project: &Path) -> Result<(), Failure> {
     Ok(())
 }
 
-/// Writes `elapsed_s` as decimal text plus a newline to
+/// Writes `elapsed_s` as decimal text plus a newline and then the UTC
+/// stamp of the run plus a newline to
 /// `target/gate/quickstart_elapsed_s.txt`.
 fn record_quickstart_elapsed(elapsed_s: f64) -> Result<(), Failure> {
     let dir = Path::new("target/gate");
     std::fs::create_dir_all(dir).map_err(|error| Failure::tool(format!("target/gate: {error}")))?;
     let path = dir.join("quickstart_elapsed_s.txt");
-    std::fs::write(&path, format!("{elapsed_s}\n"))
+    std::fs::write(&path, format!("{elapsed_s:?}\n{}\n", utc_stamp_now()))
         .map_err(|error| Failure::tool(format!("target/gate/quickstart_elapsed_s.txt: {error}")))?;
     Ok(())
+}
+
+/// The current UTC time as `YYYY-MM-DDTHH:MM:SSZ`.
+pub(super) fn utc_stamp_now() -> String {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs().cast_signed());
+    let days = secs.div_euclid(86_400);
+    let tod = secs.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    format!(
+        "{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z",
+        tod / 3_600,
+        (tod / 60) % 60,
+        tod % 60
+    )
+}
+
+/// The civil `(year, month, day)` for `days` since 1970-01-01.
+pub(super) fn civil_from_days(days: i64) -> (i64, u32, u32) {
+    let z = days + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097);
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = u32::try_from(doy - (153 * mp + 2) / 5 + 1).unwrap_or_default();
+    let month = u32::try_from(if mp < 10 { mp + 3 } else { mp - 9 }).unwrap_or_default();
+    (if month <= 2 { y + 1 } else { y }, month, day)
 }
 
 /// Runs each quickstart command in order, timing the whole run.

@@ -46,7 +46,7 @@ use rustc_session::{EarlySession, IncrCompSession, Session};
 use rustc_span::fatal_error::FatalError;
 
 use crate::entry::CallbackFns;
-use crate::project::project_crate;
+use crate::project::{ProjectError, project_crate};
 
 use self::module::{ProductContext, product_module, raise_miss};
 use self::synth::Template;
@@ -179,8 +179,8 @@ pub(super) fn source_files(tcx: TyCtxt<'_>) -> Vec<String> {
 /// Every instance of the crate: the projected items plus the functions the
 /// reference backend synthesizes. Each instance is its own object, so a
 /// symbol local to a codegen unit must be visible to the other objects.
-pub(super) fn crate_instances(tcx: TyCtxt<'_>, pin: Pin) -> Option<Vec<RawInstance>> {
-    let mut instances = project_crate(tcx, pin).ok()?;
+pub(super) fn crate_instances(tcx: TyCtxt<'_>, pin: Pin) -> Result<Vec<RawInstance>, ProjectError> {
+    let mut instances = project_crate(tcx, pin)?;
     for raw in &mut instances {
         if raw.body.linkage == Linkage::Internal {
             raw.body.linkage = Linkage::External;
@@ -188,16 +188,24 @@ pub(super) fn crate_instances(tcx: TyCtxt<'_>, pin: Pin) -> Option<Vec<RawInstan
         }
     }
     let Some(first) = instances.first() else {
-        return Some(instances);
+        return Ok(instances);
     };
     let template = Template {
         pin,
         target: first.body.target.clone(),
-        file: source_files(tcx).into_iter().next()?,
+        file: source_files(tcx)
+            .into_iter()
+            .next()
+            .ok_or(ProjectError::Unsupported("synthesized instance"))?,
     };
-    instances.extend(shim::instances(tcx, &template)?);
-    instances.extend(start::instances(tcx, &template)?);
-    Some(instances)
+    instances.extend(
+        shim::instances(tcx, &template).ok_or(ProjectError::Unsupported("synthesized instance"))?,
+    );
+    instances.extend(
+        start::instances(tcx, &template)
+            .ok_or(ProjectError::Unsupported("synthesized instance"))?,
+    );
+    Ok(instances)
 }
 
 struct ProductBackend {
@@ -242,9 +250,12 @@ impl CodegenBackend for ProductBackend {
     }
 
     fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {
-        let Some(instances) = crate_instances(tcx, self.pin) else {
-            let sources = source_files(tcx);
-            raise_miss(self.fns, "generate.unknown", &sources);
+        let instances = match crate_instances(tcx, self.pin) {
+            Ok(instances) => instances,
+            Err(error) => {
+                let sources = source_files(tcx);
+                raise_miss(self.fns, &String::from(error.capability()), &sources);
+            }
         };
         let context = ProductContext {
             fns: self.fns,

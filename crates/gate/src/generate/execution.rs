@@ -4,6 +4,9 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::{Duration, Instant};
+
+use serde::Serialize;
 
 use receipt::canonical;
 use receipt::capability::Capability;
@@ -11,7 +14,7 @@ use receipt::capability::Capability;
 use crate::corpus::{Forced, crate_pair};
 use crate::failure::Failure;
 use crate::generate::comment::{Comment, comment};
-use crate::generate::process::{Scratch, bounded, outcome, run};
+use crate::generate::process::{Scratch, bounded, outcome, run_within};
 use crate::manifest::{Case, Kind};
 use crate::pin;
 use crate::run::{Lane, Outcome, OutcomeKind, Pair};
@@ -31,6 +34,9 @@ pub(crate) const CONTROL: [&str; 6] = [
     "CRABINARY_RESTART",
     "CRABINARY_REQUEST_POLICY",
 ];
+/// Variables that only the children of a forced-lane execution lose.
+const EXECUTION: [&str; 3] = ["CRABINARY_ADAPTER_COPY", "CRABINARY_ROLE", PROXY];
+const CASE_LIMIT: Duration = Duration::from_secs(60);
 
 /// A toolchain that the environment names for a rustup proxy is not the pin,
 /// so the pinned compiler starts with its own sysroot.
@@ -97,32 +103,32 @@ impl Tools {
     }
 }
 
+#[derive(Serialize)]
+struct Descriptor<'a> {
+    capabilities: &'a [Capability],
+    capability: &'a Capability,
+    front: &'a str,
+    lane: &'a str,
+}
+
 impl Candidate<'_> {
     /// The one canonical line of the candidate descriptor.
     fn line(&self) -> Result<Vec<u8>, Failure> {
         if !self.permitted.windows(2).all(|pair| pair[0] < pair[1]) {
             return Err(Failure::tool("candidate capabilities are not increasing"));
         }
-        let tested =
-            sonic_rs::to_string(self.tested).map_err(|error| Failure::tool(error.to_string()))?;
-        let list = self
-            .permitted
-            .iter()
-            .map(sonic_rs::to_string)
-            .collect::<Result<Vec<_>, _>>()
-            .map_err(|error| Failure::tool(error.to_string()))?
-            .join(",");
-        let line = format!(
-            "{{\"capabilities\":[{list}],\"capability\":{tested},\"front\":\"ReferenceFront\",\"lane\":\"ProductCode\"}}\n"
-        );
-        let bytes = line.into_bytes();
-        canonical::digest_json(&bytes).map_err(|error| Failure::tool(error.to_string()))?;
-        Ok(bytes)
+        canonical::to_line(&Descriptor {
+            capabilities: self.permitted,
+            capability: self.tested,
+            front: "ReferenceFront",
+            lane: "ProductCode",
+        })
+        .map_err(|error| Failure::tool(error.to_string()))
     }
 }
 
 /// Compiles the program of `seed` into `out` with the one command of task 17.
-fn compile(build: &Build, seed: u64, out: &Path) -> Result<Outcome, Failure> {
+fn compile(build: &Build, seed: u64, out: &Path, limit: Duration) -> Result<Outcome, Failure> {
     let name = format!("case_{seed}");
     let mut command = Command::new(&build.compiler);
     command
@@ -144,7 +150,7 @@ fn compile(build: &Build, seed: u64, out: &Path) -> Result<Outcome, Failure> {
         ])
         .arg(out.join(&name))
         .arg(format!("{SOURCE}{seed}.rs"));
-    for name in CONTROL {
+    for name in CONTROL.iter().chain(&EXECUTION) {
         command.env_remove(name);
     }
     command.current_dir(&build.root);
@@ -153,14 +159,14 @@ fn compile(build: &Build, seed: u64, out: &Path) -> Result<Outcome, Failure> {
             .env("CRABINARY_ROLE", "compiler")
             .env("CRABINARY_FORCE_LANE", "ProductCode")
             .env("CRABINARY_CANDIDATE_FD", "0");
-        let output = run(&mut command, Some(line))?;
+        let output = run_within(&mut command, Some(line), limit)?;
         return Ok(outcome(
             output.status,
             build.lane,
             String::from_utf8_lossy(&output.stdout).into_owned(),
         ));
     }
-    let output = run(command.env_remove(PROXY), None)?;
+    let output = run_within(&mut command, None, limit)?;
     let text = if output.status.success() {
         String::from_utf8_lossy(&output.stdout).into_owned()
     } else {
@@ -193,20 +199,44 @@ fn panic_location(stdout: &str) -> Result<String, Failure> {
 /// Builds and runs the program of `seed` in the lane of `build`. An object
 /// whose `.comment` names the reference compiler makes the outcome a fallback.
 pub(super) fn observe(build: &Build, seed: u64) -> Result<Outcome, Failure> {
+    let started = Instant::now();
     let lane = build.lane;
     let tag = format!("{seed}-{lane:?}");
     let scratch = Scratch::new(&tag)?;
-    let mut observed = compile(build, seed, &scratch.0)?;
+    let mut observed = compile(
+        build,
+        seed,
+        &scratch.0,
+        CASE_LIMIT.saturating_sub(started.elapsed()),
+    )?;
     if observed.kind != OutcomeKind::Ok {
         return Ok(observed);
     }
     let binary = scratch.0.join(format!("case_{seed}"));
-    let output = run(&mut Command::new(&binary), None)?;
+    let mut program = Command::new(&binary);
+    for name in CONTROL.iter().chain(&EXECUTION) {
+        program.env_remove(name);
+    }
+    let output = run_within(
+        &mut program,
+        None,
+        CASE_LIMIT.saturating_sub(started.elapsed()),
+    )?;
     let stdout = String::from_utf8_lossy(&output.stdout).into_owned();
     observed = outcome(output.status, lane, stdout);
-    observed.panic = Some(panic_location(&observed.stdout)?);
+    finish_observed(observed, lane, &scratch.0)
+}
+
+/// Records the panic location of `observed` and, in the product lane, makes
+/// it a fallback unless the `.comment` of `scratch` names the product.
+fn finish_observed(mut observed: Outcome, lane: Lane, scratch: &Path) -> Result<Outcome, Failure> {
+    observed.panic = if lane == Lane::ReferenceCode {
+        Some(panic_location(&observed.stdout)?)
+    } else {
+        panic_location(&observed.stdout).ok()
+    };
     if lane == Lane::ProductCode {
-        let named = comment(&scratch.0)?;
+        let named = comment(scratch)?;
         if !matches!((lane, named), (Lane::ProductCode, Comment::Product)) {
             observed.kind = OutcomeKind::Fallback;
         }
@@ -302,7 +332,7 @@ fn pair(
     results: Option<&Path>,
 ) -> Result<Pair, Failure> {
     let line = candidate.line()?;
-    let shared = Shared::of(case, candidate, results)?;
+    let shared = Shared::of(case, candidate, tools, results)?;
     if let Some(cached) = shared.as_ref().map(Shared::load).transpose()?.flatten() {
         return Ok(cached);
     }

@@ -2,8 +2,10 @@
 //! (D20, D51). The reference backend stays selected; before it generates,
 //! the adapter asks the role about each capability the unit requires.
 //!
-//! A unit that needs no code generation requires no `generate.*` capability
-//! (D22).
+//! A projection failure stops detection with the named capability of the
+//! failing construct, or `generate.unknown` when no named capability
+//! covers it (D45). A unit that needs no code generation requires no
+//! `generate.*` capability (D22).
 
 use std::collections::BTreeSet;
 
@@ -47,12 +49,14 @@ fn ask(fns: CallbackFns, capability: &Capability, sources: &[String]) -> Answer 
     }
 }
 
-/// Reports a failed detection as `generate.unknown`, which never has a
-/// grant (D45), and ends the replay.
-fn stop_unknown(fns: CallbackFns, sources: &[String]) -> bool {
-    let unknown = capability_for_generate_construct("unknown");
-    let _ = ask(fns, &unknown, sources);
-    true
+/// Reports one capability the role did not permit and stops the replay.
+/// A permitted capability ends nothing: the reference backend generates
+/// the construct itself.
+fn stop_for(fns: CallbackFns, capability: &Capability, sources: &[String]) -> bool {
+    match ask(fns, capability, sources) {
+        Answer::Permitted => false,
+        Answer::Missing | Answer::Invalid => true,
+    }
 }
 
 /// Detects the capabilities `tcx` requires. Returns `true` when the role
@@ -65,13 +69,16 @@ pub(super) fn reference(tcx: TyCtxt<'_>, args: &[String], fns: CallbackFns) -> b
     }
     let pin = pin_from_sysroot(tcx.sess.early_sess.opts.sysroot.path());
     let sources = source_files(tcx);
-    let Some(instances) = crate_instances(tcx, pin) else {
-        return stop_unknown(fns, &sources);
+    let instances = match crate_instances(tcx, pin) {
+        Ok(instances) => instances,
+        Err(error) => {
+            return stop_for(fns, &error.capability(), &sources);
+        }
     };
     let mut required = BTreeSet::new();
     for raw in instances {
         let Ok((body, abis)) = verify(raw, &pin) else {
-            return stop_unknown(fns, &sources);
+            return stop_for(fns, &capability_for_generate_construct("unknown"), &sources);
         };
         required.extend(required_capabilities(&options, &[body], &[abis]));
     }

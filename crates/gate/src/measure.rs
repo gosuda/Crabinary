@@ -294,6 +294,10 @@ mod tests {
     fn check_quickstart_verdict() {
         assert_eq!(quickstart_verdict(300.0), "met");
         assert_eq!(quickstart_verdict(300.0_f64.next_up()), "missed");
+        let met: f64 = format!("{:?}", 300.0).parse().unwrap();
+        let missed: f64 = format!("{:?}", 300.0_f64.next_up()).parse().unwrap();
+        assert_eq!(quickstart_verdict(met), "met");
+        assert_eq!(quickstart_verdict(missed), "missed");
     }
 
     fn check_single_entry() {

@@ -70,15 +70,27 @@ struct RunArgs {
 
 fn results_dir<'a>(args: &mut impl Iterator<Item = &'a str>) -> Result<PathBuf, Failure> {
     let Some(directory) = args.next() else {
-        return Err(Failure::tool("--results needs a directory"));
+        return Err(Failure::tool(USAGE));
     };
+    if directory.starts_with('-') {
+        return Err(Failure::tool(USAGE));
+    }
     Ok(PathBuf::from(directory))
+}
+
+fn duplicate_flag(arg: &str, parsed: &RunArgs) -> bool {
+    arg == "--no-promote" && parsed.no_promote
+        || arg == "--verify-authority" && parsed.verify_authority
+        || arg == "--results" && parsed.results.is_some()
 }
 
 fn run_args(args: &[String]) -> Result<RunArgs, Failure> {
     let mut parsed = RunArgs::default();
     let mut args = args.iter().map(String::as_str);
     while let Some(arg) = args.next() {
+        if duplicate_flag(arg, &parsed) {
+            return Err(Failure::tool(USAGE));
+        }
         match arg {
             "--no-promote" => parsed.no_promote = true,
             "--verify-authority" => parsed.verify_authority = true,
@@ -152,4 +164,83 @@ fn reconcile_command(args: &[String]) -> Result<(), Failure> {
         println!("{line}");
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(values: &[&str]) -> Vec<String> {
+        values
+            .iter()
+            .map(std::string::ToString::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn repeated_results_is_rejected() {
+        check_repeated_results_is_rejected();
+    }
+
+    fn check_repeated_results_is_rejected() {
+        let input = args(&[
+            "--results",
+            "one",
+            "--results",
+            "two",
+            "manifest",
+            "stage.capability",
+        ]);
+        assert!(run_args(&input).is_err());
+    }
+
+    #[test]
+    fn repeated_mode_flag_is_rejected() {
+        check_repeated_mode_flag_is_rejected();
+    }
+
+    fn check_repeated_mode_flag_is_rejected() {
+        for flag in ["--no-promote", "--verify-authority"] {
+            let input = args(&[flag, flag, "manifest", "stage.capability"]);
+            assert!(
+                run_args(&input).is_err(),
+                "repeated {flag} should be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn missing_or_flaglike_results_value_is_rejected() {
+        check_missing_or_flaglike_results_value_is_rejected();
+    }
+
+    fn check_missing_or_flaglike_results_value_is_rejected() {
+        let input = args(&["--results"]);
+        assert!(run_args(&input).is_err());
+        let input = args(&["--results", "--no-promote", "manifest", "stage.capability"]);
+        assert!(run_args(&input).is_err());
+    }
+
+    #[test]
+    fn valid_argument_set_is_accepted() {
+        check_valid_argument_set_is_accepted();
+    }
+
+    fn check_valid_argument_set_is_accepted() {
+        let input = args(&[
+            "--verify-authority",
+            "--results",
+            "results",
+            "manifest",
+            "stage.capability",
+        ]);
+        let parsed = run_args(&input).expect("valid arguments should parse");
+        assert!(!parsed.no_promote);
+        assert!(parsed.verify_authority);
+        assert_eq!(parsed.results, Some(PathBuf::from("results")));
+        assert_eq!(
+            parsed.operands,
+            vec!["manifest".to_owned(), "stage.capability".to_owned()]
+        );
+    }
 }

@@ -22,10 +22,16 @@ mod scan_manifests;
 mod test_row;
 
 fn main() -> std::process::ExitCode {
-    let args: Vec<String> = std::env::args_os()
-        .skip(1)
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
+    let mut args = Vec::new();
+    for arg in std::env::args_os().skip(1) {
+        match arg.into_string() {
+            Ok(arg) => args.push(arg),
+            Err(arg) => {
+                eprintln!("gate: invalid argument: {}", arg.to_string_lossy());
+                return std::process::ExitCode::from(2);
+            }
+        }
+    }
     match cli::dispatch(&args) {
         Ok(()) => std::process::ExitCode::SUCCESS,
         Err(failure) => {

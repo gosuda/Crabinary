@@ -266,3 +266,135 @@ fn check_a_mixed_population_closes_the_gate_and_reuses_shared_executions() {
     assert!(fixture.lines("log").len() > compiled);
     assert_eq!(third[0].candidate.stdout, first[0].candidate.stdout);
 }
+
+#[test]
+fn pairs_rejects_an_unsorted_permitted_set() {
+    check_pairs_rejects_an_unsorted_permitted_set();
+}
+
+fn check_pairs_rejects_an_unsorted_permitted_set() {
+    let fixture = fixture();
+    let case = fixture.crate_case("crates/a.crate");
+    let permitted = vec![capability("generate.unwind"), capability("generate.core")];
+    let tested = capability("generate.unwind");
+    let corpus = fixture.scratch.path().join("corpus");
+    let candidate = Candidate {
+        tested: &tested,
+        permitted: &permitted,
+        corpus: &corpus,
+    };
+    let result = pairs(&fixture.tools, &[&case], &candidate, None);
+    assert!(result.is_err());
+}
+
+#[test]
+fn candidate_line_is_canonical_and_scrub_list_is_complete() {
+    check_candidate_line_is_canonical_and_scrub_list_is_complete();
+}
+
+fn check_candidate_line_is_canonical_and_scrub_list_is_complete() {
+    let tested = capability("generate.unwind");
+    let permitted = vec![capability("generate.core"), capability("generate.unwind")];
+    let corpus = Path::new("corpus").to_path_buf();
+    let candidate = Candidate {
+        tested: &tested,
+        permitted: &permitted,
+        corpus: &corpus,
+    };
+    let mut expected = br#"{"capabilities":["generate.core","generate.unwind"],"capability":"generate.unwind","front":"ReferenceFront","lane":"ProductCode"}"#
+        .to_vec();
+    expected.push(b'\n');
+    assert_eq!(candidate.line().unwrap(), expected);
+    let control: Vec<String> = super::CONTROL
+        .iter()
+        .chain(&super::EXECUTION)
+        .map(std::string::ToString::to_string)
+        .collect();
+    for name in ["CRABINARY_ADAPTER_COPY", "CRABINARY_ROLE"] {
+        assert!(control.contains(&name.to_owned()), "{name}");
+    }
+    assert_eq!(control.iter().collect::<BTreeSet<_>>().len(), control.len());
+}
+
+#[test]
+fn malformed_result_file_is_rejected() {
+    check_malformed_result_file_is_rejected();
+}
+
+fn check_malformed_result_file_is_rejected() {
+    let fixture = fixture();
+    let case = fixture.crate_case("crates/a.crate");
+    let permitted = vec![capability("generate.core"), capability("generate.unwind")];
+    let tested = capability("generate.unwind");
+    let corpus = fixture.scratch.path().join("corpus");
+    let candidate = Candidate {
+        tested: &tested,
+        permitted: &permitted,
+        corpus: &corpus,
+    };
+    let results = fixture.scratch.path().join("results");
+    let first = pairs(&fixture.tools, &[&case], &candidate, Some(&results)).unwrap();
+    assert_eq!(first.len(), 1);
+    let mut files: Vec<_> = std::fs::read_dir(&results)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1);
+    let file = files.pop().unwrap();
+    let mut contents = std::fs::read(&file).unwrap();
+    assert_ne!(contents, [] as [u8; 0]);
+    contents[0] ^= 0xff;
+    std::fs::write(&file, &contents).unwrap();
+    let second = pairs(&fixture.tools, &[&case], &candidate, Some(&results));
+    assert!(second.is_err());
+}
+
+#[test]
+fn empty_permitted_set_is_a_withheld_control() {
+    check_empty_permitted_set_is_a_withheld_control();
+}
+
+fn check_empty_permitted_set_is_a_withheld_control() {
+    let fixture = fixture();
+    let case = fixture.crate_case("crates/a.crate");
+    let seen = fixture.observe_shared(&[&case], &[]);
+    assert_eq!(seen.len(), 1);
+    assert_eq!(seen[0].candidate.kind, OutcomeKind::Fallback);
+    let results = fixture.scratch.path().join("results");
+    assert_eq!(std::fs::read_dir(results).unwrap().count(), 0);
+}
+
+#[test]
+fn unequal_result_file_is_rejected() {
+    check_unequal_result_file_is_rejected();
+}
+
+fn check_unequal_result_file_is_rejected() {
+    let fixture = fixture();
+    let cases = [
+        fixture.crate_case("crates/a.crate"),
+        fixture.crate_case("crates/b.crate"),
+    ];
+    let selected: Vec<&Case> = cases.iter().collect();
+    let permitted = vec![capability("generate.core"), capability("generate.unwind")];
+    let tested = capability("generate.unwind");
+    let corpus = fixture.scratch.path().join("corpus");
+    let candidate = Candidate {
+        tested: &tested,
+        permitted: &permitted,
+        corpus: &corpus,
+    };
+    let results = fixture.scratch.path().join("results");
+    pairs(&fixture.tools, &selected, &candidate, Some(&results)).unwrap();
+    let files: Vec<_> = std::fs::read_dir(&results)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 2);
+    let first_contents = std::fs::read(&files[0]).unwrap();
+    let second_contents = std::fs::read(&files[1]).unwrap();
+    std::fs::write(&files[0], &second_contents).unwrap();
+    std::fs::write(&files[1], &first_contents).unwrap();
+    let second = pairs(&fixture.tools, &selected, &candidate, Some(&results));
+    assert!(second.is_err());
+}

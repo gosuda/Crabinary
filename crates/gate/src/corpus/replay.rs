@@ -227,17 +227,22 @@ fn detected(
     invocation: &Invocation,
     own: &Path,
 ) -> Result<Option<Capability>, Failure> {
+    let name = invocation.value("--crate-name").unwrap_or_default();
     let args = arguments(replay, &invocation.args, own);
     let mut command = role_command(replay, invocation, &args, "ReferenceCode");
     let output = run(&mut command, Some(replay.forced.line))?;
     if output.status.success() {
         return Ok(None);
     }
-    missed(&output).map(Some).ok_or_else(|| {
-        let name = invocation.value("--crate-name").unwrap_or_default();
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        Failure::tool(format!("{}: {}: {stderr}", name.display(), output.status))
-    })
+    if let Some(capability) = missed(&output) {
+        return Ok(Some(capability));
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Err(Failure::tool(format!(
+        "{}: {}: {stderr}",
+        name.display(),
+        output.status
+    )))
 }
 
 fn out_dir(invocation: &Invocation) -> Result<PathBuf, Failure> {
