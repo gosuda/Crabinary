@@ -18,6 +18,7 @@ const BUILD: &str = "crates/crabinary/build.rs";
 const ROLE: &str = "crates/crabinary/src/role.rs";
 const PLATFORM_FS: &str = "crates/platform/src/fs.rs";
 const PLATFORM_FS_MODULE: &str = "crates/platform/src/fs/";
+const PLATFORM_SOURCE: &str = "crates/platform/src/";
 const PLATFORM_PROCESS: &str = "crates/platform/src/process.rs";
 const PLATFORM_PROCESS_MODULE: &str = "crates/platform/src/process/";
 
@@ -28,6 +29,7 @@ pub(super) fn check(file: &File<'_>, listed: &Listed, findings: &mut Vec<Finding
     store_directory_lookups(file, findings);
     authority_directory_lookups(file, findings);
     process_identity_lookups(file, findings);
+    unix_fs_trait_uses(file, findings);
     calls(file, findings);
     words(file, findings);
     attributes(file, listed, findings);
@@ -168,6 +170,32 @@ fn process_identity_at(file: &File<'_>, at: usize) -> bool {
             &file.code[at - 6..=at],
             &["std", ":", ":", "process", ":", ":", "id"],
         )
+}
+
+const UNIX_FS_TRAITS: [&str; 4] = [
+    "DirBuilderExt",
+    "MetadataExt",
+    "OpenOptionsExt",
+    "PermissionsExt",
+];
+
+/// Unix filesystem extension traits are confined to platform.
+fn unix_fs_trait_uses(file: &File<'_>, findings: &mut Vec<Finding>) {
+    let owned = file.path.starts_with(PLATFORM_SOURCE);
+    if owned {
+        return;
+    }
+    for token in &file.code {
+        if file.is_test(token) || !UNIX_FS_TRAITS.contains(&token.text) {
+            continue;
+        }
+        findings.push(Finding::new(
+            "unix-fs",
+            file.path,
+            token.line,
+            "Unix filesystem extension outside platform",
+        ));
+    }
 }
 
 fn variable_lookups(
