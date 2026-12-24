@@ -2,9 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::io;
-use std::path::Path;
-#[cfg(target_os = "linux")]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 mod deadline;
@@ -60,6 +58,26 @@ pub fn isolate_child(command: &mut Command) -> io::Result<()> {
 /// Returns `Unsupported` on a host with no process-isolation implementation.
 pub fn isolate_child(command: &mut Command) -> io::Result<()> {
     let _ = command;
+    Err(unsupported())
+}
+
+#[cfg(unix)]
+/// The executable that runs a wrapped command without changing its arguments.
+///
+/// # Errors
+///
+/// Returns `Unsupported` on a host with no transparent command wrapper.
+pub fn transparent_wrapper() -> io::Result<PathBuf> {
+    Ok(PathBuf::from("/usr/bin/env"))
+}
+
+#[cfg(not(unix))]
+/// The executable that runs a wrapped command without changing its arguments.
+///
+/// # Errors
+///
+/// Returns `Unsupported` on a host with no transparent command wrapper.
+pub fn transparent_wrapper() -> io::Result<PathBuf> {
     Err(unsupported())
 }
 
@@ -286,6 +304,22 @@ mod tests {
             b"TMPDIR=/tmp/gate-run-1\0PATH=/bin",
             b""
         ));
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_transparent_wrapper_executes_the_wrapped_command() {
+        check_a_transparent_wrapper_executes_the_wrapped_command();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_a_transparent_wrapper_executes_the_wrapped_command() {
+        let wrapper = transparent_wrapper().unwrap();
+        let status = Command::new(wrapper)
+            .args(["sh", "-c", "exit 42"])
+            .status()
+            .unwrap();
+        assert_eq!(status.code(), Some(42));
     }
 
     #[test]
