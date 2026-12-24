@@ -1,5 +1,5 @@
 use instance::verify::verify;
-use object::read::{ObjectSection, ObjectSymbol as _, RelocationFlags};
+use object::read::{ObjectSection, ObjectSymbol as _, RelocationFlags, RelocationTarget};
 use object::{Architecture, BinaryFormat, Object, elf, macho, pe};
 
 use super::{
@@ -49,6 +49,87 @@ fn relocation_object(format: ObjectFormat, kind: crate::RelocKind) -> Vec<u8> {
     CodeRecord::new(format, vec![section], vec![symbol], vec![relocation])
         .emit()
         .expect("the synthetic relocation record emits an object")
+}
+
+fn instruction_at(bytes: &[u8], offset: u64) -> Option<u32> {
+    let start = usize::try_from(offset).ok()?;
+    let end = start.checked_add(4)?;
+    let bytes = bytes.get(start..end)?;
+    Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
+}
+
+fn adrp(instruction: u32) -> bool {
+    instruction & 0x9f00_0000 == 0x9000_0000
+}
+
+fn ldr64_unsigned_immediate(instruction: u32) -> bool {
+    instruction & 0xffc0_0000 == 0xf940_0000
+}
+
+fn check_aarch64_coff_indirection_is_closed(bytes: &[u8]) {
+    let object = object::File::parse(bytes).expect("the emitted bytes parse as an object");
+    let text = object
+        .sections()
+        .find(|section| section.name() == Ok(".text"))
+        .expect("the object has a text section");
+    let mut page_target = None;
+    let mut offset_target = None;
+    for (offset, relocation) in text.relocations() {
+        let RelocationFlags::Coff { typ } = relocation.flags() else {
+            continue;
+        };
+        if typ != pe::IMAGE_REL_ARM64_PAGEBASE_REL21 && typ != pe::IMAGE_REL_ARM64_PAGEOFFSET_12L {
+            continue;
+        }
+        let RelocationTarget::Symbol(index) = relocation.target() else {
+            panic!("the instruction-pair relocation targets a symbol");
+        };
+        let target = if typ == pe::IMAGE_REL_ARM64_PAGEBASE_REL21 {
+            &mut page_target
+        } else {
+            &mut offset_target
+        };
+        assert!(target.replace((index, offset)).is_none());
+    }
+    let (index, page_offset) = page_target.expect("the ADRP relocation exists");
+    let (load_index, load_offset) = offset_target.expect("the LDR relocation exists");
+    assert_eq!(index, load_index);
+    let text_bytes = text.data().expect("the text section has data");
+    assert!(adrp(
+        instruction_at(text_bytes, page_offset).expect("the ADRP bytes exist")
+    ));
+    assert!(ldr64_unsigned_immediate(
+        instruction_at(text_bytes, load_offset).expect("the LDR bytes exist")
+    ));
+    let cell = object
+        .symbol_by_index(index)
+        .expect("the indirection target parses");
+    assert!(!cell.is_undefined());
+    assert_eq!(cell.kind(), object::SymbolKind::Data);
+    let section_index = cell
+        .section_index()
+        .expect("the indirection target is defined in a section");
+    let section = object
+        .section_by_index(section_index)
+        .expect("the indirection section parses");
+    assert_eq!(
+        section.data().expect("the indirection section has data"),
+        [0; 8]
+    );
+    assert!(section.relocations().any(|(offset, relocation)| {
+        offset == 0
+            && relocation.flags()
+                == RelocationFlags::Coff {
+                    typ: pe::IMAGE_REL_ARM64_ADDR64,
+                }
+            && matches!(relocation.target(), RelocationTarget::Symbol(index) if {
+                object
+                    .symbol_by_index(index)
+                    .ok()
+                    .and_then(|symbol| symbol.name().ok())
+                    == Some("callee")
+            })
+    }));
 }
 
 fn relocation_encodings(bytes: &[u8]) -> Vec<RelocationFlags> {
@@ -143,8 +224,23 @@ fn check_x86_64_coff_generation_emits_coff_object_evidence() {
     );
 }
 
-fn check_aarch64_coff_generation_has_no_product_object_model() {
-    assert!(static_generation_record(AARCH64_WINDOWS).is_err());
+fn check_aarch64_coff_generation_emits_coff_object_evidence() {
+    let record = generation_record(AARCH64_WINDOWS).expect("AArch64 COFF generation succeeds");
+    let (format, architecture, relocations) = shape(&object_bytes(&record));
+    assert_eq!(
+        (format, architecture),
+        (BinaryFormat::Coff, Architecture::Aarch64)
+    );
+    assert!(relocations > 0);
+    let bytes = object_bytes(&record);
+    check_aarch64_coff_indirection_is_closed(&bytes);
+    let static_record =
+        static_generation_record(AARCH64_WINDOWS).expect("AArch64 COFF static generation succeeds");
+    let (static_format, static_architecture, _) = shape(&object_bytes(&static_record));
+    assert_eq!(
+        (static_format, static_architecture),
+        (BinaryFormat::Coff, Architecture::Aarch64)
+    );
 }
 
 fn check_macho_objects_carry_apple_target_evidence() {
@@ -252,8 +348,8 @@ fn x86_64_coff_generation_emits_coff_object_evidence() {
 }
 
 #[test]
-fn aarch64_coff_generation_has_no_product_object_model() {
-    check_aarch64_coff_generation_has_no_product_object_model();
+fn aarch64_coff_generation_emits_coff_object_evidence() {
+    check_aarch64_coff_generation_emits_coff_object_evidence();
 }
 
 #[test]

@@ -167,6 +167,11 @@ impl ObjectFormat {
         architecture: Architecture::X86_64,
         macho_target: None,
     };
+    pub(crate) const COFF_AARCH64: ObjectFormat = ObjectFormat {
+        binary_format: BinaryFormat::Coff,
+        architecture: Architecture::Aarch64,
+        macho_target: None,
+    };
 
     pub(crate) fn macho(architecture: Architecture, target: MachOTarget) -> ObjectFormat {
         ObjectFormat {

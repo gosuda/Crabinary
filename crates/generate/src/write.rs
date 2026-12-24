@@ -1,5 +1,9 @@
 //! Serialization of code records to target object files.
 
+mod coff;
+
+use std::collections::BTreeMap;
+
 use object::write::{
     MachOBuildVersion, Object, Relocation as ObjectRelocation, RelocationEncoding, RelocationFlags,
     RelocationKind, SectionFlags, SectionId, SectionKind as ObjectSectionKind,
@@ -7,7 +11,7 @@ use object::write::{
     SymbolSection,
 };
 use object::{BinaryFormat, Endianness, FileFlags};
-use object::{elf, macho};
+use object::{elf, macho, pe};
 
 use super::record::{
     CodeRecord, ObjectFormat, RelocKind, SectionKind, SectionRecord, SymbolKind, SymbolLinkage,
@@ -145,13 +149,22 @@ fn add_relocations(
     sections: &[SectionId],
     symbols: &[object::write::SymbolId],
 ) -> Result<(), RecordError> {
+    let mut refptrs = BTreeMap::new();
     for reloc in records {
         let section = *sections
             .get(reloc.section)
             .ok_or(RecordError::SectionIndex(reloc.section))?;
-        let symbol = *symbols
+        let mut symbol = *symbols
             .get(reloc.symbol)
             .ok_or(RecordError::SymbolIndex(reloc.symbol))?;
+        if format == ObjectFormat::COFF_AARCH64
+            && matches!(
+                reloc.kind,
+                RelocKind::Aarch64AdrGotPage21 | RelocKind::Aarch64Ld64GotLo12Nc
+            )
+        {
+            symbol = coff::aarch64_refptr(object, symbol, &mut refptrs)?;
+        }
         object
             .add_relocation(
                 section,
@@ -275,7 +288,7 @@ fn object_reloc_flags(
     if let Some(flags) = generic_reloc_flags(kind) {
         return Ok(flags);
     }
-    aarch64_got_reloc_flags(kind, format.binary_format())
+    aarch64_got_reloc_flags(kind, format)
 }
 
 fn generic_reloc_flags(kind: RelocKind) -> Option<RelocationFlags> {
@@ -310,9 +323,9 @@ fn generic_reloc_flags(kind: RelocKind) -> Option<RelocationFlags> {
 
 fn aarch64_got_reloc_flags(
     kind: RelocKind,
-    format: BinaryFormat,
+    format: ObjectFormat,
 ) -> Result<RelocationFlags, RecordError> {
-    match (kind, format) {
+    match (kind, format.binary_format()) {
         (RelocKind::Aarch64AdrGotPage21, BinaryFormat::Elf) => Ok(RelocationFlags::Elf {
             r_type: elf::R_AARCH64_ADR_GOT_PAGE,
         }),
@@ -329,6 +342,20 @@ fn aarch64_got_reloc_flags(
             r_pcrel: false,
             r_length: 2,
         }),
+        (RelocKind::Aarch64AdrGotPage21, BinaryFormat::Coff)
+            if format.architecture() == object::Architecture::Aarch64 =>
+        {
+            Ok(RelocationFlags::Coff {
+                typ: pe::IMAGE_REL_ARM64_PAGEBASE_REL21,
+            })
+        }
+        (RelocKind::Aarch64Ld64GotLo12Nc, BinaryFormat::Coff)
+            if format.architecture() == object::Architecture::Aarch64 =>
+        {
+            Ok(RelocationFlags::Coff {
+                typ: pe::IMAGE_REL_ARM64_PAGEOFFSET_12L,
+            })
+        }
         _ => Err(RecordError::UnsupportedRelocation(kind)),
     }
 }
