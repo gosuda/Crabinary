@@ -1,5 +1,6 @@
 //! Cargo rebuild inputs of the pin-binding build script.
 
+use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt as _;
@@ -107,11 +108,27 @@ fn write_cargo_config(repository: &Path, fixture: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn clear_fixture(fixture: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(fixture)? {
+        let entry = entry?;
+        if entry.file_name() == OsStr::new("target") {
+            continue;
+        }
+        let path = entry.path();
+        if path.is_dir() {
+            fs::remove_dir_all(&path)?;
+        } else {
+            fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
 fn write_fixture(root: &Path) -> io::Result<PathBuf> {
     let repository = repository()?;
     let fixture = root.join("home-cache");
     if fixture.exists() {
-        fs::remove_dir_all(&fixture)?;
+        clear_fixture(&fixture)?;
     }
     write_package(&repository, &fixture.join("crates/crabinary"))?;
     write_cargo_config(&repository, &fixture)?;
