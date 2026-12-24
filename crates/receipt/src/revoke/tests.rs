@@ -27,6 +27,7 @@ fn pin() -> Pin {
 fn binding(epoch: u64) -> Binding {
     Binding::new(
         pin(),
+        "x86_64-unknown-linux-gnu".to_owned(),
         Digest::of(b"corpus"),
         Digest::of(b"population"),
         "0.1.0".to_owned(),
@@ -85,7 +86,7 @@ fn check_malformed_ledger() {
             .take_while(|byte| *byte != b'\n')
             .collect(),
         format!(
-            "{{\"binding\":{{\"corpus\":\"{hex}\",\"epoch\":1,\"pin\":\"{hex}\",\"population\":\"{hex}\",\"stage_version\":\"0.1.0\"}},\"capability\":\"generate.core\",\"extra\":1}}\n"
+            "{{\"binding\":{{\"corpus\":\"{hex}\",\"epoch\":1,\"pin\":\"{hex}\",\"population\":\"{hex}\",\"stage_version\":\"0.1.0\",\"target\":\"x86_64-unknown-linux-gnu\"}},\"capability\":\"generate.core\",\"extra\":1}}\n"
         )
         .into_bytes(),
         b"{\"capability\":\"generate.core\"}\n".to_vec(),
@@ -137,6 +138,23 @@ fn check_epoch_mismatch_stays() {
     assert_eq!(found.effective.len(), 1);
 }
 
+fn check_target_mismatch_stays() {
+    let authority = temp_authority("target");
+    let aarch64 = Binding::new(
+        pin(),
+        "aarch64-unknown-linux-gnu".to_owned(),
+        Digest::of(b"corpus"),
+        Digest::of(b"population"),
+        "0.1.0".to_owned(),
+        1,
+    );
+    let grants = grants_for(&["generate.core"], &aarch64);
+    let cap: Capability = "generate.core".parse().unwrap();
+    revoke_at(&authority, &cap, &binding(1)).unwrap();
+    let found = lookup_at(&authority, &grants);
+    assert_eq!(found.effective.len(), 1);
+}
+
 fn check_parse_ledger() {
     let binding = binding(1);
     let mut bytes = line("generate.core", &binding);
@@ -174,6 +192,7 @@ fn check_subset_property() {
             let cap = Capability::new(owner, &name).unwrap();
             let bind = Binding::new(
                 pin(),
+                "x86_64-unknown-linux-gnu".to_owned(),
                 Digest::of(b"corpus"),
                 Digest::of(b"population"),
                 "0.1.0".to_owned(),
@@ -316,6 +335,11 @@ fn revoke_removes_exactly_one_grant() {
 #[test]
 fn revocation_of_epoch_one_keeps_epoch_two() {
     check_epoch_mismatch_stays();
+}
+
+#[test]
+fn revocation_of_the_bootstrap_target_keeps_aarch64() {
+    check_target_mismatch_stays();
 }
 
 #[test]

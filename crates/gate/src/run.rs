@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use receipt::canonical;
 use receipt::capability::{Capability, Owner};
-use receipt::grant::Binding;
+use receipt::grant::{BOOTSTRAP_TARGET, Binding};
 use receipt::keys::Pin;
 use serde::{Deserialize, Serialize};
 
@@ -292,7 +292,12 @@ fn committed_binding(request: &Request<'_>) -> Result<Binding, Failure> {
 }
 
 fn pass(request: &Request<'_>, prepared: &Prepared, pin: Pin) -> Result<GatePass, Failure> {
-    let mut gate = Gate::open(request.capability.clone(), pin, &prepared.corpus);
+    let mut gate = Gate::open(
+        request.capability.clone(),
+        pin,
+        &prepared.corpus,
+        BOOTSTRAP_TARGET,
+    );
     let differences = differences(&prepared.pairs);
     let closed = if differences.is_empty() {
         for pair in &prepared.pairs {

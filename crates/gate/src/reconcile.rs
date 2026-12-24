@@ -46,8 +46,15 @@ struct Table {
     rows: Vec<Row>,
 }
 
+struct Evidence {
+    corpus: receipt::digest::Digest,
+    population: receipt::digest::Digest,
+    version: String,
+    epoch: u64,
+}
+
 struct Expected {
-    bindings: BTreeMap<Capability, Binding>,
+    evidence: BTreeMap<Capability, Evidence>,
     known: BTreeSet<Capability>,
 }
 
@@ -85,25 +92,37 @@ fn expected(request: &Request<'_>, epochs: &Path) -> Result<Expected, Failure> {
         .values()
         .flat_map(|case| case.capabilities.iter().cloned())
         .collect();
-    let mut bindings = BTreeMap::new();
+    let mut evidence = BTreeMap::new();
     for population in populations(request.root)? {
         let capability = population.capability;
         known.insert(capability.clone());
         let version = versions.get(capability.owner().name());
-        let binding = version
-            .zip(epochs.get(&capability))
-            .map(|(version, epoch)| {
-                Binding::new(
-                    request.pin,
-                    manifest.digest,
-                    population.digest,
-                    version.clone(),
-                    *epoch,
-                )
-            });
-        bindings.extend(binding.map(|binding| (capability, binding)));
+        if let Some((version, epoch)) = version.zip(epochs.get(&capability)) {
+            let evidence_row = Evidence {
+                corpus: manifest.digest,
+                population: population.digest,
+                version: version.clone(),
+                epoch: *epoch,
+            };
+            evidence.insert(capability, evidence_row);
+        }
     }
-    Ok(Expected { bindings, known })
+    Ok(Expected { evidence, known })
+}
+
+fn valid_binding(request: &Request<'_>, expected: &Expected, row: &Row) -> bool {
+    let Some(evidence) = expected.evidence.get(&row.capability) else {
+        return false;
+    };
+    let binding = Binding::new(
+        request.pin,
+        row.binding.target().to_owned(),
+        evidence.corpus,
+        evidence.population,
+        evidence.version.clone(),
+        evidence.epoch,
+    );
+    binding == row.binding
 }
 
 fn selected(withdraw: &[Capability], expected: &Expected) -> Result<BTreeSet<Capability>, Failure> {
@@ -134,13 +153,12 @@ fn remove(request: &Request<'_>, authority: &Authority) -> Result<Vec<String>, F
     let table: Table = canonical::from_slice(&read(&authority.table)?)
         .map_err(|error| Failure::at(&authority.table, error))?;
     let (kept, removed): (Vec<Row>, Vec<Row>) = table.rows.into_iter().partition(|row| {
-        !withdrawn.contains(&row.capability)
-            && expected.bindings.get(&row.capability) == Some(&row.binding)
+        !withdrawn.contains(&row.capability) && valid_binding(request, &expected, row)
     });
     if removed.is_empty() {
         return Ok(Vec::new());
     }
-    let kept = kept
+    let kept: Vec<_> = kept
         .into_iter()
         .map(|row| (row.capability, row.binding))
         .collect();

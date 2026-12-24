@@ -7,12 +7,14 @@ use std::path::{Path, PathBuf};
 use receipt::canonical::{self, CanonicalError};
 use receipt::capability::Capability;
 use receipt::digest::Digest;
-use receipt::grant::Binding;
+use receipt::grant::{BOOTSTRAP_TARGET, Binding};
 use receipt::keys::Pin;
 
-/// A capability, the canonical bytes of its expected binding and whether
-/// `epochs.json` holds its epoch.
-pub type Row = (String, String, bool);
+/// A capability, the corpus and population digests of its evidence, the stage
+/// version, its epoch and whether `epochs.json` holds that epoch. The
+/// compilation target enters when the rows are built, not when the corpus
+/// tree is read.
+pub type Row = (String, Digest, Digest, String, u64, bool);
 
 /// What the corpus tree gives this build.
 pub struct Inputs {
@@ -23,7 +25,6 @@ pub struct Inputs {
 }
 
 struct Tree {
-    pin: Pin,
     corpus: Option<Digest>,
     epochs: BTreeMap<Capability, u64>,
     versions: BTreeMap<String, String>,
@@ -70,17 +71,43 @@ fn row(tree: &Tree, path: &Path) -> Result<Option<(Capability, Row)>, String> {
         .corpus
         .ok_or_else(|| at(path, "no corpus manifest to bind"))?;
     let epoch = tree.epochs.get(&capability);
-    let binding = Binding::new(
-        tree.pin,
+    let row = (
+        name.to_owned(),
         corpus,
         population,
         version.clone(),
         epoch.copied().unwrap_or(1),
+        epoch.is_some(),
     );
-    let binding = canonical::to_vec(&binding).map_err(|error| at(path, error))?;
-    let binding = String::from_utf8(binding).map_err(|error| at(path, error))?;
-    let row = (name.to_owned(), binding, epoch.is_some());
     Ok(Some((capability, row)))
+}
+
+/// Builds the compiled binding rows of the bootstrap compilation target.
+/// Foreign target evidence enters only after the corpus records it; it is not
+/// manufactured from a bootstrap measurement.
+///
+/// # Errors
+///
+/// A binding cannot be written as canonical JSON.
+pub fn bootstrap_rows(
+    rows: &[Row],
+    pin: Pin,
+) -> Result<Vec<(String, &'static str, String, bool)>, String> {
+    let mut built = Vec::new();
+    for (capability, corpus, population, version, epoch, explicit) in rows {
+        let binding = Binding::new(
+            pin,
+            BOOTSTRAP_TARGET.to_owned(),
+            *corpus,
+            *population,
+            version.clone(),
+            *epoch,
+        );
+        let binding = canonical::to_vec(&binding).map_err(|error| error.to_string())?;
+        let binding = String::from_utf8(binding).map_err(|error| error.to_string())?;
+        built.push((capability.clone(), BOOTSTRAP_TARGET, binding, *explicit));
+    }
+    Ok(built)
 }
 
 /// Reads the corpus directory: the manifest, the population files, the epochs
@@ -90,14 +117,13 @@ fn row(tree: &Tree, path: &Path) -> Result<Option<(Capability, Row)>, String> {
 ///
 /// A file of the tree cannot be read or does not parse, or a population has
 /// an owner with a version and the tree has no manifest.
-pub fn read(corpus: &Path, pin: Pin) -> Result<Inputs, String> {
+pub fn read(corpus: &Path) -> Result<Inputs, String> {
     let manifest = corpus.join("manifest.json");
     let manifest = match manifest.try_exists() {
         Ok(false) => None,
         _ => Some(digest(&manifest)?),
     };
     let tree = Tree {
-        pin,
         corpus: manifest,
         epochs: object(&corpus.join("epochs.json"), canonical::from_slice)?,
         versions: object(&corpus.join("stage_versions.json"), canonical::from_slice)?,

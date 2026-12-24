@@ -19,7 +19,7 @@ use std::process::ExitCode;
 use receipt::canonical;
 use receipt::capability::{Capability, Uses};
 use receipt::digest::Digest;
-use receipt::grant::{ExpectedBindings, Grant};
+use receipt::grant::{BOOTSTRAP_TARGET, ExpectedBindings, Grant};
 use receipt::keys::Pin;
 use receipt::receipt::{Receipt, ReceiptId};
 use receipt::request::{CommandRequest, RequestDigest};
@@ -51,7 +51,8 @@ fn run(args: &[OsString]) -> io::Result<u8> {
         }
         cli::Invocation::Doctor => doctor(pin),
         cli::Invocation::Cargo => {
-            let policy = policy_snapshot(pin);
+            let target = cargo::compilation_target(args);
+            let policy = policy_snapshot(pin, &target);
             cargo::run(args, policy.as_deref())
         }
         cli::Invocation::Refuse(refusal) => {
@@ -64,32 +65,37 @@ fn run(args: &[OsString]) -> io::Result<u8> {
 }
 
 /// The expected bindings from the rows that `build.rs` generated.
-fn expected_bindings(rows: &[(&str, &str, bool)]) -> io::Result<ExpectedBindings> {
-    let mut explicit = BTreeMap::new();
-    let mut prospective = BTreeMap::new();
-    for (capability, binding, entry) in rows {
+fn expected_bindings(
+    rows: &[(&str, &str, &str, bool)],
+    target: &str,
+) -> io::Result<ExpectedBindings> {
+    let mut explicit = Vec::new();
+    let mut prospective = Vec::new();
+    for (capability, row_target, binding, entry) in rows {
+        if *row_target != target {
+            continue;
+        }
         let capability: Capability = capability.parse().map_err(io::Error::other)?;
         let binding = canonical::from_slice(binding.as_bytes()).map_err(io::Error::other)?;
-        let map = if *entry {
-            &mut explicit
+        if *entry {
+            explicit.push((capability, binding));
         } else {
-            &mut prospective
-        };
-        map.insert(capability, binding);
+            prospective.push((capability, binding));
+        }
     }
     Ok(ExpectedBindings::new(explicit).with_prospective(prospective))
 }
 
 /// The policy snapshot computed from the live grants, if they parse.
-fn policy_snapshot(pin: Pin) -> Option<String> {
-    let expected = expected_bindings(EXPECTED).ok()?;
+fn policy_snapshot(pin: Pin, target: &str) -> Option<String> {
+    let expected = expected_bindings(EXPECTED, target).ok()?;
     let grants = Grant::parse(GRANTS, &pin, &expected).ok()?;
     policy::compute(&grants).ok()
 }
 
 /// Runs `doctor`: 0 without a finding, 1 with one (D50).
 fn doctor(pin: Pin) -> io::Result<u8> {
-    let expected = expected_bindings(EXPECTED)?;
+    let expected = expected_bindings(EXPECTED, BOOTSTRAP_TARGET)?;
     let grants = Grant::parse(GRANTS, &pin, &expected).map_err(io::Error::other)?;
     let table = canonical::from_slice(GRANTS).map_err(io::Error::other)?;
     let effective = receipt::revoke::lookup(&grants).effective;
@@ -139,7 +145,7 @@ mod tests {
     use receipt::canonical;
     use receipt::capability::Capability;
     use receipt::digest::Digest;
-    use receipt::grant::{Binding, Grant, GrantTable};
+    use receipt::grant::{BOOTSTRAP_TARGET, Binding, Grant, GrantTable};
     use receipt::keys::Pin;
 
     use super::{CORPUS_DIGEST, PIN_DIGEST, binding_inputs, expected_bindings};
@@ -165,15 +171,20 @@ mod tests {
             std::fs::write(self.0.join(name), text).unwrap();
         }
 
-        /// The grants that a table of one row gets from this tree.
+        /// The grants that a table of one row gets from this tree on the bootstrap target.
         fn grants(&self, binding: &Binding) -> usize {
-            let inputs = binding_inputs::read(&self.0, pin()).unwrap();
-            let rows: Vec<(&str, &str, bool)> = inputs
-                .rows
+            self.grants_on(binding, BOOTSTRAP_TARGET)
+        }
+
+        /// The grants that a table of one row gets from this tree on `target`.
+        fn grants_on(&self, binding: &Binding, target: &str) -> usize {
+            let inputs = binding_inputs::read(&self.0).unwrap();
+            let generated = binding_inputs::bootstrap_rows(&inputs.rows, pin()).unwrap();
+            let rows: Vec<_> = generated
                 .iter()
-                .map(|row| (row.0.as_str(), row.1.as_str(), row.2))
+                .map(|row| (row.0.as_str(), row.1, row.2.as_str(), row.3))
                 .collect();
-            let expected = expected_bindings(&rows).unwrap();
+            let expected = expected_bindings(&rows, target).unwrap();
             let rows = BTreeMap::from([(capability(), binding.clone())]);
             let table = GrantTable::new(rows).to_vec().unwrap();
             Grant::parse(&table, &pin(), &expected).unwrap().len()
@@ -201,7 +212,14 @@ mod tests {
     /// The binding that the fresh tree of `Corpus::new` expects.
     fn binding(corpus: &str, population: &str, version: &str, epoch: u64) -> Binding {
         let (corpus, population) = (digest(corpus), digest(population));
-        Binding::new(pin(), corpus, population, version.to_owned(), epoch)
+        Binding::new(
+            pin(),
+            BOOTSTRAP_TARGET.to_owned(),
+            corpus,
+            population,
+            version.to_owned(),
+            epoch,
+        )
     }
 
     fn current() -> Binding {
@@ -215,11 +233,18 @@ mod tests {
 
     fn check_an_absent_epoch_entry_gives_epoch_one_and_no_grant() {
         let corpus = Corpus::new("prospective", "{}");
-        let inputs = binding_inputs::read(&corpus.0, pin()).unwrap();
-        let row = &inputs.rows[0];
-        let expected = expected_bindings(&[(&row.0, &row.1, row.2)]).unwrap();
+        let inputs = binding_inputs::read(&corpus.0).unwrap();
+        let generated = binding_inputs::bootstrap_rows(&inputs.rows, pin()).unwrap();
+        let rows: Vec<_> = generated
+            .iter()
+            .map(|row| (row.0.as_str(), row.1, row.2.as_str(), row.3))
+            .collect();
+        let expected = expected_bindings(&rows, BOOTSTRAP_TARGET).unwrap();
         assert_eq!(inputs.corpus, Some(digest(r#"{"cases":[]}"#)));
-        assert_eq!(expected.get(&capability()), Some((&current(), false)));
+        assert_eq!(
+            expected.get(&capability(), BOOTSTRAP_TARGET),
+            Some((&current(), false))
+        );
         assert_eq!(corpus.grants(&current()), 0);
         assert_eq!(std::fs::read(corpus.0.join("epochs.json")).unwrap(), b"{}");
     }
@@ -238,9 +263,39 @@ mod tests {
             binding(same, other, "0.1.0", 1),
             binding(same, same, "0.2.0", 1),
             binding(same, same, "0.1.0", 2),
+            Binding::new(
+                pin(),
+                "aarch64-unknown-linux-gnu".to_owned(),
+                digest(same),
+                digest(same),
+                "0.1.0".to_owned(),
+                1,
+            ),
         ] {
             assert_eq!(corpus.grants(&stale), 0, "{stale:?}");
         }
+    }
+
+    #[test]
+    fn bootstrap_evidence_gives_no_authority_to_another_target() {
+        check_bootstrap_evidence_gives_no_authority_to_another_target();
+    }
+
+    fn check_bootstrap_evidence_gives_no_authority_to_another_target() {
+        let corpus = Corpus::new("targets", r#"{"generate.core":1}"#);
+        let x86 = current();
+        let arm = Binding::new(
+            pin(),
+            "aarch64-unknown-linux-gnu".to_owned(),
+            digest(r#"{"cases":[]}"#),
+            digest(r#"{"cases":[]}"#),
+            "0.1.0".to_owned(),
+            1,
+        );
+        assert_eq!(corpus.grants(&x86), 1);
+        assert_eq!(corpus.grants(&arm), 0);
+        assert_eq!(corpus.grants_on(&x86, "aarch64-unknown-linux-gnu"), 0);
+        assert_eq!(corpus.grants_on(&arm, "aarch64-unknown-linux-gnu"), 0);
     }
 
     #[test]
@@ -273,17 +328,13 @@ mod tests {
         let corpus = Corpus::new("fixture", "{}");
         let copy = corpus.0.join("population/generate.core.json");
         std::fs::copy(&fixture, copy).unwrap();
-        let rows = binding_inputs::read(&corpus.0, pin()).unwrap().rows;
-        let binding: Binding = canonical::from_slice(rows[0].1.as_bytes()).unwrap();
+        let rows = binding_inputs::read(&corpus.0).unwrap().rows;
         let population = Digest::from_hex(&jq_digest(&fixture)).unwrap();
-        let expected = Binding::new(
-            pin(),
-            digest(r#"{"cases":[]}"#),
-            population,
-            "0.1.0".to_owned(),
-            1,
-        );
-        assert_eq!(binding, expected);
+        assert_eq!(rows[0].1, digest(r#"{"cases":[]}"#));
+        assert_eq!(rows[0].2, population);
+        assert_eq!(rows[0].3, "0.1.0");
+        assert_eq!(rows[0].4, 1);
+        assert!(!rows[0].5);
         let manifest = jq_digest(&gate.join("corpus/manifest.json"));
         assert_eq!(CORPUS_DIGEST, Some(manifest.as_str()));
     }

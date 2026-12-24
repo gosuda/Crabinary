@@ -12,8 +12,13 @@ fn pin(seed: &str) -> Pin {
 }
 
 fn binding(pin: Pin, epoch: u64) -> Binding {
+    binding_for(pin, "x86_64-unknown-linux-gnu", epoch)
+}
+
+fn binding_for(pin: Pin, target: &str, epoch: u64) -> Binding {
     Binding::new(
         pin,
+        target.to_owned(),
         Digest::of(b"corpus"),
         Digest::of(b"population"),
         "0.1.0".to_owned(),
@@ -63,7 +68,7 @@ fn check_tool_owners() {
     let expected = ExpectedBindings::new(rows.clone());
     let grants = Grant::parse(&table, &pin("here"), &expected).unwrap();
     assert_eq!(grants.len(), 3);
-    let again = grants
+    let again: Vec<_> = grants
         .iter()
         .map(|grant| (grant.capability().clone(), grant.binding().clone()))
         .collect();
@@ -94,6 +99,38 @@ fn check_canonical_form() {
     assert!(matches!(parsed, Err(GrantParseError::Order)));
 }
 
+fn check_targets_do_not_share_a_grant() {
+    let pin = pin("here");
+    let capability: Capability = "generate.core".parse().unwrap();
+    let x86 = binding_for(pin, "x86_64-unknown-linux-gnu", 1);
+    let arm = binding_for(pin, "aarch64-unknown-linux-gnu", 1);
+    let rows = vec![
+        (capability.clone(), x86.clone()),
+        (capability.clone(), arm.clone()),
+    ];
+    let table = GrantTable::new(rows).to_vec().unwrap();
+    let arm_only = ExpectedBindings::new(vec![(capability.clone(), arm.clone())]);
+    assert_eq!(Grant::parse(&table, &pin, &arm_only).unwrap().len(), 1);
+    let x86_only = ExpectedBindings::new(vec![(capability, x86)]);
+    let grants = Grant::parse(&table, &pin, &x86_only).unwrap();
+    assert_eq!(grants.len(), 1);
+    assert_eq!(grants[0].binding().target(), "x86_64-unknown-linux-gnu");
+}
+
+fn check_table_orders_one_capability_by_target() {
+    let pin = pin("here");
+    let capability: Capability = "generate.core".parse().unwrap();
+    let x86 = binding_for(pin, "x86_64-unknown-linux-gnu", 1);
+    let arm = binding_for(pin, "aarch64-unknown-linux-gnu", 1);
+    let table = GrantTable::new(vec![(capability.clone(), x86), (capability, arm)])
+        .to_vec()
+        .unwrap();
+    let text = String::from_utf8(table).unwrap();
+    let arm = text.find("aarch64-unknown-linux-gnu").unwrap();
+    let x86 = text.find("x86_64-unknown-linux-gnu").unwrap();
+    assert!(arm < x86);
+}
+
 #[test]
 fn row_of_another_pin_gives_no_grant() {
     check_other_pin();
@@ -117,6 +154,16 @@ fn row_of_another_binding_gives_no_grant() {
 #[test]
 fn empty_table_and_duplicate_rows() {
     check_canonical_form();
+}
+
+#[test]
+fn grants_do_not_cross_compilation_targets() {
+    check_targets_do_not_share_a_grant();
+}
+
+#[test]
+fn rows_of_one_capability_are_ordered_by_target() {
+    check_table_orders_one_capability_by_target();
 }
 
 #[test]

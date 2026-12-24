@@ -32,7 +32,14 @@ fn digest() -> impl Strategy<Value = Digest> {
 fn binding() -> impl Strategy<Value = Binding> {
     (digest(), digest(), digest(), ".{0,8}", any::<u64>()).prop_map(
         |(pin, corpus, population, stage_version, epoch)| {
-            Binding::new(Pin::new(pin), corpus, population, stage_version, epoch)
+            Binding::new(
+                Pin::new(pin),
+                "x86_64-unknown-linux-gnu".to_owned(),
+                corpus,
+                population,
+                stage_version,
+                epoch,
+            )
         },
     )
 }
@@ -148,6 +155,7 @@ fn check_matches_jq_on_delete_and_control_characters() {
             Capability::new(Owner::Lint, &text).unwrap(),
             Binding::new(
                 Pin::new(Digest::of(b"pin")),
+                "x86_64-unknown-linux-gnu".to_owned(),
                 Digest::of(b"corpus"),
                 Digest::of(b"population"),
                 "1".to_owned(),
@@ -174,6 +182,7 @@ fn check_receipt_with_unsorted_or_duplicate_grants_is_parse_error() {
     let binding = |epoch| {
         Binding::new(
             Pin::new(Digest::of(b"pin")),
+            "x86_64-unknown-linux-gnu".to_owned(),
             Digest::of(b"corpus"),
             Digest::of(b"population"),
             "1".to_owned(),

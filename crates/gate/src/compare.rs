@@ -205,9 +205,15 @@ impl<S> Gate<S> {
 }
 
 impl Gate<Running> {
-    pub(crate) fn open(capability: Capability, pin: Pin, corpus: &Corpus) -> Gate<Running> {
+    pub(crate) fn open(
+        capability: Capability,
+        pin: Pin,
+        corpus: &Corpus,
+        target: &str,
+    ) -> Gate<Running> {
         let binding = Binding::new(
             pin,
+            target.to_owned(),
             corpus.manifest,
             corpus.population,
             FIXTURE_STAGE_VERSION.to_owned(),
