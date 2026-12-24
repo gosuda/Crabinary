@@ -15,9 +15,7 @@ pub(crate) fn toolchain() -> Result<PathBuf, Failure> {
 
 /// The pin digest of D38: SHA-256 of the output of `PIN/bin/rustc -vV`.
 pub(crate) fn current() -> Result<Pin, Failure> {
-    let rustc = toolchain()?
-        .join("bin")
-        .join(platform::artifact::executable_name("rustc"));
+    let rustc = platform::artifact::toolchain_executable(&toolchain()?, "rustc");
     let output = Command::new(&rustc)
         .arg("-vV")
         .output()
