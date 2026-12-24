@@ -5,6 +5,8 @@
 //! `generate.unknown` (D45). Calls are lowered only when they cannot unwind,
 //! because no unwind rows are written.
 
+mod cast;
+mod constant;
 mod terminator;
 mod unit;
 mod value;
@@ -38,12 +40,9 @@ pub(crate) fn unsupported() -> Capability {
     capability_for_generate_construct("unknown")
 }
 
-/// The register type of a scalar layout, or `None` for any other layout.
-pub(crate) fn scalar_type(layout: &Layout) -> Lowered<Option<Type>> {
-    let Repr::Scalar(scalar) = &layout.repr else {
-        return Ok(None);
-    };
-    Ok(Some(match *scalar {
+/// The register type of a scalar.
+fn scalar_cranelift(scalar: Scalar) -> Lowered<Type> {
+    Ok(match scalar {
         Scalar::Int { bits: 8, .. } => types::I8,
         Scalar::Int { bits: 16, .. } => types::I16,
         Scalar::Int { bits: 32, .. } => types::I32,
@@ -54,7 +53,28 @@ pub(crate) fn scalar_type(layout: &Layout) -> Lowered<Option<Type>> {
         Scalar::Float { bits: 32 } => types::F32,
         Scalar::Float { bits: 64 } => types::F64,
         Scalar::Int { .. } | Scalar::Float { .. } => return Err(unsupported()),
-    }))
+    })
+}
+
+/// The register type of a scalar layout, or `None` for any other layout.
+pub(crate) fn scalar_type(layout: &Layout) -> Lowered<Option<Type>> {
+    let Repr::Scalar(scalar) = &layout.repr else {
+        return Ok(None);
+    };
+    Ok(Some(scalar_cranelift(*scalar)?))
+}
+
+/// The symbol name of the `index`-th allocation shim.
+pub(crate) fn alloc_symbol_name(index: u32) -> String {
+    format!(".Lcrabinary_alloc_{index}")
+}
+
+/// The Cranelift variable(s) holding one local.
+#[derive(Clone, Copy)]
+pub(crate) enum Var {
+    Scalar(Variable),
+    Pair(Variable, Variable),
+    None,
 }
 
 /// The state of lowering one function.
@@ -63,7 +83,7 @@ struct Lowerer<'a> {
     body: &'a Body,
     abis: AbiRecords,
     code: &'a Code,
-    vars: Vec<Option<Variable>>,
+    vars: Vec<Var>,
     blocks: Vec<Block>,
     ret: Option<Type>,
     srclocs: Vec<SourceLoc>,
@@ -170,10 +190,23 @@ impl Lowerer<'_> {
     fn declare_locals(&mut self) -> Lowered<()> {
         for id in &self.code.locals {
             let layout = self.body.layouts.get(*id).ok_or_else(unsupported)?;
-            let var = scalar_type(layout)?.map(|ty| self.builder.declare_var(ty));
+            let var = self.declare_local(&layout.repr)?;
             self.vars.push(var);
         }
         Ok(())
+    }
+
+    fn declare_local(&mut self, repr: &Repr) -> Lowered<Var> {
+        Ok(match repr {
+            Repr::Scalar(scalar) => {
+                Var::Scalar(self.builder.declare_var(scalar_cranelift(*scalar)?))
+            }
+            Repr::ScalarPair(first, second) => Var::Pair(
+                self.builder.declare_var(scalar_cranelift(*first)?),
+                self.builder.declare_var(scalar_cranelift(*second)?),
+            ),
+            _ => Var::None,
+        })
     }
 
     fn entry(&mut self, signature: &CallSignature) -> Lowered<()> {
@@ -202,12 +235,9 @@ impl Lowerer<'_> {
         value: cranelift_codegen::ir::Value,
         ty: Type,
     ) -> Lowered<()> {
-        let var = self
-            .vars
-            .get(index)
-            .copied()
-            .flatten()
-            .ok_or_else(unsupported)?;
+        let Some(Var::Scalar(var)) = self.vars.get(index).copied() else {
+            return Err(unsupported());
+        };
         if self.builder.func.dfg.value_type(value) != ty {
             return Err(unsupported());
         }
@@ -283,10 +313,31 @@ fn assign_statement(lowerer: &mut Lowerer<'_>, place: &Place, value: &Rvalue) ->
     if lowerer.is_zero_sized(place)? {
         return Ok(());
     }
+    if let Rvalue::Binary { .. } = value
+        && lowerer.pair_var(place).is_ok()
+    {
+        return assign_pair(lowerer, place, value);
+    }
     let var = lowerer.scalar_var(place)?;
     let result = lowerer.rvalue(value)?;
     lowerer
         .builder
         .try_def_var(var, result)
+        .map_err(|_| unsupported())
+}
+
+fn assign_pair(lowerer: &mut Lowerer<'_>, place: &Place, value: &Rvalue) -> Lowered<()> {
+    let Rvalue::Binary { op, left, right } = value else {
+        return Err(unsupported());
+    };
+    let (first, second) = lowerer.pair_var(place)?;
+    let (result, overflow) = lowerer.overflow_binary(*op, left, right)?;
+    lowerer
+        .builder
+        .try_def_var(first, result)
+        .map_err(|_| unsupported())?;
+    lowerer
+        .builder
+        .try_def_var(second, overflow)
         .map_err(|_| unsupported())
 }

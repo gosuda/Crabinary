@@ -1,19 +1,17 @@
 //! Operands, rvalues and scalar casts over SSA variables.
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
-use cranelift_codegen::ir::immediates::{Ieee32, Ieee64};
 use cranelift_codegen::ir::{InstBuilder, Type, Value, types};
 use cranelift_frontend::Variable;
-use instance::constant::{ConstId, ConstScalar, ConstValue};
 use instance::layout::{LayoutId, Repr, Scalar};
-use instance::mir::{BinaryOp, CastKind, Operand, Place, ProjectionKind, Rvalue, UnaryOp};
+use instance::mir::{BinaryOp, Operand, Place, ProjectionKind, Rvalue, UnaryOp};
 use receipt::capability::capability_for_generate_construct;
 
-use super::{Lowered, Lowerer, scalar_type, unsupported};
+use super::{Lowered, Lowerer, Var, scalar_type, unsupported};
 
 /// How the integers of an operation are read.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Signedness {
+pub(super) enum Signedness {
     Signed,
     Unsigned,
 }
@@ -33,46 +31,89 @@ impl Lowerer<'_> {
         if !place.projection.is_empty() {
             return Err(unsupported());
         }
-        self.base_var(place)
+        match self.base_var(place)? {
+            Var::Scalar(var) => Ok(var),
+            _ => Err(unsupported()),
+        }
     }
 
-    fn base_var(&self, place: &Place) -> Lowered<Variable> {
+    /// The variables of a pair local without projections.
+    pub(super) fn pair_var(&self, place: &Place) -> Lowered<(Variable, Variable)> {
+        if !place.projection.is_empty() {
+            return Err(unsupported());
+        }
+        match self.base_var(place)? {
+            Var::Pair(first, second) => Ok((first, second)),
+            _ => Err(unsupported()),
+        }
+    }
+
+    fn base_var(&self, place: &Place) -> Lowered<Var> {
         let index = usize::try_from(place.local.0).map_err(|_| unsupported())?;
-        self.vars
-            .get(index)
-            .copied()
-            .flatten()
-            .ok_or_else(unsupported)
+        self.vars.get(index).copied().ok_or_else(unsupported)
     }
 
     /// Reads a scalar operand.
     pub(super) fn operand(&mut self, operand: &Operand) -> Lowered<Value> {
         match operand {
-            Operand::Copy(place) | Operand::Move(place) => {
-                let var = self.scalar_var(place)?;
-                self.builder.try_use_var(var).map_err(|_| unsupported())
-            }
+            Operand::Copy(place) | Operand::Move(place) => self.place_value(place),
             Operand::Constant(id) => self.constant_value(*id),
         }
     }
 
-    fn type_of(&self, value: Value) -> Type {
+    /// Reads the scalar value held by a place.
+    pub(super) fn place_value(&mut self, place: &Place) -> Lowered<Value> {
+        match place.projection.as_slice() {
+            [] => self.read_scalar(place),
+            [_] => self.read_pair_field(place),
+            _ => Err(unsupported()),
+        }
+    }
+
+    fn read_scalar(&mut self, place: &Place) -> Lowered<Value> {
+        let Var::Scalar(var) = self.base_var(place)? else {
+            return Err(unsupported());
+        };
+        self.builder.try_use_var(var).map_err(|_| unsupported())
+    }
+
+    fn read_pair_field(&mut self, place: &Place) -> Lowered<Value> {
+        let [projection] = place.projection.as_slice() else {
+            return Err(unsupported());
+        };
+        let Var::Pair(first, second) = self.base_var(place)? else {
+            return Err(unsupported());
+        };
+        let index = match projection.kind {
+            ProjectionKind::Field(0) => 0,
+            ProjectionKind::Field(1) => 1,
+            _ => return Err(unsupported()),
+        };
+        let var = if index == 0 { first } else { second };
+        let value = self.builder.try_use_var(var).map_err(|_| unsupported())?;
+        if self.type_of(value) != self.layout_type(projection.layout)? {
+            return Err(unsupported());
+        }
+        Ok(value)
+    }
+
+    pub(super) fn type_of(&self, value: Value) -> Type {
         self.builder.func.dfg.value_type(value)
     }
 
-    fn layout_type(&self, id: LayoutId) -> Lowered<Type> {
+    pub(super) fn layout_type(&self, id: LayoutId) -> Lowered<Type> {
         let layout = self.body.layouts.get(id).ok_or_else(unsupported)?;
         scalar_type(layout)?.ok_or_else(unsupported)
     }
 
-    fn signedness(&self, id: LayoutId) -> Signedness {
+    pub(super) fn signedness(&self, id: LayoutId) -> Signedness {
         match self.body.layouts.get(id).map(|layout| &layout.repr) {
             Some(Repr::Scalar(Scalar::Int { signed: true, .. })) => Signedness::Signed,
             _ => Signedness::Unsigned,
         }
     }
 
-    fn operand_signedness(&self, operand: &Operand) -> Lowered<Signedness> {
+    pub(super) fn operand_signedness(&self, operand: &Operand) -> Lowered<Signedness> {
         let id = self
             .code
             .operand_layout(self.body, operand)
@@ -80,7 +121,12 @@ impl Lowerer<'_> {
         Ok(self.signedness(id))
     }
 
-    fn resize_int(&mut self, value: Value, to: Type, signedness: Signedness) -> Lowered<Value> {
+    pub(super) fn resize_int(
+        &mut self,
+        value: Value,
+        to: Type,
+        signedness: Signedness,
+    ) -> Lowered<Value> {
         let from = self.type_of(value);
         if !from.is_int() || !to.is_int() {
             return Err(unsupported());
@@ -95,24 +141,6 @@ impl Lowerer<'_> {
             Signedness::Signed => self.builder.ins().sextend(to, value),
             Signedness::Unsigned => self.builder.ins().uextend(to, value),
         })
-    }
-
-    fn constant_value(&mut self, id: ConstId) -> Lowered<Value> {
-        let constant = self.body.constant(id).ok_or_else(unsupported)?;
-        let ty = self.layout_type(constant.layout)?;
-        let ConstValue::Scalar(ConstScalar::Int(bits)) = constant.value else {
-            return Err(capability_for_generate_construct("scalar-constant"));
-        };
-        if ty == types::F32 {
-            let raw = u32::try_from(bits).map_err(|_| unsupported())?;
-            return Ok(self.builder.ins().f32const(Ieee32::with_bits(raw)));
-        }
-        if ty == types::F64 {
-            let raw = u64::try_from(bits).map_err(|_| unsupported())?;
-            return Ok(self.builder.ins().f64const(Ieee64::with_bits(raw)));
-        }
-        let imm = to_i64(mask_bits(bits, ty.bytes()))?;
-        Ok(self.builder.ins().iconst(ty, imm))
     }
 
     /// Evaluates an rvalue whose result is one scalar.
@@ -141,75 +169,10 @@ impl Lowerer<'_> {
         if projection.kind != ProjectionKind::Deref {
             return Err(unsupported());
         }
-        let var = self.base_var(place)?;
+        let Var::Scalar(var) = self.base_var(place)? else {
+            return Err(unsupported());
+        };
         self.builder.try_use_var(var).map_err(|_| unsupported())
-    }
-
-    fn cast(&mut self, kind: CastKind, operand: &Operand, layout: LayoutId) -> Lowered<Value> {
-        let to = self.layout_type(layout)?;
-        let value = self.operand(operand)?;
-        match kind {
-            CastKind::IntToInt => {
-                let signedness = self.operand_signedness(operand)?;
-                self.resize_int(value, to, signedness)
-            }
-            CastKind::IntToFloat => {
-                let signedness = self.operand_signedness(operand)?;
-                self.int_to_float(value, to, signedness)
-            }
-            CastKind::FloatToInt => self.float_to_int(value, to, self.signedness(layout)),
-            CastKind::FloatToFloat => self.resize_float(value, to),
-            CastKind::PtrToPtr
-            | CastKind::FnPtrToPtr
-            | CastKind::PtrToAddress
-            | CastKind::AddressToPtr
-            | CastKind::Transmute => self.same_type(value, to),
-        }
-    }
-
-    fn same_type(&self, value: Value, ty: Type) -> Lowered<Value> {
-        if self.type_of(value) != ty {
-            return Err(unsupported());
-        }
-        Ok(value)
-    }
-
-    fn int_to_float(&mut self, value: Value, to: Type, signedness: Signedness) -> Lowered<Value> {
-        if !to.is_float() {
-            return Err(unsupported());
-        }
-        let wide = self.resize_int(value, types::I64, signedness)?;
-        Ok(match signedness {
-            Signedness::Signed => self.builder.ins().fcvt_from_sint(to, wide),
-            Signedness::Unsigned => self.builder.ins().fcvt_from_uint(to, wide),
-        })
-    }
-
-    /// Saturating conversion; narrow targets have no lowering.
-    fn float_to_int(&mut self, value: Value, to: Type, signedness: Signedness) -> Lowered<Value> {
-        let wide_target = to == types::I32 || to == types::I64;
-        if !self.type_of(value).is_float() || !wide_target {
-            return Err(unsupported());
-        }
-        Ok(match signedness {
-            Signedness::Signed => self.builder.ins().fcvt_to_sint_sat(to, value),
-            Signedness::Unsigned => self.builder.ins().fcvt_to_uint_sat(to, value),
-        })
-    }
-
-    fn resize_float(&mut self, value: Value, to: Type) -> Lowered<Value> {
-        let from = self.type_of(value);
-        if from == to {
-            return Ok(value);
-        }
-        if !from.is_float() || !to.is_float() {
-            return Err(unsupported());
-        }
-        Ok(if to.bytes() > from.bytes() {
-            self.builder.ins().fpromote(to, value)
-        } else {
-            self.builder.ins().fdemote(to, value)
-        })
     }
 
     /// `Not` of an unsigned byte has no lowering: its layout does not tell a
@@ -258,6 +221,51 @@ impl Lowerer<'_> {
             (BinaryOp::Shl | BinaryOp::ShlUnchecked, _) => self.builder.ins().ishl(lhs, rhs),
             (_, Signedness::Signed) => self.builder.ins().sshr(lhs, rhs),
             (_, Signedness::Unsigned) => self.builder.ins().ushr(lhs, rhs),
+        })
+    }
+
+    pub(super) fn overflow_binary(
+        &mut self,
+        op: BinaryOp,
+        left: &Operand,
+        right: &Operand,
+    ) -> Lowered<(Value, Value)> {
+        let signedness = self.operand_signedness(left)?;
+        let lhs = self.operand(left)?;
+        let rhs = self.operand(right)?;
+        if self.type_of(lhs) != self.type_of(rhs) || !self.type_of(lhs).is_int() {
+            return Err(unsupported());
+        }
+        self.overflow_instruction(op, lhs, rhs, signedness)
+    }
+
+    fn overflow_instruction(
+        &mut self,
+        op: BinaryOp,
+        lhs: Value,
+        rhs: Value,
+        signedness: Signedness,
+    ) -> Lowered<(Value, Value)> {
+        Ok(match (op, signedness) {
+            (BinaryOp::AddWithOverflow, Signedness::Signed) => {
+                self.builder.ins().sadd_overflow(lhs, rhs)
+            }
+            (BinaryOp::AddWithOverflow, Signedness::Unsigned) => {
+                self.builder.ins().uadd_overflow(lhs, rhs)
+            }
+            (BinaryOp::SubWithOverflow, Signedness::Signed) => {
+                self.builder.ins().ssub_overflow(lhs, rhs)
+            }
+            (BinaryOp::SubWithOverflow, Signedness::Unsigned) => {
+                self.builder.ins().usub_overflow(lhs, rhs)
+            }
+            (BinaryOp::MulWithOverflow, Signedness::Signed) => {
+                self.builder.ins().smul_overflow(lhs, rhs)
+            }
+            (BinaryOp::MulWithOverflow, Signedness::Unsigned) => {
+                self.builder.ins().umul_overflow(lhs, rhs)
+            }
+            _ => return Err(unsupported()),
         })
     }
 
@@ -345,7 +353,7 @@ fn float_condition(op: BinaryOp) -> Option<FloatCC> {
 }
 
 /// Masks raw bits to a byte width.
-pub(super) fn mask_bits(bits: u128, bytes: u32) -> u128 {
+pub(crate) fn mask_bits(bits: u128, bytes: u32) -> u128 {
     match 1u128.checked_shl(bytes * 8) {
         Some(limit) => bits & (limit - 1),
         None => bits,
@@ -353,7 +361,7 @@ pub(super) fn mask_bits(bits: u128, bytes: u32) -> u128 {
 }
 
 /// The immediate whose two's complement bits are `bits`.
-pub(super) fn to_i64(bits: u128) -> Lowered<i64> {
+pub(crate) fn to_i64(bits: u128) -> Lowered<i64> {
     let raw = u64::try_from(bits).map_err(|_| unsupported())?;
     Ok(i64::from_ne_bytes(raw.to_ne_bytes()))
 }
