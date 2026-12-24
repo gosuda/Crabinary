@@ -4,7 +4,7 @@ use crate::scan_floor::names::seeds;
 
 const RECEIPT: &str = "crates/receipt/src/lib.rs";
 
-const SEEDS: [(&str, &str, &str); 25] = [
+const SEEDS: [(&str, &str, &str); 26] = [
     ("unsafe", RECEIPT, "fn f() { unsafe { g() } }\n"),
     ("ignore", RECEIPT, "#[ignore]\nfn f() {}\n"),
     ("proptest-config", RECEIPT, seeds::CASE_LITERAL),
@@ -94,9 +94,14 @@ const SEEDS: [(&str, &str, &str); 25] = [
         RECEIPT,
         "fn f() { std::process::id(); }\n",
     ),
+    (
+        "unix-fs",
+        RECEIPT,
+        "use std::os::unix::fs::OpenOptionsExt;\n",
+    ),
 ];
 
-const PERMITTED: [(&str, &str); 19] = [
+const PERMITTED: [(&str, &str); 20] = [
     (
         RECEIPT,
         "#[cfg(test)]\nmod tests { fn f() { Grant::parse(t, p, e); CandidateView::new(a); } }\n",
@@ -163,6 +168,10 @@ const PERMITTED: [(&str, &str); 19] = [
     (
         "crates/platform/src/process/identity.rs",
         "fn f() { std::process::id(); }\n",
+    ),
+    (
+        "crates/platform/src/fs/private.rs",
+        "use std::os::unix::fs::OpenOptionsExt;\n",
     ),
 ];
 

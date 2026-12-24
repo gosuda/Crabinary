@@ -1,13 +1,13 @@
-use super::{
-    Revoked, effective_grants, ensure_dir, failure, lookup_at, lookup_in, parse_ledger, revoke_in,
-};
+use super::{Revoked, effective_grants, failure, lookup_at, lookup_in, parse_ledger, revoke_in};
 use crate::capability::{Capability, Owner};
 use crate::digest::Digest;
 use crate::grant::{Binding, ExpectedBindings, Grant};
 use crate::keys::Pin;
+use host::HOST;
+mod host;
+
 use std::collections::{BTreeMap, BTreeSet};
-use std::os::unix::fs::{MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 static COUNTER: AtomicUsize = AtomicUsize::new(0);
@@ -67,13 +67,10 @@ fn check_absent_ledger() {
     let authority = temp_authority("absent");
     let binding = binding(1);
     let grants = grants_for(&["generate.core"], &binding);
-    let found = lookup_at(&authority, &grants);
+    let found = lookup_at(&authority, &grants, &HOST);
     assert_eq!(found.effective.len(), 1);
     assert_eq!(found.revocations_digest, Digest::of(b""));
     assert!(!authority.join("revocations").exists());
-    assert_eq!(authority.metadata().unwrap().mode() & 0o777, 0o700);
-    let lock_mode = authority.join("lock").metadata().unwrap().mode() & 0o777;
-    assert_eq!(lock_mode, 0o600);
 }
 
 fn check_malformed_ledger() {
@@ -95,7 +92,7 @@ fn check_malformed_ledger() {
         let authority = temp_authority(&format!("bad{index}"));
         std::fs::create_dir_all(&authority).unwrap();
         std::fs::write(authority.join("revocations"), bytes).unwrap();
-        let found = lookup_at(&authority, &grants);
+        let found = lookup_at(&authority, &grants, &HOST);
         assert!(found.effective.is_empty(), "case {index}");
         assert_eq!(found.revocations_digest, Digest::of(b"unreadable"));
     }
@@ -104,11 +101,11 @@ fn check_malformed_ledger() {
 fn check_unresolved_authority_closes_the_ledger() {
     let binding = binding(1);
     let grants = grants_for(&["generate.core"], &binding);
-    let found = lookup_in(None, &grants);
+    let found = lookup_in(None, &grants, &HOST);
     assert_eq!(found.effective.len(), 0);
     assert_eq!(found.revocations_digest, Digest::of(b"unresolved"));
     let cap: Capability = "generate.core".parse().unwrap();
-    let error = revoke_in(None, &cap, &binding).unwrap_err();
+    let error = revoke_in(None, &cap, &binding, &HOST).unwrap_err();
     assert_eq!((error.operation, error.path), ("create", PathBuf::new()));
 }
 
@@ -117,18 +114,18 @@ fn check_revoke_removes_exactly_one() {
     let binding = binding(1);
     let grants = grants_for(&["generate.core", "lint.style"], &binding);
     let cap: Capability = "lint.style".parse().unwrap();
-    revoke_in(Some(&authority), &cap, &binding).unwrap();
+    revoke_in(Some(&authority), &cap, &binding, &HOST).unwrap();
     let bytes = std::fs::read(authority.join("revocations")).unwrap();
     assert_eq!(bytes.last(), Some(&b'\n'));
     assert_eq!(bytes, line("lint.style", &binding));
-    let found = lookup_at(&authority, &grants);
+    let found = lookup_at(&authority, &grants, &HOST);
     assert_eq!(found.revocations_digest, Digest::of(&bytes));
     assert_eq!(identities(&found.effective).len(), 1);
     assert_eq!(
         found.effective[0].capability(),
         &"generate.core".parse().unwrap()
     );
-    let again = lookup_at(&authority, &grants);
+    let again = lookup_at(&authority, &grants, &HOST);
     assert_eq!(again.effective.len(), 1);
 }
 
@@ -136,8 +133,8 @@ fn check_epoch_mismatch_stays() {
     let authority = temp_authority("epoch");
     let grants = grants_for(&["generate.core"], &binding(2));
     let cap: Capability = "generate.core".parse().unwrap();
-    revoke_in(Some(&authority), &cap, &binding(1)).unwrap();
-    let found = lookup_at(&authority, &grants);
+    revoke_in(Some(&authority), &cap, &binding(1), &HOST).unwrap();
+    let found = lookup_at(&authority, &grants, &HOST);
     assert_eq!(found.effective.len(), 1);
 }
 
@@ -153,8 +150,8 @@ fn check_target_mismatch_stays() {
     );
     let grants = grants_for(&["generate.core"], &aarch64);
     let cap: Capability = "generate.core".parse().unwrap();
-    revoke_in(Some(&authority), &cap, &binding(1)).unwrap();
-    let found = lookup_at(&authority, &grants);
+    revoke_in(Some(&authority), &cap, &binding(1), &HOST).unwrap();
+    let found = lookup_at(&authority, &grants, &HOST);
     assert_eq!(found.effective.len(), 1);
 }
 
@@ -167,13 +164,6 @@ fn check_parse_ledger() {
     assert!(parse_ledger(&bytes[..bytes.len() - 1]).is_err());
     assert!(parse_ledger(b"").unwrap().is_empty());
     assert!(parse_ledger(b"\n").is_err());
-    check_owned_by_mismatch();
-}
-
-fn check_owned_by_mismatch() {
-    assert!(super::owned_by(1000, 1000));
-    assert!(!super::owned_by(0, 1000));
-    assert!(!super::owned_by(1001, 1000));
 }
 
 fn splitmix(state: &mut u64) -> u64 {
@@ -236,7 +226,7 @@ fn check_create_failure() {
     std::fs::write(&parent, b"x").unwrap();
     let authority = parent.join("authority");
     let cap: Capability = "generate.core".parse().unwrap();
-    let error = revoke_in(Some(&authority), &cap, &binding(1)).unwrap_err();
+    let error = revoke_in(Some(&authority), &cap, &binding(1), &HOST).unwrap_err();
     assert_eq!(error.operation, "create");
     assert_eq!(error.path, authority);
     assert_eq!(failure(&authority, "append").operation, "append");
@@ -246,15 +236,14 @@ fn check_append_failure_releases_lock() {
     let authority = temp_authority("appendfail");
     let binding = binding(1);
     let cap: Capability = "generate.core".parse().unwrap();
-    revoke_in(Some(&authority), &cap, &binding).unwrap();
+    revoke_in(Some(&authority), &cap, &binding, &HOST).unwrap();
     let ledger = authority.join("revocations");
     let mut permissions = std::fs::metadata(&ledger).unwrap().permissions();
-    permissions.set_mode(0o444);
+    permissions.set_readonly(true);
     std::fs::set_permissions(&ledger, permissions).unwrap();
-    let error = revoke_in(Some(&authority), &cap, &binding).unwrap_err();
+    let error = revoke_in(Some(&authority), &cap, &binding, &HOST).unwrap_err();
     assert_eq!(error.operation, "append");
     assert_eq!(error.path, ledger);
-    std::fs::set_permissions(&ledger, std::fs::Permissions::from_mode(0o600)).unwrap();
     let kept = parse_ledger(&std::fs::read(&ledger).unwrap()).unwrap();
     assert_eq!(kept.len(), 1);
     let lock = std::fs::OpenOptions::new()
@@ -281,7 +270,7 @@ fn child_revoke() -> Option<()> {
         .ok()?
         .parse()
         .ok()?;
-    revoke_in(Some(&authority), &cap, &binding(1)).ok()?;
+    revoke_in(Some(&authority), &cap, &binding(1), &HOST).ok()?;
     Some(())
 }
 
@@ -368,30 +357,4 @@ fn append_failure_keeps_entry_and_releases_lock() {
 #[test]
 fn revoke_two_processes_holds_both_entries() {
     check_two_processes();
-}
-
-fn create_concurrently(authority: &Path) -> Vec<bool> {
-    let barrier = std::sync::Barrier::new(8);
-    let create = || {
-        barrier.wait();
-        ensure_dir(authority).is_ok()
-    };
-    std::thread::scope(|scope| {
-        let creators: Vec<_> = (0..8).map(|_| scope.spawn(create)).collect();
-        let joined = creators.into_iter();
-        joined.map(|creator| creator.join().unwrap()).collect()
-    })
-}
-
-fn check_concurrent_creators() {
-    for round in 0..32 {
-        let authority = temp_authority(&format!("race-{round}")).join("nested/deeper");
-        assert_eq!(create_concurrently(&authority), [true; 8]);
-        assert_eq!(authority.metadata().unwrap().mode() & 0o777, 0o700);
-    }
-}
-
-#[test]
-fn concurrent_creators_of_the_authority_all_succeed() {
-    check_concurrent_creators();
 }

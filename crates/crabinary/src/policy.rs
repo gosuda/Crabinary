@@ -30,9 +30,13 @@ pub fn compute(
         ("grants", Digest::of(crate::GRANTS).to_hex()),
         (
             "revocations",
-            receipt::revoke::lookup_in(authority, grants)
-                .revocations_digest
-                .to_hex(),
+            receipt::revoke::lookup_in(
+                authority,
+                grants,
+                &crate::authority_host::PLATFORM_AUTHORITY_HOST,
+            )
+            .revocations_digest
+            .to_hex(),
         ),
     ]);
     let bytes = canonical::to_vec(&object)?;
