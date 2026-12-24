@@ -267,7 +267,7 @@ jobs:
             echo "typecheck $target"
             CRABINARY_ADAPTER_PATH="$adapter" scripts/offline cargo check --workspace --exclude reference_1_100 --target "$target" --locked --offline
           done
-      - name: "Compilation-target checks through crab"
+      - name: "Compilation-target checks and Wasm builds through crab"
         timeout-minutes: 2
         run: |
           set -eu
@@ -292,6 +292,16 @@ jobs:
             while IFS= read -r artifact; do
               [ -s "$artifact" ] || { echo "failed: empty $target metadata artifact" >&2; exit 1; }
             done < "$artifacts"
+          done
+          printf 'fn main() { println!("ok"); }\n' > "$fixture/src/main.rs"
+          wasm_targets='wasm32-unknown-unknown wasm32-wasip1 wasm32-wasip1-threads wasm32-wasip2 wasm32-wasip3'
+          for target in $wasm_targets; do
+            echo "crab build $target"
+            env CARGO="$sysroot/bin/cargo" "$repo/scripts/offline" "$repo/target/debug/crab" build --target "$target"
+            binary="target/$target/debug/crossprobe.wasm"
+            [ -s "$binary" ] || { echo "failed: no $target Wasm binary" >&2; exit 1; }
+            magic=$(od -An -tx1 -N4 "$binary" | tr -d ' ')
+            [ "$magic" = "0061736d" ] || { echo "failed: invalid $target Wasm binary" >&2; exit 1; }
           done
       - name: "Read adapter digest"
         id: adapter_digest
