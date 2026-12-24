@@ -15,6 +15,8 @@ use object::{Object, elf};
 use receipt::digest::Digest;
 use receipt::keys::Pin;
 
+mod object_formats;
+
 use crate::{CodeRecord, generate};
 
 const U32: LayoutId = LayoutId(0);
@@ -23,6 +25,8 @@ const AARCH64_LINUX: &str = "aarch64-unknown-linux-gnu";
 const I686_LINUX: &str = "i686-unknown-linux-gnu";
 const X86_64_X32_LINUX: &str = "x86_64-unknown-linux-gnux32";
 const AARCH64_ILP32_LINUX: &str = "aarch64-unknown-linux-gnu_ilp32";
+const X86_64_ANDROID: &str = "x86_64-linux-android";
+const AARCH64_ANDROID: &str = "aarch64-linux-android";
 const LOC: SourceLoc = SourceLoc {
     file: 0,
     line: 1,
@@ -241,6 +245,16 @@ fn check_aarch64_linux_static_emits_an_aarch64_object() {
     assert_eq!(machine(&object_bytes(&record)), elf::EM_AARCH64.0);
 }
 
+fn check_android_generation_keeps_elf_object_evidence() {
+    for (triple, machine_id) in [
+        (X86_64_ANDROID, elf::EM_X86_64.0),
+        (AARCH64_ANDROID, elf::EM_AARCH64.0),
+    ] {
+        let record = record(triple).expect("Android generation succeeds");
+        assert_eq!(machine(&object_bytes(&record)), machine_id);
+    }
+}
+
 fn check_i686_linux_generation_has_no_product_backend() {
     assert!(record(I686_LINUX).is_err());
 }
@@ -248,6 +262,11 @@ fn check_i686_linux_generation_has_no_product_backend() {
 fn check_ilp32_linux_generation_has_no_product_backend() {
     assert!(record(X86_64_X32_LINUX).is_err());
     assert!(record(AARCH64_ILP32_LINUX).is_err());
+}
+
+#[test]
+fn android_generation_keeps_elf_object_evidence() {
+    check_android_generation_keeps_elf_object_evidence();
 }
 
 #[test]

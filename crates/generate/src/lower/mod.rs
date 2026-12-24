@@ -23,11 +23,16 @@ use instance::key::Options;
 use instance::layout::{Layout, Repr, Scalar};
 use instance::mir::{Place, Rvalue, Statement, StatementKind};
 use instance::record::InstanceBody;
+use object::Architecture as ObjectArchitecture;
+use object::macho;
 use receipt::capability::{Capability, capability_for_generate_construct};
-use target_lexicon::{Aarch64Architecture, Architecture, BinaryFormat, PointerWidth, Triple};
+use target_lexicon::{
+    Aarch64Architecture, Architecture, BinaryFormat, DeploymentTarget, Environment,
+    OperatingSystem, PointerWidth, Triple,
+};
 
 use crate::abi::CallSignature;
-use crate::record::{CodeRecord, ObjectFormat};
+use crate::record::{CodeRecord, MachOTarget, ObjectFormat};
 
 /// The result of a lowering step: the capability that owns the construct.
 pub(crate) type Lowered<T> = Result<T, Capability>;
@@ -98,16 +103,136 @@ fn compilation_target(body: &Body) -> Lowered<CompilationTarget> {
         .triple
         .parse::<Triple>()
         .map_err(|_| unsupported())?;
-    if triple.binary_format != BinaryFormat::Elf || triple.pointer_width() != Ok(PointerWidth::U64)
-    {
+    if triple.pointer_width() != Ok(PointerWidth::U64) {
         return Err(unsupported());
     }
-    let format = match triple.architecture {
-        Architecture::X86_64 => ObjectFormat::ElfX86_64,
-        Architecture::Aarch64(Aarch64Architecture::Aarch64) => ObjectFormat::ElfAarch64,
-        _ => return Err(unsupported()),
-    };
+    let aarch64 = matches!(
+        triple.architecture,
+        Architecture::Aarch64(Aarch64Architecture::Aarch64)
+    );
+    let format = object_format(&triple, aarch64)?;
     Ok(CompilationTarget { triple, format })
+}
+
+fn object_format(triple: &Triple, aarch64: bool) -> Lowered<ObjectFormat> {
+    match triple.binary_format {
+        BinaryFormat::Elf => elf_format(triple, aarch64),
+        BinaryFormat::Macho => macho_object_format(triple, aarch64),
+        BinaryFormat::Coff => coff_format(triple),
+        _ => Err(unsupported()),
+    }
+}
+
+fn elf_format(triple: &Triple, aarch64: bool) -> Lowered<ObjectFormat> {
+    if triple.architecture == Architecture::X86_64 {
+        return Ok(ObjectFormat::ELF_X86_64);
+    }
+    if aarch64 {
+        return Ok(ObjectFormat::ELF_AARCH64);
+    }
+    Err(unsupported())
+}
+
+fn macho_object_format(triple: &Triple, aarch64: bool) -> Lowered<ObjectFormat> {
+    let architecture = if triple.architecture == Architecture::X86_64 {
+        ObjectArchitecture::X86_64
+    } else if aarch64 {
+        ObjectArchitecture::Aarch64
+    } else {
+        return Err(unsupported());
+    };
+    macho_format(architecture, triple)
+}
+
+fn coff_format(triple: &Triple) -> Lowered<ObjectFormat> {
+    if triple.architecture == Architecture::X86_64 {
+        return Ok(ObjectFormat::COFF_X86_64);
+    }
+    Err(unsupported())
+}
+
+fn macho_format(architecture: ObjectArchitecture, triple: &Triple) -> Lowered<ObjectFormat> {
+    let target = apple_target(triple).ok_or_else(unsupported)?;
+    Ok(ObjectFormat::macho(architecture, target))
+}
+
+fn apple_target(triple: &Triple) -> Option<MachOTarget> {
+    let platform = apple_platform(triple)?;
+    let deployment = apple_deployment(triple.operating_system);
+    Some(MachOTarget::new(platform, apple_version(deployment)))
+}
+
+fn apple_deployment(os: OperatingSystem) -> Option<DeploymentTarget> {
+    use OperatingSystem as Os;
+    match os {
+        Os::Darwin(version)
+        | Os::MacOSX(version)
+        | Os::IOS(version)
+        | Os::TvOS(version)
+        | Os::VisionOS(version)
+        | Os::WatchOS(version)
+        | Os::XROS(version) => version,
+        _ => None,
+    }
+}
+
+fn apple_platform(triple: &Triple) -> Option<macho::Platform> {
+    use OperatingSystem as Os;
+    if matches!(triple.operating_system, Os::Darwin(_) | Os::MacOSX(_)) {
+        return Some(macho::PLATFORM_MACOS);
+    }
+    if triple.environment == Environment::Macabi {
+        return Some(macho::PLATFORM_MACCATALYST);
+    }
+    if matches!(triple.operating_system, Os::IOS(_))
+        && matches!(
+            triple.architecture,
+            Architecture::X86_32(_) | Architecture::X86_64
+        )
+    {
+        return Some(macho::PLATFORM_IOSSIMULATOR);
+    }
+    match triple.operating_system {
+        Os::IOS(_) => Some(simulator_platform(
+            macho::PLATFORM_IOS,
+            macho::PLATFORM_IOSSIMULATOR,
+            triple.environment,
+        )),
+        Os::TvOS(_) => Some(simulator_platform(
+            macho::PLATFORM_TVOS,
+            macho::PLATFORM_TVOSSIMULATOR,
+            triple.environment,
+        )),
+        Os::VisionOS(_) | Os::XROS(_) => Some(simulator_platform(
+            macho::PLATFORM_XROS,
+            macho::PLATFORM_XROSSIMULATOR,
+            triple.environment,
+        )),
+        Os::WatchOS(_) => Some(simulator_platform(
+            macho::PLATFORM_WATCHOS,
+            macho::PLATFORM_WATCHOSSIMULATOR,
+            triple.environment,
+        )),
+        _ => None,
+    }
+}
+
+fn simulator_platform(
+    device: macho::Platform,
+    simulator: macho::Platform,
+    environment: Environment,
+) -> macho::Platform {
+    if environment == Environment::Sim {
+        simulator
+    } else {
+        device
+    }
+}
+
+fn apple_version(deployment: Option<DeploymentTarget>) -> macho::Version {
+    deployment.map_or(macho::Version(0), |version| {
+        macho::Version::new(version.major, version.minor, version.patch)
+    })
 }
 
 fn target_isa(body: &Body, triple: &Triple, options: Options) -> Lowered<Arc<dyn TargetIsa>> {
