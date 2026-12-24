@@ -118,7 +118,7 @@ fn source(
     )
     .unwrap_or_default();
     source.push_str(
-        "const ADAPTER_BYTES: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/adapter.so\"));\n",
+        "#[cfg(unix)]\nconst ADAPTER_BYTES: &[u8] = include_bytes!(concat!(env!(\"OUT_DIR\"), \"/adapter.so\"));\n",
     );
     let corpus = inputs.corpus.as_ref().map(Digest::to_hex);
     source.push_str("#[cfg(test)]\n");

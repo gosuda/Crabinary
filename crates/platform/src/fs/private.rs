@@ -1,6 +1,8 @@
 //! Owner-private filesystem operations.
 
-use std::fs::{File, OpenOptions};
+use std::fs::File;
+#[cfg(unix)]
+use std::fs::OpenOptions;
 use std::io;
 use std::path::Path;
 
