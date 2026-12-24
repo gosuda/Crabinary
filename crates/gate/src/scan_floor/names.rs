@@ -25,6 +25,7 @@ pub(super) fn check(file: &File<'_>, listed: &Listed, findings: &mut Vec<Finding
     lowered_cases(file, findings);
     table_literals(file, findings);
     host_primitives(file, findings);
+    store_directory_lookups(file, findings);
     calls(file, findings);
     words(file, findings);
     attributes(file, listed, findings);
@@ -114,6 +115,34 @@ const HOST_PRIMITIVES: [(&str, &str, &str, &str, &str); 3] = [
         "current_dir outside platform::process",
     ),
 ];
+
+const STORE_DIRECTORY_VARIABLES: [&str; 2] = ["\"CRABINARY_STORE\"", "\"XDG_CACHE_HOME\""];
+
+/// Lookup of the store override and Linux cache variable is confined to platform.
+fn store_directory_lookups(file: &File<'_>, findings: &mut Vec<Finding>) {
+    let owned = file.path == PLATFORM_FS || file.path.starts_with(PLATFORM_FS_MODULE);
+    if owned {
+        return;
+    }
+    for (at, token) in file.literal.iter().enumerate() {
+        if file.is_test(token) || !(token.is("var") || token.is("var_os")) {
+            continue;
+        }
+        let variable = file.literal.get(at + 2);
+        let lookup = file.literal.get(at + 1).is_some_and(|token| token.is("("))
+            && variable.is_some_and(|token| {
+                token.kind == Kind::Str && STORE_DIRECTORY_VARIABLES.contains(&token.text)
+            });
+        if lookup {
+            findings.push(Finding::new(
+                "store-directory",
+                file.path,
+                token.line,
+                "store-directory lookup outside platform::fs",
+            ));
+        }
+    }
+}
 
 /// Host path and process-identity primitives are confined to their platform owners.
 fn host_primitives(file: &File<'_>, findings: &mut Vec<Finding>) {

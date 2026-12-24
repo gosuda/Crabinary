@@ -4,7 +4,7 @@ use crate::scan_floor::names::seeds;
 
 const RECEIPT: &str = "crates/receipt/src/lib.rs";
 
-const SEEDS: [(&str, &str, &str); 20] = [
+const SEEDS: [(&str, &str, &str); 22] = [
     ("unsafe", RECEIPT, "fn f() { unsafe { g() } }\n"),
     ("ignore", RECEIPT, "#[ignore]\nfn f() {}\n"),
     ("proptest-config", RECEIPT, seeds::CASE_LITERAL),
@@ -69,9 +69,19 @@ const SEEDS: [(&str, &str, &str); 20] = [
         RECEIPT,
         "fn f() { std::env::current_dir(); }\n",
     ),
+    (
+        "store-directory",
+        RECEIPT,
+        "fn f() { std::env::var_os(\"CRABINARY_STORE\"); }\n",
+    ),
+    (
+        "store-directory",
+        RECEIPT,
+        "fn f() { std::env::var(\"XDG_CACHE_HOME\"); }\n",
+    ),
 ];
 
-const PERMITTED: [(&str, &str); 15] = [
+const PERMITTED: [(&str, &str); 17] = [
     (
         RECEIPT,
         "#[cfg(test)]\nmod tests { fn f() { Grant::parse(t, p, e); CandidateView::new(a); } }\n",
@@ -122,6 +132,14 @@ const PERMITTED: [(&str, &str); 15] = [
     (
         RECEIPT,
         "fn f(command: &mut Command) { command.current_dir(\"fixture\"); }\n",
+    ),
+    (
+        "crates/platform/src/fs/store_directory.rs",
+        "fn f() { std::env::var_os(\"CRABINARY_STORE\"); std::env::var_os(\"XDG_CACHE_HOME\"); }\n",
+    ),
+    (
+        RECEIPT,
+        "fn f(command: &mut Command) { command.env(\"XDG_CACHE_HOME\", \"fixture\"); }\n",
     ),
 ];
 

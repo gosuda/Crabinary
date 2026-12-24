@@ -17,7 +17,6 @@ path = "src/main.rs"
 receipt = { path = "../receipt" }
 instance = { path = "../instance" }
 generate = { path = "../generate" }
-store = { path = "../store" }
 platform = { path = "../platform" }
 libc = "0.2.192"
 serde = { version = "1.0.230", features = ["derive"] }

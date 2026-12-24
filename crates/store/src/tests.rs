@@ -1,4 +1,4 @@
-use super::{RecordKey, RecordKind, Store, resolve_dir_from};
+use super::{RecordKey, RecordKind, Store};
 use crate::restart::CapabilityMiss;
 use proptest::prelude::*;
 use receipt::digest::Digest;
@@ -18,42 +18,6 @@ fn miss(unit: &UnitKey, capability: &str, source: &str) -> CapabilityMiss {
         capability.parse().expect("capability parses"),
         vec![(PathBuf::from(source), Digest::of(source.as_bytes()))],
     )
-}
-
-#[test]
-fn resolves_store_dir_in_order() {
-    check_resolves_store_dir_in_order();
-}
-
-fn check_resolves_store_dir_in_order() {
-    let s = std::ffi::OsString::from("/s");
-    let x = std::ffi::OsString::from("/x");
-    let h = std::ffi::OsString::from("/h");
-    assert_eq!(
-        resolve_dir_from(
-            Some(s.as_os_str()),
-            Some(x.as_os_str()),
-            Some(h.as_os_str())
-        ),
-        Some(PathBuf::from("/s"))
-    );
-    assert_eq!(
-        resolve_dir_from(None, Some(x.as_os_str()), Some(h.as_os_str())),
-        Some(PathBuf::from("/x/crabinary/store"))
-    );
-    assert_eq!(
-        resolve_dir_from(None, None, Some(h.as_os_str())),
-        Some(PathBuf::from("/h/.cache/crabinary/store"))
-    );
-    assert_eq!(resolve_dir_from(None, None, None), None);
-    assert_eq!(
-        resolve_dir_from(
-            Some(std::ffi::OsString::new().as_os_str()),
-            Some(x.as_os_str()),
-            None
-        ),
-        Some(PathBuf::from("/x/crabinary/store"))
-    );
 }
 
 #[test]

@@ -36,11 +36,8 @@ const HEADER_LEN: usize = 5 + 1 + 8;
 
 /// The record store below one directory.
 ///
-/// The directory is the value of `CRABINARY_STORE`, else
-/// `$XDG_CACHE_HOME/crabinary/store`, else
-/// `$HOME/.cache/crabinary/store` ([`Store::resolve_dir`]). Records live
-/// below `instance/` and `restart/`; per-key lock files live below
-/// `locks/` and are never the record file itself.
+/// Records live below `instance/` and `restart/`; per-key lock files live
+/// below `locks/` and are never the record file itself.
 #[derive(Clone, Debug)]
 pub struct Store {
     root: PathBuf,
@@ -57,21 +54,6 @@ impl Store {
     #[must_use]
     pub fn root(&self) -> &Path {
         &self.root
-    }
-
-    /// Resolves the store directory from the process environment.
-    #[must_use]
-    pub fn resolve_dir() -> Option<PathBuf> {
-        let store = std::env::var_os("CRABINARY_STORE");
-        let xdg_cache_home = std::env::var_os("XDG_CACHE_HOME");
-        let home = std::env::var_os("HOME");
-        resolve_dir_from(store.as_deref(), xdg_cache_home.as_deref(), home.as_deref())
-    }
-
-    /// A store at the resolved directory, if one resolves.
-    #[must_use]
-    pub fn resolved() -> Option<Store> {
-        Store::resolve_dir().map(Store::new)
     }
 
     /// The verified payload bytes of `key`, or `None` when absent.
@@ -235,33 +217,6 @@ impl Store {
         }
         Ok(self.record_path(key))
     }
-}
-
-fn present(value: Option<&std::ffi::OsStr>) -> Option<&std::ffi::OsStr> {
-    value.filter(|value| !value.is_empty())
-}
-
-/// Resolves the store directory of D51 from the three variables:
-/// `CRABINARY_STORE`, else `$XDG_CACHE_HOME/crabinary/store`, else
-/// `$HOME/.cache/crabinary/store`. An empty variable counts as unset.
-#[must_use]
-pub fn resolve_dir_from(
-    store: Option<&std::ffi::OsStr>,
-    xdg_cache_home: Option<&std::ffi::OsStr>,
-    home: Option<&std::ffi::OsStr>,
-) -> Option<PathBuf> {
-    if let Some(value) = present(store) {
-        return Some(PathBuf::from(value));
-    }
-    if let Some(value) = present(xdg_cache_home) {
-        return Some(PathBuf::from(value).join("crabinary").join("store"));
-    }
-    present(home).map(|value| {
-        PathBuf::from(value)
-            .join(".cache")
-            .join("crabinary")
-            .join("store")
-    })
 }
 
 struct KeyGuard {

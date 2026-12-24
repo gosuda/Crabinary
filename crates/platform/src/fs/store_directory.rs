@@ -1,0 +1,101 @@
+//! The host store-directory rule.
+
+use std::ffi::OsStr;
+use std::path::PathBuf;
+
+/// The store directory selected for this process.
+///
+/// A nonempty `CRABINARY_STORE` is the product override on every host. On the
+/// qualified Linux bootstrap host the fallback is `$XDG_CACHE_HOME/crabinary/store`,
+/// else `$HOME/.cache/crabinary/store`, with an empty variable counting as
+/// unset. Other hosts have no qualified default cache fallback yet.
+#[must_use]
+pub fn store_directory() -> Option<PathBuf> {
+    let store = std::env::var_os("CRABINARY_STORE");
+    let xdg_cache_home = std::env::var_os("XDG_CACHE_HOME");
+    let home = std::env::var_os("HOME");
+    store_directory_from(store.as_deref(), xdg_cache_home.as_deref(), home.as_deref())
+}
+
+fn store_directory_from(
+    store: Option<&OsStr>,
+    xdg_cache_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+) -> Option<PathBuf> {
+    if let Some(store) = present(store) {
+        return Some(PathBuf::from(store));
+    }
+    cache_directory_from(xdg_cache_home, home)
+}
+
+#[cfg(target_os = "linux")]
+fn cache_directory_from(xdg_cache_home: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
+    if let Some(cache) = present(xdg_cache_home) {
+        return Some(PathBuf::from(cache).join("crabinary").join("store"));
+    }
+    present(home).map(|home| {
+        PathBuf::from(home)
+            .join(".cache")
+            .join("crabinary")
+            .join("store")
+    })
+}
+
+#[cfg(not(target_os = "linux"))]
+fn cache_directory_from(xdg_cache_home: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
+    let _ = (xdg_cache_home, home);
+    None
+}
+
+fn present(value: Option<&OsStr>) -> Option<&OsStr> {
+    value.filter(|value| !value.is_empty())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+    use std::path::PathBuf;
+
+    use super::store_directory_from;
+
+    #[test]
+    fn an_explicit_store_directory_override_wins() {
+        check_an_explicit_store_directory_override_wins();
+    }
+
+    fn check_an_explicit_store_directory_override_wins() {
+        let store = OsStr::new("/store");
+        let cache = OsStr::new("/cache");
+        let home = OsStr::new("/home");
+        assert_eq!(
+            store_directory_from(Some(store), Some(cache), Some(home)),
+            Some(PathBuf::from("/store"))
+        );
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn linux_cache_fallbacks_follow_the_bootstrap_contract() {
+        check_linux_cache_fallbacks_follow_the_bootstrap_contract();
+    }
+
+    #[cfg(target_os = "linux")]
+    fn check_linux_cache_fallbacks_follow_the_bootstrap_contract() {
+        let store = OsStr::new("");
+        let cache = OsStr::new("/cache");
+        let home = OsStr::new("/home");
+        assert_eq!(
+            store_directory_from(None, Some(cache), Some(home)),
+            Some(PathBuf::from("/cache/crabinary/store"))
+        );
+        assert_eq!(
+            store_directory_from(None, None, Some(home)),
+            Some(PathBuf::from("/home/.cache/crabinary/store"))
+        );
+        assert_eq!(store_directory_from(None, None, None), None);
+        assert_eq!(
+            store_directory_from(Some(store), Some(cache), None),
+            Some(PathBuf::from("/cache/crabinary/store"))
+        );
+    }
+}
