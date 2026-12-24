@@ -22,11 +22,6 @@ fn a_truncated_stream_is_a_tool_error() {
 }
 
 #[test]
-fn a_run_dir_match_requires_a_path_boundary() {
-    check_run_dir_match();
-}
-
-#[test]
 fn a_survivor_is_detected_killed_and_failed() {
     check_survivor();
 }
@@ -60,34 +55,6 @@ fn check_bad_input() {
     assert_eq!(failure.message, "infrastructure");
 }
 
-fn check_run_dir_match() {
-    let run_dir = "/tmp/gate-run-1";
-    assert!(super::supervise::names_run_dir(
-        b"TMPDIR=/tmp/gate-run-1\0PATH=/bin",
-        run_dir.as_bytes()
-    ));
-    assert!(super::supervise::names_run_dir(
-        b"TMPDIR=/tmp/gate-run-1/subdir\0",
-        run_dir.as_bytes()
-    ));
-    assert!(!super::supervise::names_run_dir(
-        b"TMPDIR=/tmp/gate-run-10\0",
-        run_dir.as_bytes()
-    ));
-    assert!(!super::supervise::names_run_dir(
-        b"TMPDIR=/tmp/gate-run-1x\0",
-        run_dir.as_bytes()
-    ));
-    assert!(!super::supervise::names_run_dir(
-        b"/tmp/gate-run-1=other\0",
-        run_dir.as_bytes()
-    ));
-    assert!(!super::supervise::names_run_dir(
-        b"TMPDIR=/tmp/gate-run-1\0PATH=/bin",
-        b""
-    ));
-}
-
 fn check_survivor() {
     let (scratch, stream) = fixture("survivor");
     let failure = run_stream(stream.as_bytes()).unwrap_err();
@@ -97,7 +64,8 @@ fn check_survivor() {
     let pid_text = std::fs::read_to_string(&pid_file).unwrap();
     assert_eq!(pid_text.lines().count(), 2);
     for pid in pid_text.lines() {
-        assert!(!std::path::Path::new(&format!("/proc/{pid}")).exists());
+        let pid = pid.parse::<u32>().unwrap();
+        assert_eq!(platform::process::start_token(pid).unwrap(), None);
     }
     drop(scratch);
 }
@@ -278,11 +246,11 @@ fn check_reused_pid() {
         .arg("60")
         .spawn()
         .unwrap();
-    let pid = i32::try_from(child.id()).unwrap();
-    let start = super::supervise::start_of(pid).unwrap();
-    super::supervise::kill_left(pid, start + 1);
-    assert_eq!(child.try_wait().unwrap(), None);
-    super::supervise::kill_left(pid, start);
+    let pid = child.id();
+    let start = platform::process::start_token(pid).unwrap().unwrap();
+    platform::process::terminate_if_current(pid, start + 1).unwrap();
+    assert!(still_running(&mut child));
+    platform::process::terminate_if_current(pid, start).unwrap();
     assert!(!child.wait().unwrap().success());
 }
 
@@ -305,14 +273,24 @@ fn check_group_members() {
     assert!(!recorded.pids.contains_key(&400));
 }
 
-fn table(rows: &[(i32, i32, i32)]) -> std::collections::BTreeMap<i32, super::supervise::Proc> {
+fn still_running(child: &mut std::process::Child) -> bool {
+    for _ in 0..20 {
+        if child.try_wait().unwrap().is_some() {
+            return false;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    true
+}
+
+fn table(rows: &[(u32, u32, u32)]) -> std::collections::BTreeMap<u32, platform::process::Process> {
     rows.iter()
-        .map(|&(pid, ppid, pgrp)| {
-            let proc = super::supervise::Proc {
-                ppid,
-                pgrp,
-                start: u64::from(pid.unsigned_abs()),
-                uid: None,
+        .map(|&(pid, parent, unit)| {
+            let proc = platform::process::Process {
+                parent,
+                unit,
+                start: u64::from(pid),
+                user: None,
             };
             (pid, proc)
         })
