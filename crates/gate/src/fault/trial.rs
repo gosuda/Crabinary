@@ -43,7 +43,10 @@ impl Disposable {
     fn create(root: &Path, slug: &str) -> Result<Disposable, Failure> {
         let parent = std::env::var_os("RUNNER_TEMP")
             .map_or_else(|| root.join("target/gate/fault"), PathBuf::from);
-        let path = parent.join(format!("{slug}-{}", std::process::id()));
+        let path = parent.join(format!(
+            "{slug}-{}",
+            platform::process::current_process_id()
+        ));
         std::fs::create_dir_all(&path).map_err(|error| Failure::at(&path, error))?;
         Ok(Disposable(path))
     }

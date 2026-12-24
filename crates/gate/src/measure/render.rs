@@ -11,7 +11,10 @@ pub(super) fn write_table(path: &Path, table: &Table) -> Result<(), Failure> {
         std::fs::create_dir_all(parent).map_err(|_| Failure::tool(MEASUREMENT_FAILED))?;
     }
     let text = render_table(table);
-    let tmp = path.with_extension(format!("toml.tmp-{}", std::process::id()));
+    let tmp = path.with_extension(format!(
+        "toml.tmp-{}",
+        platform::process::current_process_id()
+    ));
     std::fs::write(&tmp, text).map_err(|_| Failure::tool(MEASUREMENT_FAILED))?;
     std::fs::rename(&tmp, path).map_err(|_| Failure::tool(MEASUREMENT_FAILED))
 }

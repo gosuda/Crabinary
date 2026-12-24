@@ -129,7 +129,7 @@ fn write_replacement(path: &Path, bytes: &[u8]) -> Result<(), LoadError> {
         path.file_name()
             .and_then(|name| name.to_str())
             .unwrap_or("adapter"),
-        std::process::id()
+        platform::process::current_process_id()
     ));
     let result = (|| -> std::io::Result<()> {
         let mut file = File::create(&temp)?;

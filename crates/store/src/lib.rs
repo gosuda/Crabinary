@@ -29,7 +29,6 @@ use receipt::digest::Digest;
 use std::fs::File;
 use std::io::{Read as _, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 const MAGIC: &[u8; 5] = b"S1REC";
 const HEADER_LEN: usize = 5 + 1 + 8;
@@ -288,14 +287,7 @@ fn verify(bytes: &[u8], path: &Path, key: RecordKey) -> Result<Vec<u8>, StoreErr
 }
 
 fn temp_path(dir: &Path, key: RecordKey) -> PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let name = format!(
-        ".tmp-{}-{}-{}-{}",
-        key.kind().name(),
-        key.digest().to_hex(),
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    );
+    let name = format!(".tmp-{}-{}", key.kind().name(), key.digest().to_hex());
     dir.join(name)
 }
 

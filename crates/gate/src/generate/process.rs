@@ -27,7 +27,10 @@ impl Scratch {
     pub(super) fn new(tag: &str) -> Result<Scratch, Failure> {
         let root = platform::fs::temporary_root()
             .map_err(|error| Failure::tool(format!("temporary root: {error}")))?;
-        let path = root.join(format!("gate-generated-{}-{tag}", std::process::id()));
+        let path = root.join(format!(
+            "gate-generated-{}-{tag}",
+            platform::process::current_process_id()
+        ));
         std::fs::create_dir_all(&path).map_err(|error| Failure::at(&path, error))?;
         Ok(Scratch(path))
     }

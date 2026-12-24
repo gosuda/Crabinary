@@ -4,7 +4,7 @@ use crate::scan_floor::names::seeds;
 
 const RECEIPT: &str = "crates/receipt/src/lib.rs";
 
-const SEEDS: [(&str, &str, &str); 24] = [
+const SEEDS: [(&str, &str, &str); 25] = [
     ("unsafe", RECEIPT, "fn f() { unsafe { g() } }\n"),
     ("ignore", RECEIPT, "#[ignore]\nfn f() {}\n"),
     ("proptest-config", RECEIPT, seeds::CASE_LITERAL),
@@ -89,9 +89,14 @@ const SEEDS: [(&str, &str, &str); 24] = [
         RECEIPT,
         "fn f() { std::env::var(\"XDG_STATE_HOME\"); }\n",
     ),
+    (
+        "process-identity",
+        RECEIPT,
+        "fn f() { std::process::id(); }\n",
+    ),
 ];
 
-const PERMITTED: [(&str, &str); 18] = [
+const PERMITTED: [(&str, &str); 19] = [
     (
         RECEIPT,
         "#[cfg(test)]\nmod tests { fn f() { Grant::parse(t, p, e); CandidateView::new(a); } }\n",
@@ -154,6 +159,10 @@ const PERMITTED: [(&str, &str); 18] = [
     (
         "crates/platform/src/fs/authority_directory.rs",
         "fn f() { std::env::var_os(\"XDG_STATE_HOME\"); }\n",
+    ),
+    (
+        "crates/platform/src/process/identity.rs",
+        "fn f() { std::process::id(); }\n",
     ),
 ];
 

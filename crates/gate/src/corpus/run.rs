@@ -65,7 +65,10 @@ struct Scratch(PathBuf);
 
 impl Scratch {
     fn new(name: &std::ffi::OsStr) -> Result<Scratch, Failure> {
-        let mut unique = std::ffi::OsString::from(format!("gate-corpus-{}-", std::process::id()));
+        let mut unique = std::ffi::OsString::from(format!(
+            "gate-corpus-{}-",
+            platform::process::current_process_id()
+        ));
         unique.push(name);
         let root = platform::fs::temporary_root()
             .map_err(|error| Failure::tool(format!("temporary root: {error}")))?;
