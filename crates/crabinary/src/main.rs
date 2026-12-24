@@ -51,7 +51,8 @@ fn run(args: &[OsString]) -> io::Result<u8> {
         }
         cli::Invocation::Doctor => doctor(pin),
         cli::Invocation::Cargo => {
-            let target = cargo::compilation_target(args);
+            let target = cargo::explicit_compilation_target(args)
+                .unwrap_or_else(|| platform::host::HOST_TRIPLE.to_owned());
             let policy = policy_snapshot(pin, &target);
             cargo::run(args, policy.as_deref())
         }
