@@ -6,7 +6,7 @@ mod error;
 pub mod layout;
 pub mod mir;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rustc_hir::def_id::DefId;
 use rustc_middle::mono::{MonoItem, MonoItemData, Visibility as RefVisibility};
@@ -65,6 +65,24 @@ fn visibility_of(visibility: RefVisibility) -> Visibility {
     }
 }
 
+fn apply_target_feature(enabled: &mut BTreeSet<String>, token: &str) {
+    let token = token.trim();
+    if token.is_empty() {
+        return;
+    }
+    if let Some(name) = token.strip_prefix('-') {
+        if !name.is_empty() {
+            enabled.remove(name);
+        }
+        return;
+    }
+    let name = token.strip_prefix('+').unwrap_or(token);
+    if name.is_empty() {
+        return;
+    }
+    enabled.insert(name.to_owned());
+}
+
 impl<'tcx> Projection<'tcx> {
     fn new(tcx: TyCtxt<'tcx>, pin: Pin) -> Projection<'tcx> {
         Projection { tcx, pin }
@@ -72,14 +90,15 @@ impl<'tcx> Projection<'tcx> {
 
     fn target(&self) -> TargetDescriptor {
         let sess = &self.tcx.sess;
-        let features = sess
-            .opts
-            .cg
-            .target_feature
-            .split(',')
-            .filter(|feature| !feature.is_empty())
-            .map(str::to_owned)
-            .collect();
+        let mut enabled: BTreeSet<String> = BTreeSet::new();
+        let baseline = sess.target.features.to_string();
+        for token in baseline.split(',') {
+            apply_target_feature(&mut enabled, token);
+        }
+        for token in sess.opts.cg.target_feature.split(',') {
+            apply_target_feature(&mut enabled, token);
+        }
+        let features = enabled.into_iter().collect();
         let cpu = sess
             .opts
             .cg
