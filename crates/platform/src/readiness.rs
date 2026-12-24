@@ -1,11 +1,65 @@
 //! Pin and compilation-target readiness probes.
 
+use std::ffi::OsStr;
 use std::path::Path;
+use std::process::Command;
 
 use crate::artifact::{
     DYNAMIC_LIBRARY_EXTENSION, executable_name, pinned_driver_prefix, target_dir,
     target_library_dir,
 };
+
+/// The comparison state of the pinned compiler and its channel manifest.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PinVersionState {
+    /// The compiler `rustc -vV` release matches the manifest `rustc` package.
+    Matches,
+    /// Both pieces of evidence exist and name different releases.
+    Differs,
+    /// The manifest or compiler evidence is absent or unreadable.
+    Missing,
+}
+
+/// Whether the pinned compiler release agrees with its channel manifest.
+#[must_use]
+pub fn pinned_rustc_version_state(pin: &Path) -> PinVersionState {
+    let Some(expected) = manifest_rustc_version(pin) else {
+        return PinVersionState::Missing;
+    };
+    let rustc = pin.join("bin").join(executable_name("rustc"));
+    match successful_first_line(&rustc, "-vV") {
+        None => PinVersionState::Missing,
+        Some(line) if line.strip_prefix("rustc ") == Some(expected.as_str()) => {
+            PinVersionState::Matches
+        }
+        Some(_) => PinVersionState::Differs,
+    }
+}
+
+/// Line 1 of `tool --version` from one operating-system search path.
+#[must_use]
+pub fn tool_version_line_in_path(tool: &str, search_path: &OsStr) -> Option<String> {
+    let program = crate::artifact::executable_in_path(tool, search_path)?;
+    successful_first_line(&program, "--version")
+}
+
+fn manifest_rustc_version(pin: &Path) -> Option<String> {
+    let manifest =
+        std::fs::read_to_string(pin.join("lib/rustlib/multirust-channel-manifest.toml")).ok()?;
+    let (version, _) = manifest
+        .lines()
+        .skip_while(|line| *line != "[pkg.rustc]")
+        .find_map(|line| line.strip_prefix("version = \""))
+        .and_then(|rest| rest.split_once('"'))?;
+    Some(version.to_owned())
+}
+
+fn successful_first_line(program: &Path, argument: impl AsRef<OsStr>) -> Option<String> {
+    let output = Command::new(program).arg(argument).output().ok()?;
+    let text = String::from_utf8_lossy(&output.stdout);
+    let line = text.lines().next()?;
+    (output.status.success() && !line.is_empty()).then(|| line.to_owned())
+}
 
 /// The component lines installed in one pin.
 ///
@@ -169,6 +223,88 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         assert!(found);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pin_version_probe_requires_manifest_and_compiler_agreement() {
+        check_pin_version_probe_requires_manifest_and_compiler_agreement();
+    }
+
+    #[cfg(unix)]
+    fn check_pin_version_probe_requires_manifest_and_compiler_agreement() {
+        use super::{PinVersionState, pinned_rustc_version_state};
+
+        let root = probe_root("pin-version");
+        let bin = root.join("bin");
+        let rustlib = root.join("lib").join("rustlib");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(&rustlib).unwrap();
+        assert_eq!(pinned_rustc_version_state(&root), PinVersionState::Missing);
+        std::fs::write(
+            rustlib.join("multirust-channel-manifest.toml"),
+            "[pkg.cargo]\nversion = \"9.9.9\"\n[pkg.rustc]\nversion = \"1.2.3 (abcdef123 2026-01-01)\"\n",
+        )
+        .unwrap();
+        write_executable(
+            &bin.join(crate::artifact::executable_name("rustc")),
+            "#!/bin/sh\n[ \"$1\" = -vV ] || exit 42\nprintf '%s\\n' 'rustc 1.2.4 (abcdef123 2026-01-01)'\n",
+        );
+        assert_eq!(pinned_rustc_version_state(&root), PinVersionState::Differs);
+        write_executable(
+            &bin.join(crate::artifact::executable_name("rustc")),
+            "#!/bin/sh\n[ \"$1\" = -vV ] || exit 42\nprintf '%s\\n' 'rustc 1.2.3 (abcdef123 2026-01-01)'\nprintf '%s\\n' 'host: x86_64-unknown-linux-gnu'\n",
+        );
+
+        let found = pinned_rustc_version_state(&root);
+
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(found, PinVersionState::Matches);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tool_version_probe_requires_success_and_a_nonempty_first_line() {
+        check_tool_version_probe_requires_success_and_a_nonempty_first_line();
+    }
+
+    #[cfg(unix)]
+    fn check_tool_version_probe_requires_success_and_a_nonempty_first_line() {
+        use super::tool_version_line_in_path;
+
+        let root = probe_root("tool-version");
+        std::fs::create_dir_all(&root).unwrap();
+        let probe = || tool_version_line_in_path("probe", root.as_os_str());
+        assert_eq!(probe(), None);
+        write_executable(
+            &root.join("probe"),
+            "#!/bin/sh\n[ \"$1\" = --version ] || exit 42\nprintf '%s\\n' 'probe 9.9'\nexit 1\n",
+        );
+        assert_eq!(probe(), None);
+        write_executable(
+            &root.join("probe"),
+            "#!/bin/sh\n[ \"$1\" = --version ] || exit 42\nprintf '\\nsecond\\n'\n",
+        );
+        assert_eq!(probe(), None);
+        write_executable(
+            &root.join("probe"),
+            "#!/bin/sh\n[ \"$1\" = --version ] || exit 42\nprintf '%s\\n' 'probe 1.0'\nprintf '%s\\n' 'ignored second line'\n",
+        );
+
+        let found = probe();
+
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(found.as_deref(), Some("probe 1.0"));
+    }
+
+    #[cfg(unix)]
+    fn write_executable(path: &std::path::Path, text: &str) {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        std::fs::write(path, text).unwrap();
+        let mut permissions = std::fs::metadata(path).unwrap().permissions();
+        permissions.set_mode(0o755);
+        std::fs::set_permissions(path, permissions).unwrap();
     }
 
     fn probe_root(tag: &str) -> PathBuf {

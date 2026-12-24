@@ -1,10 +1,7 @@
 //! `crab doctor`: the shipped grants, the pin and the host tools.
 
-use std::ffi::OsStr;
 use std::fmt::Write as _;
-use std::fs;
 use std::path::Path;
-use std::process::Command;
 
 use platform::artifact;
 use platform::host;
@@ -111,7 +108,12 @@ fn embedded_line(
 }
 
 fn check_pin(report: &mut Report, pin: &Path) {
-    report.item("version", version_state(pin));
+    let version = match readiness::pinned_rustc_version_state(pin) {
+        readiness::PinVersionState::Matches => State::Ok,
+        readiness::PinVersionState::Differs => State::Differs,
+        readiness::PinVersionState::Missing => State::Missing,
+    };
+    report.item("version", version);
     let installed = readiness::installed_components(pin);
     for component in COMPONENTS {
         let component = host::component(component);
@@ -128,38 +130,6 @@ fn check_pin(report: &mut Report, pin: &Path) {
     report.item("rust-lld", State::present(linker));
 }
 
-/// Compares the channel manifest with line 1 of the pinned `rustc -vV`.
-fn version_state(pin: &Path) -> State {
-    let manifest = pin.join("lib/rustlib/multirust-channel-manifest.toml");
-    let Ok(manifest) = fs::read_to_string(manifest) else {
-        return State::Missing;
-    };
-    let value = manifest
-        .lines()
-        .skip_while(|line| *line != "[pkg.rustc]")
-        .find_map(|line| line.strip_prefix("version = \""))
-        .and_then(|rest| rest.split_once('"'));
-    let Some((value, _)) = value else {
-        return State::Missing;
-    };
-    match first_line(
-        &pin.join("bin").join(artifact::executable_name("rustc")),
-        "-vV",
-    ) {
-        None => State::Missing,
-        Some(line) if line.strip_prefix("rustc ") == Some(value) => State::Ok,
-        Some(_) => State::Differs,
-    }
-}
-
-/// Line 1 of standard output, when the program exits 0 and the line is not empty.
-fn first_line(program: &Path, argument: impl AsRef<OsStr>) -> Option<String> {
-    let output = Command::new(program).arg(argument).output().ok()?;
-    let text = String::from_utf8_lossy(&output.stdout);
-    let line = text.lines().next()?;
-    (output.status.success() && !line.is_empty()).then(|| line.to_owned())
-}
-
 fn check_tools(report: &mut Report) {
     for tool in ["cc", "readelf"] {
         report.item(
@@ -167,9 +137,11 @@ fn check_tools(report: &mut Report) {
             State::present(artifact::executable_on_path(tool).is_some()),
         );
     }
+    let search_path = std::env::var_os("PATH");
     for tool in ["timeout", "readelf", "jq"] {
-        let line = artifact::executable_on_path(tool)
-            .and_then(|program| first_line(&program, "--version"));
+        let line = search_path
+            .as_deref()
+            .and_then(|path| readiness::tool_version_line_in_path(tool, path));
         let passed = line
             .as_deref()
             .is_some_and(|line| tool != "jq" || jq_is_recent(line));
