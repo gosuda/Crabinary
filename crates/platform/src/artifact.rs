@@ -3,8 +3,10 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
+mod cargo_home;
 mod search_path;
 
+pub use cargo_home::cargo_home;
 pub use search_path::executable_search_path_with_first;
 
 /// The prefix of a dynamic library file stem on this host.
