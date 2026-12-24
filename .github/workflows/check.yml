@@ -85,12 +85,12 @@ jobs:
              && [ "$(git rev-parse HEAD)" = "${{ github.sha }}" ] \
              && [ ! -e crates/gate/measurements/s0.toml ] \
              && [ "$(git rev-list --parents -n 1 HEAD | wc -w)" -eq 3 ] \
-             && [ "$(git log -1 --format=%s HEAD)" = "$STAGE_GATE_SUBJECT" ] \
-             && git diff --no-ext-diff HEAD^1 HEAD -- .github/workflows/check.yml \
-                | grep -Eq "^\+ +STAGE_GATE_ID: \"$STAGE_GATE_ID\"\$" \
-             && git diff --no-ext-diff HEAD^1 HEAD -- .github/workflows/check.yml \
-                | grep -Eq "^\+ +STAGE_GATE_PR: \"$STAGE_GATE_PR\"\$"; then
-            run=true
+             && [ "$(git log -1 --format=%s HEAD)" = "$STAGE_GATE_SUBJECT" ]; then
+            stage_diff=$(git diff --no-ext-diff HEAD^1 HEAD -- .github/workflows/check.yml)
+            if grep -Eq "^\+ +STAGE_GATE_ID: \"$STAGE_GATE_ID\"\$" <<< "$stage_diff" \
+               && grep -Eq "^\+ +STAGE_GATE_PR: \"$STAGE_GATE_PR\"\$" <<< "$stage_diff"; then
+              run=true
+            fi
           fi
           echo "run=$run" >> "$GITHUB_OUTPUT"
       - name: "Install jq 1.8.2"
@@ -139,8 +139,32 @@ jobs:
   lint:
     needs: "floor"
     runs-on: "depot-ubuntu-24.04"
+    timeout-minutes: 10
     env:
       CRABINARY_HOST_CLASS: "depot-ubuntu-24.04"
+      COMPILATION_TARGETS: >-
+        i686-pc-windows-msvc
+        x86_64-pc-windows-msvc
+        aarch64-pc-windows-msvc
+        x86_64-apple-darwin
+        aarch64-apple-darwin
+        i686-unknown-linux-gnu
+        x86_64-unknown-linux-gnu
+        armv7-unknown-linux-gnueabihf
+        aarch64-unknown-linux-gnu
+        i686-linux-android
+        x86_64-linux-android
+        armv7-linux-androideabi
+        aarch64-linux-android
+        x86_64-apple-ios
+        aarch64-apple-ios
+        aarch64-apple-ios-sim
+        wasm32-unknown-unknown
+        wasm32-unknown-emscripten
+        wasm32-wasip1
+        wasm32-wasip1-threads
+        wasm32-wasip2
+        wasm32-wasip3
     outputs:
       adapter_digest: "${{ steps.adapter_digest.outputs.adapter_digest }}"
     steps:
@@ -195,6 +219,17 @@ jobs:
           rustup toolchain install --no-update --no-self-update
           host=$(rustc --print host-tuple)
           cargo fetch --locked --target "$host"
+          for target in $COMPILATION_TARGETS; do
+            rustup target add "$target"
+          done
+          for target in \
+            aarch64-unknown-linux-gnu \
+            x86_64-apple-darwin \
+            aarch64-apple-darwin \
+            x86_64-pc-windows-msvc \
+            aarch64-pc-windows-msvc; do
+            cargo fetch --locked --target "$target"
+          done
       - name: "Offline namespace check"
         run: |
           set -eu
@@ -216,6 +251,48 @@ jobs:
         timeout-minutes: 5
         run: |
           scripts/offline ./scripts/check gate-build lint sloplint
+      - name: "Host-matrix typechecks"
+        timeout-minutes: 4
+        run: |
+          set -eu
+          adapter="$PWD/target/adapter/reference_1_100.so"
+          [ -f "$adapter" ] || { echo "infrastructure: adapter artifact is missing" >&2; exit 1; }
+          [ -f "$adapter.sha256" ] || { echo "infrastructure: adapter digest is missing" >&2; exit 1; }
+          for target in \
+            aarch64-unknown-linux-gnu \
+            x86_64-apple-darwin \
+            aarch64-apple-darwin \
+            x86_64-pc-windows-msvc \
+            aarch64-pc-windows-msvc; do
+            echo "typecheck $target"
+            CRABINARY_ADAPTER_PATH="$adapter" scripts/offline cargo check --workspace --exclude reference_1_100 --target "$target" --locked --offline
+          done
+      - name: "Compilation-target checks through crab"
+        timeout-minutes: 2
+        run: |
+          set -eu
+          adapter="$PWD/target/adapter/reference_1_100.so"
+          sysroot=$(rustc --print sysroot)
+          CRABINARY_ADAPTER_PATH="$adapter" RUSTC="$sysroot/bin/rustc" scripts/offline "$sysroot/bin/cargo" build -p crabinary --locked --offline
+          repo=$PWD
+          fixture=$(mktemp -d)
+          trap 'rm -rf "$fixture"' EXIT
+          mkdir "$fixture/src"
+          printf '[package]\nname = "crossprobe"\nversion = "0.1.0"\nedition = "2021"\n' > "$fixture/Cargo.toml"
+          printf 'pub fn value() -> u64 { 42 }\n' > "$fixture/src/lib.rs"
+          cd "$fixture"
+          artifacts="$fixture/artifacts"
+          for target in $COMPILATION_TARGETS; do
+            echo "crab check $target"
+            env CARGO="$sysroot/bin/cargo" "$repo/scripts/offline" "$repo/target/debug/crab" check --target "$target"
+            target_output="target/$target/debug"
+            [ -d "$target_output" ] || { echo "failed: no $target target output" >&2; exit 1; }
+            find "$target_output" -type f -name 'libcrossprobe-*.rmeta' -print > "$artifacts"
+            [ -s "$artifacts" ] || { echo "failed: no $target metadata artifact" >&2; exit 1; }
+            while IFS= read -r artifact; do
+              [ -s "$artifact" ] || { echo "failed: empty $target metadata artifact" >&2; exit 1; }
+            done < "$artifacts"
+          done
       - name: "Read adapter digest"
         id: adapter_digest
         run: |
@@ -601,8 +678,8 @@ jobs:
       - name: "Require measured_at"
         if: "needs.floor.outputs.stage_gate == 'true'"
         run: |
-          sed -n '/^\[clean_check\]$/,/^\[/p' crates/gate/measurements/s0.toml \
-            | grep -Eq '^measured_at = "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"$' \
+          measurement=$(sed -n '/^\[clean_check\]$/,/^\[/p' crates/gate/measurements/s0.toml)
+          grep -Eq '^measured_at = "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"$' <<< "$measurement" \
             || { echo "failed: clean_check.measured_at is missing or invalid" >&2; exit 1; }
       - name: "Upload S0 measurement"
         if: "needs.floor.outputs.stage_gate == 'true'"

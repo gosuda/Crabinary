@@ -16,6 +16,8 @@ path = "src/main.rs"
 [dependencies]
 receipt = { path = "../receipt" }
 platform = { path = "../platform" }
+
+[target.'cfg(unix)'.dependencies]
 libc = "0.2.192"
 
 [build-dependencies]
