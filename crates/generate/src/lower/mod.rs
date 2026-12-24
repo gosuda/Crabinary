@@ -118,7 +118,7 @@ fn object_format(triple: &Triple, aarch64: bool) -> Lowered<ObjectFormat> {
     match triple.binary_format {
         BinaryFormat::Elf => elf_format(triple, aarch64),
         BinaryFormat::Macho => macho_object_format(triple, aarch64),
-        BinaryFormat::Coff => coff_format(triple),
+        BinaryFormat::Coff => coff_format(triple, aarch64),
         _ => Err(unsupported()),
     }
 }
@@ -144,11 +144,12 @@ fn macho_object_format(triple: &Triple, aarch64: bool) -> Lowered<ObjectFormat> 
     macho_format(architecture, triple)
 }
 
-fn coff_format(triple: &Triple) -> Lowered<ObjectFormat> {
-    if triple.architecture == Architecture::X86_64 {
-        return Ok(ObjectFormat::COFF_X86_64);
+fn coff_format(triple: &Triple, aarch64: bool) -> Lowered<ObjectFormat> {
+    match (triple.architecture, aarch64) {
+        (Architecture::X86_64, _) => Ok(ObjectFormat::COFF_X86_64),
+        (_, true) => Ok(ObjectFormat::COFF_AARCH64),
+        _ => Err(unsupported()),
     }
-    Err(unsupported())
 }
 
 fn macho_format(architecture: ObjectArchitecture, triple: &Triple) -> Lowered<ObjectFormat> {
