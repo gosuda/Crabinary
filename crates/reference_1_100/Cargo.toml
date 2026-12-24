@@ -15,3 +15,4 @@ workspace = true
 [dependencies]
 instance = { path = "../instance" }
 receipt = { path = "../receipt" }
+platform = { path = "../platform" }

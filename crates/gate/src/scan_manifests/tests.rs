@@ -58,7 +58,8 @@ pub(super) fn manifest(name: &str) -> String {
 pub(super) const BASE: [&str; 3] = ["crabinary", "receipt", "gate"];
 
 /// Every later crate up to stage S5, in the order of the record.
-const LATER: [(u8, &str); 11] = [
+const LATER: [(u8, &str); 12] = [
+    (1, "platform"),
     (1, "reference_1_100"),
     (1, "instance"),
     (1, "generate"),
@@ -164,6 +165,23 @@ fn assert_clean_tree_passes() {
     let tree = clean();
     assert_eq!(rules(&tree), Vec::<&str>::new());
     assert_eq!(code(&tree), 0);
+}
+
+#[test]
+fn driver_library_name_is_a_platform_host_artifact_only() {
+    assert_driver_library_name_is_a_platform_host_artifact_only();
+}
+
+fn assert_driver_library_name_is_a_platform_host_artifact_only() {
+    let tree = clean();
+    advance(&tree, 1);
+    let name = ["rustc", "driver"].join("_");
+    let source = format!("pub const NAME: &str = \"{name}\";\n");
+    tree.write("crates/platform/src/lib.rs", &source);
+    let compiler_rule = format!("{}{}", "rustc", "_* confinement");
+    assert!(!rules(&tree).contains(&compiler_rule.as_str()));
+    tree.write("crates/receipt/src/lib.rs", &source);
+    assert!(rules(&tree).contains(&compiler_rule.as_str()));
 }
 
 #[test]

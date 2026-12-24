@@ -12,7 +12,6 @@ use super::parse::{Executable, tool};
 use crate::cargo_compat;
 use crate::failure::Failure;
 
-const TARGET_LIBDIR: &str = "lib/rustlib/x86_64-unknown-linux-gnu/lib";
 /// `CARGO_PKG_*` variables taken from a string field of `cargo metadata`.
 const PACKAGE_FIELDS: [(&str, &str); 8] = [
     ("CARGO_PKG_DESCRIPTION", "description"),
@@ -88,7 +87,7 @@ pub(super) fn search_path(
         exe.native.iter().cloned(),
         &artifact_root,
         &dependencies,
-        &sysroot.join(TARGET_LIBDIR),
+        &platform::artifact::target_library_dir(sysroot, receipt::grant::BOOTSTRAP_TARGET),
         std::env::var_os("LD_LIBRARY_PATH").as_deref(),
     );
     cargo_compat::join_paths(&paths)

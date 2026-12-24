@@ -8,7 +8,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::failure::Failure;
 
-const TOOLCHAIN: &str = "toolchains/1.100.1-x86_64-unknown-linux-gnu";
 const HELP_MARKER: &str = "<!-- crab --help -->";
 const DOCTOR_MARKER: &str = "<!-- crab doctor -->";
 const QUICKSTART_MARKER: &str = "<!-- quickstart -->";
@@ -142,19 +141,12 @@ impl FixtureEnv {
     }
 }
 
-/// The pin below `$RUSTUP_HOME`, else below `$HOME/.rustup`.
+/// The canonical pin below `$RUSTUP_HOME`, else below `$HOME/.rustup`.
 fn pin_directory() -> Result<PathBuf, Failure> {
-    let rustup = match std::env::var_os("RUSTUP_HOME") {
-        Some(value) if !value.is_empty() => PathBuf::from(value),
-        _ => {
-            let home = std::env::var_os("HOME").filter(|value| !value.is_empty());
-            let Some(home) = home else {
-                return Err(Failure::tool("HOME is unset"));
-            };
-            PathBuf::from(home).join(".rustup")
-        }
+    let Some(rustup) = platform::host::rustup_home() else {
+        return Err(Failure::tool("HOME is unset"));
     };
-    let path = rustup.join(TOOLCHAIN);
+    let path = platform::host::pin_in(rustup);
     Ok(fs::canonicalize(path.clone()).unwrap_or(path))
 }
 
@@ -191,7 +183,7 @@ fn create_fixture(env: &FixtureEnv) -> Result<(), Failure> {
     }
     let toolchains = env.rustup.join("toolchains");
     create(&toolchains)?;
-    let link = toolchains.join("1.100.1-x86_64-unknown-linux-gnu");
+    let link = toolchains.join(platform::host::pinned_toolchain());
     symlink(pin_directory()?, &link).map_err(|error| Failure::at(&link, error.to_string()))
 }
 

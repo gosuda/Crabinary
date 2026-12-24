@@ -160,10 +160,11 @@ fn link_llvm(copy: &Path) -> Result<String, Failure> {
 }
 
 fn pin_lib() -> Result<String, Failure> {
-    let home = std::env::var("RUSTUP_HOME")
-        .or_else(|_| std::env::var("HOME").map(|home| format!("{home}/.rustup")))
-        .map_err(|error| Failure::tool(format!("infrastructure: HOME: {error}")))?;
-    Ok(format!(
-        "{home}/toolchains/1.100.1-x86_64-unknown-linux-gnu/lib"
-    ))
+    let Some(home) = platform::host::rustup_home() else {
+        return Err(Failure::tool(
+            "infrastructure: neither RUSTUP_HOME nor HOME is set",
+        ));
+    };
+    let lib = platform::host::pin_in(home).join("lib");
+    Ok(lib.to_string_lossy().into_owned())
 }
