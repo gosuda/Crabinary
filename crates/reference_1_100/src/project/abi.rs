@@ -109,12 +109,17 @@ impl<'tcx> Projection<'tcx> {
             args.push(self.arg_abi(layouts, arg, abi.conv)?);
         }
         let ret = self.arg_abi(layouts, &abi.ret, abi.conv)?;
+        let fixed_count = if abi.c_variadic {
+            abi.fixed_count
+        } else {
+            u32::try_from(args.len()).unwrap_or(u32::MAX)
+        };
         let record = AbiRecord {
             convention: convention(abi.conv),
             args,
             ret,
             variadic: abi.c_variadic,
-            fixed_count: abi.fixed_count,
+            fixed_count,
             can_unwind: abi.can_unwind,
         };
         if let Some(index) = abis.iter().position(|existing| *existing == record) {

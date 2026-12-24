@@ -137,7 +137,11 @@ impl<'tcx> Projection<'tcx> {
         cx: &LayoutCx<'tcx>,
         active: &mut Vec<Ty<'tcx>>,
     ) -> Result<Layout, ProjectError> {
-        let fields = self.fields_shape(layouts, tl, cx, active)?;
+        let fields = if matches!(*tl.ty.kind(), ty::Dynamic(..)) {
+            Fields::Primitive
+        } else {
+            self.fields_shape(layouts, tl, cx, active)?
+        };
         let variants = self.variants_shape(layouts, tl, cx, active)?;
         let repr = repr_of(tl.backend_repr, tl.ty)?;
         let pointee = self.pointee_layout(layouts, tl.ty, active)?;
@@ -149,6 +153,41 @@ impl<'tcx> Projection<'tcx> {
             variants,
             pointee,
         })
+    }
+
+    fn build_direct_layout(
+        &mut self,
+        layouts: &mut Vec<Layout>,
+        tl: &TyAndLayout<'tcx>,
+        cx: &LayoutCx<'tcx>,
+        active: &mut Vec<Ty<'tcx>>,
+    ) -> Result<Layout, ProjectError> {
+        let fields = if matches!(*tl.ty.kind(), ty::Dynamic(..)) {
+            Fields::Primitive
+        } else {
+            self.fields_shape(layouts, tl, cx, active)?
+        };
+        let variants = self.variants_shape(layouts, tl, cx, active)?;
+        let repr = repr_of(tl.backend_repr, tl.ty)?;
+        Ok(Layout {
+            size: tl.size.bytes(),
+            align: tl.align.abi.bytes(),
+            repr,
+            fields,
+            variants,
+            pointee: None,
+        })
+    }
+
+    fn store_field_layout(
+        &mut self,
+        layouts: &mut Vec<Layout>,
+        tl: &TyAndLayout<'tcx>,
+        cx: &LayoutCx<'tcx>,
+        active: &mut Vec<Ty<'tcx>>,
+    ) -> Result<LayoutId, ProjectError> {
+        let layout = self.build_direct_layout(layouts, tl, cx, active)?;
+        Ok(Self::store_layout(layouts, layout))
     }
 
     fn pointee_layout(
@@ -171,8 +210,12 @@ impl<'tcx> Projection<'tcx> {
         index: usize,
     ) -> Result<LayoutId, ProjectError> {
         let (tl, cx, active) = scope;
-        let ty = tl.field(cx, index).ty;
-        self.layout_id_inner(layouts, ty, active)
+        let field_tl = tl.field(cx, index);
+        if active.contains(&field_tl.ty) {
+            self.store_field_layout(layouts, &field_tl, cx, active)
+        } else {
+            self.layout_id_inner(layouts, field_tl.ty, active)
+        }
     }
 
     fn offset_field(

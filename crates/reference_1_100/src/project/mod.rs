@@ -6,7 +6,7 @@ mod error;
 pub mod layout;
 pub mod mir;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use rustc_hir::def_id::DefId;
 use rustc_middle::mono::{MonoItem, MonoItemData, Visibility as RefVisibility};
@@ -65,24 +65,6 @@ fn visibility_of(visibility: RefVisibility) -> Visibility {
     }
 }
 
-fn apply_target_feature(enabled: &mut BTreeSet<String>, token: &str) {
-    let token = token.trim();
-    if token.is_empty() {
-        return;
-    }
-    if let Some(name) = token.strip_prefix('-') {
-        if !name.is_empty() {
-            enabled.remove(name);
-        }
-        return;
-    }
-    let name = token.strip_prefix('+').unwrap_or(token);
-    if name.is_empty() {
-        return;
-    }
-    enabled.insert(name.to_owned());
-}
-
 impl<'tcx> Projection<'tcx> {
     fn new(tcx: TyCtxt<'tcx>, pin: Pin) -> Projection<'tcx> {
         Projection { tcx, pin }
@@ -90,15 +72,15 @@ impl<'tcx> Projection<'tcx> {
 
     fn target(&self) -> TargetDescriptor {
         let sess = &self.tcx.sess;
-        let mut enabled: BTreeSet<String> = BTreeSet::new();
-        let baseline = sess.target.features.to_string();
-        for token in baseline.split(',') {
-            apply_target_feature(&mut enabled, token);
-        }
-        for token in sess.opts.cg.target_feature.split(',') {
-            apply_target_feature(&mut enabled, token);
-        }
-        let features = enabled.into_iter().collect();
+        let mut features: Vec<String> = self
+            .tcx
+            .sess
+            .internal_target_features
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        features.sort();
+        features.dedup();
         let cpu = sess
             .opts
             .cg
@@ -154,14 +136,27 @@ impl<'tcx> Projection<'tcx> {
         instance: ty::Instance<'tcx>,
         data: MonoItemData,
     ) -> Result<RawInstance, ProjectError> {
+        if matches!(
+            instance.def,
+            ty::InstanceKind::Intrinsic(_)
+                | ty::InstanceKind::LlvmIntrinsic(..)
+                | ty::InstanceKind::Virtual(..)
+        ) {
+            return Err(ProjectError::Unsupported("intrinsic or virtual function"));
+        }
         let typing_env = TypingEnv::fully_monomorphized();
         let abi = self
             .tcx
             .fn_abi_of_instance(typing_env.as_query_input((instance, ty::List::empty())))
             .map_err(|error| ProjectError::Reference(format!("function ABI: {error:?}")))?;
         let abi_id = self.abi_id(&mut tables.layouts, &mut tables.abis, abi)?;
-        let body = self.tcx.instance_mir(instance.def);
-        let (locals, arg_count, blocks) = self.convert_code(tables, body)?;
+        let mir = self.tcx.instance_mir(instance.def);
+        let body = instance.instantiate_mir_and_normalize_erasing_regions(
+            self.tcx,
+            typing_env,
+            ty::EarlyBinder::bind(self.tcx, mir.clone()),
+        );
+        let (locals, arg_count, blocks) = self.convert_code(tables, &body)?;
         let code = Code {
             abi: abi_id,
             locals,

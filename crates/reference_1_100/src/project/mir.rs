@@ -1,8 +1,8 @@
 //! MIR projection from pinned rustc MIR to the B5 body form.
 
 use rustc_middle::mir::{
-    Body as MirBody, ConstOperand, Operand as MirOperand, Place as MirPlace,
-    Statement as MirStatement, StatementKind as MirStatementKind, SwitchTargets,
+    AssertMessage, BasicBlock, Body as MirBody, ConstOperand, Operand as MirOperand,
+    Place as MirPlace, Statement as MirStatement, StatementKind as MirStatementKind, SwitchTargets,
     Terminator as MirTerminator, TerminatorKind as MirTerminatorKind,
     UnwindAction as MirUnwindAction, UnwindTerminateReason,
 };
@@ -10,9 +10,10 @@ use rustc_span::Span;
 
 use instance::body::SymbolKind;
 use instance::layout::LayoutId;
-use instance::mir::{Block, BlockId, Operand, SourceLoc, Statement, StatementKind};
+use instance::mir::{Block, BlockId, LocalId, Operand, SourceLoc, Statement, StatementKind};
 use instance::terminator::{SwitchCase, Terminator, TerminatorKind, UnwindAction};
 
+mod assert;
 mod callee;
 mod drop_term;
 mod place;
@@ -53,6 +54,23 @@ struct CallParts<'a, 'tcx> {
     unwind: &'a MirUnwindAction,
 }
 
+struct AssertTerm<'a, 'tcx> {
+    cond: &'a MirOperand<'tcx>,
+    expected: bool,
+    msg: &'a AssertMessage<'tcx>,
+    target: &'a BasicBlock,
+    unwind: &'a MirUnwindAction,
+    span: Span,
+    loc: SourceLoc,
+}
+
+struct BlockContext<'a> {
+    locals: &'a mut Vec<LayoutId>,
+    panic_local: LocalId,
+    pending_blocks: Vec<Block>,
+    next_block_id: u32,
+}
+
 impl<'tcx> Projection<'tcx> {
     /// Converts one MIR body to B5 locals and blocks.
     pub(super) fn convert_code(
@@ -64,11 +82,20 @@ impl<'tcx> Projection<'tcx> {
         for decl in &body.local_decls {
             locals.push(self.layout_id(&mut tables.layouts, decl.ty)?);
         }
+        let panic_layout = self.layout_id(&mut tables.layouts, self.tcx.types.never)?;
+        let panic_index = push_local(&mut locals, panic_layout)?;
         let arg_count = narrow_u32(body.arg_count)?;
+        let mut context = BlockContext {
+            locals: &mut locals,
+            panic_local: LocalId(panic_index),
+            pending_blocks: Vec::new(),
+            next_block_id: narrow_u32(body.basic_blocks.len())?,
+        };
         let mut blocks = Vec::with_capacity(body.basic_blocks.len());
         for block in body.basic_blocks.iter() {
-            blocks.push(self.block(tables, body, block, &mut locals)?);
+            blocks.push(self.block(tables, body, block, &mut context)?);
         }
+        blocks.extend(context.pending_blocks);
         Ok((locals, arg_count, blocks))
     }
 
@@ -77,7 +104,7 @@ impl<'tcx> Projection<'tcx> {
         tables: &mut super::Tables,
         body: &MirBody<'tcx>,
         block: &rustc_middle::mir::BasicBlockData<'tcx>,
-        locals: &mut Vec<LayoutId>,
+        context: &mut BlockContext<'_>,
     ) -> Result<Block, ProjectError> {
         let mut statements: Vec<Statement> = block
             .statements
@@ -93,9 +120,12 @@ impl<'tcx> Projection<'tcx> {
             .ok_or(ProjectError::Unsupported("missing MIR terminator"))?;
         let (prefix, terminator) = match &terminator.kind {
             MirTerminatorKind::Drop { .. } => {
-                self.drop_terminator(tables, body, terminator, locals)?
+                self.drop_terminator(tables, body, terminator, context.locals)?
             }
-            _ => (Vec::new(), self.terminator(tables, body, terminator)?),
+            _ => (
+                Vec::new(),
+                self.terminator(tables, body, terminator, context)?,
+            ),
         };
         statements.extend(prefix);
         Ok(Block {
@@ -222,8 +252,28 @@ impl<'tcx> Projection<'tcx> {
         tables: &mut super::Tables,
         body: &MirBody<'tcx>,
         terminator: &MirTerminator<'tcx>,
+        context: &mut BlockContext<'_>,
     ) -> Result<Terminator, ProjectError> {
         let loc = self.source_loc(tables, terminator.source_info.span)?;
+        if let MirTerminatorKind::Assert {
+            cond,
+            expected,
+            msg,
+            target,
+            unwind,
+        } = &terminator.kind
+        {
+            let term = AssertTerm {
+                cond,
+                expected: *expected,
+                msg,
+                target,
+                unwind,
+                span: terminator.source_info.span,
+                loc,
+            };
+            return self.assert_terminator(tables, body, &term, context);
+        }
         let kind = self.terminator_kind(tables, body, &terminator.kind)?;
         Ok(Terminator { loc, kind })
     }
