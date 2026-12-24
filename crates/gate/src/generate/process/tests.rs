@@ -1,10 +1,12 @@
 //! Tests of the bounded worker pool.
 
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread::sleep;
 use std::time::Duration;
+use std::time::Instant;
 
-use super::bounded;
+use super::{bounded, run_within};
 use crate::failure::Failure;
 
 #[test]
@@ -39,4 +41,20 @@ fn check_a_failure_stops_no_other_item_and_the_earliest_is_returned() {
     let failure = bounded((0..8).collect::<Vec<u64>>(), failure).unwrap_err();
     assert_eq!(failure.message, "item 2");
     assert_eq!(worked.into_inner(), 8);
+}
+
+#[test]
+fn a_timed_out_unit_returns_within_its_grace() {
+    check_a_timed_out_unit_returns_within_its_grace();
+}
+
+fn check_a_timed_out_unit_returns_within_its_grace() {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg("sleep 30 & sleep 30");
+    let started = Instant::now();
+    let output = run_within(&mut command, None, Duration::from_millis(200)).unwrap();
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(!output.status.success());
+    assert_eq!(output.stdout, Vec::<u8>::new());
+    assert_eq!(output.stderr, Vec::<u8>::new());
 }

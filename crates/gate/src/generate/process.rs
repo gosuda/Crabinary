@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -19,6 +20,8 @@ mod tests;
 
 const LIMIT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(20);
+/// Bounds the wait for the pipe readers after a kill.
+const GRACE: Duration = Duration::from_secs(2);
 
 /// A private directory below `TMPDIR` that lives as long as one build. Each
 /// directory is unique within the process.
@@ -111,24 +114,35 @@ fn wait_for_exit(child: &mut Child, program: &Path, limit: Duration) -> Result<b
     }
 }
 
-fn reader(pipe: Option<impl Read + Send + 'static>) -> JoinHandle<std::io::Result<Vec<u8>>> {
+fn reader(
+    pipe: Option<impl Read + Send + 'static>,
+    finished: mpsc::Sender<std::io::Result<Vec<u8>>>,
+) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let mut captured = Vec::new();
-        if let Some(mut pipe) = pipe {
-            pipe.read_to_end(&mut captured)?;
-        }
-        Ok(captured)
+        let result = match pipe {
+            Some(mut pipe) => match pipe.read_to_end(&mut captured) {
+                Ok(_) => Ok(captured),
+                Err(error) => Err(error),
+            },
+            None => Ok(captured),
+        };
+        let _ = finished.send(result);
     })
 }
 
-fn joined(
-    handle: JoinHandle<std::io::Result<Vec<u8>>>,
+/// A process which outlives the limit may leave a grandchild holding the
+/// pipe, so the wait for its output is bounded and an overrun yields no
+/// output.
+fn collected(
+    receiver: &mpsc::Receiver<std::io::Result<Vec<u8>>>,
     program: &Path,
 ) -> Result<Vec<u8>, Failure> {
-    handle
-        .join()
-        .map_err(|_| Failure::at(program, "output reader panicked"))?
-        .map_err(|error| Failure::at(program, error))
+    match receiver.recv_timeout(GRACE) {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(error)) => Err(Failure::at(program, error)),
+        Err(_) => Ok(Vec::new()),
+    }
 }
 
 /// Starts `command` with `input` on its standard input, or without one, and
@@ -150,8 +164,10 @@ pub(crate) fn run_within(
     let program = command.get_program().to_owned();
     let program = Path::new(&program);
     let mut child = spawn_child(command, input, program)?;
-    let stdout_reader = reader(child.stdout.take());
-    let stderr_reader = reader(child.stderr.take());
+    let (stdout_finished, stdout_receiver) = mpsc::channel();
+    let (stderr_finished, stderr_receiver) = mpsc::channel();
+    let _stdout_reader = reader(child.stdout.take(), stdout_finished);
+    let _stderr_reader = reader(child.stderr.take(), stderr_finished);
     let ended = wait_for_exit(&mut child, program, limit)?;
     if !ended {
         child.kill().map_err(|error| Failure::at(program, error))?;
@@ -159,8 +175,8 @@ pub(crate) fn run_within(
     let status = child.wait().map_err(|error| Failure::at(program, error))?;
     Ok(Output {
         status,
-        stdout: joined(stdout_reader, program)?,
-        stderr: joined(stderr_reader, program)?,
+        stdout: collected(&stdout_receiver, program)?,
+        stderr: collected(&stderr_receiver, program)?,
     })
 }
 
