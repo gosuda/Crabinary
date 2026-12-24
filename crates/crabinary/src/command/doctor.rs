@@ -84,14 +84,21 @@ pub fn run(table: &GrantTable, grants: &[Grant], effective: &[Grant]) -> Report 
 
 fn grant_lines(table: &GrantTable, grants: &[Grant], effective: &[Grant]) -> String {
     let mut lines = String::new();
-    for capability in table.capabilities() {
-        let named = |rows: &[Grant]| rows.iter().any(|grant| grant.capability() == capability);
+    for (capability, target) in table.capability_targets() {
+        let named = |rows: &[Grant]| {
+            rows.iter()
+                .any(|grant| grant.capability() == capability && grant.binding().target() == target)
+        };
         let state = match (named(grants), named(effective)) {
             (false, _) => "unbound",
             (true, false) => "revoked",
             (true, true) => "granted",
         };
-        let _ = writeln!(lines, "grant {}: {state}", String::from(capability.clone()));
+        let _ = writeln!(
+            lines,
+            "grant {}@{target}: {state}",
+            String::from(capability.clone())
+        );
     }
     lines
 }

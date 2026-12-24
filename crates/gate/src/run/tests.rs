@@ -1,6 +1,8 @@
 use receipt::digest::Digest;
+use receipt::grant::{BOOTSTRAP_TARGET, Binding, GrantTable};
+use receipt::keys::Pin;
 
-use super::{Mode, Request, prepare};
+use super::{Mode, Request, committed_binding, prepare};
 use crate::fixture::{Scratch, case, population};
 
 const OUTCOME: &str =
@@ -42,6 +44,41 @@ fn request<'a>(scratch: &'a Scratch, directory: &str, capability: &str) -> Reque
         mode: Mode::NoPromote,
         results: None,
     }
+}
+
+fn committed_row(target: &str) -> (receipt::capability::Capability, Binding) {
+    let binding = Binding::new(
+        Pin::new(Digest::of(b"pin")),
+        target.to_owned(),
+        Digest::of(b"corpus"),
+        Digest::of(b"population"),
+        "0.1.0".to_owned(),
+        1,
+    );
+    ("generate.core".parse().unwrap(), binding)
+}
+
+#[test]
+fn verification_selects_the_bootstrap_row_of_a_multi_target_table() {
+    check_verification_selects_the_bootstrap_row_of_a_multi_target_table();
+}
+
+fn check_verification_selects_the_bootstrap_row_of_a_multi_target_table() {
+    let scratch = Scratch::new();
+    let rows = vec![
+        committed_row("aarch64-unknown-linux-gnu"),
+        committed_row(BOOTSTRAP_TARGET),
+    ];
+    let table = GrantTable::new(rows).to_vec().unwrap();
+    let table = String::from_utf8(table).unwrap();
+    assert!(
+        table.find("aarch64-unknown-linux-gnu").unwrap() < table.find(BOOTSTRAP_TARGET).unwrap()
+    );
+    scratch.write("crates/crabinary/grants.json", &table);
+    scratch.write("crates/gate/corpus/epochs.json", "{}");
+    let binding =
+        committed_binding(&request(&scratch, "", "generate.core"), BOOTSTRAP_TARGET).unwrap();
+    assert_eq!(binding.target(), BOOTSTRAP_TARGET);
 }
 
 #[test]

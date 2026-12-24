@@ -9,7 +9,16 @@ use super::{grant_lines, jq_is_recent};
 
 fn check_each_row_has_its_state() {
     let pin = Pin::new(Digest::of(b"pin"));
-    let binding = |pin| Binding::new(pin, Digest::of(b"c"), Digest::of(b"p"), "1".to_owned(), 0);
+    let binding = |pin| {
+        Binding::new(
+            pin,
+            "x86_64-unknown-linux-gnu".to_owned(),
+            Digest::of(b"c"),
+            Digest::of(b"p"),
+            "1".to_owned(),
+            0,
+        )
+    };
     let capability = |text: &str| text.parse::<Capability>().unwrap();
     let rows = BTreeMap::from([
         (capability("format.style"), binding(pin)),
@@ -31,7 +40,7 @@ fn check_each_row_has_its_state() {
 
     assert_eq!(
         grant_lines(&table, &grants, &effective),
-        "grant format.style: granted\ngrant generate.core: revoked\ngrant syntax.items: unbound\n"
+        "grant format.style@x86_64-unknown-linux-gnu: granted\ngrant generate.core@x86_64-unknown-linux-gnu: revoked\ngrant syntax.items@x86_64-unknown-linux-gnu: unbound\n"
     );
 }
 

@@ -38,6 +38,7 @@ fn check_splits_at_the_first_dot_and_orders_by_bytes() {
 fn binding(name: &str) -> Binding {
     Binding::new(
         Pin::new(Digest::of(name.as_bytes())),
+        "x86_64-unknown-linux-gnu".to_owned(),
         Digest::of(name.as_bytes()),
         Digest::of(name.as_bytes()),
         name.to_owned(),
