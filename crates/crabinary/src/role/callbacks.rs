@@ -1,16 +1,20 @@
 //! Compiler-role callbacks for the adapter (D24, D51).
 
+mod wire;
+
+use wire::{is_secret_path, parse_generate, parse_miss};
+
 use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex, PoisonError};
 
 use instance::body::Body;
-use instance::key::{OptLevel, Options};
 use instance::record::RawInstance;
 use instance::verify::verify;
 use receipt::capability::Capability;
 use receipt::digest::Digest;
+use receipt::grant::Binding;
 
 use super::loader::{Reply, request_bytes, set_reply};
 
@@ -20,13 +24,29 @@ pub(crate) struct RoleState {
     pub(crate) miss: Option<Capability>,
     pub(crate) error: Option<String>,
     pub(crate) sources: Vec<(PathBuf, Digest)>,
+    pub(crate) grants: Vec<(Capability, Binding)>,
+    pub(crate) used: Vec<(Capability, Binding)>,
+    pub(crate) crash: Option<CrashInfo>,
+    pub(crate) pending: Option<Capability>,
+    pub(crate) error_name: Option<&'static str>,
     pub(crate) reply: Vec<u8>,
+}
+
+/// Crash information recorded for one compiler-role invocation.
+#[derive(Clone)]
+pub(crate) struct CrashInfo {
+    pub(crate) capability: Capability,
+    pub(crate) stage: &'static str,
+    pub(crate) grants: Vec<(Capability, Binding)>,
 }
 
 /// The adapter's observable outcome after one entry call.
 pub(crate) struct Outcome {
     pub(crate) miss: Option<(Capability, Vec<(PathBuf, Digest)>)>,
+    pub(crate) crash: Option<CrashInfo>,
+    pub(crate) used: Vec<(Capability, Binding)>,
     pub(crate) error: Option<String>,
+    pub(crate) error_name: Option<&'static str>,
 }
 
 static STATE: LazyLock<Mutex<Option<RoleState>>> = LazyLock::new(|| Mutex::new(None));
@@ -50,7 +70,10 @@ pub(crate) fn outcome() -> Outcome {
     let Some(state_value) = guard.as_ref() else {
         return Outcome {
             miss: None,
+            crash: None,
+            used: Vec::new(),
             error: Some("role state is unavailable".to_owned()),
+            error_name: Some("EffectFailed"),
         };
     };
     Outcome {
@@ -58,12 +81,66 @@ pub(crate) fn outcome() -> Outcome {
             .miss
             .clone()
             .map(|capability| (capability, state_value.sources.clone())),
+        crash: state_value.crash.clone(),
+        used: state_value.used.clone(),
         error: state_value.error.clone(),
+        error_name: state_value.error_name,
     }
 }
 
-fn catch(body: impl FnOnce() -> i32) -> i32 {
-    std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)).unwrap_or(2)
+fn catch_stage(stage: &'static str, fallback: &'static str, body: impl FnOnce() -> i32) -> i32 {
+    if let Ok(code) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {
+        return code;
+    }
+    record_crash(stage, fallback);
+    2
+}
+
+fn record_crash(stage: &'static str, fallback: &'static str) {
+    let mut guard = lock();
+    let Some(state_value) = guard.as_mut() else {
+        return;
+    };
+    if state_value.crash.is_some() {
+        return;
+    }
+    let Some(capability) = state_value
+        .pending
+        .clone()
+        .or_else(|| fallback.parse::<Capability>().ok())
+    else {
+        state_value.error = Some("crash report missing capability".to_owned());
+        state_value.error_name = Some("EffectFailed");
+        return;
+    };
+    state_value.crash = Some(CrashInfo {
+        capability,
+        stage,
+        grants: state_value.used.clone(),
+    });
+}
+
+fn record_used(capability: Capability) {
+    let mut guard = lock();
+    let Some(state_value) = guard.as_mut() else {
+        return;
+    };
+    if state_value
+        .used
+        .iter()
+        .any(|(used_capability, _)| used_capability == &capability)
+    {
+        return;
+    }
+    let Some((_, binding)) = state_value
+        .grants
+        .iter()
+        .find(|(grant_capability, _)| grant_capability == &capability)
+    else {
+        return;
+    };
+    let binding = binding.clone();
+    state_value.used.push((capability, binding));
 }
 
 fn respond(reply: *mut Reply, bytes: Vec<u8>) -> i32 {
@@ -77,8 +154,13 @@ fn respond(reply: *mut Reply, bytes: Vec<u8>) -> i32 {
 }
 
 fn set_error(message: String) {
+    set_error_name(message, "EffectFailed");
+}
+
+fn set_error_name(message: String, name: &'static str) {
     if let Some(state_value) = lock().as_mut() {
         state_value.error = Some(message);
+        state_value.error_name = Some(name);
     }
 }
 
@@ -87,6 +169,9 @@ fn set_miss(capability: Capability, body: &Body) {
     let Some(state_value) = guard.as_mut() else {
         return;
     };
+    if state_value.crash.is_some() {
+        return;
+    }
     state_value.miss = Some(capability);
     state_value.sources = sources_of(body);
 }
@@ -105,6 +190,9 @@ fn sources_of_files(files: &[String]) -> Vec<(PathBuf, Digest)> {
         } else {
             cwd.join(path)
         };
+        if is_secret_path(&path) {
+            continue;
+        }
         let Ok(bytes) = std::fs::read(&path) else {
             continue;
         };
@@ -115,96 +203,25 @@ fn sources_of_files(files: &[String]) -> Vec<(PathBuf, Digest)> {
     sources
 }
 
-fn parse_capability(text: &str) -> Option<Capability> {
-    text.parse::<Capability>().ok()
-}
-
-fn parse_miss(bytes: &[u8]) -> Option<(Capability, Vec<String>)> {
-    let mut at = 0;
-    let capability = parse_capability(std::str::from_utf8(take_bytes(bytes, &mut at)?).ok()?)?;
-    let count = usize::try_from(take_u32(bytes, &mut at)?).ok()?;
-    let sources = parse_sources(bytes, &mut at, count)?;
-    Some((capability, sources))
-}
-
-fn parse_sources(bytes: &[u8], at: &mut usize, count: usize) -> Option<Vec<String>> {
-    let mut sources = Vec::with_capacity(count.min(1 << 16));
-    for _ in 0..count {
-        let source = std::str::from_utf8(take_bytes(bytes, at)?).ok()?;
-        sources.push(source.to_owned());
+fn set_pending(required: &[Capability]) {
+    if let Some(state_value) = lock().as_mut() {
+        state_value.pending = required.first().cloned();
     }
-    Some(sources)
-}
-
-struct GenerateRequest<'a> {
-    options: Options,
-    required: Vec<Capability>,
-    raw: &'a [u8],
-}
-
-fn take_u32(bytes: &[u8], at: &mut usize) -> Option<u32> {
-    let end = at.checked_add(4)?;
-    let value = u32::from_le_bytes(bytes.get(*at..end)?.try_into().ok()?);
-    *at = end;
-    Some(value)
-}
-
-fn take_bytes<'a>(bytes: &'a [u8], at: &mut usize) -> Option<&'a [u8]> {
-    let len = usize::try_from(take_u32(bytes, at)?).ok()?;
-    let end = (*at).checked_add(len)?;
-    let slice = bytes.get(*at..end)?;
-    *at = end;
-    Some(slice)
-}
-
-fn parse_options(bytes: &[u8]) -> Option<Options> {
-    if bytes.len() < 4 {
-        return None;
-    }
-    let opt_level = match bytes[0] {
-        0 => OptLevel::None,
-        1 => OptLevel::Speed,
-        _ => return None,
-    };
-    Some(Options {
-        opt_level,
-        debug_lines: bytes[1] != 0,
-        enable_verifier: bytes[2] != 0,
-        regalloc_checker: bytes[3] != 0,
-    })
-}
-
-fn parse_capabilities(bytes: &[u8], at: &mut usize, count: usize) -> Option<Vec<Capability>> {
-    let mut required = Vec::with_capacity(count.min(1 << 16));
-    for _ in 0..count {
-        let len = usize::try_from(take_u32(bytes, at)?).ok()?;
-        let end = (*at).checked_add(len)?;
-        let capability = parse_capability(std::str::from_utf8(bytes.get(*at..end)?).ok()?)?;
-        required.push(capability);
-        *at = end;
-    }
-    Some(required)
-}
-
-fn parse_generate(bytes: &[u8]) -> Option<GenerateRequest<'_>> {
-    let options = parse_options(bytes)?;
-    let mut at = 4;
-    let count = usize::try_from(take_u32(bytes, &mut at)?).ok()?;
-    let required = parse_capabilities(bytes, &mut at, count)?;
-    Some(GenerateRequest {
-        options,
-        required,
-        raw: bytes.get(at..)?,
-    })
 }
 
 fn missing_capability(required: &[Capability]) -> Option<Capability> {
-    let guard = lock();
-    let state_value = guard.as_ref()?;
-    required
-        .iter()
-        .find(|capability| !state_value.allowed.contains(*capability))
-        .cloned()
+    let allowed = {
+        let guard = lock();
+        guard.as_ref()?.allowed.clone()
+    };
+    for capability in required {
+        if allowed.contains(capability) {
+            record_used(capability.clone());
+        } else {
+            return Some(capability.clone());
+        }
+    }
+    None
 }
 
 fn verify_request(bytes: &[u8]) -> Result<(), String> {
@@ -217,14 +234,15 @@ fn verify_request(bytes: &[u8]) -> Result<(), String> {
 
 fn generate_request(bytes: &[u8]) -> Result<Vec<u8>, i32> {
     let request = parse_generate(bytes).ok_or(2)?;
+    set_pending(&request.required);
     let raw = RawInstance::decode(request.raw).map_err(|error| {
-        set_error(error.to_string());
+        set_error_name(error.to_string(), "EffectFailed");
         2
     })?;
     let pin = raw.pin;
     let raw_body = raw.body.clone();
     let (body, abis) = verify(raw, &pin).map_err(|error| {
-        set_error(error.to_string());
+        set_error_name(error.to_string(), "VerifyFailed");
         2
     })?;
     if let Some(capability) = missing_capability(&request.required) {
@@ -232,7 +250,10 @@ fn generate_request(bytes: &[u8]) -> Result<Vec<u8>, i32> {
         return Err(1);
     }
     match generate::generate(body, abis, request.options) {
-        Ok(record) => record.emit().map_err(|_| 2),
+        Ok(record) => record.emit().map_err(|_| {
+            set_error_name("failed to emit generated object".to_owned(), "EffectFailed");
+            2
+        }),
         Err(capability) => {
             set_miss(capability, &raw_body);
             Err(1)
@@ -246,13 +267,13 @@ pub(crate) extern "C" fn verify_callback(
     request_len: usize,
     reply: *mut Reply,
 ) -> i32 {
-    catch(|| {
+    catch_stage("verify", "generate.unknown", || {
         let Some(bytes) = request_bytes(request, request_len) else {
-            set_error("invalid verification request".to_owned());
+            set_error_name("invalid verification request".to_owned(), "EffectFailed");
             return 2;
         };
         if let Err(error) = verify_request(bytes) {
-            set_error(error);
+            set_error_name(error, "VerifyFailed");
             return 2;
         }
         respond(reply, Vec::new())
@@ -265,7 +286,7 @@ pub(crate) extern "C" fn generate_callback(
     request_len: usize,
     reply: *mut Reply,
 ) -> i32 {
-    catch(|| {
+    catch_stage("generate", "generate.unknown", || {
         let Some(bytes) = request_bytes(request, request_len) else {
             set_error("invalid generation request".to_owned());
             return 2;
@@ -283,7 +304,10 @@ pub(crate) extern "C" fn read_instance_callback(
     request_len: usize,
     reply: *mut Reply,
 ) -> i32 {
-    catch(|| {
+    catch_stage("read-instance", "generate.unknown", || {
+        if std::env::var_os("CRABINARY_ADAPTER_COPY").is_some() {
+            return 1;
+        }
         let Some(text) =
             request_bytes(request, request_len).and_then(|bytes| std::str::from_utf8(bytes).ok())
         else {
@@ -309,7 +333,7 @@ pub(crate) extern "C" fn publish_instance_callback(
     request_len: usize,
     reply: *mut Reply,
 ) -> i32 {
-    catch(|| {
+    catch_stage("publish-instance", "generate.unknown", || {
         let Some(bytes) = request_bytes(request, request_len) else {
             return 2;
         };
@@ -326,7 +350,7 @@ pub(crate) extern "C" fn report_miss_callback(
     request_len: usize,
     reply: *mut Reply,
 ) -> i32 {
-    catch(|| {
+    catch_stage("report-miss", "generate.unknown", || {
         let Some(bytes) = request_bytes(request, request_len) else {
             return 2;
         };
@@ -340,6 +364,10 @@ pub(crate) extern "C" fn report_miss_callback(
         if state_value.allowed.contains(&capability) {
             drop(guard);
             return 1;
+        }
+        if state_value.crash.is_some() {
+            drop(guard);
+            return respond(reply, Vec::new());
         }
         if state_value.miss.is_none() {
             state_value.miss = Some(capability);

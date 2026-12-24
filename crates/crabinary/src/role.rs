@@ -3,24 +3,27 @@
 pub mod loader;
 
 mod callbacks;
+mod finish;
 mod install;
 mod lane;
 mod receipts;
 mod report;
+mod staging;
 
 use std::ffi::{OsString, c_int};
 use std::io::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 
-use receipt::capability::{Capability, CapabilityMiss};
 use receipt::digest::Digest;
-use receipt::keys::{Pin, UnitKey};
+use receipt::keys::Pin;
 use receipt::lane::{GenerationLane, LaneReason};
 
 use callbacks::RoleState;
+use finish::{Attempt, Launch};
 use loader::Adapter;
 use loader::CallbackTable;
+use staging::Staging;
 
 fn pin_value() -> Option<Pin> {
     Digest::from_hex(crate::PIN_DIGEST).ok().map(Pin::new)
@@ -115,61 +118,6 @@ fn exit_code(status: &std::io::Result<std::process::ExitStatus>) -> u8 {
     }
 }
 
-fn load_adapter(store_root: Option<&Path>) -> Result<Adapter, u8> {
-    match Adapter::load(store_root) {
-        Ok(adapter) => Ok(adapter),
-        Err(error) => {
-            eprintln!("crab: AdapterDamaged: {error}: check the pinned toolchain and store");
-            Err(101)
-        }
-    }
-}
-
-fn persist_miss(
-    store_root: Option<&Path>,
-    unit_key: UnitKey,
-    capability: &Capability,
-    sources: &[(PathBuf, Digest)],
-) -> Option<String> {
-    if std::env::var_os("CRABINARY_ADAPTER_COPY").is_some() {
-        return None;
-    }
-    let root = store_root?;
-    let store = store::Store::new(root.to_path_buf());
-    let key = store::RecordKey::new(store::RecordKind::Restart, unit_key.digest());
-    let entry = CapabilityMiss::new(unit_key, capability.clone(), sources.to_vec());
-    match store.record_miss(key, entry) {
-        Ok(_) => {}
-        Err(error) => {
-            return Some(error.path().map_or_else(
-                || root.to_string_lossy().into_owned(),
-                |path| path.to_string_lossy().into_owned(),
-            ));
-        }
-    }
-    None
-}
-
-fn restart_child(args: &[OsString], capability: &Capability, store_failure: Option<&str>) -> u8 {
-    let Ok(exe) = std::env::current_exe() else {
-        return 101;
-    };
-    let mut command = Command::new(exe);
-    command
-        .args(args)
-        .env("CRABINARY_RESTART", String::from(capability.clone()))
-        .env_remove("CRABINARY_FORCE_LANE")
-        .env_remove("CRABINARY_CANDIDATE_FD")
-        .env_remove("CRABINARY_REPORT_FD");
-    if let Some(path) = store_failure {
-        command.env("CRABINARY_STORE_FAILURE", path);
-    } else {
-        command.env_remove("CRABINARY_STORE_FAILURE");
-    }
-    let status = command.status();
-    exit_code(&status)
-}
-
 fn decode_views(forced_lane: u8) -> Result<Vec<receipt::candidate::CandidateView>, u8> {
     let lane = if forced_lane == 0 {
         GenerationLane::ProductCode
@@ -182,41 +130,93 @@ fn decode_views(forced_lane: u8) -> Result<Vec<receipt::candidate::CandidateView
     receipt::candidate::decode_candidate(&lane).map_err(|_| 101)
 }
 
-struct RolePipes {
-    adapter: Adapter,
-    table: CallbackTable,
-    report_fd: c_int,
-    unit_key: UnitKey,
-    lane: u8,
-    restart: Option<Capability>,
-    forced: bool,
-}
-
-fn run_role(args: &[OsString]) -> u8 {
-    let Some(pin) = pin_value() else {
-        eprintln!("crab: EffectFailed: effect failed: check the effect receipt");
-        return 101;
-    };
-    let Some(unit_key) = lane::key_for(args, pin) else {
-        eprintln!("crab: EffectFailed: effect failed: check the effect receipt");
-        return 101;
-    };
-    let Ok(decision) = lane::decide(args, pin, unit_key) else {
-        eprintln!("crab: EffectFailed: effect failed: check the effect receipt");
-        return 101;
-    };
-    let store_root = lane::store_root();
-    let adapter = match load_adapter(store_root.as_deref()) {
-        Ok(adapter) => adapter,
-        Err(status) => return status,
-    };
+fn install_state(decision: &lane::LaneDecision) {
     callbacks::install(RoleState {
         allowed: decision.allowed.clone(),
         miss: None,
         error: None,
         sources: Vec::new(),
+        grants: decision.grants.clone(),
+        used: Vec::new(),
+        crash: None,
+        pending: None,
+        error_name: None,
         reply: Vec::new(),
     });
+}
+
+fn report_descriptor() -> c_int {
+    std::env::var("CRABINARY_REPORT_FD")
+        .ok()
+        .and_then(|value| value.parse::<c_int>().ok())
+        .unwrap_or(-1)
+}
+
+/// Only an unforced `ProductCode` attempt under pinned Cargo stages its own
+/// outputs; `gate` and the coordinator give private directories themselves.
+fn stage(args: &[OsString], launch: &Launch) -> std::io::Result<Staging> {
+    if launch.lane == 0 && !launch.forced && launch.report_fd < 0 {
+        Staging::new(args)
+    } else {
+        Ok(Staging::none(args))
+    }
+}
+
+fn attempt_role(args: &[OsString], launch: &Launch) -> u8 {
+    const FAILED: &str = "crab: EffectFailed: effect failed: check the effect receipt";
+    let adapter = match Adapter::load(launch.store_root.as_deref()) {
+        Ok(adapter) => adapter,
+        Err(error) => return finish::load_failed(launch, &error),
+    };
+    let Ok(staging) = stage(args, launch) else {
+        return finish::effect_failed(launch, FAILED);
+    };
+    let start = std::time::Instant::now();
+    let (code, capture) = invoke_role(&adapter, &staging.args, launch);
+    let attempt = Attempt {
+        status: u8::try_from(code).unwrap_or(101),
+        elapsed_us: u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX),
+        staging,
+        capture,
+    };
+    finish::finish(args, launch, attempt)
+}
+
+fn run_role(args: &[OsString]) -> u8 {
+    const FAILED: &str = "crab: EffectFailed: effect failed: check the effect receipt";
+    let Some(pin) = pin_value() else {
+        eprintln!("{FAILED}");
+        return 101;
+    };
+    let Some(unit_key) = lane::key_for(args, pin) else {
+        eprintln!("{FAILED}");
+        return 101;
+    };
+    let mut launch = Launch {
+        report_fd: report_descriptor(),
+        unit_key,
+        store_root: lane::store_root(),
+        lane: 1,
+        restart: None,
+        forced: false,
+        child: std::env::var_os("CRABINARY_RESTART").is_some_and(|value| !value.is_empty()),
+    };
+    let Ok(decision) = lane::decide(args, pin, unit_key) else {
+        return finish::effect_failed(&launch, FAILED);
+    };
+    install_state(&decision);
+    launch.lane = decision.lane;
+    launch.forced = decision.forced;
+    launch.restart = decision.restart;
+    launch.child = launch.child && !launch.forced;
+    attempt_role(args, &launch)
+}
+
+fn invoke_role(
+    adapter: &Adapter,
+    args: &[OsString],
+    launch: &Launch,
+) -> (c_int, Option<loader::CapturedStderr>) {
     let table = CallbackTable {
         state: std::ptr::null_mut(),
         verify: callbacks::verify_callback,
@@ -225,37 +225,6 @@ fn run_role(args: &[OsString]) -> u8 {
         publish_instance: callbacks::publish_instance_callback,
         report_miss: callbacks::report_miss_callback,
     };
-    let pipes = RolePipes {
-        adapter,
-        table,
-        report_fd: std::env::var("CRABINARY_REPORT_FD")
-            .ok()
-            .and_then(|value| value.parse::<c_int>().ok())
-            .unwrap_or(-1),
-        unit_key,
-        lane: decision.lane,
-        restart: decision.restart.clone(),
-        forced: decision.forced,
-    };
-    let start = std::time::Instant::now();
-    let (code, capture) = invoke_role(args, decision.lane, &pipes);
-    let elapsed_micros = u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX);
-    let status = u8::try_from(code).unwrap_or(101);
-    finish_role(
-        args,
-        status,
-        elapsed_micros,
-        &pipes,
-        store_root.as_deref(),
-        capture,
-    )
-}
-
-fn invoke_role(
-    args: &[OsString],
-    lane: u8,
-    pipes: &RolePipes,
-) -> (c_int, Option<loader::CapturedStderr>) {
     let mut full_args = Vec::with_capacity(args.len() + 1);
     full_args.push(
         std::env::current_exe()
@@ -264,85 +233,13 @@ fn invoke_role(
             .unwrap_or_default(),
     );
     full_args.extend(args.iter().cloned());
-    let capture = if lane == 0 {
+    let capture = if launch.lane == 0 {
         loader::CapturedStderr::begin()
     } else {
         None
     };
-    let code = pipes
-        .adapter
-        .invoke(&full_args, lane, &pipes.table, pipes.report_fd);
+    let code = adapter.invoke(&full_args, launch.lane, &table, launch.report_fd);
     (code, capture)
-}
-
-fn discard_capture(capture: &mut Option<loader::CapturedStderr>) {
-    if let Some(captured) = capture.take() {
-        captured.discard();
-    }
-}
-
-fn flush_capture(capture: &mut Option<loader::CapturedStderr>) {
-    if let Some(captured) = capture.take() {
-        captured.flush();
-    }
-}
-
-fn handle_miss(
-    args: &[OsString],
-    pipes: &RolePipes,
-    store_root: Option<&Path>,
-    capability: &Capability,
-    sources: &[(PathBuf, Digest)],
-) -> u8 {
-    if pipes.forced || pipes.report_fd >= 0 {
-        let line = report::miss_line(capability, sources, pipes.unit_key);
-        let _ = report::write_report(pipes.report_fd, &line);
-        return 101;
-    }
-    if pipes.restart.is_some() {
-        return 101;
-    }
-    let store_failure = persist_miss(store_root, pipes.unit_key, capability, sources);
-    restart_child(args, capability, store_failure.as_deref())
-}
-
-fn finish_role(
-    args: &[OsString],
-    status: u8,
-    elapsed_micros: u64,
-    pipes: &RolePipes,
-    store_root: Option<&Path>,
-    mut capture: Option<loader::CapturedStderr>,
-) -> u8 {
-    let outcome = callbacks::outcome();
-    if outcome.error.is_some() || outcome.miss.is_some() {
-        discard_capture(&mut capture);
-    }
-    if let Some(error) = outcome.error {
-        eprintln!("crab: EffectFailed: {error}: check the effect receipt");
-        return 101;
-    }
-    if let Some((capability, sources)) = outcome.miss {
-        return handle_miss(args, pipes, store_root, &capability, &sources);
-    }
-    flush_capture(&mut capture);
-    if status == 0 && !pipes.forced {
-        let restart = pipes.restart.as_ref();
-        let store_failure = std::env::var("CRABINARY_STORE_FAILURE")
-            .ok()
-            .filter(|value| !value.is_empty());
-        if let Err(error) = receipts::record(
-            args,
-            pipes.lane,
-            elapsed_micros,
-            restart,
-            store_failure.as_deref(),
-        ) {
-            eprintln!("{}", receipts::diagnostic(&error));
-            return 101;
-        }
-    }
-    status
 }
 
 /// Runs the compiler role for `args` and returns its exit status.
