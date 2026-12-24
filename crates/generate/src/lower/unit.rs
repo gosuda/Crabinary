@@ -8,8 +8,8 @@ use receipt::capability::capability_for_generate_construct;
 
 use super::{Lowered, unsupported};
 use crate::record::{
-    CodeRecord, RelocKind, RelocationRecord, SectionKind, SectionRecord, SymbolKind, SymbolLinkage,
-    SymbolRecord,
+    CodeRecord, ObjectFormat, RelocKind, RelocationRecord, SectionKind, SectionRecord, SymbolKind,
+    SymbolLinkage, SymbolRecord,
 };
 
 const TEXT_ALIGN: u64 = 16;
@@ -32,7 +32,11 @@ fn linkage_of(body: &Body) -> SymbolLinkage {
 /// The code record of a static body from its allocation.
 ///
 /// A static with relocations and a thread-local static have no lowering yet.
-pub(super) fn static_record(body: &Body, data: StaticData) -> Lowered<CodeRecord> {
+pub(super) fn static_record(
+    body: &Body,
+    data: StaticData,
+    format: ObjectFormat,
+) -> Lowered<CodeRecord> {
     if data.thread_local {
         return Err(capability_for_generate_construct("thread-local"));
     }
@@ -52,7 +56,12 @@ pub(super) fn static_record(body: &Body, data: StaticData) -> Lowered<CodeRecord
         bytes: memory.bytes.clone(),
     };
     let symbol = defined_symbol(body, SymbolKind::Data, &section)?;
-    Ok(CodeRecord::new(vec![section], vec![symbol], Vec::new()))
+    Ok(CodeRecord::new(
+        format,
+        vec![section],
+        vec![symbol],
+        Vec::new(),
+    ))
 }
 
 /// The code record of a compiled function.
@@ -60,6 +69,7 @@ pub(super) fn function_record(
     body: &Body,
     func: &Function,
     compiled: &CompiledCode,
+    format: ObjectFormat,
 ) -> Lowered<CodeRecord> {
     let section = SectionRecord {
         name: section_name(body, ".text"),
@@ -80,7 +90,7 @@ pub(super) fn function_record(
             addend: reloc.addend,
         });
     }
-    Ok(CodeRecord::new(vec![section], symbols, relocations))
+    Ok(CodeRecord::new(format, vec![section], symbols, relocations))
 }
 
 fn section_name(body: &Body, default_name: &str) -> String {
@@ -133,13 +143,35 @@ fn symbol_index(symbols: &mut Vec<SymbolRecord>, name: &str) -> usize {
 }
 
 fn reloc_kind(reloc: Reloc) -> Lowered<RelocKind> {
-    Ok(match reloc {
-        Reloc::Abs4 => RelocKind::Abs4,
-        Reloc::Abs8 => RelocKind::Abs8,
-        Reloc::X86PCRel4 => RelocKind::PcRel4,
-        Reloc::X86CallPCRel4 => RelocKind::CallPcRel4,
-        Reloc::X86CallPLTRel4 => RelocKind::CallPltPcRel4,
-        Reloc::X86GOTPCRel4 => RelocKind::GotPcRel4,
-        _ => return Err(unsupported()),
-    })
+    common_reloc_kind(reloc)
+        .or_else(|| aarch64_reloc_kind(reloc))
+        .or_else(|| x86_reloc_kind(reloc))
+        .ok_or_else(unsupported)
+}
+
+fn common_reloc_kind(reloc: Reloc) -> Option<RelocKind> {
+    match reloc {
+        Reloc::Abs4 => Some(RelocKind::Abs4),
+        Reloc::Abs8 => Some(RelocKind::Abs8),
+        _ => None,
+    }
+}
+
+fn aarch64_reloc_kind(reloc: Reloc) -> Option<RelocKind> {
+    match reloc {
+        Reloc::Arm64Call => Some(RelocKind::Aarch64Call),
+        Reloc::Aarch64AdrGotPage21 => Some(RelocKind::Aarch64AdrGotPage21),
+        Reloc::Aarch64Ld64GotLo12Nc => Some(RelocKind::Aarch64Ld64GotLo12Nc),
+        _ => None,
+    }
+}
+
+fn x86_reloc_kind(reloc: Reloc) -> Option<RelocKind> {
+    match reloc {
+        Reloc::X86PCRel4 => Some(RelocKind::PcRel4),
+        Reloc::X86CallPCRel4 => Some(RelocKind::CallPcRel4),
+        Reloc::X86CallPLTRel4 => Some(RelocKind::CallPltPcRel4),
+        Reloc::X86GOTPCRel4 => Some(RelocKind::GotPcRel4),
+        _ => None,
+    }
 }

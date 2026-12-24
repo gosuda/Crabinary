@@ -3,13 +3,17 @@
 //! [`generate`] lowers one verified instance body with its call ABI records
 //! to a [`CodeRecord`]. It reads only its three arguments. A construct
 //! without a lowering returns `Err(capability)` naming the owning
-//! `generate.*` capability, never a panic.
+//! `generate.*` capability, never a panic. Object emission covers the
+//! little-endian 64-bit ELF rows; another object format is unsupported rather
+//! than emitted as ELF.
 
 #![forbid(unsafe_code)]
 
 mod abi;
 mod lower;
 mod record;
+#[cfg(test)]
+mod tests;
 
 use instance::abi::AbiRecords;
 use instance::key::Options;

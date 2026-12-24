@@ -93,6 +93,12 @@ pub struct SymbolRecord {
 /// The kind of one relocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RelocKind {
+    /// A 26-bit PC-relative `AArch64` call.
+    Aarch64Call,
+    /// The page of an `AArch64` global-offset-table entry.
+    Aarch64AdrGotPage21,
+    /// The low bits of an `AArch64` global-offset-table entry.
+    Aarch64Ld64GotLo12Nc,
     /// A 32-bit absolute address.
     Abs4,
     /// A 64-bit absolute address.
@@ -153,10 +159,20 @@ impl std::fmt::Display for RecordError {
 
 impl std::error::Error for RecordError {}
 
+/// The object shape selected by the compilation target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ObjectFormat {
+    /// 64-bit little-endian x86 ELF.
+    ElfX86_64,
+    /// 64-bit little-endian `AArch64` ELF.
+    ElfAarch64,
+}
+
 /// The relocatable machine code of one instance with its unwind rows, line
 /// rows and relocations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodeRecord {
+    format: ObjectFormat,
     sections: Vec<SectionRecord>,
     symbols: Vec<SymbolRecord>,
     relocations: Vec<RelocationRecord>,
@@ -164,11 +180,13 @@ pub struct CodeRecord {
 
 impl CodeRecord {
     pub(crate) fn new(
+        format: ObjectFormat,
         sections: Vec<SectionRecord>,
         symbols: Vec<SymbolRecord>,
         relocations: Vec<RelocationRecord>,
     ) -> CodeRecord {
         CodeRecord {
+            format,
             sections,
             symbols,
             relocations,
@@ -199,7 +217,11 @@ impl CodeRecord {
     ///
     /// A symbol, section or relocation is not accepted by the object writer.
     pub fn object(&self) -> Result<Object<'static>, RecordError> {
-        let mut object = Object::new(BinaryFormat::Elf, Architecture::X86_64, Endianness::Little);
+        let architecture = match self.format {
+            ObjectFormat::ElfX86_64 => Architecture::X86_64,
+            ObjectFormat::ElfAarch64 => Architecture::Aarch64,
+        };
+        let mut object = Object::new(BinaryFormat::Elf, architecture, Endianness::Little);
         object.flags = FileFlags::Elf {
             os_abi: elf::ELFOSABI_NONE,
             abi_version: 0,
@@ -349,6 +371,15 @@ fn object_reloc_flags(kind: RelocKind) -> RelocationFlags {
         RelocKind::Abs8 => generic(RelocationKind::Absolute, 64),
         RelocKind::PcRel4 => generic(RelocationKind::Relative, 32),
         RelocKind::GotPcRel4 => generic(RelocationKind::GotRelative, 32),
+        RelocKind::Aarch64Call => RelocationFlags::Elf {
+            r_type: elf::R_AARCH64_CALL26,
+        },
+        RelocKind::Aarch64AdrGotPage21 => RelocationFlags::Elf {
+            r_type: elf::R_AARCH64_ADR_GOT_PAGE,
+        },
+        RelocKind::Aarch64Ld64GotLo12Nc => RelocationFlags::Elf {
+            r_type: elf::R_AARCH64_LD64_GOT_LO12_NC,
+        },
         RelocKind::CallPcRel4 | RelocKind::CallPltPcRel4 => RelocationFlags::Generic {
             kind: if kind == RelocKind::CallPltPcRel4 {
                 RelocationKind::PltRelative
