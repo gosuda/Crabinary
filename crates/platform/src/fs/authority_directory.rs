@@ -40,6 +40,7 @@ fn state_directory_from(state: Option<&OsStr>, home: Option<&OsStr>) -> Option<P
     None
 }
 
+#[cfg(target_os = "linux")]
 fn present(value: Option<&OsStr>) -> Option<&OsStr> {
     value.filter(|value| !value.is_empty())
 }

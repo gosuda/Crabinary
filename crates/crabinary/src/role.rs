@@ -1,12 +1,19 @@
 //! Compiler role loading and execution.
 
+mod abi;
+
+#[cfg(unix)]
+pub mod loader;
+#[cfg(not(unix))]
+#[path = "role/loader_unsupported.rs"]
 pub mod loader;
 
 use std::ffi::{OsString, c_int, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use loader::{Adapter, CallbackTable, Reply};
+use abi::{CallbackTable, Reply};
+use loader::Adapter;
 
 extern "C" fn verify(
     _state: *mut c_void,
