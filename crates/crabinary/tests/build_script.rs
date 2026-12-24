@@ -124,12 +124,40 @@ fn clear_fixture(fixture: &Path) -> io::Result<()> {
     Ok(())
 }
 
+fn clear_stale_build_output(fixture: &Path) -> io::Result<()> {
+    let build = fixture.join("target/debug/build");
+    let entries = match fs::read_dir(&build) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let stale_paths: Vec<PathBuf> = entries
+        .map(|entry| entry.map(|entry| entry.path()))
+        .collect::<Result<Vec<_>, _>>()?
+        .into_iter()
+        .filter(|path| {
+            path.file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|name| name.starts_with("home-cache-probe-"))
+        })
+        .collect();
+    for path in stale_paths {
+        if path.is_dir() {
+            fs::remove_dir_all(&path)?;
+        } else {
+            fs::remove_file(&path)?;
+        }
+    }
+    Ok(())
+}
+
 fn write_fixture(root: &Path) -> io::Result<PathBuf> {
     let repository = repository()?;
     let fixture = root.join("home-cache");
     if fixture.exists() {
         clear_fixture(&fixture)?;
     }
+    clear_stale_build_output(&fixture)?;
     write_package(&repository, &fixture.join("crates/crabinary"))?;
     write_cargo_config(&repository, &fixture)?;
     copy_corpus(&repository, &fixture)?;

@@ -227,41 +227,31 @@ pub fn effective_grants<'a>(grants: &'a [Grant], revoked: &Revoked) -> Vec<&'a G
         .collect()
 }
 
-fn lookup_at(authority: &Path, grants: &[Grant]) -> Lookup {
-    if ensure_dir(authority).is_err() {
-        return unreadable();
-    }
-    let Ok(lock) = open_lock(authority) else {
-        return unreadable();
-    };
-    if lock.lock_shared().is_err() {
-        return unreadable();
-    }
-    read_ledger(authority, grants)
-}
-
-fn read_ledger(authority: &Path, grants: &[Grant]) -> Lookup {
+fn read_locked_ledger(authority: &Path) -> Option<(Revoked, Digest)> {
+    ensure_dir(authority).ok()?;
+    let lock = open_lock(authority).ok()?;
+    lock.lock_shared().ok()?;
     let ledger = authority.join("revocations");
     let bytes = match std::fs::read(&ledger) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Lookup {
-                effective: grants.to_vec(),
-                revocations_digest: Digest::of(b""),
-            };
-        }
-        Err(_) => return unreadable(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(_) => return None,
     };
-    let digest = Digest::of(&bytes);
-    match parse_ledger(&bytes) {
-        Ok(revoked) => Lookup {
-            effective: effective_grants(grants, &revoked)
-                .into_iter()
-                .cloned()
-                .collect(),
-            revocations_digest: digest,
-        },
-        Err(()) => unreadable(),
+    let revoked = parse_ledger(&bytes).ok()?;
+    let revocations_digest = Digest::of(&bytes);
+    Some((revoked, revocations_digest))
+}
+
+fn lookup_at(authority: &Path, grants: &[Grant]) -> Lookup {
+    let Some((revoked, revocations_digest)) = read_locked_ledger(authority) else {
+        return unreadable();
+    };
+    Lookup {
+        effective: effective_grants(grants, &revoked)
+            .into_iter()
+            .cloned()
+            .collect(),
+        revocations_digest,
     }
 }
 
@@ -309,18 +299,7 @@ pub(crate) fn revoked_with(authority: Option<&Path>) -> Option<Revoked> {
 }
 
 fn revoked_at(authority: &Path) -> Option<Revoked> {
-    ensure_dir(authority).ok()?;
-    let lock = open_lock(authority).ok()?;
-    lock.lock_shared().ok()?;
-    let ledger = authority.join("revocations");
-    let bytes = match std::fs::read(&ledger) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            return Some(Revoked::new());
-        }
-        Err(_) => return None,
-    };
-    parse_ledger(&bytes).ok()
+    read_locked_ledger(authority).map(|(revoked, _)| revoked)
 }
 
 #[cfg(test)]
