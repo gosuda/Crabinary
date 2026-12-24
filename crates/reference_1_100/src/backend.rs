@@ -20,6 +20,7 @@ extern crate rustc_structures;
 extern crate rustc_symbol_mangling;
 extern crate rustc_target;
 
+mod detect;
 mod module;
 mod shim;
 mod start;
@@ -111,7 +112,7 @@ fn codegen_value(args: &[String], key: &str) -> Option<String> {
     None
 }
 
-fn session_options(args: Vec<String>) -> crate::detect::SessionOptions {
+pub(super) fn session_options(args: Vec<String>) -> crate::detect::SessionOptions {
     let mut options = crate::detect::SessionOptions::from_args(args);
     options.panic_unwind = codegen_value(&options.args, "panic").as_deref() != Some("abort");
     options.debug_vars = false;
@@ -134,7 +135,7 @@ fn generation_options(args: &[String]) -> Options {
     }
 }
 
-fn pin_from_sysroot(sysroot: &Path) -> Pin {
+pub(super) fn pin_from_sysroot(sysroot: &Path) -> Pin {
     let output = Command::new(sysroot.join("bin/rustc"))
         .arg("-vV")
         .output()
@@ -161,7 +162,7 @@ fn product_target_config(sess: &EarlySession) -> TargetConfig {
     }
 }
 
-fn source_files(tcx: TyCtxt<'_>) -> Vec<String> {
+pub(super) fn source_files(tcx: TyCtxt<'_>) -> Vec<String> {
     tcx.sess
         .source_map()
         .files()
@@ -178,7 +179,7 @@ fn source_files(tcx: TyCtxt<'_>) -> Vec<String> {
 /// Every instance of the crate: the projected items plus the functions the
 /// reference backend synthesizes. Each instance is its own object, so a
 /// symbol local to a codegen unit must be visible to the other objects.
-fn crate_instances(tcx: TyCtxt<'_>, pin: Pin) -> Option<Vec<RawInstance>> {
+pub(super) fn crate_instances(tcx: TyCtxt<'_>, pin: Pin) -> Option<Vec<RawInstance>> {
     let mut instances = project_crate(tcx, pin).ok()?;
     for raw in &mut instances {
         if raw.body.linkage == Linkage::Internal {
@@ -327,5 +328,19 @@ impl AdapterCallbacks {
 impl rustc_driver::Callbacks for AdapterCallbacks {
     fn config(&mut self, config: &mut Config) {
         apply_config(self.kind, config, self.fns, self.args.clone());
+    }
+
+    fn after_analysis(
+        &mut self,
+        _compiler: &rustc_interface::interface::Compiler,
+        tcx: TyCtxt<'_>,
+    ) -> rustc_driver::Compilation {
+        if self.kind == BackendKind::Reference
+            && detect::forced_candidate()
+            && detect::reference(tcx, &self.args, self.fns)
+        {
+            return rustc_driver::Compilation::Stop;
+        }
+        rustc_driver::Compilation::Continue
     }
 }

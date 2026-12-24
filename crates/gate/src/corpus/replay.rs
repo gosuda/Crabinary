@@ -7,25 +7,27 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::Command;
 use std::time::Duration;
 
 use receipt::canonical;
-use serde::Deserialize;
+use receipt::capability::Capability;
 
-use super::order::{dependency_order, identity};
+use super::detect::missed;
+use super::order::identity;
 use super::output::Build;
 use super::package::Package;
-use super::record::{self, Invocation, RECORD_DIR};
+use super::record::{Invocation, RECORD_DIR};
+use super::recording::{record_build, refused};
 use super::run::{Attempts, CaseRun, Tools, unpack};
 use crate::failure::Failure;
 use crate::generate::comment::{Comment, comment};
 use crate::generate::execution::{CONTROL, PROXY};
-use crate::generate::process::{Scratch, outcome, run, run_within};
+use crate::generate::process::{Scratch, outcome, run};
 use crate::run::{Lane, Outcome, OutcomeKind};
 
 /// The limit of the one reference build of a crate case.
-const REFERENCE_LIMIT: Duration = Duration::from_secs(600);
+pub(super) const REFERENCE_LIMIT: Duration = Duration::from_secs(600);
 /// Variables of the recorded environment that belong to Cargo's own run.
 const RECORDING: [&str; 4] = ["CARGO_MAKEFLAGS", "MAKEFLAGS", "RUSTC_WRAPPER", RECORD_DIR];
 
@@ -167,34 +169,12 @@ fn emits_code(args: &[OsString]) -> bool {
         .any(|kind| !matches!(kind, "metadata" | "dep-info"))
 }
 
-#[derive(Deserialize)]
-struct Miss {
-    capability: String,
-}
-
-#[derive(Deserialize)]
-struct MissLine {
-    miss: Miss,
-}
-
-/// The difference of a role that did not end with success.
-fn refused(unit: &str, output: &Output) -> Outcome {
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let miss = stderr
-        .lines()
-        .find_map(|line| sonic_rs::from_str::<MissLine>(line).ok());
-    let detail = miss.map_or_else(
-        || output.status.to_string(),
-        |line| format!("miss {}", line.miss.capability),
-    );
-    outcome(
-        output.status,
-        Lane::ProductCode,
-        format!("{unit}: {detail}"),
-    )
-}
-
-fn role_command(replay: &Replay<'_>, invocation: &Invocation, args: &[OsString]) -> Command {
+fn role_command(
+    replay: &Replay<'_>,
+    invocation: &Invocation,
+    args: &[OsString],
+    lane: &str,
+) -> Command {
     let mut command = Command::new(replay.forced.role);
     let redirected = invocation
         .env
@@ -210,7 +190,7 @@ fn role_command(replay: &Replay<'_>, invocation: &Invocation, args: &[OsString])
     }
     command
         .env("CRABINARY_ROLE", "compiler")
-        .env("CRABINARY_FORCE_LANE", "ProductCode")
+        .env("CRABINARY_FORCE_LANE", lane)
         .env("CRABINARY_CANDIDATE_FD", "0");
     command
 }
@@ -227,7 +207,7 @@ fn unit(
         .unwrap_or_default()
         .to_string_lossy();
     let args = arguments(replay, &invocation.args, own);
-    let mut command = role_command(replay, invocation, &args);
+    let mut command = role_command(replay, invocation, &args, "ProductCode");
     let output = run(&mut command, Some(replay.forced.line))?;
     if !output.status.success() {
         return Ok(Some(refused(&name, &output)));
@@ -240,6 +220,26 @@ fn unit(
     Ok(None)
 }
 
+/// Replays one unit into `own` in the reference lane. A returned capability is
+/// the one that the unit misses.
+fn detected(
+    replay: &Replay<'_>,
+    invocation: &Invocation,
+    own: &Path,
+) -> Result<Option<Capability>, Failure> {
+    let args = arguments(replay, &invocation.args, own);
+    let mut command = role_command(replay, invocation, &args, "ReferenceCode");
+    let output = run(&mut command, Some(replay.forced.line))?;
+    if output.status.success() {
+        return Ok(None);
+    }
+    missed(&output).map(Some).ok_or_else(|| {
+        let name = invocation.value("--crate-name").unwrap_or_default();
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        Failure::tool(format!("{}: {}: {stderr}", name.display(), output.status))
+    })
+}
+
 fn out_dir(invocation: &Invocation) -> Result<PathBuf, Failure> {
     invocation
         .value("--out-dir")
@@ -248,12 +248,13 @@ fn out_dir(invocation: &Invocation) -> Result<PathBuf, Failure> {
 }
 
 /// Replays every recorded unit in order, each into its own directory below
-/// `root`.
-fn replay_units(
+/// `root`, until `step` returns what ends the replay.
+fn replay_units<T>(
     forced: &Forced<'_>,
     invocations: &[Invocation],
     root: &Path,
-) -> Result<Result<Files, Outcome>, Failure> {
+    step: fn(&Replay<'_>, &Invocation, &Path) -> Result<Option<T>, Failure>,
+) -> Result<Result<Files, T>, Failure> {
     let references = invocations
         .iter()
         .map(out_dir)
@@ -266,12 +267,24 @@ fn replay_units(
     for (index, invocation) in invocations.iter().enumerate() {
         let own = root.join(index.to_string());
         std::fs::create_dir_all(&own).map_err(|error| Failure::at(&own, error))?;
-        if let Some(difference) = unit(&replay, invocation, &own)? {
-            return Ok(Err(difference));
+        if let Some(end) = step(&replay, invocation, &own)? {
+            return Ok(Err(end));
         }
         replay.files.record(&out_dir(invocation)?, own)?;
     }
     Ok(Ok(replay.files))
+}
+
+/// Replays every recorded unit in the reference lane with the candidate record
+/// `line` and returns the first capability that a unit misses.
+pub(super) fn detect_units(
+    forced: &Forced<'_>,
+    invocations: &[Invocation],
+    root: &Path,
+    line: &[u8],
+) -> Result<Option<Capability>, Failure> {
+    let forced = Forced { line, ..*forced };
+    Ok(replay_units(&forced, invocations, root, detected)?.err())
 }
 
 /// Points each executable of `build` at its replayed output, so that no
@@ -304,43 +317,8 @@ fn observed(lane: Lane, run: &CaseRun) -> Result<Outcome, Failure> {
     })
 }
 
-/// The build that pinned Cargo reports.
-fn built(command: &mut Command) -> Result<Build, Failure> {
-    let compiled = run_within(command, None, REFERENCE_LIMIT)?;
-    if !compiled.status.success() {
-        return Err(Failure::tool(format!(
-            "the reference build fails: {}",
-            String::from_utf8_lossy(&compiled.stderr)
-        )));
-    }
-    Build::parse(&String::from_utf8_lossy(&compiled.stdout))
-}
-
-/// Builds the package with pinned Cargo and records its compile invocations.
-fn record_build(
-    tools: &Tools,
-    package: &Package,
-    scratch: &Path,
-) -> Result<(Build, Vec<Invocation>), Failure> {
-    let records = scratch.join("records");
-    std::fs::create_dir_all(&records).map_err(|error| Failure::at(&records, error))?;
-    let recorder = scratch.join("record.sh");
-    record::install(&recorder)?;
-    let mut command = tools.cargo_test(package, scratch)?;
-    command
-        .args(["-j", "1"])
-        .env("RUSTC_WRAPPER", &recorder)
-        .env(RECORD_DIR, &records)
-        .env("CARGO_INCREMENTAL", "0");
-    for name in CONTROL.iter().chain(&["CARGO_MAKEFLAGS", "MAKEFLAGS"]) {
-        command.env_remove(name);
-    }
-    let build = built(&mut command)?;
-    Ok((build, dependency_order(record::invocations(&records)?)?))
-}
-
 /// One unpacked case and its recorded reference build.
-struct Recorded {
+pub(super) struct Recorded {
     tools: Tools,
     scratch: Scratch,
     package: Package,
@@ -350,7 +328,11 @@ struct Recorded {
 
 /// Unpacks the case and records its reference build. The corpus directory is
 /// canonical, because Cargo resolves the vendor path from the package root.
-fn recorded(forced: &Forced<'_>, archive: &Path, lock: &Path) -> Result<Recorded, Failure> {
+pub(super) fn recorded(
+    forced: &Forced<'_>,
+    archive: &Path,
+    lock: &Path,
+) -> Result<Recorded, Failure> {
     let directory = forced
         .corpus
         .canonicalize()
@@ -369,6 +351,15 @@ fn recorded(forced: &Forced<'_>, archive: &Path, lock: &Path) -> Result<Recorded
 }
 
 impl Recorded {
+    pub(super) fn invocations(&self) -> &[Invocation] {
+        &self.invocations
+    }
+
+    /// The directory `name` of the case for the outputs of one replay.
+    pub(super) fn replay_root(&self, name: &str) -> PathBuf {
+        self.scratch.0.join(name)
+    }
+
     /// The test run of `self.build` below `target`, observed for `lane`.
     fn tested(&self, target: &str, lane: Lane) -> Result<Outcome, Failure> {
         let target = self.scratch.0.join(target);
@@ -388,8 +379,8 @@ pub(crate) fn crate_pair(
 ) -> Result<(Outcome, Outcome), Failure> {
     let mut unpacked = recorded(forced, archive, lock)?;
     let reference = unpacked.tested("target", Lane::ReferenceCode)?;
-    let root = unpacked.scratch.0.join("replay");
-    let candidate = match replay_units(forced, &unpacked.invocations, &root)? {
+    let root = unpacked.replay_root("replay");
+    let candidate = match replay_units(forced, unpacked.invocations(), &root, unit)? {
         Ok(files) => {
             redirect(&files, &mut unpacked.build)?;
             unpacked.tested("replay", Lane::ProductCode)?

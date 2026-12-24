@@ -248,3 +248,7 @@ The built `crab build --offline` on a scratch policy fixture with all four wrapp
 ## Adapter export preflight (task 8)
 
 On 2026-12-24 `scripts/build_adapter` exited 0 and produced `target/adapter/reference_1_100.so`. `nm -D --defined-only --extern-only target/adapter/reference_1_100.so` printed `0000000000016990 T crabinary_adapter_v1`. The 64-character SHA-256 digest of `target/adapter/reference_1_100.so` is `1492f918aa38f00127efeade9dee9aba806f53cbb1259bf5afcbf97723c8bf95`.
+
+## Crate capability detection (task 17)
+
+On 2026-12-24 `target/debug/gate corpus detect crates/gate/corpus/manifest.json` exited 1 with `gate: case crates/affinitypool-0.8.0.crate: generate.unknown` and detection stopped without editing the manifest.

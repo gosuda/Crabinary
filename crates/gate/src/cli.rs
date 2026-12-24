@@ -12,7 +12,8 @@ const USAGE: &str = "usage: gate run [--no-promote | --verify-authority] [--resu
 <manifest> <stage>.<capability> | gate reconcile [--withdraw-only] [--verify-authority] \
 [<stage>.<capability> ...] | gate scan floor|manifests [<root>] \
 | gate measure compare|record <stage>|rebaseline <stage> ... \
-| gate corpus reference <manifest> <set> | gate docs \
+| gate corpus reference <manifest> <set> | gate corpus detect [--write] <manifest> \
+| gate docs \
 | gate fault <case-slug> [<state>] | gate test-row";
 
 pub(crate) fn dispatch(args: &[String]) -> Result<(), Failure> {
@@ -33,6 +34,14 @@ fn corpus_command(args: &[String]) -> Result<(), Failure> {
     match args {
         [action, manifest, set] if action == "reference" => {
             corpus::reference(Path::new(manifest), set)
+        }
+        [action, manifest] if action == "detect" && !manifest.starts_with('-') => {
+            corpus::verify_capabilities(Path::new(manifest))
+        }
+        [action, flag, manifest]
+            if action == "detect" && flag == "--write" && !manifest.starts_with('-') =>
+        {
+            corpus::update_capabilities(Path::new(manifest))
         }
         _ => Err(Failure::tool(USAGE)),
     }

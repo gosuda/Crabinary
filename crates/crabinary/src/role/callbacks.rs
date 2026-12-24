@@ -337,6 +337,10 @@ pub(crate) extern "C" fn report_miss_callback(
         let Some(state_value) = guard.as_mut() else {
             return 2;
         };
+        if state_value.allowed.contains(&capability) {
+            drop(guard);
+            return 1;
+        }
         if state_value.miss.is_none() {
             state_value.miss = Some(capability);
             state_value.sources = sources_of_files(&sources);

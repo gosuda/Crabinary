@@ -11,7 +11,7 @@ use rustc_span::fatal_error::FatalError;
 
 use crate::entry::{CallbackFns, invoke_callback};
 
-pub(super) fn raise_miss(fns: CallbackFns, capability: &str, sources: &[String]) -> ! {
+pub(super) fn miss_request(capability: &str, sources: &[String]) -> Vec<u8> {
     let mut request = Vec::new();
     push_text(&mut request, capability);
     request.extend_from_slice(
@@ -22,6 +22,11 @@ pub(super) fn raise_miss(fns: CallbackFns, capability: &str, sources: &[String])
     for source in sources {
         push_text(&mut request, source);
     }
+    request
+}
+
+pub(super) fn raise_miss(fns: CallbackFns, capability: &str, sources: &[String]) -> ! {
+    let request = miss_request(capability, sources);
     let _ = invoke_callback(fns.report_miss, &request);
     FatalError.raise()
 }
