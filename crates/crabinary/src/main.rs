@@ -60,6 +60,12 @@ fn run(args: &[OsString]) -> io::Result<u8> {
                 return foreign_target(pin, args, target);
             }
             let target = explicit.unwrap_or_else(|| platform::host::HOST_TRIPLE.to_owned());
+            if !platform::readiness::target_stdlib_present(
+                &platform::host::pin_directory(),
+                &target,
+            ) {
+                return target_standard_library_missing(pin, args, &target);
+            }
             let policy = policy_snapshot(pin, &target);
             cargo::run(args, policy.as_deref())
         }
@@ -79,6 +85,19 @@ fn foreign_target(pin: Pin, args: &[OsString], target: &str) -> io::Result<u8> {
         eprint!(
             "crab: ForeignTarget: {} is outside the compilation-target matrix: use a target triple of the D61 matrix\n{line}",
             cli::escaped(target)
+        );
+        101
+    })
+}
+
+/// The pre-effect typed error of a matrix target without standard-library evidence.
+fn target_standard_library_missing(pin: Pin, args: &[OsString], target: &str) -> io::Result<u8> {
+    let command = args[0].to_string_lossy();
+    receipt_line(&command, &args[1..], pin).map(|line| {
+        eprint!(
+            "crab: TargetPrerequisiteMissing: {} is missing target standard library: install rust-std for {} in the pinned toolchain\n{line}",
+            cli::escaped(target),
+            cli::escaped(target),
         );
         101
     })

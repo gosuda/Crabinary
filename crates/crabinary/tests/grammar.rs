@@ -23,6 +23,26 @@ fn crab(args: &[&str], cwd: &Path) -> io::Result<Output> {
         .output()
 }
 
+fn write_executable(path: &Path, text: &str) -> io::Result<()> {
+    fs::write(path, text)?;
+    let mut permissions = fs::metadata(path)?.permissions();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        permissions.set_mode(0o755);
+    }
+    fs::set_permissions(path, permissions)
+}
+
+fn fake_cargo(cwd: &Path, variable: &str) -> io::Result<PathBuf> {
+    let cargo = cwd.join("cargo");
+    write_executable(
+        &cargo,
+        &format!("#!/bin/sh\nprintf started > \"${variable}\"\n"),
+    )?;
+    Ok(cargo)
+}
+
 fn canonical_by_jq(json: &str) -> io::Result<String> {
     let mut jq = Command::new("jq")
         .args(["-jcS", "."])
@@ -103,18 +123,7 @@ fn every_refusal_prints_its_diagnostic_and_one_receipt_and_writes_no_file() -> i
 fn check_a_foreign_target_is_refused_before_cargo_starts() -> io::Result<()> {
     let cwd = empty_directory("foreign-target")?;
     let marker = cwd.join("cargo-started");
-    let cargo = cwd.join("cargo");
-    fs::write(
-        &cargo,
-        "#!/bin/sh\nprintf started > \"$FOREIGN_TARGET_MARKER\"\n",
-    )?;
-    let mut permissions = fs::metadata(&cargo)?.permissions();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        permissions.set_mode(0o755);
-    }
-    fs::set_permissions(&cargo, permissions)?;
+    let cargo = fake_cargo(&cwd, "FOREIGN_TARGET_MARKER")?;
 
     let output = Command::new(env!("CARGO_BIN_EXE_crab"))
         .args(["build", "--target", "riscv64gc-unknown-linux-gnu"])
@@ -142,6 +151,71 @@ fn check_a_foreign_target_is_refused_before_cargo_starts() -> io::Result<()> {
 #[test]
 fn a_foreign_target_is_refused_before_cargo_starts() -> io::Result<()> {
     check_a_foreign_target_is_refused_before_cargo_starts()
+}
+
+fn check_a_matrix_target_without_standard_library_is_refused_before_cargo_starts() -> io::Result<()>
+{
+    let cwd = empty_directory("missing-target-std")?;
+    let rustup = cwd.join("rustup");
+    fs::create_dir_all(rustup.join("toolchains/1.100.1-x86_64-unknown-linux-gnu/lib/rustlib"))?;
+    let marker = cwd.join("cargo-started");
+    let cargo = fake_cargo(&cwd, "TARGET_STD_MARKER")?;
+
+    let output = Command::new(env!("CARGO_BIN_EXE_crab"))
+        .args(["check", "--target", "aarch64-unknown-linux-gnu"])
+        .current_dir(&cwd)
+        .env("CARGO", &cargo)
+        .env("RUSTUP_HOME", &rustup)
+        .env("TARGET_STD_MARKER", &marker)
+        .output()?;
+
+    assert_eq!(output.status.code(), Some(101));
+    assert_eq!(output.stdout, b"");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let receipt = stderr
+        .strip_prefix(
+            "crab: TargetPrerequisiteMissing: aarch64-unknown-linux-gnu is missing target standard library: install rust-std for aarch64-unknown-linux-gnu in the pinned toolchain\n",
+        )
+        .and_then(|rest| rest.strip_suffix('\n'))
+        .ok_or_else(|| io::Error::other(format!("unexpected stderr: {stderr}")))?;
+    assert!(!receipt.contains('\n'), "{stderr}");
+    assert_eq!(canonical_by_jq(receipt)?, receipt, "{stderr}");
+    assert!(!marker.exists());
+    Ok(())
+}
+
+#[test]
+fn a_matrix_target_without_standard_library_is_refused_before_cargo_starts() -> io::Result<()> {
+    check_a_matrix_target_without_standard_library_is_refused_before_cargo_starts()
+}
+
+fn check_a_matrix_target_with_standard_library_reaches_cargo() -> io::Result<()> {
+    let cwd = empty_directory("present-target-std")?;
+    let rustup = cwd.join("rustup");
+    let library = rustup.join(
+        "toolchains/1.100.1-x86_64-unknown-linux-gnu/lib/rustlib/aarch64-unknown-linux-gnu/lib",
+    );
+    fs::create_dir_all(&library)?;
+    fs::write(library.join("libstd-readiness.rlib"), b"std")?;
+    let marker = cwd.join("cargo-started");
+    let cargo = fake_cargo(&cwd, "TARGET_STD_MARKER")?;
+
+    let output = Command::new(env!("CARGO_BIN_EXE_crab"))
+        .args(["check", "--target", "aarch64-unknown-linux-gnu"])
+        .current_dir(&cwd)
+        .env("CARGO", &cargo)
+        .env("RUSTUP_HOME", &rustup)
+        .env("TARGET_STD_MARKER", &marker)
+        .output()?;
+
+    assert_eq!(output.status.code(), Some(0));
+    assert_eq!(fs::read(&marker)?, b"started");
+    Ok(())
+}
+
+#[test]
+fn a_matrix_target_with_standard_library_reaches_cargo() -> io::Result<()> {
+    check_a_matrix_target_with_standard_library_reaches_cargo()
 }
 
 fn check_the_receipt_pin_is_the_digest_of_the_pinned_rustc_version() -> io::Result<()> {
