@@ -276,14 +276,14 @@ struct CommittedTable {
 
 /// The binding of the row in the private copy of the committed table (D40).
 /// Only a capability with such a row is qualified in verification.
-fn committed_binding(request: &Request<'_>) -> Result<Binding, Failure> {
+fn committed_binding(request: &Request<'_>, target: &str) -> Result<Binding, Failure> {
     let path = reconcile::private_table(request.root)?;
     let table: CommittedTable =
         canonical::from_slice(&read(&path)?).map_err(|error| Failure::at(&path, error))?;
     table
         .rows
         .into_iter()
-        .find(|row| row.capability == request.capability)
+        .find(|row| row.capability == request.capability && row.binding.target() == target)
         .map(|row| row.binding)
         .ok_or_else(|| {
             let name = String::from(request.capability.clone());
@@ -291,13 +291,13 @@ fn committed_binding(request: &Request<'_>) -> Result<Binding, Failure> {
         })
 }
 
-fn pass(request: &Request<'_>, prepared: &Prepared, pin: Pin) -> Result<GatePass, Failure> {
-    let mut gate = Gate::open(
-        request.capability.clone(),
-        pin,
-        &prepared.corpus,
-        BOOTSTRAP_TARGET,
-    );
+fn pass(
+    request: &Request<'_>,
+    prepared: &Prepared,
+    pin: Pin,
+    target: &str,
+) -> Result<GatePass, Failure> {
+    let mut gate = Gate::open(request.capability.clone(), pin, &prepared.corpus, target);
     let differences = differences(&prepared.pairs);
     let closed = if differences.is_empty() {
         for pair in &prepared.pairs {
@@ -337,14 +337,14 @@ fn write_scratch_table(
     prepared: &Prepared,
     pin: Pin,
 ) -> Result<(), Failure> {
-    let table = pass(request, prepared, pin)?.table()?;
+    let table = pass(request, prepared, pin, BOOTSTRAP_TARGET)?.table()?;
     let path = prepared.directory.join(SCRATCH_TABLE);
     std::fs::write(&path, table).map_err(|error| Failure::at(&path, error))
 }
 
 fn verify_authority(request: &Request<'_>, prepared: &Prepared, pin: Pin) -> Result<(), Failure> {
-    let committed = committed_binding(request)?;
-    if *pass(request, prepared, pin)?.binding() != committed {
+    let committed = committed_binding(request, BOOTSTRAP_TARGET)?;
+    if *pass(request, prepared, pin, BOOTSTRAP_TARGET)?.binding() != committed {
         return Err(Failure::finding(
             "the committed grant row differs from the gate pass",
         ));
