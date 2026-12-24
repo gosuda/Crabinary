@@ -142,6 +142,29 @@ jobs:
     timeout-minutes: 10
     env:
       CRABINARY_HOST_CLASS: "depot-ubuntu-24.04"
+      COMPILATION_TARGETS: >-
+        i686-pc-windows-msvc
+        x86_64-pc-windows-msvc
+        aarch64-pc-windows-msvc
+        x86_64-apple-darwin
+        aarch64-apple-darwin
+        i686-unknown-linux-gnu
+        x86_64-unknown-linux-gnu
+        armv7-unknown-linux-gnueabihf
+        aarch64-unknown-linux-gnu
+        i686-linux-android
+        x86_64-linux-android
+        armv7-linux-androideabi
+        aarch64-linux-android
+        x86_64-apple-ios
+        aarch64-apple-ios
+        aarch64-apple-ios-sim
+        wasm32-unknown-unknown
+        wasm32-unknown-emscripten
+        wasm32-wasip1
+        wasm32-wasip1-threads
+        wasm32-wasip2
+        wasm32-wasip3
     outputs:
       adapter_digest: "${{ steps.adapter_digest.outputs.adapter_digest }}"
     steps:
@@ -196,13 +219,15 @@ jobs:
           rustup toolchain install --no-update --no-self-update
           host=$(rustc --print host-tuple)
           cargo fetch --locked --target "$host"
+          for target in $COMPILATION_TARGETS; do
+            rustup target add "$target"
+          done
           for target in \
             aarch64-unknown-linux-gnu \
             x86_64-apple-darwin \
             aarch64-apple-darwin \
             x86_64-pc-windows-msvc \
             aarch64-pc-windows-msvc; do
-            rustup target add "$target"
             cargo fetch --locked --target "$target"
           done
       - name: "Offline namespace check"
@@ -242,7 +267,7 @@ jobs:
             echo "typecheck $target"
             CRABINARY_ADAPTER_PATH="$adapter" scripts/offline cargo check --workspace --exclude reference_1_100 --target "$target" --locked --offline
           done
-      - name: "AArch64 Linux check through crab"
+      - name: "Compilation-target checks through crab"
         timeout-minutes: 2
         run: |
           set -eu
@@ -256,15 +281,18 @@ jobs:
           printf '[package]\nname = "crossprobe"\nversion = "0.1.0"\nedition = "2021"\n' > "$fixture/Cargo.toml"
           printf 'pub fn value() -> u64 { 42 }\n' > "$fixture/src/lib.rs"
           cd "$fixture"
-          env CARGO="$sysroot/bin/cargo" "$repo/scripts/offline" "$repo/target/debug/crab" check --target aarch64-unknown-linux-gnu
           artifacts="$fixture/artifacts"
-          target_output=target/aarch64-unknown-linux-gnu/debug
-          [ -d "$target_output" ] || { echo "failed: no AArch64 target output" >&2; exit 1; }
-          find "$target_output" -type f -name 'libcrossprobe-*.rmeta' -print > "$artifacts"
-          [ -s "$artifacts" ] || { echo "failed: no AArch64 metadata artifact" >&2; exit 1; }
-          while IFS= read -r artifact; do
-            [ -s "$artifact" ] || { echo "failed: empty AArch64 metadata artifact" >&2; exit 1; }
-          done < "$artifacts"
+          for target in $COMPILATION_TARGETS; do
+            echo "crab check $target"
+            env CARGO="$sysroot/bin/cargo" "$repo/scripts/offline" "$repo/target/debug/crab" check --target "$target"
+            target_output="target/$target/debug"
+            [ -d "$target_output" ] || { echo "failed: no $target target output" >&2; exit 1; }
+            find "$target_output" -type f -name 'libcrossprobe-*.rmeta' -print > "$artifacts"
+            [ -s "$artifacts" ] || { echo "failed: no $target metadata artifact" >&2; exit 1; }
+            while IFS= read -r artifact; do
+              [ -s "$artifact" ] || { echo "failed: empty $target metadata artifact" >&2; exit 1; }
+            done < "$artifacts"
+          done
       - name: "Read adapter digest"
         id: adapter_digest
         run: |
