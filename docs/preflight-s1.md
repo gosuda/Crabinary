@@ -252,3 +252,11 @@ On 2026-12-24 `scripts/build_adapter` exited 0 and produced `target/adapter/refe
 ## Crate capability detection (task 17)
 
 On 2026-12-24 `target/debug/gate corpus detect crates/gate/corpus/manifest.json` exited 1 with `gate: case crates/affinitypool-0.8.0.crate: generate.unknown` and detection stopped without editing the manifest.
+
+`target/debug/gate run --no-promote --results /tmp/gf1 /tmp/gf-corpus/manifest.json generate.core` exited 2 after 40 s with `gate: generate.core: /tmp/gate-generated-1609242-0-ProductCode-1: no object of the forced launch`.
+
+The scratch corpus was shaped with symlinks to the corpus children, one crate case `crates/cfg-if-1.0.1.crate` plus twenty generated seeds, and `population/generate.core.json` naming the 21 cases.
+
+The output named no capability and left no diagnostic file. The same lane succeeded on `crates/gate/cases/quickstart` (exit 0, `Finished dev profile` in 14 s).
+
+Open question: which unit of that crate set ends without an object, and why?
