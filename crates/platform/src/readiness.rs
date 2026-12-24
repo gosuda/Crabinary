@@ -36,9 +36,14 @@ pub fn pinned_rustc_version_state(pin: &Path) -> PinVersionState {
     }
 }
 
-/// Line 1 of `tool --version` from one operating-system search path.
+/// Line 1 of `tool --version` from the host executable search path.
 #[must_use]
-pub fn tool_version_line_in_path(tool: &str, search_path: &OsStr) -> Option<String> {
+pub fn tool_version_line(tool: &str) -> Option<String> {
+    let search_path = std::env::var_os("PATH")?;
+    tool_version_line_in_path(tool, &search_path)
+}
+
+fn tool_version_line_in_path(tool: &str, search_path: &OsStr) -> Option<String> {
     let program = crate::artifact::executable_in_path(tool, search_path)?;
     successful_first_line(&program, "--version")
 }
