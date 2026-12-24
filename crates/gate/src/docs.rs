@@ -1,7 +1,6 @@
 //! `gate docs`: the generated blocks equal the executable output.
 
 use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -177,7 +176,7 @@ fn create_fixture(env: &FixtureEnv) -> Result<(), Failure> {
     }
 
     create(&env.root)?;
-    let _ = fs::set_permissions(&env.root, fs::Permissions::from_mode(0o700));
+    let _ = platform::fs::make_directory_private(&env.root);
     for dir in [&env.home, &env.state, &env.cache, &env.store] {
         create(dir)?;
     }

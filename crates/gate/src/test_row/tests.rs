@@ -1,5 +1,4 @@
 use super::*;
-use std::os::unix::fs::PermissionsExt;
 
 #[test]
 fn a_passing_executable_passes() {
@@ -74,9 +73,7 @@ fn fixture(behavior: &str) -> (crate::fixture::Scratch, String) {
     let scratch = crate::fixture::Scratch::new();
     let script = scratch.path().join("fake-test");
     std::fs::write(&script, script_source(behavior)).unwrap();
-    let mut permissions = std::fs::metadata(&script).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&script, permissions).unwrap();
+    platform::fs::mark_executable(&script).unwrap();
     scratch.write(
         "Cargo.toml",
         "[package]\nname = \"fake\"\nversion = \"0.1.0\"\n[workspace]\n",
@@ -161,9 +158,7 @@ fn write_executable(directory: &std::path::Path) -> std::path::PathBuf {
     std::fs::create_dir_all(directory).unwrap();
     let script = directory.join("fake-test");
     std::fs::write(&script, script_source("environment")).unwrap();
-    let mut permissions = std::fs::metadata(&script).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&script, permissions).unwrap();
+    platform::fs::mark_executable(&script).unwrap();
     script
 }
 

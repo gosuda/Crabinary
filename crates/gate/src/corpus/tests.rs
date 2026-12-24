@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -169,9 +168,7 @@ fn counting_executable() -> (crate::fixture::Scratch, super::output::Executable)
         "counting-test",
         "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--list\" ]; then printf 'flaky: test\\n'; exit 0; fi\ndone\ncount_file=\"$(dirname \"$0\")/count\"\ncount=0\n[ -f \"$count_file\" ] && count=$(cat \"$count_file\")\ncount=$((count + 1))\nprintf %s \"$count\" > \"$count_file\"\nif [ \"$count\" -eq 1 ]; then echo 'test flaky ... FAILED'; exit 101; fi\necho 'test flaky ... ok'\nexit 0\n",
     );
-    let mut permissions = std::fs::metadata(&script).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(&script, permissions).unwrap();
+    platform::fs::mark_executable(&script).unwrap();
     let messages = format!(
         r#"{{"reason":"compiler-artifact","package_id":"a","target":{{"name":"counting","kind":["test"]}},"profile":{{"test":true}},"executable":"{}"}}"#,
         script.display()
