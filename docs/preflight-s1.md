@@ -259,4 +259,6 @@ The scratch corpus was shaped with symlinks to the corpus children, one crate ca
 
 The output named no capability and left no diagnostic file. The same lane succeeded on `crates/gate/cases/quickstart` (exit 0, `Finished dev profile` in 14 s).
 
-Open question: which unit of that crate set ends without an object, and why?
+The measured cause is that `CRABINARY_FORCE_LANE=ProductCode target/debug/crab build --manifest-path crates/gate/cases/drop_order/Cargo.toml --offline --target-dir /tmp/do-prod-target` exited 0, and its unit receipt `target/crabinary/receipts/68a05a…json` names `ReferenceCode`, so the forced attempt was answered by the reference lane and emitted no product object.
+
+The consequence is that `crates/crabinary/grants.json` is `{"rows":[]}` and `crates/crabinary/src/role/lane.rs:151-155` returns the `generate.unwind` miss for every `panic=unwind` unit without that grant, so a product object needs the S1 task 18 grant rows before any forced lane can produce one.
