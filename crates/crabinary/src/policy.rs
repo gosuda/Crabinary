@@ -1,6 +1,7 @@
 //! The request policy value (D51).
 
 use std::collections::BTreeMap;
+use std::path::Path;
 
 use receipt::canonical;
 use receipt::digest::Digest;
@@ -8,12 +9,16 @@ use receipt::grant::Grant;
 
 /// Computes the policy value: the SHA-256 digest of the canonical JSON
 /// object with sorted keys `adapter`, `forced_lane`, `generator`,
-/// `grants` and `revocations` (D51).
+/// `grants` and `revocations` (D51). `authority` is the host-selected
+/// revocation-authority directory; `None` records `unresolved`.
 ///
 /// # Errors
 ///
 /// The canonical JSON object cannot be written.
-pub fn compute(grants: &[Grant]) -> Result<String, canonical::CanonicalError> {
+pub fn compute(
+    authority: Option<&Path>,
+    grants: &[Grant],
+) -> Result<String, canonical::CanonicalError> {
     let forced_lane = std::env::var("CRABINARY_FORCE_LANE")
         .ok()
         .filter(|value| !value.is_empty())
@@ -25,7 +30,9 @@ pub fn compute(grants: &[Grant]) -> Result<String, canonical::CanonicalError> {
         ("grants", Digest::of(crate::GRANTS).to_hex()),
         (
             "revocations",
-            receipt::revoke::lookup(grants).revocations_digest.to_hex(),
+            receipt::revoke::lookup_in(authority, grants)
+                .revocations_digest
+                .to_hex(),
         ),
     ]);
     let bytes = canonical::to_vec(&object)?;

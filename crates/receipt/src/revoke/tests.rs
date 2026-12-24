@@ -1,5 +1,5 @@
 use super::{
-    Revoked, effective_grants, ensure_dir, failure, lookup_at, lookup_with, parse_ledger, revoke_at,
+    Revoked, effective_grants, ensure_dir, failure, lookup_at, lookup_in, parse_ledger, revoke_in,
 };
 use crate::capability::{Capability, Owner};
 use crate::digest::Digest;
@@ -101,12 +101,15 @@ fn check_malformed_ledger() {
     }
 }
 
-fn check_unresolved_authority() {
+fn check_unresolved_authority_closes_the_ledger() {
     let binding = binding(1);
     let grants = grants_for(&["generate.core"], &binding);
-    let found = lookup_with(None, &grants);
+    let found = lookup_in(None, &grants);
     assert_eq!(found.effective.len(), 0);
     assert_eq!(found.revocations_digest, Digest::of(b"unresolved"));
+    let cap: Capability = "generate.core".parse().unwrap();
+    let error = revoke_in(None, &cap, &binding).unwrap_err();
+    assert_eq!((error.operation, error.path), ("create", PathBuf::new()));
 }
 
 fn check_revoke_removes_exactly_one() {
@@ -114,7 +117,7 @@ fn check_revoke_removes_exactly_one() {
     let binding = binding(1);
     let grants = grants_for(&["generate.core", "lint.style"], &binding);
     let cap: Capability = "lint.style".parse().unwrap();
-    revoke_at(&authority, &cap, &binding).unwrap();
+    revoke_in(Some(&authority), &cap, &binding).unwrap();
     let bytes = std::fs::read(authority.join("revocations")).unwrap();
     assert_eq!(bytes.last(), Some(&b'\n'));
     assert_eq!(bytes, line("lint.style", &binding));
@@ -133,7 +136,7 @@ fn check_epoch_mismatch_stays() {
     let authority = temp_authority("epoch");
     let grants = grants_for(&["generate.core"], &binding(2));
     let cap: Capability = "generate.core".parse().unwrap();
-    revoke_at(&authority, &cap, &binding(1)).unwrap();
+    revoke_in(Some(&authority), &cap, &binding(1)).unwrap();
     let found = lookup_at(&authority, &grants);
     assert_eq!(found.effective.len(), 1);
 }
@@ -150,7 +153,7 @@ fn check_target_mismatch_stays() {
     );
     let grants = grants_for(&["generate.core"], &aarch64);
     let cap: Capability = "generate.core".parse().unwrap();
-    revoke_at(&authority, &cap, &binding(1)).unwrap();
+    revoke_in(Some(&authority), &cap, &binding(1)).unwrap();
     let found = lookup_at(&authority, &grants);
     assert_eq!(found.effective.len(), 1);
 }
@@ -233,7 +236,7 @@ fn check_create_failure() {
     std::fs::write(&parent, b"x").unwrap();
     let authority = parent.join("authority");
     let cap: Capability = "generate.core".parse().unwrap();
-    let error = revoke_at(&authority, &cap, &binding(1)).unwrap_err();
+    let error = revoke_in(Some(&authority), &cap, &binding(1)).unwrap_err();
     assert_eq!(error.operation, "create");
     assert_eq!(error.path, authority);
     assert_eq!(failure(&authority, "append").operation, "append");
@@ -243,12 +246,12 @@ fn check_append_failure_releases_lock() {
     let authority = temp_authority("appendfail");
     let binding = binding(1);
     let cap: Capability = "generate.core".parse().unwrap();
-    revoke_at(&authority, &cap, &binding).unwrap();
+    revoke_in(Some(&authority), &cap, &binding).unwrap();
     let ledger = authority.join("revocations");
     let mut permissions = std::fs::metadata(&ledger).unwrap().permissions();
     permissions.set_mode(0o444);
     std::fs::set_permissions(&ledger, permissions).unwrap();
-    let error = revoke_at(&authority, &cap, &binding).unwrap_err();
+    let error = revoke_in(Some(&authority), &cap, &binding).unwrap_err();
     assert_eq!(error.operation, "append");
     assert_eq!(error.path, ledger);
     std::fs::set_permissions(&ledger, std::fs::Permissions::from_mode(0o600)).unwrap();
@@ -278,7 +281,7 @@ fn child_revoke() -> Option<()> {
         .ok()?
         .parse()
         .ok()?;
-    revoke_at(&authority, &cap, &binding(1)).ok()?;
+    revoke_in(Some(&authority), &cap, &binding(1)).ok()?;
     Some(())
 }
 
@@ -323,8 +326,8 @@ fn malformed_ledger_is_unreadable() {
 }
 
 #[test]
-fn unresolved_authority_gives_no_grant() {
-    check_unresolved_authority();
+fn unresolved_authority_closes_the_ledger() {
+    check_unresolved_authority_closes_the_ledger();
 }
 
 #[test]

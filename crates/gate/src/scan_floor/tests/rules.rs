@@ -4,7 +4,7 @@ use crate::scan_floor::names::seeds;
 
 const RECEIPT: &str = "crates/receipt/src/lib.rs";
 
-const SEEDS: [(&str, &str, &str); 22] = [
+const SEEDS: [(&str, &str, &str); 24] = [
     ("unsafe", RECEIPT, "fn f() { unsafe { g() } }\n"),
     ("ignore", RECEIPT, "#[ignore]\nfn f() {}\n"),
     ("proptest-config", RECEIPT, seeds::CASE_LITERAL),
@@ -79,9 +79,19 @@ const SEEDS: [(&str, &str, &str); 22] = [
         RECEIPT,
         "fn f() { std::env::var(\"XDG_CACHE_HOME\"); }\n",
     ),
+    (
+        "authority-directory",
+        RECEIPT,
+        "fn f() { std::env::var_os(\"XDG_STATE_HOME\"); }\n",
+    ),
+    (
+        "authority-directory",
+        RECEIPT,
+        "fn f() { std::env::var(\"XDG_STATE_HOME\"); }\n",
+    ),
 ];
 
-const PERMITTED: [(&str, &str); 17] = [
+const PERMITTED: [(&str, &str); 18] = [
     (
         RECEIPT,
         "#[cfg(test)]\nmod tests { fn f() { Grant::parse(t, p, e); CandidateView::new(a); } }\n",
@@ -140,6 +150,10 @@ const PERMITTED: [(&str, &str); 17] = [
     (
         RECEIPT,
         "fn f(command: &mut Command) { command.env(\"XDG_CACHE_HOME\", \"fixture\"); }\n",
+    ),
+    (
+        "crates/platform/src/fs/authority_directory.rs",
+        "fn f() { std::env::var_os(\"XDG_STATE_HOME\"); }\n",
     ),
 ];
 
