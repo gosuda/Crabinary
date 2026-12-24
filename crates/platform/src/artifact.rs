@@ -77,6 +77,12 @@ pub fn executable_name(stem: &str) -> String {
     }
 }
 
+/// The executable path of `tool` inside the `bin` directory of one toolchain root.
+#[must_use]
+pub fn toolchain_executable(root: &Path, tool: &str) -> PathBuf {
+    root.join("bin").join(executable_name(tool))
+}
+
 /// Whether metadata names an executable regular file on this host.
 #[must_use]
 pub fn is_executable(metadata: &std::fs::Metadata) -> bool {
@@ -238,6 +244,24 @@ mod tests {
         assert_eq!(
             dynamic_library_fallback_dirs_in(Some(Path::new("/home/user"))),
             Vec::<PathBuf>::new()
+        );
+    }
+
+    #[test]
+    fn toolchain_executables_use_host_executable_names() {
+        check_toolchain_executables_use_host_executable_names();
+    }
+
+    fn check_toolchain_executables_use_host_executable_names() {
+        #[cfg(not(windows))]
+        assert_eq!(
+            toolchain_executable(Path::new("/pin"), "cargo"),
+            Path::new("/pin/bin/cargo")
+        );
+        #[cfg(windows)]
+        assert_eq!(
+            toolchain_executable(Path::new("/pin"), "cargo"),
+            Path::new("/pin/bin/cargo.exe")
         );
     }
 

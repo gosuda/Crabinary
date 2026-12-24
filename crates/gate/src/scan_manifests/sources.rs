@@ -178,22 +178,27 @@ enum MetadataOutcome {
 /// The non-workspace package keys of pinned offline `cargo metadata`.
 fn metadata_inventory(root: &Path) -> Result<MetadataOutcome, Failure> {
     let toolchain = crate::pin::toolchain()?;
-    let output = Command::new(toolchain.join("bin/cargo"))
-        .args([
-            "metadata",
-            "--locked",
-            "--offline",
-            "--format-version",
-            "1",
-            "--all-features",
-        ])
-        .current_dir(root)
-        .env("CARGO_NET_OFFLINE", "true")
-        .env("RUSTC", toolchain.join("bin/rustc"))
-        .env("CARGO_BUILD_RUSTC_WRAPPER", "/usr/bin/env")
-        .env("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "/usr/bin/env")
-        .output()
-        .map_err(|error| Failure::tool(format!("cargo metadata: {error}")))?;
+    let output = Command::new(platform::artifact::toolchain_executable(
+        &toolchain, "cargo",
+    ))
+    .args([
+        "metadata",
+        "--locked",
+        "--offline",
+        "--format-version",
+        "1",
+        "--all-features",
+    ])
+    .current_dir(root)
+    .env("CARGO_NET_OFFLINE", "true")
+    .env(
+        "RUSTC",
+        platform::artifact::toolchain_executable(&toolchain, "rustc"),
+    )
+    .env("CARGO_BUILD_RUSTC_WRAPPER", "/usr/bin/env")
+    .env("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "/usr/bin/env")
+    .output()
+    .map_err(|error| Failure::tool(format!("cargo metadata: {error}")))?;
     if !output.status.success() {
         let text = String::from_utf8_lossy(&output.stderr);
         let detail = text

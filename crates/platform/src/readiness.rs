@@ -6,7 +6,7 @@ use std::process::Command;
 
 use crate::artifact::{
     DYNAMIC_LIBRARY_EXTENSION, executable_name, pinned_driver_prefix, target_dir,
-    target_library_dir,
+    target_library_dir, toolchain_executable,
 };
 
 /// The comparison state of the pinned compiler and its channel manifest.
@@ -26,7 +26,7 @@ pub fn pinned_rustc_version_state(pin: &Path) -> PinVersionState {
     let Some(expected) = manifest_rustc_version(pin) else {
         return PinVersionState::Missing;
     };
-    let rustc = pin.join("bin").join(executable_name("rustc"));
+    let rustc = toolchain_executable(pin, "rustc");
     match successful_first_line(&rustc, "-vV") {
         None => PinVersionState::Missing,
         Some(line) if line.strip_prefix("rustc ") == Some(expected.as_str()) => {
