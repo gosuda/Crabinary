@@ -4,7 +4,7 @@ use crate::scan_floor::names::seeds;
 
 const RECEIPT: &str = "crates/receipt/src/lib.rs";
 
-const SEEDS: [(&str, &str, &str); 18] = [
+const SEEDS: [(&str, &str, &str); 19] = [
     ("unsafe", RECEIPT, "fn f() { unsafe { g() } }\n"),
     ("ignore", RECEIPT, "#[ignore]\nfn f() {}\n"),
     ("proptest-config", RECEIPT, seeds::CASE_LITERAL),
@@ -59,9 +59,14 @@ const SEEDS: [(&str, &str, &str); 18] = [
         RECEIPT,
         "fn f() { std::env::temp_dir(); }\n",
     ),
+    (
+        "current-executable",
+        RECEIPT,
+        "fn f() { std::env::current_exe(); }\n",
+    ),
 ];
 
-const PERMITTED: [(&str, &str); 10] = [
+const PERMITTED: [(&str, &str); 12] = [
     (
         RECEIPT,
         "#[cfg(test)]\nmod tests { fn f() { Grant::parse(t, p, e); CandidateView::new(a); } }\n",
@@ -92,6 +97,14 @@ const PERMITTED: [(&str, &str); 10] = [
     (
         RECEIPT,
         "#[cfg(test)]\nmod tests { fn f() { use std::env::temp_dir; temp_dir(); } }\n",
+    ),
+    (
+        "crates/platform/src/process.rs",
+        "fn f() { std::env::current_exe(); }\n",
+    ),
+    (
+        RECEIPT,
+        "#[cfg(test)]\nmod tests { fn f() { use std::env::current_exe; current_exe(); } }\n",
     ),
 ];
 

@@ -115,7 +115,7 @@ fn needs_reexec() -> bool {
 }
 
 fn reexec(args: &[OsString]) -> u8 {
-    let Ok(exe) = std::env::current_exe() else {
+    let Ok(exe) = platform::process::current_executable() else {
         return 101;
     };
     let mut command = std::process::Command::new(&exe);
@@ -173,7 +173,7 @@ pub fn run(args: &[OsString]) -> u8 {
         .unwrap_or(-1);
     let mut full_args = Vec::with_capacity(args.len() + 1);
     full_args.push(
-        std::env::current_exe()
+        platform::process::current_executable()
             .ok()
             .and_then(|path| path.file_name().map(std::ffi::OsStr::to_os_string))
             .unwrap_or_default(),
