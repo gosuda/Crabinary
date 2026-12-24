@@ -43,7 +43,7 @@ pub(super) fn apply(executables: &mut [Executable]) -> Result<(), Failure> {
         }
         let package = packages.get(&exe.manifest).ok_or_else(tool)?;
         let mut env = vec![(
-            "LD_LIBRARY_PATH".to_owned(),
+            platform::artifact::DYNAMIC_LIBRARY_PATH_VARIABLE.to_owned(),
             search_path(exe, &sysroot, &package.target)?,
         )];
         env.extend(exe.script_env.iter().map(|(k, v)| (k.clone(), v.into())));
@@ -88,7 +88,8 @@ pub(super) fn search_path(
         &artifact_root,
         &dependencies,
         &platform::artifact::target_library_dir(sysroot, receipt::grant::BOOTSTRAP_TARGET),
-        std::env::var_os("LD_LIBRARY_PATH").as_deref(),
+        std::env::var_os(platform::artifact::DYNAMIC_LIBRARY_PATH_VARIABLE).as_deref(),
+        platform::artifact::dynamic_library_fallback_dirs(),
     );
     cargo_compat::join_paths(&paths)
 }

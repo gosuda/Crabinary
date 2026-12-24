@@ -157,7 +157,7 @@ impl Tools {
             &build,
             &scratch.join("target"),
             &platform::artifact::target_library_dir(&self.pin, receipt::grant::BOOTSTRAP_TARGET),
-            std::env::var_os("LD_LIBRARY_PATH").as_deref(),
+            std::env::var_os(platform::artifact::DYNAMIC_LIBRARY_PATH_VARIABLE).as_deref(),
         )?;
         let libraries = crate::cargo_compat::join_paths(&libraries)?;
         for executable in build.executables.iter().filter(|found| found.test) {
@@ -187,7 +187,7 @@ impl Tools {
             command
                 .current_dir(&package.root)
                 .envs(env.iter().map(|(name, value)| (name, value)))
-                .env("LD_LIBRARY_PATH", libraries);
+                .env(platform::artifact::DYNAMIC_LIBRARY_PATH_VARIABLE, libraries);
             command
         };
         let target = &executable.target;
