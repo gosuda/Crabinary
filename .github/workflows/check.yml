@@ -267,7 +267,7 @@ jobs:
             echo "typecheck $target"
             CRABINARY_ADAPTER_PATH="$adapter" scripts/offline cargo check --workspace --exclude reference_1_100 --target "$target" --locked --offline
           done
-      - name: "Compilation-target checks and Wasm builds through crab"
+      - name: "Compilation-target evidence through crab"
         timeout-minutes: 2
         run: |
           set -eu
@@ -303,6 +303,18 @@ jobs:
             magic=$(od -An -tx1 -N4 "$binary" | tr -d ' ')
             [ "$magic" = "0061736d" ] || { echo "failed: invalid $target Wasm binary" >&2; exit 1; }
           done
+          echo "crab run x86_64-unknown-linux-gnu"
+          run_output="$fixture/run-output"
+          if env CARGO="$sysroot/bin/cargo" "$repo/scripts/offline" "$repo/target/debug/crab" run --target x86_64-unknown-linux-gnu >"$run_output" 2>&1; then
+            cat "$run_output"
+          else
+            cat "$run_output" >&2
+            echo "failed: native Linux target run" >&2
+            exit 1
+          fi
+          executable=target/x86_64-unknown-linux-gnu/debug/crossprobe
+          [ -x "$executable" ] || { echo "failed: no native Linux target executable" >&2; exit 1; }
+          grep -q '^ok$' "$run_output" || { echo "failed: native Linux target run output" >&2; exit 1; }
       - name: "Read adapter digest"
         id: adapter_digest
         run: |
