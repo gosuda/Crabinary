@@ -63,11 +63,7 @@ pub(crate) fn search_paths(
     paths.push(artifact_root.to_path_buf());
     paths.extend(dependency_outputs.iter().cloned());
     paths.push(sysroot_target_libdir.to_path_buf());
-    let inherited: Vec<PathBuf> = inherited
-        .map(std::env::split_paths)
-        .into_iter()
-        .flatten()
-        .collect();
+    let inherited: Vec<PathBuf> = inherited.map_or_default(platform::artifact::search_path_entries);
     let inherited_empty = inherited.is_empty();
     if inherited.starts_with(&paths) {
         inherited
