@@ -1,5 +1,3 @@
-use std::os::unix::fs::PermissionsExt as _;
-
 use super::names::planted;
 use super::scan;
 use super::tests::{advance, append, clean, code, rules};
@@ -14,9 +12,7 @@ fn write_executable(tree: &Scratch, name: &str, marker: &str) {
         ),
     );
     let path = tree.path().join(name);
-    let mut permissions = std::fs::metadata(&path).unwrap().permissions();
-    permissions.set_mode(0o755);
-    std::fs::set_permissions(path, permissions).unwrap();
+    platform::fs::mark_executable(&path).unwrap();
 }
 
 #[test]

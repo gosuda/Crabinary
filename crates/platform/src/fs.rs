@@ -3,6 +3,76 @@
 use std::io;
 use std::path::Path;
 
+/// Marks `path` executable on this host.
+///
+/// Unix hosts add execute permission without changing read or write permission.
+/// Hosts without executable mode bits verify that `path` exists and otherwise
+/// do nothing.
+///
+/// # Errors
+///
+/// Returns the host error when `path` or its permissions cannot be inspected or
+/// changed.
+#[cfg(unix)]
+pub fn mark_executable(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let mut permissions = std::fs::metadata(path)?.permissions();
+    permissions.set_mode(permissions.mode() | 0o111);
+    std::fs::set_permissions(path, permissions)
+}
+
+/// Marks `path` executable on this host.
+///
+/// Unix hosts add execute permission without changing read or write permission.
+/// Hosts without executable mode bits verify that `path` exists and otherwise
+/// do nothing.
+///
+/// # Errors
+///
+/// Returns the host error when `path` cannot be inspected.
+#[cfg(not(unix))]
+pub fn mark_executable(path: &Path) -> io::Result<()> {
+    std::fs::metadata(path).map(|_| ())
+}
+
+/// Restricts the directory `path` to its owner on this host.
+///
+/// # Errors
+///
+/// Returns `InvalidInput` when `path` is not a directory, `Unsupported` on a
+/// host with no owner-only directory implementation, or the host error when
+/// permissions cannot be inspected or changed.
+#[cfg(unix)]
+pub fn make_directory_private(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let metadata = std::fs::metadata(path)?;
+    if !metadata.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "not a directory",
+        ));
+    }
+    let mut permissions = metadata.permissions();
+    permissions.set_mode(0o700);
+    std::fs::set_permissions(path, permissions)
+}
+
+/// Restricts the directory `path` to its owner on this host.
+///
+/// # Errors
+///
+/// Returns `Unsupported` on a host with no owner-only directory implementation.
+#[cfg(not(unix))]
+pub fn make_directory_private(path: &Path) -> io::Result<()> {
+    let _ = path;
+    Err(io::Error::new(
+        io::ErrorKind::Unsupported,
+        "unsupported host operation",
+    ))
+}
+
 #[cfg(unix)]
 /// Creates the symbolic link `link` referring to `original`.
 ///
@@ -39,7 +109,7 @@ mod tests {
     use std::path::PathBuf;
 
     #[cfg(unix)]
-    use super::symlink;
+    use super::{make_directory_private, mark_executable, symlink};
 
     #[cfg(unix)]
     #[test]
@@ -104,5 +174,78 @@ mod tests {
         let _ = std::fs::remove_dir_all(&root);
         assert_eq!(target, PathBuf::from("target"));
         assert_eq!(bytes, b"target");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn marking_an_executable_preserves_read_and_write_permissions() {
+        check_marking_an_executable_preserves_read_and_write_permissions();
+    }
+
+    #[cfg(unix)]
+    fn check_marking_an_executable_preserves_read_and_write_permissions() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "platform-executable-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let script = root.join("script");
+        std::fs::write(
+            &script,
+            "#!/bin/sh
+exit 0
+",
+        )
+        .unwrap();
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+        mark_executable(&script).unwrap();
+
+        let mode = script.metadata().unwrap().permissions().mode();
+        let output = std::process::Command::new(&script).status().unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(mode & 0o111, 0o111);
+        assert_eq!(mode & 0o666, 0o600);
+        assert!(output.success());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_private_directory_removes_group_and_other_access() {
+        check_a_private_directory_removes_group_and_other_access();
+    }
+
+    #[cfg(unix)]
+    fn check_a_private_directory_removes_group_and_other_access() {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "platform-private-directory-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(root.join("inside"), b"inside").unwrap();
+
+        make_directory_private(&root).unwrap();
+
+        let mode = root.metadata().unwrap().permissions().mode();
+        let bytes = std::fs::read(root.join("inside")).unwrap();
+        let file_error = make_directory_private(&root.join("inside")).unwrap_err();
+        let _ = std::fs::remove_dir_all(&root);
+        assert_eq!(mode & 0o700, 0o700);
+        assert_eq!(mode & 0o077, 0);
+        assert_eq!(bytes, b"inside");
+        assert_eq!(file_error.kind(), std::io::ErrorKind::InvalidInput);
     }
 }
