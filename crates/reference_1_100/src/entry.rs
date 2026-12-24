@@ -97,13 +97,18 @@ pub unsafe extern "C" fn crabinary_adapter_v1(
     let Some(kind) = crate::backend::BackendKind::from_lane_byte(context.lane) else {
         return 101;
     };
+    let Some(callback_fns) = callback_table.functions() else {
+        return 101;
+    };
     let mut compiler_args = Vec::with_capacity(strings.len() - 1);
     compiler_args.push(strings[0].clone());
     compiler_args.extend(strings.iter().skip(2).cloned());
     append_sysroot(&mut compiler_args);
+    let analysis_arguments = compiler_args.clone();
     let result = std::panic::catch_unwind(|| {
         rustc_driver::catch_with_exit_code(|| {
-            let mut callbacks = crate::backend::AdapterCallbacks::new(kind, callback_table);
+            let mut callbacks =
+                crate::backend::AdapterCallbacks::new(kind, callback_fns, analysis_arguments);
             rustc_driver::run_compiler(&compiler_args, &mut callbacks);
         })
     });
@@ -156,6 +161,66 @@ impl CallbackTable {
             && self.publish_instance.is_some()
             && self.report_miss.is_some()
     }
+
+    /// Copy the callback functions from this table, if every callback is present.
+    #[must_use]
+    pub fn functions(&self) -> Option<CallbackFns> {
+        Some(CallbackFns {
+            verify: self.verify?,
+            generate: self.generate?,
+            read_instance: self.read_instance?,
+            publish_instance: self.publish_instance?,
+            report_miss: self.report_miss?,
+        })
+    }
+}
+
+/// The callback functions copied from a validated callback table.
+#[derive(Clone, Copy, Debug)]
+pub struct CallbackFns {
+    /// Callback used to verify a request.
+    pub verify: Callback,
+    /// Callback used to generate a reply.
+    pub generate: Callback,
+    /// Callback used to read an instance.
+    pub read_instance: Callback,
+    /// Callback used to publish an instance.
+    pub publish_instance: Callback,
+    /// Callback used to report a miss.
+    pub report_miss: Callback,
+}
+
+/// Invoke a callback with a null state and copy its reply bytes.
+///
+/// Returns the bytes in the reply reported by the callback on success.
+///
+/// # Errors
+///
+/// Returns the callback's nonzero status as an error, or `101` if the callback
+/// reports a nonzero reply length with a null reply pointer.
+pub fn invoke_callback(callback: Callback, request: &[u8]) -> Result<Vec<u8>, i32> {
+    let mut reply = Reply {
+        ptr: std::ptr::null(),
+        len: 0,
+    };
+    let status = callback(
+        std::ptr::null_mut(),
+        request.as_ptr(),
+        request.len(),
+        &raw mut reply,
+    );
+    if status != 0 {
+        return Err(status);
+    }
+    if reply.len == 0 {
+        return Ok(Vec::new());
+    }
+    if reply.ptr.is_null() {
+        return Err(101);
+    }
+    // SAFETY: the callback reported `reply.len` bytes at `reply.ptr`.
+    let bytes = unsafe { std::slice::from_raw_parts(reply.ptr, reply.len) };
+    Ok(bytes.to_vec())
 }
 
 /// The entry context placed in memory by the role.
