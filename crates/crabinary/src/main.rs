@@ -51,8 +51,14 @@ fn run(args: &[OsString]) -> io::Result<u8> {
         }
         cli::Invocation::Doctor => doctor(pin),
         cli::Invocation::Cargo => {
-            let target = cargo::explicit_compilation_target(args)
-                .unwrap_or_else(|| platform::host::HOST_TRIPLE.to_owned());
+            let explicit = cargo::explicit_compilation_target(args);
+            if let Some(target) = explicit
+                .as_deref()
+                .filter(|target| !cargo::matrix_row(target))
+            {
+                return foreign_target(pin, args, target);
+            }
+            let target = explicit.unwrap_or_else(|| platform::host::HOST_TRIPLE.to_owned());
             let policy = policy_snapshot(pin, &target);
             cargo::run(args, policy.as_deref())
         }
@@ -63,6 +69,18 @@ fn run(args: &[OsString]) -> io::Result<u8> {
             })
         }
     }
+}
+
+/// The pre-effect refusal of a compilation target outside the D61 matrix.
+fn foreign_target(pin: Pin, args: &[OsString], target: &str) -> io::Result<u8> {
+    let command = args[0].to_string_lossy();
+    receipt_line(&command, &args[1..], pin).map(|line| {
+        eprint!(
+            "crab: ForeignTarget: {} is outside the compilation-target matrix: use a target triple of the D61 matrix\n{line}",
+            cli::escaped(target)
+        );
+        101
+    })
 }
 
 /// The expected bindings from the rows that `build.rs` generated.
