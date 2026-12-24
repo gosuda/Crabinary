@@ -24,11 +24,10 @@ use instance::layout::{Layout, Repr, Scalar};
 use instance::mir::{Place, Rvalue, Statement, StatementKind};
 use instance::record::InstanceBody;
 use receipt::capability::{Capability, capability_for_generate_construct};
+use target_lexicon::{Aarch64Architecture, Architecture, BinaryFormat, PointerWidth, Triple};
 
 use crate::abi::CallSignature;
-use crate::record::CodeRecord;
-
-const TRIPLE: &str = "x86_64-unknown-linux-gnu";
+use crate::record::{CodeRecord, ObjectFormat};
 
 /// The result of a lowering step: the capability that owns the construct.
 pub(crate) type Lowered<T> = Result<T, Capability>;
@@ -78,19 +77,40 @@ pub(crate) fn generate(
     if options.debug_lines {
         return Err(capability_for_generate_construct("line-info"));
     }
+    let target = compilation_target(&body)?;
     match &body.kind {
-        BodyKind::Static(data) => unit::static_record(&body, *data),
+        BodyKind::Static(data) => unit::static_record(&body, *data, target.format),
         BodyKind::Function(code) | BodyKind::Shim(code) => {
-            let isa = target_isa(&body, options)?;
-            compile(&body, code, abis, &*isa)
+            let isa = target_isa(&body, &target.triple, options)?;
+            compile(&body, code, abis, &*isa, target.format)
         }
     }
 }
 
-fn target_isa(body: &Body, options: Options) -> Lowered<Arc<dyn TargetIsa>> {
-    if body.target.triple != TRIPLE {
+struct CompilationTarget {
+    triple: Triple,
+    format: ObjectFormat,
+}
+
+fn compilation_target(body: &Body) -> Lowered<CompilationTarget> {
+    let triple = body
+        .target
+        .triple
+        .parse::<Triple>()
+        .map_err(|_| unsupported())?;
+    if triple.binary_format != BinaryFormat::Elf || triple.pointer_width() != Ok(PointerWidth::U64)
+    {
         return Err(unsupported());
     }
+    let format = match triple.architecture {
+        Architecture::X86_64 => ObjectFormat::ElfX86_64,
+        Architecture::Aarch64(Aarch64Architecture::Aarch64) => ObjectFormat::ElfAarch64,
+        _ => return Err(unsupported()),
+    };
+    Ok(CompilationTarget { triple, format })
+}
+
+fn target_isa(body: &Body, triple: &Triple, options: Options) -> Lowered<Arc<dyn TargetIsa>> {
     let mut flags = settings::builder();
     let values = [
         ("opt_level", options.opt_level.name().to_string()),
@@ -101,13 +121,19 @@ fn target_isa(body: &Body, options: Options) -> Lowered<Arc<dyn TargetIsa>> {
     for (name, value) in values {
         flags.set(name, &value).map_err(|_| unsupported())?;
     }
-    isa::lookup_by_name(TRIPLE)
+    isa::lookup(triple.clone())
         .map_err(|_| unsupported())?
         .finish(settings::Flags::new(flags))
         .map_err(|_| unsupported())
 }
 
-fn compile(body: &Body, code: &Code, abis: AbiRecords, isa: &dyn TargetIsa) -> Lowered<CodeRecord> {
+fn compile(
+    body: &Body,
+    code: &Code,
+    abis: AbiRecords,
+    isa: &dyn TargetIsa,
+    format: ObjectFormat,
+) -> Lowered<CodeRecord> {
     let record = abis.get(code.abi).ok_or_else(unsupported)?;
     let signature = crate::abi::lower(record, &body.layouts)?;
     let mut func =
@@ -132,7 +158,7 @@ fn compile(body: &Body, code: &Code, abis: AbiRecords, isa: &dyn TargetIsa) -> L
         .compile(isa, &mut ControlPlane::default())
         .map_err(|_| unsupported())?;
     let compiled = context.compiled_code().ok_or_else(unsupported)?;
-    unit::function_record(body, &context.func, compiled)
+    unit::function_record(body, &context.func, compiled, format)
 }
 
 impl Lowerer<'_> {
