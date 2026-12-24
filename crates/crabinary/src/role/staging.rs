@@ -39,6 +39,26 @@ impl Staging {
         }
     }
 
+    /// Starts from `none(args)`, forcing `save-temps` unless the arguments
+    /// already set it.
+    pub(super) fn forced(args: &[OsString]) -> Staging {
+        let mut staging = Staging::none(args);
+        let sets_save_temps = args.iter().any(|arg| {
+            matches!(
+                arg.to_str(),
+                Some("save-temps" | "-Csave-temps" | "--codegen=save-temps")
+            )
+        }) || args.windows(2).any(|pair| {
+            matches!(pair[0].to_str(), Some("-C" | "--codegen"))
+                && pair[1].to_str() == Some("save-temps")
+        });
+        if !sets_save_temps {
+            staging.args.push(OsString::from("-C"));
+            staging.args.push(OsString::from("save-temps"));
+        }
+        staging
+    }
+
     /// Creates the private directories and rewrites the output arguments.
     pub(super) fn new(args: &[OsString]) -> io::Result<Staging> {
         let mut staging = Staging {
@@ -224,7 +244,7 @@ fn directory_outputs(args: &[OsString], found: &mut BTreeSet<PathBuf>) -> Result
         let file = entry.file_name();
         let file = file.to_string_lossy();
         let owned = file.starts_with(&stem) || file.starts_with(&library);
-        if owned && entry.path().is_file() {
+        if owned && !file.ends_with(".rcgu.o") && entry.path().is_file() {
             found.insert(entry.path());
         }
     }

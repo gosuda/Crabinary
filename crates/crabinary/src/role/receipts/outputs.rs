@@ -163,7 +163,9 @@ fn out_dir_outputs(args: &[OsString], cwd: &Path, name: &str) -> Result<Vec<Path
         .filter(|path| {
             path.file_name()
                 .map(|file| file.to_string_lossy().into_owned())
-                .is_some_and(|file| is_unit_output(&file, name, &lib_prefix))
+                .is_some_and(|file| {
+                    is_unit_output(&file, name, &lib_prefix) && !file.ends_with(".rcgu.o")
+                })
         })
         .collect())
 }

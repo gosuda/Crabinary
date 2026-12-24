@@ -157,6 +157,8 @@ fn report_descriptor() -> c_int {
 fn stage(args: &[OsString], launch: &Launch) -> std::io::Result<Staging> {
     if launch.lane == 0 && !launch.forced && launch.report_fd < 0 {
         Staging::new(args)
+    } else if launch.forced {
+        Ok(Staging::forced(args))
     } else {
         Ok(Staging::none(args))
     }
