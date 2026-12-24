@@ -1,4 +1,4 @@
-//! Host process inspection, isolation and termination primitives.
+//! Host process inspection, isolation, termination, descriptor-path and execution primitives.
 
 use std::collections::BTreeMap;
 use std::io;
@@ -8,9 +8,11 @@ use std::path::PathBuf;
 use std::process::Command;
 
 mod deadline;
+mod descriptor;
 mod exit;
 
 pub use deadline::command_with_deadline;
+pub use descriptor::descriptor_path;
 pub use exit::{ExitKind, exit_code, exit_kind};
 
 /// A host process identifier.

@@ -4,7 +4,6 @@
 use std::ffi::{CString, c_char, c_int, c_void};
 use std::fs::{self, File};
 use std::io::{Read as _, Write as _};
-use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
 
 use receipt::digest::Digest;
@@ -181,9 +180,8 @@ fn verify_and_load(path: &Path) -> Result<Entry, LoadError> {
 }
 
 fn load_from_file(file: &File) -> Result<Entry, LoadError> {
-    let fd = file.as_raw_fd();
-    let path = format!("/proc/self/fd/{fd}");
-    let name = CString::new(path).map_err(|_| LoadError::AdapterDamaged)?;
+    let path = platform::process::descriptor_path(file).map_err(|_| LoadError::AdapterDamaged)?;
+    let name = cstring(&path)?;
     // SAFETY: the path is a valid nul-terminated procfs descriptor path and keeps the verified descriptor open.
     let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
     if handle.is_null() {
