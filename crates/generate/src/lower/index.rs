@@ -9,8 +9,8 @@ use super::{Lowered, Lowerer, place, unsupported};
 
 #[derive(Clone, Copy)]
 pub(super) struct SubsliceSpec {
-    pub from: u64,
-    pub to: u64,
+    pub start: u64,
+    pub end: u64,
     pub from_end: bool,
 }
 
@@ -89,7 +89,7 @@ pub(super) fn project_subslice(
     let Fields::Array { stride, count, .. } = base.fields else {
         return Err(unsupported());
     };
-    let addr = add_indexed_const_offset(lowerer, state.addr, spec.from, stride)?;
+    let addr = add_indexed_const_offset(lowerer, state.addr, spec.start, stride)?;
     let next = lowerer.layout_of(target_id)?;
     if next.repr != Repr::Memory(Tail::Slice) {
         return Ok(AddrState::at(addr, target_id));
@@ -107,10 +107,10 @@ fn subslice_len(
     count: u64,
 ) -> Lowered<Value> {
     if !spec.from_end {
-        let len = spec.to.checked_sub(spec.from).ok_or_else(unsupported)?;
+        let len = spec.end.checked_sub(spec.start).ok_or_else(unsupported)?;
         return place::iconst_u64(lowerer, len);
     }
-    let trimmed = spec.from.checked_add(spec.to).ok_or_else(unsupported)?;
+    let trimmed = spec.start.checked_add(spec.end).ok_or_else(unsupported)?;
     if base.repr == Repr::Memory(Tail::Slice) {
         let old_len = meta.ok_or_else(unsupported)?;
         let delta = place::iconst_u64(lowerer, trimmed)?;

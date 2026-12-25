@@ -121,18 +121,26 @@ impl Lowerer<'_> {
     pub(super) fn rvalue(&mut self, value: &Rvalue) -> Lowered<Value> {
         match value {
             Rvalue::Use(operand) => self.operand(operand),
-            Rvalue::Cast { kind, operand, layout } => self.cast(*kind, operand, *layout),
+            Rvalue::Cast {
+                kind,
+                operand,
+                layout,
+            } => self.cast(*kind, operand, *layout),
             Rvalue::Binary { op, left, right } => self.binary(*op, left, right),
-            Rvalue::Unary { op: UnaryOp::PtrMetadata, operand } => {
-                self.ptr_metadata_operand(operand)
-            }
-            Rvalue::Unary { op, operand } => self.unary(*op, operand),
+            Rvalue::Unary { op, operand } => self.unary_or_metadata(*op, operand),
             Rvalue::ThreadLocalAddress(_) => Err(capability_for_generate_construct("thread-local")),
             Rvalue::AddressOf(_)
             | Rvalue::Aggregate { .. }
             | Rvalue::Repeat { .. }
             | Rvalue::Discriminant(_) => Err(unsupported()),
         }
+    }
+
+    fn unary_or_metadata(&mut self, op: UnaryOp, operand: &Operand) -> Lowered<Value> {
+        if op == UnaryOp::PtrMetadata {
+            return self.ptr_metadata_operand(operand);
+        }
+        self.unary(op, operand)
     }
 
     fn ptr_metadata_operand(&mut self, operand: &Operand) -> Lowered<Value> {

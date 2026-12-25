@@ -57,7 +57,12 @@ pub(super) fn write_discriminant_at(
     variant: u32,
 ) -> Lowered<()> {
     match &layout.variants {
-        Variants::Multiple { tag, tag_offset, encoding, variants } => {
+        Variants::Multiple {
+            tag,
+            tag_offset,
+            encoding,
+            variants,
+        } => {
             let info = TagInfo {
                 tag: *tag,
                 tag_offset: *tag_offset,
@@ -97,7 +102,12 @@ fn encoded_tag_bits(
 ) -> Lowered<Option<u128>> {
     match encoding {
         TagEncoding::Direct => Ok(Some(discriminant)),
-        TagEncoding::Niche { untagged, first, last, niche_start } => {
+        TagEncoding::Niche {
+            untagged,
+            first,
+            last,
+            niche_start,
+        } => {
             if variant == untagged {
                 return Ok(None);
             }
@@ -143,7 +153,12 @@ pub(super) fn read_discriminant(
             let imm = to_i64(mask_bits(discriminant, dest_ty.bytes()))?;
             Ok(lowerer.builder.ins().iconst(dest_ty, imm))
         }
-        Variants::Multiple { tag, tag_offset, encoding, variants } => {
+        Variants::Multiple {
+            tag,
+            tag_offset,
+            encoding,
+            variants,
+        } => {
             let info = TagInfo {
                 tag,
                 tag_offset,
@@ -167,7 +182,12 @@ fn read_multiple_discriminant(
     let raw_tag = lowerer.load_mem(tag_ty, tag_addr, 0);
     match info.encoding {
         TagEncoding::Direct => lowerer.resize_int(raw_tag, dest_ty, tag_signedness(info.tag)),
-        TagEncoding::Niche { untagged, first, last, niche_start } => {
+        TagEncoding::Niche {
+            untagged,
+            first,
+            last,
+            niche_start,
+        } => {
             let spec = NicheDecode {
                 tag_ty,
                 dest_ty,
@@ -226,24 +246,18 @@ fn select_contiguous_niche(
     lowerer: &mut Lowerer<'_>,
     relative: Value,
     spec: NicheDecode,
-    untagged_val: Value,
+    fallback: Value,
 ) -> Lowered<Value> {
     let span = spec.last - spec.first;
     let max_imm = to_i64(mask_bits(u128::from(span), spec.tag_ty.bytes()))?;
     let max_val = lowerer.builder.ins().iconst(spec.tag_ty, max_imm);
-    let in_niche =
-        lowerer
-            .builder
-            .ins()
-            .icmp(IntCC::UnsignedLessThanOrEqual, relative, max_val);
+    let cc = IntCC::UnsignedLessThanOrEqual;
+    let in_niche = lowerer.builder.ins().icmp(cc, relative, max_val);
     let rel_dest = lowerer.resize_int(relative, spec.dest_ty, Signedness::Unsigned)?;
     let first_imm = to_i64(mask_bits(u128::from(spec.first), spec.dest_ty.bytes()))?;
     let first_val = lowerer.builder.ins().iconst(spec.dest_ty, first_imm);
-    let tagged_val = lowerer.builder.ins().iadd(rel_dest, first_val);
-    Ok(lowerer
-        .builder
-        .ins()
-        .select(in_niche, tagged_val, untagged_val))
+    let tagged = lowerer.builder.ins().iadd(rel_dest, first_val);
+    Ok(lowerer.builder.ins().select(in_niche, tagged, fallback))
 }
 
 fn cascade_custom_niche(

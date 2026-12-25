@@ -21,7 +21,7 @@ pub(super) struct AggregateSpec {
 enum StagedField {
     ZeroSized,
     Scalar(Value),
-    Memory { addr: Value, size: u64 },
+    Memory(Value, u64),
 }
 
 /// Lowers `Rvalue::Aggregate` into `dest`.
@@ -100,7 +100,11 @@ fn single_unit_discriminant(
     {
         return Err(unsupported());
     }
-    let Variants::Single { index, discriminant } = layout.variants else {
+    let Variants::Single {
+        index,
+        discriminant,
+    } = layout.variants
+    else {
         return Err(unsupported());
     };
     if index != spec.variant {
@@ -145,18 +149,21 @@ fn write_aggregate_fields(
     operands: &[Operand],
 ) -> Lowered<()> {
     let fields = lowerer.layout_of(variant_id)?.fields.clone();
-    match (fields, union_field) {
-        (Fields::Union(members), Some(index)) => {
-            write_union_field(lowerer, dest_addr, &members, index, operands)
-        }
-        (Fields::Offsets(members), None) => {
-            write_offset_fields(lowerer, dest_addr, &members, operands)
-        }
-        (Fields::Array { element, stride, .. }, None) => {
-            write_array_fields(lowerer, dest_addr, element, stride, operands)
-        }
-        (Fields::Primitive, None) if operands.is_empty() => Ok(()),
-        _ => Err(unsupported()),
+    if let Some(index) = union_field {
+        let Fields::Union(members) = fields else {
+            return Err(unsupported());
+        };
+        return write_union_field(lowerer, dest_addr, &members, index, operands);
+    }
+    match fields {
+        Fields::Offsets(members) => write_offset_fields(lowerer, dest_addr, &members, operands),
+        Fields::Array {
+            element,
+            stride,
+            ..
+        } => write_array_fields(lowerer, dest_addr, element, stride, operands),
+        Fields::Primitive if operands.is_empty() => Ok(()),
+        Fields::Primitive | Fields::Union(_) => Err(unsupported()),
     }
 }
 
@@ -194,7 +201,7 @@ fn stage_operand(
     let slot = create_stack_slot(&mut lowerer.builder, size, align)?;
     let addr = lowerer.stack_slot_addr(slot);
     memory::copy_operand_to_addr(lowerer, addr, operand, layout_id)?;
-    Ok(StagedField::Memory { addr, size })
+    Ok(StagedField::Memory(addr, size))
 }
 
 fn write_staged(
@@ -210,7 +217,7 @@ fn write_staged(
             lowerer.store_mem(value, target, 0);
             Ok(())
         }
-        StagedField::Memory { addr, size } => {
+        StagedField::Memory(addr, size) => {
             let target = place::add_const_offset(lowerer, base_addr, offset)?;
             bulk::copy_bytes(lowerer, addr, target, size)
         }

@@ -56,15 +56,19 @@ fn assign_non_empty(
     dest: &Place,
     dest_id: LayoutId,
     is_scalar_dest: bool,
-    value: &Rvalue,
+    rvalue: &Rvalue,
 ) -> Lowered<()> {
-    match value {
+    match rvalue {
         Rvalue::Use(operand) if !is_scalar_dest => {
             let dst_addr = place::expect_memory_place(lowerer, dest)?;
             copy_operand_to_addr(lowerer, dst_addr, operand, dest_id)
         }
         Rvalue::AddressOf(target) => lower_address_of(lowerer, dest, dest_id, target),
-        Rvalue::Aggregate { variant, union_field, fields } => {
+        Rvalue::Aggregate {
+            variant,
+            union_field,
+            fields,
+        } => {
             let spec = AggregateSpec {
                 variant: *variant,
                 union_field: *union_field,
@@ -75,7 +79,7 @@ fn assign_non_empty(
             let discr = discriminant::read_discriminant(lowerer, target, dest_id)?;
             place::write_scalar_place(lowerer, dest, discr)
         }
-        _ => assign_other_rvalue(lowerer, dest, dest_id, value),
+        _ => assign_other_rvalue(lowerer, dest, dest_id, rvalue),
     }
 }
 
@@ -83,22 +87,24 @@ fn assign_other_rvalue(
     lowerer: &mut Lowerer<'_>,
     dest: &Place,
     dest_id: LayoutId,
-    value: &Rvalue,
+    rvalue: &Rvalue,
 ) -> Lowered<()> {
-    match value {
-        Rvalue::Repeat { value: elem, count } => {
+    match rvalue {
+        Rvalue::Repeat { value, count } => {
             let dst_addr = place::expect_memory_place(lowerer, dest)?;
-            bulk::lower_repeat(lowerer, dst_addr, dest_id, elem, *count)
+            bulk::lower_repeat(lowerer, dst_addr, dest_id, value, *count)
         }
-        Rvalue::Cast { kind: CastKind::Transmute, operand, layout } => {
-            transmute_assign(lowerer, dest, operand, *layout)
-        }
+        Rvalue::Cast {
+            kind,
+            operand,
+            layout,
+        } if *kind == CastKind::Transmute => transmute_assign(lowerer, dest, operand, *layout),
         Rvalue::Binary { op, left, right } if is_overflow_op(*op) => {
             let dst_addr = place::expect_memory_place(lowerer, dest)?;
             lowerer.overflow_binary(dst_addr, dest_id, *op, left, right)
         }
         _ => {
-            let result = lowerer.rvalue(value)?;
+            let result = lowerer.rvalue(rvalue)?;
             place::write_scalar_place(lowerer, dest, result)
         }
     }

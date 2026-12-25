@@ -35,10 +35,10 @@ impl AddrState {
         }
     }
 
-    pub(super) const fn with_meta(addr: Value, meta: Option<Value>, layout: LayoutId) -> Self {
+    pub(super) const fn with_meta(addr: Value, metadata: Option<Value>, layout: LayoutId) -> Self {
         Self {
             addr,
-            meta,
+            meta: metadata,
             layout,
         }
     }
@@ -205,8 +205,8 @@ fn project_step(
         }
         ProjectionKind::Subslice { from, to, from_end } => {
             let spec = SubsliceSpec {
-                from,
-                to,
+                start: from,
+                end: to,
                 from_end,
             };
             project_subslice(lowerer, state, spec, step.layout)

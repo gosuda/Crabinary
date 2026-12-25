@@ -75,10 +75,10 @@ fn prim_scalar_layout(size: u64, repr: Scalar, pointee: Option<LayoutId>) -> Lay
     single_layout(size, size, Repr::Scalar(repr), Fields::Primitive, pointee)
 }
 
-fn field_entry(offset: u64, id: LayoutId) -> Field {
+fn field_entry(offset: u64, field_layout: LayoutId) -> Field {
     Field {
         offset,
-        layout: id,
+        layout: field_layout,
     }
 }
 
@@ -168,11 +168,11 @@ fn niche_opt_bool_layout() -> Layout {
     }
 }
 
-fn assign(dest: Place, value: Rvalue) -> Statement {
+fn assign(target_place: Place, value: Rvalue) -> Statement {
     Statement {
         loc: LOC,
         kind: StatementKind::Assign {
-            place: dest,
+            place: target_place,
             value,
         },
     }

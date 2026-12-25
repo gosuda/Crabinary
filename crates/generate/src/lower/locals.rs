@@ -34,7 +34,10 @@ pub(super) fn stack_locals(body: &Body, code: &Code) -> Lowered<Vec<bool>> {
 
 fn is_plain_single(variants: &Variants) -> bool {
     match *variants {
-        Variants::Single { index: 0, discriminant: 0 } => true,
+        Variants::Single {
+            index: 0,
+            discriminant: 0,
+        } => true,
         Variants::Empty | Variants::Single { .. } | Variants::Multiple { .. } => false,
     }
 }
@@ -120,7 +123,11 @@ fn mark_statement_places(kind: &StatementKind, flags: &mut [bool]) -> Lowered<()
         }
         StatementKind::SetDiscriminant { place, .. } => mark_place(place, true, flags),
         StatementKind::Assume(op) => mark_operand(op, flags),
-        StatementKind::CopyNonOverlapping { source, destination, count } => {
+        StatementKind::CopyNonOverlapping {
+            source,
+            destination,
+            count,
+        } => {
             mark_operand(source, flags)?;
             mark_operand(destination, flags)?;
             mark_operand(count, flags)
@@ -131,7 +138,12 @@ fn mark_statement_places(kind: &StatementKind, flags: &mut [bool]) -> Lowered<()
 fn mark_terminator_places(kind: &TerminatorKind, flags: &mut [bool]) -> Lowered<()> {
     match kind {
         TerminatorKind::Switch { value, .. } => mark_operand(value, flags),
-        TerminatorKind::Call { callee, args, destination, .. } => {
+        TerminatorKind::Call {
+            callee,
+            args,
+            destination,
+            ..
+        } => {
             if let Callee::Indirect { pointer, .. } = callee {
                 mark_operand(pointer, flags)?;
             }
