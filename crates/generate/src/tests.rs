@@ -290,6 +290,21 @@ fn check_ilp32_linux_generation_has_no_product_backend() {
     assert!(record(AARCH64_ILP32_LINUX).is_err());
 }
 
+fn check_direct_self_references_resolve_to_the_defined_symbol() {
+    for triple in [X86_64_LINUX, AARCH64_LINUX] {
+        let mut input = raw(triple, true);
+        input.body.symbols[0].name = "caller".to_owned();
+        let pin = input.pin;
+        let (body, abis) = verify(input, &pin).expect("the recursive instance verifies");
+        let record = generate(body, abis, options()).expect("a recursive direct call lowers");
+        object::File::parse(object_bytes(&record).as_slice()).expect("the recursive object parses");
+        assert!(record.relocations().iter().any(|relocation| {
+            let symbol = &record.symbols()[relocation.symbol];
+            symbol.name == "caller" && symbol.section == Some(0)
+        }));
+    }
+}
+
 #[test]
 fn android_generation_keeps_elf_object_evidence() {
     check_android_generation_keeps_elf_object_evidence();
@@ -323,4 +338,9 @@ fn ilp32_linux_generation_has_no_product_backend() {
 #[test]
 fn i686_linux_generation_has_no_product_backend() {
     check_i686_linux_generation_has_no_product_backend();
+}
+
+#[test]
+fn direct_self_references_resolve_to_the_defined_symbol() {
+    check_direct_self_references_resolve_to_the_defined_symbol();
 }

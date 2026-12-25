@@ -119,7 +119,7 @@ fn static_relocation(
     let symbol = match relocation.target {
         ConstantRelocTarget::Symbol(id) => {
             let referenced = body.symbol_ref(id).ok_or_else(unsupported)?;
-            imported_symbol_index(symbols, referenced)?
+            imported_symbol_index(body, symbols, referenced)?
         }
         ConstantRelocTarget::Alloc(id) => {
             allocation_symbol_index(body, id, sections, symbols, allocation_symbols, format)?
@@ -186,7 +186,11 @@ fn allocation_symbol_index(
     Ok(index)
 }
 
-fn imported_symbol_index(symbols: &mut Vec<SymbolRecord>, referenced: &Symbol) -> Lowered<usize> {
+fn imported_symbol_index(
+    body: &Body,
+    symbols: &mut Vec<SymbolRecord>,
+    referenced: &Symbol,
+) -> Lowered<usize> {
     let kind = match referenced.kind {
         BodySymbolKind::Function => SymbolKind::Function,
         BodySymbolKind::Data => SymbolKind::Data,
@@ -198,6 +202,9 @@ fn imported_symbol_index(symbols: &mut Vec<SymbolRecord>, referenced: &Symbol) -
     {
         let existing = &symbols[index];
         if existing.linkage == SymbolLinkage::Import && existing.kind == kind {
+            return Ok(index);
+        }
+        if index == 0 && referenced.name == body.symbol && existing.kind == kind {
             return Ok(index);
         }
         return Err(unsupported());
@@ -310,7 +317,7 @@ fn referenced_symbol_index(
     let symbol = body
         .symbol_ref(SymbolId(name.index))
         .ok_or_else(unsupported)?;
-    imported_symbol_index(symbols, symbol)
+    imported_symbol_index(body, symbols, symbol)
 }
 
 /// The index of the symbol with this name, adding an import when it is new.
