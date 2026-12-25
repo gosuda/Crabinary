@@ -490,14 +490,14 @@ jobs:
           if [ -n "\${CRAB_ANDROID_RUNNER_PROOF:-}" ]; then
             printf '%s\\n' "\$1" > "\$CRAB_ANDROID_RUNNER_PROOF"
           fi
-          exec unshare -Urfp --mount-proc $2 -cpu max -L "$3" "\$@"
+          exec unshare -Urfp --mount-proc $2 -cpu "$4" -L "$3" "\$@"
           EOF
             chmod +x "$fixture/$1"
           }
-          write_android_runner run-android-i686 qemu-i386 "$CRAB_ANDROID_X86_RUNTIME"
-          write_android_runner run-android-x86-64 qemu-x86_64 "$CRAB_ANDROID_X86_RUNTIME"
-          write_android_runner run-android-armv7 qemu-arm "$CRAB_ANDROID_ARMV7_RUNTIME"
-          write_android_runner run-android-aarch64 qemu-aarch64 "$CRAB_ANDROID_ARM64_RUNTIME"
+          write_android_runner run-android-i686 qemu-i386 "$CRAB_ANDROID_X86_RUNTIME" 'qemu32,+sse2,+sse3,+ssse3,+sse4.1,+sse4.2,+popcnt'
+          write_android_runner run-android-x86-64 qemu-x86_64 "$CRAB_ANDROID_X86_RUNTIME" 'qemu64,+sse3,+ssse3,+sse4.1,+sse4.2,+popcnt'
+          write_android_runner run-android-armv7 qemu-arm "$CRAB_ANDROID_ARMV7_RUNTIME" cortex-a15
+          write_android_runner run-android-aarch64 qemu-aarch64 "$CRAB_ANDROID_ARM64_RUNTIME" cortex-a53
           {
             for target in wasm32-wasip1 wasm32-wasip2 wasm32-wasip3; do
               printf '[target.%s]\nrunner = "%s/run-wasi"\n\n' "$target" "$fixture"
