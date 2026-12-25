@@ -234,10 +234,10 @@ fn object_section_flags(kind: SectionKind) -> SectionFlags {
     let writable = elf::SHF_ALLOC | elf::SHF_WRITE;
     let sh_flags = match kind {
         SectionKind::Text => elf::SHF_ALLOC | elf::SHF_EXECINSTR,
-        SectionKind::ReadOnlyData | SectionKind::ReadOnlyDataWithRel | SectionKind::Unwind => {
-            elf::SHF_ALLOC
+        SectionKind::ReadOnlyData | SectionKind::Unwind => elf::SHF_ALLOC,
+        SectionKind::ReadOnlyDataWithRel | SectionKind::Data | SectionKind::UninitializedData => {
+            writable
         }
-        SectionKind::Data | SectionKind::UninitializedData => writable,
         SectionKind::Debug | SectionKind::Linker => elf::SectionFlags(0),
     };
     let sh_type = match kind {
