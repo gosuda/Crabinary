@@ -21,6 +21,7 @@ pub(super) fn build(body: &Body, triple: &Triple, options: Options) -> Lowered<A
         ),
         ("enable_probestack", uses_stack_probes(triple).to_string()),
         ("probestack_strategy", "inline".to_string()),
+        ("enable_llvm_abi_extensions", "true".to_string()),
     ];
     for (name, value) in values {
         flags.set(name, &value).map_err(|_| unsupported())?;

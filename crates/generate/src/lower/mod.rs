@@ -46,9 +46,7 @@ pub(crate) fn scalar_type(layout: &Layout) -> Lowered<Option<Type>> {
         Scalar::Int { bits: 16, .. } => types::I16,
         Scalar::Int { bits: 32, .. } => types::I32,
         Scalar::Int { bits: 64, .. } | Scalar::Pointer => types::I64,
-        Scalar::Int { bits: 128, .. } => {
-            return Err(capability_for_generate_construct("abi-i128"));
-        }
+        Scalar::Int { bits: 128, .. } => types::I128,
         Scalar::Float { bits: 32 } => types::F32,
         Scalar::Float { bits: 64 } => types::F64,
         Scalar::Int { .. } | Scalar::Float { .. } => return Err(unsupported()),
