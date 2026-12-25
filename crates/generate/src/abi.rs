@@ -9,8 +9,11 @@ use cranelift_codegen::isa::CallConv;
 use instance::abi::{AbiRecord, ArgAbi, Convention, Extension, PassMode};
 use instance::layout::{LayoutTable, Repr};
 use receipt::capability::capability_for_generate_construct;
+use target_lexicon::{Architecture, Triple};
 
 use crate::lower::{Lowered, scalar_type, scalar_value_type, unsupported};
+
+const SYSV_X64_INTEGER_ARGUMENT_REGISTERS: u32 = 6;
 
 /// How one ABI value is passed in machine registers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -38,14 +41,28 @@ pub(crate) fn lower(
     record: &AbiRecord,
     layouts: &LayoutTable,
     default_call_conv: CallConv,
+    triple: &Triple,
 ) -> Lowered<CallSignature> {
     if record.variadic {
         return Err(capability_for_generate_construct("c-variadic-call"));
     }
-    let mut signature = Signature::new(call_conv(record.convention, default_call_conv)?);
+    let conv = call_conv(record.convention, default_call_conv)?;
+    let mut signature = Signature::new(conv);
+    let sysv_x86_64 = triple.architecture == Architecture::X86_64 && conv == CallConv::SystemV;
+    let mut integer_slots = 0u32;
+    let mut spilled_wide_boundary = false;
     let mut args = Vec::with_capacity(record.args.len());
     for arg in &record.args {
         let (passing, params) = register(arg, layouts)?;
+        if wide_integer_boundary(
+            passing,
+            &mut integer_slots,
+            SYSV_X64_INTEGER_ARGUMENT_REGISTERS,
+            sysv_x86_64,
+            &mut spilled_wide_boundary,
+        ) {
+            return Err(unsupported());
+        }
         signature.params.extend(params);
         args.push(passing);
     }
@@ -56,6 +73,74 @@ pub(crate) fn lower(
         args,
         ret,
     })
+}
+
+fn wide_integer_boundary(
+    passing: Passing,
+    slots: &mut u32,
+    capacity: u32,
+    sysv_x86_64: bool,
+    spilled_wide_boundary: &mut bool,
+) -> bool {
+    match passing {
+        Passing::Ignore => false,
+        Passing::One(types::I128) => {
+            account_wide_integer(slots, capacity, sysv_x86_64, spilled_wide_boundary);
+            false
+        }
+        Passing::One(ty) => {
+            account_narrow_integer(ty, slots, capacity, sysv_x86_64 && *spilled_wide_boundary)
+        }
+        Passing::Pair(first, second) => pair_integer_boundary(
+            first,
+            second,
+            slots,
+            capacity,
+            sysv_x86_64 && *spilled_wide_boundary,
+        ),
+    }
+}
+
+fn account_wide_integer(
+    slots: &mut u32,
+    capacity: u32,
+    sysv_x86_64: bool,
+    spilled_wide_boundary: &mut bool,
+) {
+    let available = capacity.saturating_sub(*slots);
+    if sysv_x86_64 && available == 1 {
+        *spilled_wide_boundary = true;
+    } else if available >= 2 {
+        *slots += 2;
+    }
+}
+
+fn pair_integer_boundary(
+    first: Type,
+    second: Type,
+    slots: &mut u32,
+    capacity: u32,
+    spilled_wide_boundary: bool,
+) -> bool {
+    let first_boundary = account_narrow_integer(first, slots, capacity, spilled_wide_boundary);
+    let second_boundary = account_narrow_integer(second, slots, capacity, spilled_wide_boundary);
+    first_boundary || second_boundary
+}
+
+fn account_narrow_integer(
+    ty: Type,
+    slots: &mut u32,
+    capacity: u32,
+    spilled_wide_boundary: bool,
+) -> bool {
+    if !ty.is_int() || *slots >= capacity {
+        return false;
+    }
+    if spilled_wide_boundary {
+        return true;
+    }
+    *slots += 1;
+    false
 }
 
 fn call_conv(convention: Convention, default: CallConv) -> Lowered<CallConv> {

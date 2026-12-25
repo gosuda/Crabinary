@@ -13,6 +13,7 @@ use object::read::ObjectSection;
 use object::{Architecture, BinaryFormat, Object};
 use receipt::digest::Digest;
 
+mod boundary;
 mod constant;
 mod dataflow;
 
@@ -36,6 +37,10 @@ const RCX: u8 = 1;
 const RDX: u8 = 2;
 const RSI: u8 = 6;
 const RDI: u8 = 7;
+
+fn x86_64_triple() -> target_lexicon::Triple {
+    X86_64_LINUX.parse().expect("the x86-64 triple parses")
+}
 
 fn unsigned_int(bits: u16) -> Scalar {
     Scalar::Int {
@@ -217,9 +222,12 @@ fn check_wide_pair_components_are_typed_refusals() {
             fixed_count: 1,
             can_unwind: false,
         };
-        let Err(capability) =
-            crate::abi::lower(&abi, &wide_pair_layouts(wide_second), CallConv::SystemV)
-        else {
+        let Err(capability) = crate::abi::lower(
+            &abi,
+            &wide_pair_layouts(wide_second),
+            CallConv::SystemV,
+            &x86_64_triple(),
+        ) else {
             panic!("a wide scalar-pair boundary case is refused");
         };
         assert_eq!(capability.name(), "unknown");
@@ -227,8 +235,13 @@ fn check_wide_pair_components_are_typed_refusals() {
 }
 
 fn check_pair_signature_uses_two_machine_words_in_order() {
-    let lowered = crate::abi::lower(&pair_abi(), &pair_layouts(), CallConv::SystemV)
-        .expect("the scalar-pair ABI lowers");
+    let lowered = crate::abi::lower(
+        &pair_abi(),
+        &pair_layouts(),
+        CallConv::SystemV,
+        &x86_64_triple(),
+    )
+    .expect("the scalar-pair ABI lowers");
     let params = lowered
         .signature
         .params
@@ -298,6 +311,16 @@ fn check_windows_x64_pair_call_uses_oracle_argument_and_return_registers() {
 #[test]
 fn wide_pair_components_are_typed_refusals() {
     check_wide_pair_components_are_typed_refusals();
+}
+
+#[test]
+fn wide_integer_boundary_without_later_integer_is_accepted() {
+    boundary::check_wide_integer_boundary_without_later_integer_is_accepted();
+}
+
+#[test]
+fn pair_after_wide_integer_boundary_is_a_typed_refusal() {
+    boundary::check_pair_after_wide_integer_boundary_is_a_typed_refusal();
 }
 
 #[test]
