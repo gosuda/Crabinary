@@ -226,7 +226,7 @@ fn append_file(
     entries: &mut Vec<TargetEntry>,
     seen: &mut HashSet<PathBuf>,
 ) -> io::Result<()> {
-    let identity = path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    let identity = path.to_path_buf();
     if !seen.insert(identity) {
         return Err(invalid(format!(
             "cargo config include cycle at {}",
