@@ -484,6 +484,14 @@ jobs:
           exec node "$@"
           EOF
           chmod +x "$fixture/run-emscripten"
+          cat > "$fixture/run-wasm-unknown" <<'EOF'
+          #!/bin/sh
+          if [ -n "${CRAB_WASM_UNKNOWN_RUNNER_PROOF:-}" ]; then
+            printf '%s\n' "$1" > "$CRAB_WASM_UNKNOWN_RUNNER_PROOF"
+          fi
+          exec wasmtime run --invoke main "$1" 0 0
+          EOF
+          chmod +x "$fixture/run-wasm-unknown"
           write_android_runner() {
             cat > "$fixture/$1" <<EOF
           #!/bin/sh
@@ -509,6 +517,7 @@ jobs:
             printf '[target.armv7-linux-androideabi]\nlinker = "%s/armv7a-linux-androideabi21-clang"\nrunner = "%s/run-android-armv7"\n\n' "$CRAB_ANDROID_NDK_BIN" "$fixture"
             printf '[target.aarch64-linux-android]\nlinker = "%s/aarch64-linux-android21-clang"\nrunner = "%s/run-android-aarch64"\n\n' "$CRAB_ANDROID_NDK_BIN" "$fixture"
             printf '[target.wasm32-unknown-emscripten]\nrunner = "%s/run-emscripten"\n\n' "$fixture"
+            printf '[target.wasm32-unknown-unknown]\nrunner = "%s/run-wasm-unknown"\n\n' "$fixture"
             printf '[target.wasm32-wasip1-threads]\nrunner = "%s/run-wasi-threads"\n\n' "$fixture"
           } > "$fixture/.cargo/config.toml"
           cd "$fixture"
@@ -718,6 +727,31 @@ jobs:
           grep -q '^ok$' "$threads_output" || { echo "failed: wasm32-wasip1-threads target run output" >&2; exit 1; }
           [ -s "$threads_proof" ] || { echo "failed: wasm32-wasip1-threads runner did not start" >&2; exit 1; }
           [ "$(cat "$threads_proof")" = "target/wasm32-wasip1-threads/debug/crossprobe.wasm" ] || { echo "failed: wasm32-wasip1-threads runner target artifact" >&2; exit 1; }
+          printf '%s\n' \
+            'use std::process::ExitCode;' \
+            '' \
+            'fn main() -> ExitCode {' \
+            '    let value = std::hint::black_box(21) * 2;' \
+            '    if value == 42 {' \
+            '        ExitCode::from(42)' \
+            '    } else {' \
+            '        ExitCode::from(7)' \
+            '    }' \
+            '}' > "$fixture/src/main.rs"
+          echo "crab run wasm32-unknown-unknown"
+          unknown_output="$fixture/wasm-unknown-run-output"
+          unknown_proof="$fixture/wasm-unknown-runner-proof"
+          rm -f "$unknown_proof"
+          if env CARGO="$sysroot/bin/cargo" CRAB_WASM_UNKNOWN_RUNNER_PROOF="$unknown_proof" "$repo/scripts/offline" "$repo/target/debug/crab" run --target wasm32-unknown-unknown >"$unknown_output" 2>&1; then
+            cat "$unknown_output"
+          else
+            cat "$unknown_output" >&2
+            echo "failed: wasm32-unknown-unknown target run" >&2
+            exit 1
+          fi
+          grep -q '^42$' "$unknown_output" || { echo "failed: wasm32-unknown-unknown target run output" >&2; exit 1; }
+          [ -s "$unknown_proof" ] || { echo "failed: wasm32-unknown-unknown runner did not start" >&2; exit 1; }
+          [ "$(cat "$unknown_proof")" = "target/wasm32-unknown-unknown/debug/crossprobe.wasm" ] || { echo "failed: wasm32-unknown-unknown runner target artifact" >&2; exit 1; }
       - name: "Read adapter digest"
         id: adapter_digest
         run: |
