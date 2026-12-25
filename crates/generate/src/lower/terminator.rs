@@ -139,7 +139,7 @@ impl Lowerer<'_> {
         if record.can_unwind {
             return Err(capability_for_generate_construct("unwind"));
         }
-        let signature = crate::abi::lower(record, &self.body.layouts)?;
+        let signature = crate::abi::lower(record, &self.body.layouts, self.default_call_conv)?;
         let name = self
             .builder
             .func

@@ -1,5 +1,4 @@
 //! Lowering of one B5 instance to Cranelift IR (S1 task 14).
-//!
 //! Each scalar local is one SSA variable of its exact width. A construct
 //! without a lowering returns the capability that owns it, or
 //! `generate.unknown` (D45). Calls are lowered only when they cannot unwind,
@@ -70,6 +69,7 @@ struct Lowerer<'a> {
     vars: Vec<Option<Variable>>,
     blocks: Vec<Block>,
     ret: Option<Type>,
+    default_call_conv: cranelift_codegen::isa::CallConv,
 }
 
 /// Lowers one instance to its code record.
@@ -261,7 +261,7 @@ fn compile(
     format: ObjectFormat,
 ) -> Lowered<CodeRecord> {
     let record = abis.get(code.abi).ok_or_else(unsupported)?;
-    let signature = crate::abi::lower(record, &body.layouts)?;
+    let signature = crate::abi::lower(record, &body.layouts, isa.default_call_conv())?;
     let mut func =
         Function::with_name_signature(UserFuncName::user(1, 0), signature.signature.clone());
     let mut frontend = FunctionBuilderContext::new();
@@ -273,6 +273,7 @@ fn compile(
         vars: Vec::new(),
         blocks: Vec::new(),
         ret: signature.ret,
+        default_call_conv: isa.default_call_conv(),
     };
     lowerer.declare_locals()?;
     lowerer.entry(&signature)?;
