@@ -103,14 +103,39 @@ impl Lowerer<'_> {
         let ConstValue::Scalar(ConstScalar::Int(bits)) = constant.value else {
             return Err(capability_for_generate_construct("scalar-constant"));
         };
-        if ty == types::F32 {
-            let raw = u32::try_from(bits).map_err(|_| unsupported())?;
-            return Ok(self.builder.ins().f32const(Ieee32::with_bits(raw)));
+        match ty {
+            types::F32 => self.f32_constant(bits),
+            types::F64 => self.f64_constant(bits),
+            types::I128 => self.i128_constant(bits),
+            _ => self.narrow_int_constant(bits, ty),
         }
-        if ty == types::F64 {
-            let raw = u64::try_from(bits).map_err(|_| unsupported())?;
-            return Ok(self.builder.ins().f64const(Ieee64::with_bits(raw)));
-        }
+    }
+
+    fn f32_constant(&mut self, bits: u128) -> Lowered<Value> {
+        let raw = u32::try_from(bits).map_err(|_| unsupported())?;
+        Ok(self.builder.ins().f32const(Ieee32::with_bits(raw)))
+    }
+
+    fn f64_constant(&mut self, bits: u128) -> Lowered<Value> {
+        let raw = u64::try_from(bits).map_err(|_| unsupported())?;
+        Ok(self.builder.ins().f64const(Ieee64::with_bits(raw)))
+    }
+
+    fn i128_constant(&mut self, bits: u128) -> Lowered<Value> {
+        let low = u64::try_from(bits & u128::from(u64::MAX)).map_err(|_| unsupported())?;
+        let high = u64::try_from(bits >> 64).map_err(|_| unsupported())?;
+        let low = self
+            .builder
+            .ins()
+            .iconst(types::I64, i64::from_ne_bytes(low.to_ne_bytes()));
+        let high = self
+            .builder
+            .ins()
+            .iconst(types::I64, i64::from_ne_bytes(high.to_ne_bytes()));
+        Ok(self.builder.ins().iconcat(low, high))
+    }
+
+    fn narrow_int_constant(&mut self, bits: u128, ty: Type) -> Lowered<Value> {
         let imm = to_i64(mask_bits(bits, ty.bytes()))?;
         Ok(self.builder.ins().iconst(ty, imm))
     }
