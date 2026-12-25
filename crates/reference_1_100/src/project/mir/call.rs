@@ -4,14 +4,14 @@
 use rustc_abi::ExternAbi;
 use rustc_middle::mir::{
     Body as MirBody, Operand as MirOperand, SourceInfo, Terminator as MirTerminator,
-    TerminatorKind as MirTerminatorKind,
+    TerminatorKind as MirTerminatorKind, UnwindAction,
 };
 use rustc_middle::ty::{self, Ty};
 
 use instance::layout::LayoutId;
 use instance::mir::{
-    LocalId, Operand, Place, Projection as B5Projection, ProjectionKind, Rvalue, SourceLoc,
-    Statement, StatementKind,
+    BlockId, LocalId, Operand, Place, Projection as B5Projection, ProjectionKind, Rvalue,
+    SourceLoc, Statement, StatementKind,
 };
 use instance::terminator::{Callee, Terminator, TerminatorKind};
 
@@ -83,31 +83,75 @@ impl<'tcx> Projection<'tcx> {
         };
         let destination = self.place(tables, body, destination)?;
         let target = target.map(block_id).transpose()?;
-        let kind = match target {
-            Some(target) if self.is_caller_location(body, parts.func) => {
-                let value = self.location_at(tables, body, (parts.info, prefix.context.caller))?;
-                prefix.statements.push(Statement {
-                    loc: prefix.loc,
-                    kind: StatementKind::Assign {
-                        place: destination,
-                        value: Rvalue::Use(value),
-                    },
-                });
-                TerminatorKind::Goto(target)
-            }
-            _ => {
-                let (callee, args) = self.callee_and_args(tables, body, &parts, &mut prefix)?;
-                TerminatorKind::Call {
-                    callee,
-                    args,
-                    destination,
-                    target,
-                    unwind: self.unwind_action(tables, *unwind)?,
-                }
-            }
-        };
+        if let Some(kind) = self.caller_location_goto(
+            tables,
+            body,
+            &parts,
+            &mut prefix,
+            (target, destination.clone()),
+        )? {
+            let loc = prefix.loc;
+            return Ok((prefix.statements, Terminator { loc, kind }));
+        }
+        let kind = self.explicit_call_kind(
+            tables,
+            body,
+            &parts,
+            &mut prefix,
+            (target, destination),
+            *unwind,
+        )?;
         let loc = prefix.loc;
         Ok((prefix.statements, Terminator { loc, kind }))
+    }
+
+    fn caller_location_goto(
+        &mut self,
+        tables: &mut super::super::Tables,
+        body: &MirBody<'tcx>,
+        parts: &CallParts<'_, 'tcx>,
+        prefix: &mut Prefix<'_, '_>,
+        site: (Option<BlockId>, Place),
+    ) -> Result<Option<TerminatorKind>, ProjectError> {
+        let Some(target) = site.0 else {
+            return Ok(None);
+        };
+        if !self.is_caller_location(body, parts.func) {
+            return Ok(None);
+        }
+        let value = self.location_at(tables, body, (parts.info, prefix.context.caller))?;
+        prefix.statements.push(Statement {
+            loc: prefix.loc,
+            kind: StatementKind::Assign {
+                place: site.1,
+                value: Rvalue::Use(value),
+            },
+        });
+        Ok(Some(TerminatorKind::Goto(target)))
+    }
+
+    fn explicit_call_kind(
+        &mut self,
+        tables: &mut super::super::Tables,
+        body: &MirBody<'tcx>,
+        parts: &CallParts<'_, 'tcx>,
+        prefix: &mut Prefix<'_, '_>,
+        site: (Option<BlockId>, Place),
+        unwind: UnwindAction,
+    ) -> Result<TerminatorKind, ProjectError> {
+        let (target, destination) = site;
+        Ok(match self.callee_and_args(tables, body, parts, prefix)? {
+            Some((callee, args)) => TerminatorKind::Call {
+                callee,
+                args,
+                destination,
+                target,
+                unwind: self.unwind_action(tables, unwind)?,
+            },
+            None => TerminatorKind::Goto(
+                target.ok_or(ProjectError::Unsupported("noop drop glue without a target"))?,
+            ),
+        })
     }
 
     fn callee_and_args(
@@ -116,30 +160,34 @@ impl<'tcx> Projection<'tcx> {
         body: &MirBody<'tcx>,
         parts: &CallParts<'_, 'tcx>,
         prefix: &mut Prefix<'_, '_>,
-    ) -> Result<(Callee, Vec<Operand>), ProjectError> {
+    ) -> Result<Option<(Callee, Vec<Operand>)>, ProjectError> {
         let extra = self.variadic_types(body, parts);
         let resolved = self.callee(tables, body, (parts.func, extra))?;
-        let mut args = self.call_arguments(tables, body, parts, prefix)?;
-        let (callee, tracked) = match resolved {
-            Resolved::Known { callee, tracked } => (callee, tracked),
+        let (callee, mut args, tracked) = match resolved {
+            Resolved::NoopDropGlue => return Ok(None),
+            Resolved::Known { callee, tracked } => {
+                let args = self.call_arguments(tables, body, parts, prefix)?;
+                (callee, args, tracked)
+            }
             Resolved::Virtual {
                 instance,
                 slot,
                 tracked,
             } => {
+                let mut args = self.call_arguments(tables, body, parts, prefix)?;
                 let callee = self.virtual_callee(
                     tables,
                     body,
                     (parts, instance, slot),
                     (&mut args, prefix),
                 )?;
-                (callee, tracked)
+                (callee, args, tracked)
             }
         };
         if tracked {
             args.push(self.location_at(tables, body, (parts.info, prefix.context.caller))?);
         }
-        Ok((callee, args))
+        Ok(Some((callee, args)))
     }
 
     /// The vtable callee of a virtual call; its thin data pointer becomes the first argument.

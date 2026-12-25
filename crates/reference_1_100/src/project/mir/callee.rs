@@ -33,6 +33,8 @@ pub(super) enum Resolved<'tcx> {
         /// Whether a caller-location argument is tracked.
         tracked: bool,
     },
+    /// A drop glue with no drop function.
+    NoopDropGlue,
 }
 
 impl<'tcx> Projection<'tcx> {
@@ -122,6 +124,12 @@ impl<'tcx> Projection<'tcx> {
             .ok()
             .flatten()
             .ok_or_else(|| ProjectError::Reference("unresolved callee".to_owned()))?;
+        if matches!(
+            instance.def,
+            ty::InstanceKind::Shim(ty::ShimKind::DropGlue(_, None))
+        ) {
+            return Ok(Resolved::NoopDropGlue);
+        }
         if matches!(instance.def, ty::InstanceKind::LlvmIntrinsic(..)) {
             let name = self.tcx.symbol_name(instance).name.to_string();
             return self
