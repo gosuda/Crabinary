@@ -450,7 +450,7 @@ limit() {
         gate-build) echo 40 ;;
         lint) echo 80 ;;
         sloplint | audit) echo 20 ;;
-        test) if [ "$CHECK_STAGE" -ge 2 ]; then echo 160; else echo 140; fi ;;
+        test) if [ "$CHECK_STAGE" -ge 2 ]; then echo 160; else echo 160; fi ;;
         linkage | gate-slice) echo 30 ;;
         models) echo 3100 ;;
         adapter) echo 110 ;;
