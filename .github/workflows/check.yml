@@ -206,7 +206,7 @@ jobs:
             "$tmp_dir/sloplint.tar.gz" | sha256sum -c -
           tar -xzf "$tmp_dir/sloplint.tar.gz" -C "$tmp_dir" sloplint
           install -m 0755 "$tmp_dir/sloplint" "$HOME/.local/bin/sloplint"
-      - name: "Install pinned Wasmtime 52.0.1"
+      - name: "Install pinned Wasmtime runtimes"
         run: |
           set -eu
           mkdir -p "$HOME/.local/bin"
@@ -220,6 +220,14 @@ jobs:
           tar -xJf "$tmp_dir/wasmtime.tar.xz" -C "$tmp_dir" wasmtime-v52.0.1-x86_64-linux/wasmtime
           install -m 0755 "$tmp_dir/wasmtime-v52.0.1-x86_64-linux/wasmtime" "$HOME/.local/bin/wasmtime"
           [ "$(wasmtime --version)" = "wasmtime 52.0.1 (f2806c6e8 2026-12-22)" ]
+          curl -fsSL -o "$tmp_dir/wasmtime36.tar.xz" \
+            "https://github.com/bytecodealliance/wasmtime/releases/download/v36.0.25/wasmtime-v36.0.25-x86_64-linux.tar.xz"
+          printf '%s  %s\n' \
+            "015f78adfa96295839baf2839b11da86c1eaf6d6941f7eef99d0f99737187b19" \
+            "$tmp_dir/wasmtime36.tar.xz" | sha256sum -c -
+          tar -xJf "$tmp_dir/wasmtime36.tar.xz" -C "$tmp_dir" wasmtime-v36.0.25-x86_64-linux/wasmtime
+          install -m 0755 "$tmp_dir/wasmtime-v36.0.25-x86_64-linux/wasmtime" "$HOME/.local/bin/wasmtime-36"
+          [ "$(wasmtime-36 --version)" = "wasmtime 36.0.25 (977f999cc 2026-12-17)" ]
       - name: "Install Linux cross-target toolchains"
         run: |
           set -eu
@@ -367,6 +375,14 @@ jobs:
           exec wasmtime run "$@"
           EOF
           chmod +x "$fixture/run-wasi"
+          cat > "$fixture/run-wasi-threads" <<'EOF'
+          #!/bin/sh
+          if [ -n "${CRAB_WASI_THREADS_RUNNER_PROOF:-}" ]; then
+            printf '%s\n' "$1" > "$CRAB_WASI_THREADS_RUNNER_PROOF"
+          fi
+          exec wasmtime-36 run -Sthreads "$@"
+          EOF
+          chmod +x "$fixture/run-wasi-threads"
           cat > "$fixture/run-aarch64" <<'EOF'
           #!/bin/sh
           if [ -n "${CRAB_AARCH64_RUNNER_PROOF:-}" ]; then
@@ -402,6 +418,7 @@ jobs:
             printf '[target.armv7-linux-androideabi]\nlinker = "%s/armv7a-linux-androideabi21-clang"\n\n' "$CRAB_ANDROID_NDK_BIN"
             printf '[target.aarch64-linux-android]\nlinker = "%s/aarch64-linux-android21-clang"\n\n' "$CRAB_ANDROID_NDK_BIN"
             printf '[target.wasm32-unknown-emscripten]\nrunner = "%s/run-emscripten"\n\n' "$fixture"
+            printf '[target.wasm32-wasip1-threads]\nrunner = "%s/run-wasi-threads"\n\n' "$fixture"
           } > "$fixture/.cargo/config.toml"
           cd "$fixture"
           artifacts="$fixture/artifacts"
@@ -575,6 +592,27 @@ jobs:
             [ -s "$wasi_proof" ] || { echo "failed: $target runner did not start" >&2; exit 1; }
             [ "$(cat "$wasi_proof")" = "target/$target/debug/crossprobe.wasm" ] || { echo "failed: $target runner target artifact" >&2; exit 1; }
           done
+          printf '%s\n' \
+            'fn main() {' \
+            '    let value = std::thread::spawn(|| 42).join().unwrap();' \
+            '    if value == 42 {' \
+            '        println!("ok");' \
+            '    }' \
+            '}' > "$fixture/src/main.rs"
+          echo "crab run wasm32-wasip1-threads"
+          threads_output="$fixture/wasi-threads-run-output"
+          threads_proof="$fixture/wasi-threads-runner-proof"
+          rm -f "$threads_proof"
+          if env CARGO="$sysroot/bin/cargo" CRAB_WASI_THREADS_RUNNER_PROOF="$threads_proof" "$repo/scripts/offline" "$repo/target/debug/crab" run --target wasm32-wasip1-threads >"$threads_output" 2>&1; then
+            cat "$threads_output"
+          else
+            cat "$threads_output" >&2
+            echo "failed: wasm32-wasip1-threads target run" >&2
+            exit 1
+          fi
+          grep -q '^ok$' "$threads_output" || { echo "failed: wasm32-wasip1-threads target run output" >&2; exit 1; }
+          [ -s "$threads_proof" ] || { echo "failed: wasm32-wasip1-threads runner did not start" >&2; exit 1; }
+          [ "$(cat "$threads_proof")" = "target/wasm32-wasip1-threads/debug/crossprobe.wasm" ] || { echo "failed: wasm32-wasip1-threads runner target artifact" >&2; exit 1; }
       - name: "Read adapter digest"
         id: adapter_digest
         run: |
