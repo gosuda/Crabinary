@@ -198,7 +198,10 @@ fn emit_chunk_loop(lowerer: &mut Lowerer<'_>, spec: CopyChunkLoop) -> Lowered<Bl
     Ok(exit)
 }
 
-fn array_element_info(lowerer: &Lowerer<'_>, dest_id: LayoutId) -> Lowered<(LayoutId, u64, u64, u64)> {
+fn array_element_info(
+    lowerer: &Lowerer<'_>,
+    dest_id: LayoutId,
+) -> Lowered<(LayoutId, u64, u64, u64)> {
     let dest_layout = lowerer.layout_of(dest_id)?;
     let Fields::Array { element, stride, .. } = dest_layout.fields else {
         return Err(unsupported());

@@ -199,9 +199,10 @@ impl Lowerer<'_> {
         let pointee = self.layout_of(pointee_id)?;
         match pointee.repr {
             Repr::Memory(Tail::Slice | Tail::TraitObject) => Err(unsupported()),
-            Repr::Scalar(_) | Repr::ScalarPair(_, _) | Repr::Memory(Tail::Sized) | Repr::Vector { .. } => {
-                Ok(pointee.size)
-            }
+            Repr::Scalar(_)
+            | Repr::ScalarPair(_, _)
+            | Repr::Memory(Tail::Sized)
+            | Repr::Vector { .. } => Ok(pointee.size),
         }
     }
 

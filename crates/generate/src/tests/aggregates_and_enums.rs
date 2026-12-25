@@ -72,13 +72,7 @@ fn single_layout(
 }
 
 fn prim_scalar_layout(size: u64, repr: Scalar, pointee: Option<LayoutId>) -> Layout {
-    single_layout(
-        size,
-        size,
-        Repr::Scalar(repr),
-        Fields::Primitive,
-        pointee,
-    )
+    single_layout(size, size, Repr::Scalar(repr), Fields::Primitive, pointee)
 }
 
 fn field_entry(offset: u64, id: LayoutId) -> Field {
@@ -235,10 +229,8 @@ fn build_aggregate_slice_and_niche_code() -> (Code, Vec<Constant>, AbiRecord) {
         offset: 1,
         from_end: true,
     };
-    let slice_last = projected(
-        5,
-        vec![step(ProjectionKind::Deref, SLICE_U32), step(tail_idx, U32)],
-    );
+    let deref_slice = step(ProjectionKind::Deref, SLICE_U32);
+    let slice_last = projected(5, vec![deref_slice, step(tail_idx, U32)]);
     let mut b1 = block(TerminatorKind::Return);
     b1.statements.push(assign(
         place(0),

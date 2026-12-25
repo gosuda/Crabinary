@@ -33,7 +33,10 @@ pub(super) fn stack_locals(body: &Body, code: &Code) -> Lowered<Vec<bool>> {
 }
 
 fn is_plain_single(variants: &Variants) -> bool {
-    matches!(variants, Variants::Single { index: 0, discriminant: 0 })
+    match *variants {
+        Variants::Single { index: 0, discriminant: 0 } => true,
+        Variants::Empty | Variants::Single { .. } | Variants::Multiple { .. } => false,
+    }
 }
 
 fn is_compound_repr(repr: &Repr) -> bool {
