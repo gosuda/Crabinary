@@ -6,7 +6,7 @@ use cranelift_codegen::{CompiledCode, MachReloc, RelocTarget};
 use instance::body::{
     Body, Linkage, StaticData, Symbol, SymbolId, SymbolKind as BodySymbolKind, Visibility,
 };
-use instance::constant::RelocTarget as ConstantRelocTarget;
+use instance::constant::{AllocId, RelocTarget as ConstantRelocTarget};
 use receipt::capability::capability_for_generate_construct;
 
 use super::{Lowered, unsupported};
@@ -34,7 +34,7 @@ fn linkage_of(body: &Body) -> SymbolLinkage {
 
 /// The code record of a static body from its allocation.
 ///
-/// Relocations into other allocations and thread-local statics have no lowering yet.
+/// Relocations into relocated allocations and thread-local statics have no lowering yet.
 pub(super) fn static_record(
     body: &Body,
     data: StaticData,
@@ -54,7 +54,7 @@ pub(super) fn static_record(
         };
         (SectionKind::ReadOnlyDataWithRel, name)
     } else {
-        (SectionKind::ReadOnlyData, ".rodata")
+        (SectionKind::ReadOnlyData, immutable_data_name(format))
     };
     let section = SectionRecord {
         name: section_name(body, default_name, format)?,
@@ -62,33 +62,68 @@ pub(super) fn static_record(
         align: memory.align.max(1),
         bytes: memory.bytes.clone(),
     };
-    let mut symbols = vec![defined_symbol(body, SymbolKind::Data, &section)?];
-    let relocations = static_relocations(body, memory, &mut symbols)?;
-    Ok(CodeRecord::new(format, vec![section], symbols, relocations))
+    let mut sections = vec![section];
+    let mut symbols = vec![defined_symbol(body, SymbolKind::Data, &sections[0])?];
+    let mut allocation_symbols = Vec::new();
+    let relocations = static_relocations(
+        body,
+        memory,
+        &mut sections,
+        &mut symbols,
+        &mut allocation_symbols,
+        format,
+    )?;
+    Ok(CodeRecord::new(format, sections, symbols, relocations))
+}
+
+fn immutable_data_name(format: ObjectFormat) -> &'static str {
+    match format.binary_format() {
+        object::BinaryFormat::Coff => ".rdata",
+        _ => ".rodata",
+    }
 }
 
 fn static_relocations(
     body: &Body,
     memory: &instance::constant::Allocation,
+    sections: &mut Vec<SectionRecord>,
     symbols: &mut Vec<SymbolRecord>,
+    allocation_symbols: &mut Vec<(AllocId, usize)>,
+    format: ObjectFormat,
 ) -> Lowered<Vec<RelocationRecord>> {
     memory
         .relocations
         .iter()
-        .map(|relocation| static_relocation(body, relocation, symbols))
+        .map(|relocation| {
+            static_relocation(
+                body,
+                relocation,
+                sections,
+                symbols,
+                allocation_symbols,
+                format,
+            )
+        })
         .collect()
 }
 
 fn static_relocation(
     body: &Body,
     relocation: &instance::constant::Relocation,
+    sections: &mut Vec<SectionRecord>,
     symbols: &mut Vec<SymbolRecord>,
+    allocation_symbols: &mut Vec<(AllocId, usize)>,
+    format: ObjectFormat,
 ) -> Lowered<RelocationRecord> {
-    let ConstantRelocTarget::Symbol(id) = relocation.target else {
-        return Err(unsupported());
+    let symbol = match relocation.target {
+        ConstantRelocTarget::Symbol(id) => {
+            let referenced = body.symbol_ref(id).ok_or_else(unsupported)?;
+            imported_symbol_index(symbols, referenced)?
+        }
+        ConstantRelocTarget::Alloc(id) => {
+            allocation_symbol_index(body, id, sections, symbols, allocation_symbols, format)?
+        }
     };
-    let referenced = body.symbol_ref(id).ok_or_else(unsupported)?;
-    let symbol = imported_symbol_index(symbols, referenced)?;
     Ok(RelocationRecord {
         section: 0,
         offset: relocation.offset,
@@ -96,6 +131,54 @@ fn static_relocation(
         kind: RelocKind::Abs8,
         addend: relocation.addend,
     })
+}
+
+fn allocation_symbol_index(
+    body: &Body,
+    id: AllocId,
+    sections: &mut Vec<SectionRecord>,
+    symbols: &mut Vec<SymbolRecord>,
+    allocation_symbols: &mut Vec<(AllocId, usize)>,
+    format: ObjectFormat,
+) -> Lowered<usize> {
+    if let Some((_, index)) = allocation_symbols
+        .iter()
+        .find(|(allocation, _)| *allocation == id)
+    {
+        return Ok(*index);
+    }
+    let memory = body.allocation(id).ok_or_else(unsupported)?;
+    if !memory.relocations.is_empty() {
+        return Err(unsupported());
+    }
+    let kind = if memory.mutable {
+        SectionKind::Data
+    } else {
+        SectionKind::ReadOnlyData
+    };
+    let name = if memory.mutable {
+        ".data"
+    } else {
+        immutable_data_name(format)
+    };
+    sections.push(SectionRecord {
+        name: name.to_owned(),
+        kind,
+        align: memory.align.max(1),
+        bytes: memory.bytes.clone(),
+    });
+    let section = sections.len() - 1;
+    symbols.push(SymbolRecord {
+        name: format!("crab.alloc.{}", id.0),
+        kind: SymbolKind::Data,
+        linkage: SymbolLinkage::Local,
+        section: Some(section),
+        offset: 0,
+        size: u64::try_from(memory.bytes.len()).map_err(|_| unsupported())?,
+    });
+    let index = symbols.len() - 1;
+    allocation_symbols.push((id, index));
+    Ok(index)
 }
 
 fn imported_symbol_index(symbols: &mut Vec<SymbolRecord>, referenced: &Symbol) -> Lowered<usize> {

@@ -1,7 +1,10 @@
 use object::read::{ObjectSection, ObjectSymbol as _, RelocationFlags, RelocationTarget};
 use object::{Object, elf, macho, pe};
 
-use super::{object_bytes, static_relocation_record};
+use super::{
+    nested_allocation_relocation_record, object_bytes, static_allocation_relocation_record,
+    static_relocation_record,
+};
 
 const X86_64_LINUX: &str = "x86_64-unknown-linux-gnu";
 const AARCH64_LINUX: &str = "aarch64-unknown-linux-gnu";
@@ -122,4 +125,88 @@ fn check_static_symbol_relocations_use_target_encodings() {
 #[test]
 fn static_symbol_relocations_use_target_encodings() {
     check_static_symbol_relocations_use_target_encodings();
+}
+
+fn section_index(bytes: &[u8], segment: Option<&str>, name: &str) -> object::read::SectionIndex {
+    let object = object::File::parse(bytes).expect("the emitted bytes parse as an object");
+    object
+        .sections()
+        .find(|section| section.name() == Ok(name) && section.segment_name().unwrap() == segment)
+        .expect("the requested section exists")
+        .index()
+}
+
+fn section_bytes(bytes: &[u8], index: object::read::SectionIndex) -> Vec<u8> {
+    let object = object::File::parse(bytes).expect("the emitted bytes parse as an object");
+    object
+        .section_by_index(index)
+        .expect("the section index parses")
+        .data()
+        .expect("the section has data")
+        .to_vec()
+}
+
+fn relocation_defined_section(
+    bytes: &[u8],
+    relocation: &object::read::Relocation,
+) -> object::read::SectionIndex {
+    let object = object::File::parse(bytes).expect("the emitted bytes parse as an object");
+    let RelocationTarget::Symbol(index) = relocation.target() else {
+        panic!("the allocation relocation targets a symbol");
+    };
+    let symbol = object
+        .symbol_by_index(index)
+        .expect("the relocation target symbol parses");
+    assert!(!symbol.is_undefined());
+    assert!(symbol.is_local());
+    assert_eq!(symbol.kind(), object::SymbolKind::Data);
+    symbol
+        .section_index()
+        .expect("the allocation target symbol is defined")
+}
+
+fn check_leaf_allocation_relocations_stay_in_target_sections() {
+    let linux = static_allocation_relocation_record(X86_64_LINUX)
+        .expect("Linux allocation static generation succeeds");
+    let bytes = object_bytes(&linux);
+    let relocation = first_relocation(&bytes, ".data.rel.ro");
+    let target = section_index(&bytes, None, ".rodata");
+    assert_eq!(relocation_defined_section(&bytes, &relocation), target);
+    assert_eq!(section_bytes(&bytes, target), [9, 8, 7, 6]);
+
+    let macos = static_allocation_relocation_record(X86_64_MACOS)
+        .expect("macOS allocation static generation succeeds");
+    let bytes = object_bytes(&macos);
+    let relocation = first_relocation(&bytes, "__const");
+    let target = section_index(&bytes, Some("__TEXT"), "__const");
+    assert_eq!(relocation_defined_section(&bytes, &relocation), target);
+    assert_eq!(section_bytes(&bytes, target), [9, 8, 7, 6]);
+
+    let windows = static_allocation_relocation_record(X86_64_WINDOWS)
+        .expect("Windows allocation static generation succeeds");
+    let bytes = object_bytes(&windows);
+    let relocation = first_relocation(&bytes, ".rdata");
+    let candidates = object::File::parse(bytes.as_slice())
+        .expect("the Windows object parses")
+        .sections()
+        .filter(|section| section.name() == Ok(".rdata"))
+        .map(|section| section.index())
+        .collect::<Vec<_>>();
+    let target = relocation_defined_section(&bytes, &relocation);
+    assert!(candidates.contains(&target));
+    assert_eq!(section_bytes(&bytes, target), [9, 8, 7, 6]);
+}
+
+#[test]
+fn leaf_allocation_relocations_stay_in_target_sections() {
+    check_leaf_allocation_relocations_stay_in_target_sections();
+}
+
+fn check_relocated_allocation_targets_have_no_product_lowering() {
+    assert!(nested_allocation_relocation_record(X86_64_LINUX).is_err());
+}
+
+#[test]
+fn relocated_allocation_targets_have_no_product_lowering() {
+    check_relocated_allocation_targets_have_no_product_lowering();
 }
