@@ -1,4 +1,5 @@
 [toolchain]
-channel = "1.100.1"
+channel = "1.101.0"
+components = ["rustfmt", "clippy", "rust-src", "rustc-dev", "llvm-tools"]
+targets = ["x86_64-unknown-linux-gnu"]
 profile = "minimal"
-components = ["clippy", "rustfmt", "llvm-tools-preview", "rustc-dev", "rust-analyzer", "rust-src"]
