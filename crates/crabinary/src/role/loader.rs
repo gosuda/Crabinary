@@ -32,6 +32,19 @@ pub enum LoadError {
     StoreMissing,
 }
 
+impl LoadError {
+    /// Formats the D31 diagnostic line for standard error.
+    #[must_use]
+    pub fn diagnostic(&self) -> String {
+        let (kind, action) = match self {
+            LoadError::AdapterDamaged => ("AdapterDamaged", "check the pinned toolchain"),
+            LoadError::StoreWriteFailed(_) => ("StoreWriteFailed", "check store permissions"),
+            LoadError::StoreMissing => ("StoreWriteFailed", "set CRABINARY_STORE or HOME"),
+        };
+        format!("crab: {kind}: {self}: {action}")
+    }
+}
+
 impl std::fmt::Display for LoadError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -180,6 +193,24 @@ impl Adapter {
             platform::artifact::DYNAMIC_LIBRARY_EXTENSION
         ));
         let entry = verify_and_load(&path)?;
+        Ok(Adapter { entry })
+    }
+
+    /// Loads a coordinator-extracted adapter copy read-only without touching the store (D51).
+    ///
+    /// # Errors
+    ///
+    /// The pinned driver is missing, the copy cannot be read or its digest differs.
+    pub fn load_copy(path: &Path) -> Result<Adapter, LoadError> {
+        open_driver()?;
+        if path.as_os_str().is_empty() {
+            return Err(LoadError::AdapterDamaged);
+        }
+        let (file, bytes) = read_file(path).map_err(|_| LoadError::AdapterDamaged)?;
+        if digest_of(&bytes) != crate::ADAPTER_DIGEST {
+            return Err(LoadError::AdapterDamaged);
+        }
+        let entry = load_from_file(&file)?;
         Ok(Adapter { entry })
     }
 
