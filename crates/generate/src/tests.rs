@@ -15,6 +15,7 @@ use object::{Object, elf};
 use receipt::digest::Digest;
 use receipt::keys::Pin;
 
+mod apple_deployment;
 mod calling_conventions;
 mod frame_pointers;
 mod object_formats;
