@@ -1,5 +1,6 @@
 use instance::abi::{AbiId, AbiRecord, AbiRecords, ArgAbi, Convention, Extension, PassMode};
 use instance::body::{Body, BodyKind, Code, Linkage, TargetDescriptor, Visibility};
+use instance::constant::{ConstId, ConstScalar, ConstValue, Constant};
 use instance::layout::{Fields, Layout, LayoutId, LayoutTable, Repr, Scalar, Variants};
 use instance::mir::{Operand, Rvalue, Statement, StatementKind};
 use instance::record::RawInstance;
@@ -100,6 +101,49 @@ fn second_record(triple: &str) -> Result<CodeRecord, receipt::capability::Capabi
     generate(body, abis, options())
 }
 
+fn constant_code() -> Code {
+    let mut source = block(TerminatorKind::Return);
+    source.statements.push(Statement {
+        loc: LOC,
+        kind: StatementKind::Assign {
+            place: place(0),
+            value: Rvalue::Use(Operand::Constant(ConstId(0))),
+        },
+    });
+    Code {
+        abi: AbiId(0),
+        locals: vec![I128],
+        arg_count: 0,
+        blocks: vec![source],
+    }
+}
+
+fn constant_raw(triple: &str) -> RawInstance {
+    let mut raw = second_raw(triple);
+    raw.body.symbol = "constant".to_owned();
+    raw.body.kind = BodyKind::Function(constant_code());
+    raw.body.constants = vec![Constant {
+        layout: I128,
+        value: ConstValue::Scalar(ConstScalar::Int(0x1234_5678_9abc_def0_fedc_ba98_7654_3210)),
+    }];
+    raw.abis = AbiRecords(vec![AbiRecord {
+        convention: Convention::Rust,
+        args: Vec::new(),
+        ret: direct(),
+        variadic: false,
+        fixed_count: 0,
+        can_unwind: false,
+    }]);
+    raw
+}
+
+fn constant_record(triple: &str) -> Result<CodeRecord, receipt::capability::Capability> {
+    let raw = constant_raw(triple);
+    let pin = raw.pin;
+    let (body, abis) = verify(raw, &pin).expect("the i128 constant instance verifies");
+    generate(body, abis, options())
+}
+
 fn text_bytes(object_bytes: &[u8]) -> Vec<u8> {
     let object = object::File::parse(object_bytes).expect("the i128 object parses");
     let section = object
@@ -160,7 +204,50 @@ fn check_i128_second_arguments_use_llvm_register_pairs() {
     );
 }
 
+fn check_i128_constants_keep_all_128_bits() {
+    let low = [0x48, 0xb8, 0x10, 0x32, 0x54, 0x76, 0x98, 0xba, 0xdc, 0xfe];
+    let high = [0x48, 0xba, 0xf0, 0xde, 0xbc, 0x9a, 0x78, 0x56, 0x34, 0x12];
+    for triple in [X86_64_LINUX, X86_64_WINDOWS] {
+        let record = constant_record(triple).expect("x86-64 i128 constant generation succeeds");
+        let text = text_bytes(&object_bytes(&record));
+        let low_position = position(&text, &low)
+            .unwrap_or_else(|| panic!("{triple} does not move the low half into rax: {text:02x?}"));
+        let high_position = position(&text, &high).unwrap_or_else(|| {
+            panic!("{triple} does not move the high half into rdx: {text:02x?}")
+        });
+        assert!(
+            low_position < high_position,
+            "{triple} writes the high half before the low half: {text:02x?}"
+        );
+    }
+
+    let aarch64 =
+        constant_record(AARCH64_LINUX).expect("AArch64 i128 constant generation succeeds");
+    let text = text_bytes(&object_bytes(&aarch64));
+    let low_group = [
+        0x00, 0x42, 0x86, 0xd2, 0x80, 0xca, 0xae, 0xf2, 0x00, 0x53, 0xd7, 0xf2, 0x80, 0xdb, 0xff,
+        0xf2,
+    ];
+    let high_group = [
+        0x01, 0xde, 0x9b, 0xd2, 0x81, 0x57, 0xb3, 0xf2, 0x01, 0xcf, 0xca, 0xf2, 0x81, 0x46, 0xe2,
+        0xf2,
+    ];
+    let low_position = position(&text, &low_group)
+        .unwrap_or_else(|| panic!("AArch64 does not write the low half to x0: {text:02x?}"));
+    let high_position = position(&text, &high_group)
+        .unwrap_or_else(|| panic!("AArch64 does not write the high half to x1: {text:02x?}"));
+    assert!(
+        low_position < high_position,
+        "AArch64 writes the high half before the low half: {text:02x?}"
+    );
+}
+
 #[test]
 fn i128_second_arguments_use_llvm_register_pairs() {
     check_i128_second_arguments_use_llvm_register_pairs();
+}
+
+#[test]
+fn i128_constants_keep_all_128_bits() {
+    check_i128_constants_keep_all_128_bits();
 }
