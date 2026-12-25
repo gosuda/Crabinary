@@ -9,9 +9,9 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use instance::abi::{AbiRecord, AbiRecords};
+use instance::abi::{AbiRecord, AbiRecords, ArgAbi, PassMode, Reg, RegKind};
 use instance::body::{Body, BodyKind, SymbolKind};
-use instance::layout::{LayoutTable, Repr, Scalar};
+use instance::layout::{Layout, LayoutTable, Repr, Scalar};
 use instance::mir::{Block, Rvalue, StatementKind};
 use instance::record::InstanceBody;
 use instance::terminator::{Callee, TerminatorKind, UnwindAction};
@@ -176,9 +176,18 @@ fn is_i128(scalar: Scalar) -> bool {
     matches!(scalar, Scalar::Int { bits: 128, .. })
 }
 
-/// Whether a scalar is an integer or pointer scalar.
+/// Whether a scalar is a boolean, pointer, or integer scalar of a width
+/// the lowering produces (8, 16, 32, 64, or 128 bits).
 fn is_integer_scalar(scalar: Scalar) -> bool {
-    matches!(scalar, Scalar::Int { .. } | Scalar::Pointer)
+    matches!(
+        scalar,
+        Scalar::Pointer
+            | Scalar::Bool
+            | Scalar::Int {
+                bits: 8 | 16 | 32 | 64 | 128,
+                ..
+            }
+    )
 }
 
 /// Whether a layout repr holds a 128-bit integer scalar.
@@ -191,8 +200,8 @@ fn repr_is_i128(repr: &Repr) -> bool {
 }
 
 /// Whether a variadic record needs the `c-variadic-call` capability: some
-/// argument past the fixed arguments is not an integer scalar. A missing
-/// layout counts, because the lowering would refuse it.
+/// argument past the fixed arguments is not passed as an integer under its
+/// pass mode. A missing layout counts, because the lowering would refuse it.
 fn variadic_needs_capability(record: &AbiRecord, layouts: &LayoutTable) -> bool {
     record
         .args
@@ -203,11 +212,39 @@ fn variadic_needs_capability(record: &AbiRecord, layouts: &LayoutTable) -> bool 
                 .unwrap_or(usize::MAX),
         )
         .any(|arg| match layouts.get(arg.layout) {
-            Some(layout) => {
-                !matches!(&layout.repr, Repr::Scalar(scalar) if is_integer_scalar(*scalar))
-            }
+            Some(layout) => !variadic_arg_is_integer(arg, layout),
             None => true,
         })
+}
+
+/// Whether a variadic argument is passed as an integer under its pass mode,
+/// for the layout it carries.
+fn variadic_arg_is_integer(arg: &ArgAbi, layout: &Layout) -> bool {
+    match &arg.mode {
+        PassMode::Ignore => true,
+        PassMode::Direct(_) => {
+            matches!(&layout.repr, Repr::Scalar(scalar) if is_integer_scalar(*scalar))
+        }
+        PassMode::Pair(..) => matches!(
+            &layout.repr,
+            Repr::ScalarPair(first, second)
+                if is_integer_scalar(*first) && is_integer_scalar(*second)
+        ),
+        PassMode::Cast { pad_i32, cast } => {
+            !*pad_i32
+                && cast.prefix.iter().all(cast_reg_is_integer)
+                && (cast.rest_size == 0 || cast_reg_is_integer(&cast.rest))
+        }
+        PassMode::Indirect {
+            stack_align,
+            unsized_meta,
+        } => !*unsized_meta && stack_align.is_none_or(|align| align <= 8),
+    }
+}
+
+/// Whether a cast register is an integer register of 1, 2, 4, or 8 bytes.
+fn cast_reg_is_integer(reg: &Reg) -> bool {
+    matches!((reg.kind, reg.size), (RegKind::Integer, 1 | 2 | 4 | 8))
 }
 
 /// Add the capability for a thread-local static, if the body has one.
