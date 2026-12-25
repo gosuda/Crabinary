@@ -29,6 +29,7 @@ mod i128_div;
 mod i128_switch;
 mod indirect_and_memory;
 mod object_formats;
+mod pair_abi;
 mod probestack;
 mod srem_overflow;
 mod static_relocations;

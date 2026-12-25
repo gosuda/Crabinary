@@ -35,12 +35,12 @@ use instance::abi::AbiRecords;
 use instance::body::{Body, BodyKind, Code};
 use instance::key::Options;
 use instance::layout::{Layout, LayoutId, Repr, Scalar, Tail};
-use instance::mir::{Operand, Place, Statement, StatementKind};
+use instance::mir::{LocalId, Operand, Place, Statement, StatementKind};
 use instance::record::InstanceBody;
 use receipt::capability::{Capability, capability_for_generate_construct};
 
 use self::target_format::CompilationTarget;
-use crate::abi::CallSignature;
+use crate::abi::{CallSignature, Passing};
 use crate::record::CodeRecord;
 
 /// The result of a lowering step: the capability that owns the construct.
@@ -94,7 +94,7 @@ struct Lowerer<'a> {
     code: &'a Code,
     locals: Vec<LocalStorage>,
     blocks: Vec<Block>,
-    ret: Option<Type>,
+    ret: Passing,
     default_call_conv: CallConv,
     windows_x86_64_compiler_rt: bool,
 }
@@ -304,12 +304,35 @@ fn define_params(
     entry: Block,
 ) -> Lowered<()> {
     let mut params = lowerer.builder.block_params(entry).to_vec().into_iter();
-    for (index, ty) in signature.args.iter().enumerate() {
-        let Some(ty) = *ty else { continue };
-        let value = params.next().ok_or_else(unsupported)?;
-        lowerer.define_local(index + 1, value, ty)?;
+    for (index, passing) in signature.args.iter().copied().enumerate() {
+        define_param(lowerer, &mut params, index, passing)?;
     }
     Ok(())
+}
+
+fn define_param(
+    lowerer: &mut Lowerer<'_>,
+    params: &mut std::vec::IntoIter<Value>,
+    index: usize,
+    passing: Passing,
+) -> Lowered<()> {
+    match passing {
+        Passing::Ignore => Ok(()),
+        Passing::One(ty) => {
+            let value = params.next().ok_or_else(unsupported)?;
+            lowerer.define_local(index + 1, value, ty)
+        }
+        Passing::Pair(first_ty, second_ty) => {
+            let first = params.next().ok_or_else(unsupported)?;
+            let second = params.next().ok_or_else(unsupported)?;
+            let local = u32::try_from(index + 1).map_err(|_| unsupported())?;
+            let target = Place {
+                local: LocalId(local),
+                projection: Vec::new(),
+            };
+            memory::write_pair_place(lowerer, &target, (first, second), (first_ty, second_ty))
+        }
+    }
 }
 
 fn lower_statements(lowerer: &mut Lowerer<'_>, statements: &[Statement]) -> Lowered<()> {
