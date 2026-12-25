@@ -181,18 +181,7 @@ impl Lowerer<'_> {
         if signedness != Signedness::Signed {
             return Ok(());
         }
-        let minimum = self.int_constant(1_u128 << 127, types::I128)?;
-        let negative_one = self.int_constant(u128::MAX, types::I128)?;
-        let dividend_minimum = self.builder.ins().icmp(IntCC::Equal, lhs, minimum);
-        let divisor_negative_one = self.builder.ins().icmp(IntCC::Equal, rhs, negative_one);
-        let overflow = self
-            .builder
-            .ins()
-            .band(dividend_minimum, divisor_negative_one);
-        self.builder
-            .ins()
-            .trapnz(overflow, TrapCode::INTEGER_OVERFLOW);
-        Ok(())
+        self.guard_signed_int_overflow(lhs, rhs)
     }
 
     fn saturate_i128_conversion(

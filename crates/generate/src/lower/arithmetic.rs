@@ -1,7 +1,7 @@
 //! Binary scalar arithmetic and comparisons.
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
-use cranelift_codegen::ir::{InstBuilder, Value, types};
+use cranelift_codegen::ir::{InstBuilder, TrapCode, Value, types};
 use instance::mir::{BinaryOp, Operand};
 
 use super::value::Signedness;
@@ -78,7 +78,7 @@ impl Lowerer<'_> {
             BinaryOp::Add | BinaryOp::AddUnchecked => self.builder.ins().iadd(lhs, rhs),
             BinaryOp::Sub | BinaryOp::SubUnchecked => self.builder.ins().isub(lhs, rhs),
             BinaryOp::Mul | BinaryOp::MulUnchecked => self.builder.ins().imul(lhs, rhs),
-            BinaryOp::Div | BinaryOp::Rem => self.divide(op, lhs, rhs, signedness),
+            BinaryOp::Div | BinaryOp::Rem => return self.divide(op, lhs, rhs, signedness),
             BinaryOp::BitXor => self.builder.ins().bxor(lhs, rhs),
             BinaryOp::BitAnd => self.builder.ins().band(lhs, rhs),
             BinaryOp::BitOr => self.builder.ins().bor(lhs, rhs),
@@ -86,13 +86,42 @@ impl Lowerer<'_> {
         })
     }
 
-    fn divide(&mut self, op: BinaryOp, lhs: Value, rhs: Value, signedness: Signedness) -> Value {
-        match (op == BinaryOp::Div, signedness) {
+    fn divide(
+        &mut self,
+        op: BinaryOp,
+        lhs: Value,
+        rhs: Value,
+        signedness: Signedness,
+    ) -> Lowered<Value> {
+        if op == BinaryOp::Rem && signedness == Signedness::Signed {
+            self.guard_signed_int_overflow(lhs, rhs)?;
+        }
+        Ok(match (op == BinaryOp::Div, signedness) {
             (true, Signedness::Signed) => self.builder.ins().sdiv(lhs, rhs),
             (true, Signedness::Unsigned) => self.builder.ins().udiv(lhs, rhs),
             (false, Signedness::Signed) => self.builder.ins().srem(lhs, rhs),
             (false, Signedness::Unsigned) => self.builder.ins().urem(lhs, rhs),
+        })
+    }
+
+    pub(super) fn guard_signed_int_overflow(&mut self, lhs: Value, rhs: Value) -> Lowered<()> {
+        let ty = self.type_of(lhs);
+        if !ty.is_int() {
+            return Err(unsupported());
         }
+        let bits = ty.bytes() * 8;
+        let minimum = self.int_constant(1_u128 << (bits - 1), ty)?;
+        let negative_one = self.int_constant(u128::MAX, ty)?;
+        let dividend_minimum = self.builder.ins().icmp(IntCC::Equal, lhs, minimum);
+        let divisor_negative_one = self.builder.ins().icmp(IntCC::Equal, rhs, negative_one);
+        let overflow = self
+            .builder
+            .ins()
+            .band(dividend_minimum, divisor_negative_one);
+        self.builder
+            .ins()
+            .trapnz(overflow, TrapCode::INTEGER_OVERFLOW);
+        Ok(())
     }
 
     fn float_binary(&mut self, op: BinaryOp, lhs: Value, rhs: Value) -> Lowered<Value> {
