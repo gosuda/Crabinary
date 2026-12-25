@@ -15,6 +15,10 @@ pub(super) fn build(body: &Body, triple: &Triple, options: Options) -> Lowered<A
         ("enable_verifier", options.enable_verifier.to_string()),
         ("regalloc_checker", options.regalloc_checker.to_string()),
         ("is_pic", body.target.pic.to_string()),
+        (
+            "preserve_frame_pointers",
+            preserve_frame_pointers(triple).to_string(),
+        ),
     ];
     for (name, value) in values {
         flags.set(name, &value).map_err(|_| unsupported())?;
@@ -28,4 +32,18 @@ pub(super) fn build(body: &Body, triple: &Triple, options: Options) -> Lowered<A
     builder
         .finish(settings::Flags::new(flags))
         .map_err(|_| unsupported())
+}
+
+fn preserve_frame_pointers(triple: &Triple) -> bool {
+    matches!(
+        triple.to_string().as_str(),
+        "aarch64-unknown-linux-gnu"
+            | "aarch64-linux-android"
+            | "aarch64-pc-windows-msvc"
+            | "aarch64-apple-darwin"
+            | "aarch64-apple-ios"
+            | "aarch64-apple-ios-sim"
+            | "x86_64-apple-darwin"
+            | "x86_64-apple-ios"
+    )
 }

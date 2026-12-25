@@ -16,6 +16,7 @@ use receipt::digest::Digest;
 use receipt::keys::Pin;
 
 mod calling_conventions;
+mod frame_pointers;
 mod object_formats;
 mod target_cpu;
 
