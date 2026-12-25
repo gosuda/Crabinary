@@ -1,6 +1,7 @@
 //! Serialization of code records to target object files.
 
 mod coff;
+mod macho_version;
 
 use std::collections::BTreeMap;
 
@@ -33,6 +34,8 @@ pub enum RecordError {
     Relocation(object::write::Error),
     /// The object writer rejected the record.
     Write(object::write::Error),
+    /// The Mach-O writer output does not have the shape this crate writes.
+    MalformedMachO,
 }
 
 impl std::fmt::Display for RecordError {
@@ -55,6 +58,12 @@ impl std::fmt::Display for RecordError {
             }
             RecordError::Relocation(cause) | RecordError::Write(cause) => {
                 write!(f, "cannot serialize the code record: {cause}")
+            }
+            RecordError::MalformedMachO => {
+                write!(
+                    f,
+                    "cannot serialize the code record: malformed Mach-O output"
+                )
             }
         }
     }
@@ -83,8 +92,16 @@ impl CodeRecord {
     ///
     /// The object writer fails.
     pub fn emit(&self) -> Result<Vec<u8>, RecordError> {
+        let format = self.object_format();
         let object = self.object()?;
-        object.write().map_err(RecordError::Write)
+        let bytes = object.write().map_err(RecordError::Write)?;
+        if format.binary_format() != BinaryFormat::MachO {
+            return Ok(bytes);
+        }
+        match format.macho_target() {
+            Some(target) => macho_version::rewrite(bytes, target),
+            None => Ok(bytes),
+        }
     }
 }
 
@@ -217,10 +234,10 @@ fn object_section_flags(kind: SectionKind) -> SectionFlags {
     let writable = elf::SHF_ALLOC | elf::SHF_WRITE;
     let sh_flags = match kind {
         SectionKind::Text => elf::SHF_ALLOC | elf::SHF_EXECINSTR,
-        SectionKind::ReadOnlyData | SectionKind::ReadOnlyDataWithRel | SectionKind::Unwind => {
-            elf::SHF_ALLOC
+        SectionKind::ReadOnlyData | SectionKind::Unwind => elf::SHF_ALLOC,
+        SectionKind::ReadOnlyDataWithRel | SectionKind::Data | SectionKind::UninitializedData => {
+            writable
         }
-        SectionKind::Data | SectionKind::UninitializedData => writable,
         SectionKind::Debug | SectionKind::Linker => elf::SectionFlags(0),
     };
     let sh_type = match kind {

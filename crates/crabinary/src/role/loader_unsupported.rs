@@ -12,6 +12,18 @@ pub enum LoadError {
     AdapterDamaged,
 }
 
+impl LoadError {
+    /// Formats the D31 diagnostic line for standard error.
+    #[must_use]
+    pub fn diagnostic(&self) -> String {
+        match self {
+            LoadError::AdapterDamaged => {
+                format!("crab: AdapterDamaged: {self}: run on a supported Unix host")
+            }
+        }
+    }
+}
+
 impl std::fmt::Display for LoadError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -35,6 +47,16 @@ impl Adapter {
     /// Always returns `LoadError::AdapterDamaged`.
     pub fn load(store_root: Option<&Path>) -> Result<Adapter, LoadError> {
         let _ = store_root;
+        Err(LoadError::AdapterDamaged)
+    }
+
+    /// Refuses coordinator-copy loading because non-Unix dynamic loading is not implemented.
+    ///
+    /// # Errors
+    ///
+    /// Always returns `LoadError::AdapterDamaged`.
+    pub fn load_copy(path: &Path) -> Result<Adapter, LoadError> {
+        let _ = path;
         Err(LoadError::AdapterDamaged)
     }
 
