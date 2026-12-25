@@ -18,6 +18,7 @@ pub(super) struct AggregateSpec {
     pub union_field: Option<u32>,
 }
 
+#[derive(Clone, Copy)]
 enum StagedField {
     ZeroSized,
     Scalar(Value),
@@ -51,8 +52,8 @@ fn write_memory_aggregate(
 ) -> Lowered<()> {
     let dest_addr = place::expect_memory_place(lowerer, dest)?;
     let dest_layout = lowerer.layout_of(dest_id)?.clone();
-    let variant_id = variant_layout_id(dest_id, &dest_layout, spec.variant)?;
-    write_aggregate_fields(lowerer, dest_addr, variant_id, spec.union_field, operands)?;
+    let vid = variant_layout_id(dest_id, &dest_layout, spec.variant)?;
+    write_aggregate_fields(lowerer, dest_addr, vid, spec.union_field, operands)?;
     discriminant::write_discriminant_at(lowerer, dest_addr, &dest_layout, spec.variant)
 }
 
@@ -130,14 +131,13 @@ fn lower_scalar_unit_aggregate(
 
 fn variant_layout_id(id: LayoutId, layout: &Layout, variant: u32) -> Lowered<LayoutId> {
     match &layout.variants {
-        Variants::Empty => Err(unsupported()),
         Variants::Single { index, .. } if *index == variant => Ok(id),
-        Variants::Single { .. } => Err(unsupported()),
         Variants::Multiple { variants, .. } => {
             let idx = usize::try_from(variant).map_err(|_| unsupported())?;
             let item = variants.get(idx).ok_or_else(unsupported)?;
             Ok(item.layout)
         }
+        Variants::Empty | Variants::Single { .. } => Err(unsupported()),
     }
 }
 
@@ -158,7 +158,9 @@ fn write_aggregate_fields(
     match fields {
         Fields::Offsets(members) => write_offset_fields(lowerer, dest_addr, &members, operands),
         Fields::Array {
-            element, stride, ..
+            element,
+            stride,
+            count: _,
         } => write_array_fields(lowerer, dest_addr, element, stride, operands),
         Fields::Primitive if operands.is_empty() => Ok(()),
         Fields::Primitive | Fields::Union(_) => Err(unsupported()),
@@ -233,7 +235,8 @@ fn write_offset_fields(
     }
     let mut staged = Vec::with_capacity(members.len());
     for (field, operand) in members.iter().zip(operands) {
-        staged.push((field.offset, stage_operand(lowerer, operand, field.layout)?));
+        let item = stage_operand(lowerer, operand, field.layout)?;
+        staged.push((field.offset, item));
     }
     for (offset, item) in staged {
         write_staged(lowerer, dest_addr, offset, item)?;

@@ -1,7 +1,7 @@
 //! Scalar casts, wide-pointer word extraction and checked overflow binary pairs.
 
 use cranelift_codegen::ir::{InstBuilder, Type, Value, types};
-use instance::constant::ConstValue;
+use instance::constant::{ConstId, ConstValue};
 use instance::layout::{Fields, LayoutId};
 use instance::mir::{BinaryOp, CastKind, Operand};
 use receipt::capability::capability_for_generate_construct;
@@ -22,19 +22,21 @@ impl Lowerer<'_> {
                 let addr = place::expect_memory_place(self, target)?;
                 Ok(self.load_mem(types::I64, addr, byte_offset))
             }
-            Operand::Constant(id) => {
-                let constant = self.body.constant(*id).ok_or_else(unsupported)?;
-                let ConstValue::Pair(ref first, ref second) = constant.value else {
-                    return Err(capability_for_generate_construct("scalar-constant"));
-                };
-                let chosen = if byte_offset == 0 {
-                    first.clone()
-                } else {
-                    second.clone()
-                };
-                self.const_scalar_value(&chosen, types::I64)
-            }
+            Operand::Constant(id) => self.const_pair_word(*id, byte_offset),
         }
+    }
+
+    fn const_pair_word(&mut self, id: ConstId, byte_offset: i32) -> Lowered<Value> {
+        let constant = self.body.constant(id).ok_or_else(unsupported)?;
+        let ConstValue::Pair(first, second) = &constant.value else {
+            return Err(capability_for_generate_construct("scalar-constant"));
+        };
+        let chosen = if byte_offset == 0 {
+            first.clone()
+        } else {
+            second.clone()
+        };
+        self.const_scalar_value(&chosen, types::I64)
     }
 
     fn try_wide_to_thin_ptr(
@@ -138,7 +140,7 @@ impl Lowerer<'_> {
     }
 
     fn pair_field_offsets(&self, dest_id: LayoutId) -> Lowered<(u64, u64)> {
-        let Fields::Offsets(ref fields) = self.layout_of(dest_id)?.fields else {
+        let Fields::Offsets(fields) = &self.layout_of(dest_id)?.fields else {
             return Err(unsupported());
         };
         let [first, second] = fields.as_slice() else {

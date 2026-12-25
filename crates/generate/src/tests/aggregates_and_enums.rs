@@ -241,8 +241,8 @@ fn build_aggregate_slice_and_niche_code() -> (Code, Vec<Constant>, AbiRecord) {
         },
     ));
     let mut b2 = block(TerminatorKind::Return);
-    b2.statements
-        .push(assign(place(0), Rvalue::Use(Operand::Constant(ConstId(0)))));
+    let c0_op = Operand::Constant(ConstId(0));
+    b2.statements.push(assign(place(0), Rvalue::Use(c0_op)));
     let c0 = Constant {
         layout: U32,
         value: ConstValue::Scalar(ConstScalar::Int(3)),

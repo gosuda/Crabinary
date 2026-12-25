@@ -73,12 +73,16 @@ pub(super) fn expect_memory_place(lowerer: &mut Lowerer<'_>, place: &Place) -> L
     }
 }
 
+fn use_var(lowerer: &mut Lowerer<'_>, var: Variable) -> Lowered<Value> {
+    lowerer.builder.try_use_var(var).map_err(|_| unsupported())
+}
+
 /// Reads a scalar value from any MIR place.
 pub(super) fn read_scalar_place(lowerer: &mut Lowerer<'_>, place: &Place) -> Lowered<Value> {
     let id = lowerer.place_layout(place)?;
     let ty = lowerer.layout_type(id)?;
     match resolve_place(lowerer, place)? {
-        PlaceRef::Var(var) => lowerer.builder.try_use_var(var).map_err(|_| unsupported()),
+        PlaceRef::Var(var) => use_var(lowerer, var),
         PlaceRef::Memory(addr) => Ok(lowerer.load_mem(ty, addr, 0)),
         PlaceRef::ZeroSized => Err(unsupported()),
     }
@@ -135,10 +139,7 @@ pub(super) fn read_local_scalar(
     expected: Type,
 ) -> Lowered<Value> {
     let value = match local_storage(lowerer, local)? {
-        LocalStorage::Var(var) => lowerer
-            .builder
-            .try_use_var(var)
-            .map_err(|_| unsupported())?,
+        LocalStorage::Var(var) => use_var(lowerer, var)?,
         LocalStorage::Slot(slot) => {
             let addr = lowerer.stack_slot_addr(slot);
             lowerer.load_mem(expected, addr, 0)

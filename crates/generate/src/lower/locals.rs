@@ -33,20 +33,18 @@ pub(super) fn stack_locals(body: &Body, code: &Code) -> Lowered<Vec<bool>> {
 }
 
 fn is_plain_single(variants: &Variants) -> bool {
-    match *variants {
-        Variants::Single {
-            index: 0,
-            discriminant: 0,
-        } => true,
-        Variants::Empty | Variants::Single { .. } | Variants::Multiple { .. } => false,
-    }
+    let Variants::Single {
+        index,
+        discriminant,
+    } = *variants
+    else {
+        return false;
+    };
+    index == 0 && discriminant == 0
 }
 
 fn is_compound_repr(repr: &Repr) -> bool {
-    match repr {
-        Repr::Memory(Tail::Sized) | Repr::ScalarPair(_, _) => true,
-        Repr::Scalar(_) | Repr::Memory(_) | Repr::Vector { .. } => false,
-    }
+    matches!(repr, Repr::Memory(Tail::Sized) | Repr::ScalarPair(_, _))
 }
 
 fn layout_needs_slot(layout: &Layout) -> bool {
@@ -94,10 +92,10 @@ fn mark_operands(operands: &[Operand], flags: &mut [bool]) -> Lowered<()> {
 
 fn mark_rvalue(value: &Rvalue, flags: &mut [bool]) -> Lowered<()> {
     match value {
-        Rvalue::Use(op) | Rvalue::Repeat { value: op, .. } => mark_operand(op, flags),
-        Rvalue::Cast { operand, .. } | Rvalue::Unary { operand, .. } => {
-            mark_operand(operand, flags)
-        }
+        Rvalue::Use(op)
+        | Rvalue::Repeat { value: op, .. }
+        | Rvalue::Cast { operand: op, .. }
+        | Rvalue::Unary { operand: op, .. } => mark_operand(op, flags),
         Rvalue::Binary { left, right, .. } => {
             mark_operand(left, flags)?;
             mark_operand(right, flags)
@@ -142,7 +140,8 @@ fn mark_terminator_places(kind: &TerminatorKind, flags: &mut [bool]) -> Lowered<
             callee,
             args,
             destination,
-            ..
+            target: _,
+            unwind: _,
         } => {
             if let Callee::Indirect { pointer, .. } = callee {
                 mark_operand(pointer, flags)?;

@@ -44,7 +44,7 @@ impl Lowerer<'_> {
     /// Reads a scalar operand from a place or constant.
     pub(super) fn operand(&mut self, operand: &Operand) -> Lowered<Value> {
         match operand {
-            Operand::Copy(target) | Operand::Move(target) => place::read_scalar_place(self, target),
+            Operand::Copy(src) | Operand::Move(src) => place::read_scalar_place(self, src),
             Operand::Constant(id) => self.constant_value(*id),
         }
     }
@@ -91,8 +91,8 @@ impl Lowerer<'_> {
         })
     }
 
-    pub(super) fn const_scalar_value(&mut self, scalar: &ConstScalar, ty: Type) -> Lowered<Value> {
-        let ConstScalar::Int(bits) = *scalar else {
+    pub(super) fn const_scalar_value(&mut self, val: &ConstScalar, ty: Type) -> Lowered<Value> {
+        let ConstScalar::Int(bits) = *val else {
             return Err(capability_for_generate_construct("scalar-constant"));
         };
         if ty == types::F32 {
@@ -110,7 +110,7 @@ impl Lowerer<'_> {
     fn constant_value(&mut self, id: ConstId) -> Lowered<Value> {
         let constant = self.body.constant(id).ok_or_else(unsupported)?;
         let ty = self.layout_type(constant.layout)?;
-        let ConstValue::Scalar(ref scalar) = constant.value else {
+        let ConstValue::Scalar(scalar) = &constant.value else {
             return Err(capability_for_generate_construct("scalar-constant"));
         };
         let cloned = scalar.clone();

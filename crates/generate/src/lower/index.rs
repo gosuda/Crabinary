@@ -55,7 +55,8 @@ pub(super) fn project_const_index(
         return Ok(AddrState::at(addr, target_id));
     }
     let is_slice = base.repr == Repr::Memory(Tail::Slice);
-    const_index_from_end(lowerer, state, (stride, count), offset, is_slice, target_id)
+    let shape = (stride, count);
+    const_index_from_end(lowerer, state, shape, offset, is_slice, target_id)
 }
 
 fn const_index_from_end(

@@ -209,7 +209,8 @@ fn decode_niche_tag(
 ) -> Lowered<Value> {
     let untagged_idx = usize::try_from(spec.untagged).map_err(|_| unsupported())?;
     let untagged_entry = variants.get(untagged_idx).ok_or_else(unsupported)?;
-    let untagged_imm = to_i64(mask_bits(untagged_entry.discriminant, spec.dest_ty.bytes()))?;
+    let untagged_bits = mask_bits(untagged_entry.discriminant, spec.dest_ty.bytes());
+    let untagged_imm = to_i64(untagged_bits)?;
     let untagged_val = lowerer.builder.ins().iconst(spec.dest_ty, untagged_imm);
     if spec.first > spec.last {
         return Ok(untagged_val);
@@ -254,7 +255,8 @@ fn select_contiguous_niche(
     let cc = IntCC::UnsignedLessThanOrEqual;
     let in_niche = lowerer.builder.ins().icmp(cc, relative, max_val);
     let rel_dest = lowerer.resize_int(relative, spec.dest_ty, Signedness::Unsigned)?;
-    let first_imm = to_i64(mask_bits(u128::from(spec.first), spec.dest_ty.bytes()))?;
+    let first_bits = mask_bits(u128::from(spec.first), spec.dest_ty.bytes());
+    let first_imm = to_i64(first_bits)?;
     let first_val = lowerer.builder.ins().iconst(spec.dest_ty, first_imm);
     let tagged = lowerer.builder.ins().iadd(rel_dest, first_val);
     Ok(lowerer.builder.ins().select(in_niche, tagged, fallback))
@@ -270,6 +272,7 @@ fn cascade_custom_niche(
     if spec.last - spec.first > NICHE_CASCADE_LIMIT {
         return Err(unsupported());
     }
+    let eq = IntCC::Equal;
     for index in spec.first..=spec.last {
         if index == spec.untagged {
             continue;
@@ -279,7 +282,7 @@ fn cascade_custom_niche(
         let rel_bits = mask_bits(u128::from(index - spec.first), spec.tag_ty.bytes());
         let offset_imm = to_i64(rel_bits)?;
         let expected = lowerer.builder.ins().iconst(spec.tag_ty, offset_imm);
-        let hit = lowerer.builder.ins().icmp(IntCC::Equal, relative, expected);
+        let hit = lowerer.builder.ins().icmp(eq, relative, expected);
         let discr_imm = to_i64(mask_bits(discr, spec.dest_ty.bytes()))?;
         let candidate = lowerer.builder.ins().iconst(spec.dest_ty, discr_imm);
         acc = lowerer.builder.ins().select(hit, candidate, acc);

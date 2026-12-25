@@ -204,7 +204,9 @@ fn array_element_info(
 ) -> Lowered<(LayoutId, u64, u64, u64)> {
     let dest_layout = lowerer.layout_of(dest_id)?;
     let Fields::Array {
-        element, stride, ..
+        element,
+        stride,
+        count: _,
     } = dest_layout.fields
     else {
         return Err(unsupported());

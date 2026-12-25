@@ -17,10 +17,10 @@ use super::{
 const INDIRECT_CONST_LIMIT: u64 = 64;
 
 fn is_unsupported_dest(repr: &Repr) -> bool {
-    match repr {
-        Repr::Vector { .. } | Repr::Memory(Tail::Slice | Tail::TraitObject) => true,
-        Repr::Scalar(_) | Repr::ScalarPair(_, _) | Repr::Memory(Tail::Sized) => false,
-    }
+    matches!(
+        repr,
+        Repr::Vector { .. } | Repr::Memory(Tail::Slice | Tail::TraitObject)
+    )
 }
 
 fn is_overflow_op(op: BinaryOp) -> bool {
@@ -170,10 +170,11 @@ fn bitcast_scalar_assign(
     to_ty: Type,
 ) -> Lowered<()> {
     let value = lowerer.typed_operand(operand, from_ty)?;
+    let flags = MemFlags::new();
     let cast = if from_ty == to_ty {
         value
     } else {
-        lowerer.builder.ins().bitcast(to_ty, MemFlags::new(), value)
+        lowerer.builder.ins().bitcast(to_ty, flags, value)
     };
     place::write_scalar_place(lowerer, dest, cast)
 }
@@ -188,14 +189,14 @@ fn transmute_via_slot(
 ) -> Lowered<()> {
     let (size, align) = slot_spec;
     let slot = create_stack_slot(&mut lowerer.builder, size, align)?;
-    let temp_addr = lowerer.stack_slot_addr(slot);
-    copy_operand_to_addr(lowerer, temp_addr, operand, src_id)?;
+    let slot_addr = lowerer.stack_slot_addr(slot);
+    copy_operand_to_addr(lowerer, slot_addr, operand, src_id)?;
     if let Some(to_ty) = dst_ty {
-        let loaded = lowerer.load_mem(to_ty, temp_addr, 0);
+        let loaded = lowerer.load_mem(to_ty, slot_addr, 0);
         return place::write_scalar_place(lowerer, dest, loaded);
     }
     let dst_addr = place::expect_memory_place(lowerer, dest)?;
-    bulk::copy_bytes(lowerer, temp_addr, dst_addr, size)
+    bulk::copy_bytes(lowerer, slot_addr, dst_addr, size)
 }
 
 /// Evaluates `operand` of `layout_id` and writes its bytes to `dest_addr`.
@@ -239,12 +240,8 @@ fn write_constant_to_addr(
     let layout = lowerer.layout_of(layout_id)?;
     let size = layout.size;
     let repr = layout.repr.clone();
-    let value = lowerer
-        .body
-        .constant(id)
-        .ok_or_else(unsupported)?
-        .value
-        .clone();
+    let constant = lowerer.body.constant(id).ok_or_else(unsupported)?;
+    let value = constant.value.clone();
     match value {
         ConstValue::ZeroSized => Ok(()),
         ConstValue::Pair(first, second) => {
@@ -265,10 +262,10 @@ fn write_pair_constant(
     repr: &Repr,
     scalars: (&ConstScalar, &ConstScalar),
 ) -> Lowered<()> {
-    let Repr::ScalarPair(s0, s1) = *repr else {
+    let Repr::ScalarPair(s0, s1) = repr else {
         return Err(unsupported());
     };
-    let (ty0, ty1) = pair_types(s0, s1)?;
+    let (ty0, ty1) = pair_types(*s0, *s1)?;
     let v0 = lowerer.const_scalar_value(scalars.0, ty0)?;
     let v1 = lowerer.const_scalar_value(scalars.1, ty1)?;
     let second_addr = place::add_const_offset(lowerer, dest_addr, pair_second_offset(ty0, ty1))?;
