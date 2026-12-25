@@ -99,24 +99,22 @@ fn files(out: &Path) -> Result<Vec<PathBuf>, Failure> {
 
 /// The lane that the objects of a forced launch name in `.comment`,
 /// covering both plain objects and the `.o` members of `rlib` archives. A
-/// forced launch that leaves no object, or no `.o` member in any `rlib`, is
-/// a tool error.
+/// launch whose objects carry no marker names the product, and a directory
+/// with no object entry is a tool error.
 pub(crate) fn comment(out: &Path) -> Result<Comment, Failure> {
     let found = files(out)?;
-    let mut checked = 0;
+    if found.is_empty() {
+        return Err(Failure::tool(format!(
+            "{}: no object file of the forced launch",
+            out.display()
+        )));
+    }
     let mut reference = false;
     for path in &found {
-        let (count, texts) = strings(path)?;
-        checked += count;
+        let (_, texts) = strings(path)?;
         if texts.iter().any(|text| text.starts_with(PREFIX)) {
             reference = true;
         }
-    }
-    if checked == 0 {
-        return Err(Failure::tool(format!(
-            "{}: no object of the forced launch",
-            out.display()
-        )));
     }
     Ok(if reference {
         Comment::Reference
