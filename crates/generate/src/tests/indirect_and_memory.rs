@@ -4,7 +4,7 @@ use instance::constant::{ConstId, ConstScalar, ConstValue, Constant};
 use instance::key::{OptLevel, Options};
 use instance::layout::{Fields, Layout, LayoutId, LayoutTable, Repr, Scalar, Variants};
 use instance::mir::{
-    BinaryOp, BlockId, Operand, Place, Projection, ProjectionKind, Rvalue, Statement,
+    BinaryOp, BlockId, LocalId, Operand, Place, Projection, ProjectionKind, Rvalue, Statement,
     StatementKind,
 };
 use instance::record::RawInstance;
@@ -191,8 +191,14 @@ fn check_indirect_call_emits_register_call_without_relocations() {
 
 fn check_unwinding_indirect_call_reports_unwind_capability() {
     let (code, abis) = indirect_call_instance(true);
-    let err = compile_checked(X86_64_LINUX, code, base_layouts(), Vec::new(), abis)
-        .expect_err("unwinding indirect ABI is refused");
+    let err = compile_checked(
+        X86_64_LINUX,
+        code,
+        base_layouts(),
+        Vec::new(),
+        abis,
+    )
+    .expect_err("unwinding indirect ABI is refused");
     assert_eq!(err.name(), "unwind");
 }
 
@@ -300,8 +306,14 @@ fn deref_offset_and_copy_code() -> (Code, Vec<Constant>, Vec<AbiRecord>) {
 fn check_deref_offset_address_of_and_copy_nonoverlapping_lower() {
     for triple in [X86_64_LINUX, AARCH64_LINUX] {
         let (code, constants, abis) = deref_offset_and_copy_code();
-        let record = compile_checked(triple, code, base_layouts(), constants, abis)
-            .expect("pointer offset, deref, stack address-of and copy_nonoverlapping lower");
+        let record = compile_checked(
+            triple,
+            code,
+            base_layouts(),
+            constants,
+            abis,
+        )
+        .expect("pointer offset, deref, stack address-of and copy_nonoverlapping lower");
         assert!(!text_section(&record).is_empty());
     }
 }

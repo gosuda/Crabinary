@@ -25,6 +25,24 @@ pub(super) struct AddrState {
     pub layout: LayoutId,
 }
 
+impl AddrState {
+    const fn at(addr: Value, layout: LayoutId) -> Self {
+        Self {
+            addr,
+            meta: None,
+            layout,
+        }
+    }
+
+    const fn with_meta(addr: Value, meta: Option<Value>, layout: LayoutId) -> Self {
+        Self {
+            addr,
+            meta,
+            layout,
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct SubsliceSpec {
     from: u64,
@@ -104,11 +122,7 @@ pub(super) fn place_addr_state(lowerer: &mut Lowerer<'_>, place: &Place) -> Lowe
     let LocalStorage::Slot(slot) = local_storage(lowerer, place.local)? else {
         return Err(unsupported());
     };
-    let initial = AddrState {
-        addr: lowerer.stack_slot_addr(slot),
-        meta: None,
-        layout: local_id,
-    };
+    let initial = AddrState::at(lowerer.stack_slot_addr(slot), local_id);
     fold_projections(lowerer, initial, &place.projection)
 }
 
@@ -141,11 +155,7 @@ fn deref_local(
     let ptr_layout = lowerer.layout_of(ptr_id)?;
     if scalar_type(ptr_layout)? == Some(types::I64) {
         let addr = read_local_scalar(lowerer, local, types::I64)?;
-        return Ok(AddrState {
-            addr,
-            meta: None,
-            layout: target_id,
-        });
+        return Ok(AddrState::at(addr, target_id));
     }
     if is_wide_pointer(ptr_layout)? {
         let LocalStorage::Slot(slot) = local_storage(lowerer, local)? else {
@@ -154,11 +164,7 @@ fn deref_local(
         let slot_addr = lowerer.stack_slot_addr(slot);
         let addr = lowerer.load_mem(types::I64, slot_addr, 0);
         let meta = lowerer.load_mem(types::I64, slot_addr, 8);
-        return Ok(AddrState {
-            addr,
-            meta: Some(meta),
-            layout: target_id,
-        });
+        return Ok(AddrState::with_meta(addr, Some(meta), target_id));
     }
     Err(unsupported())
 }
@@ -182,17 +188,23 @@ fn project_step(
     match step.kind {
         ProjectionKind::Deref => project_deref(lowerer, state, step.layout),
         ProjectionKind::Field(index) => project_field(lowerer, state, index, step.layout),
-        ProjectionKind::Downcast(_) => Ok(AddrState {
-            addr: state.addr,
-            meta: None,
-            layout: step.layout,
-        }),
+        ProjectionKind::Downcast(_) => Ok(AddrState::at(state.addr, step.layout)),
         ProjectionKind::Index(local) => project_index(lowerer, state, local, step.layout),
         ProjectionKind::ConstantIndex { offset, from_end } => {
-            project_const_index(lowerer, state, offset, from_end, step.layout)
+            project_const_index(
+                lowerer,
+                state,
+                offset,
+                from_end,
+                step.layout,
+            )
         }
         ProjectionKind::Subslice { from, to, from_end } => {
-            let spec = SubsliceSpec { from, to, from_end };
+            let spec = SubsliceSpec {
+                from,
+                to,
+                from_end,
+            };
             project_subslice(lowerer, state, spec, step.layout)
         }
     }
@@ -206,20 +218,12 @@ fn project_deref(
     let base = lowerer.layout_of(state.layout)?;
     if scalar_type(base)? == Some(types::I64) {
         let addr = lowerer.load_mem(types::I64, state.addr, 0);
-        return Ok(AddrState {
-            addr,
-            meta: None,
-            layout: target_id,
-        });
+        return Ok(AddrState::at(addr, target_id));
     }
     if is_wide_pointer(base)? {
         let addr = lowerer.load_mem(types::I64, state.addr, 0);
         let meta = lowerer.load_mem(types::I64, state.addr, 8);
-        return Ok(AddrState {
-            addr,
-            meta: Some(meta),
-            layout: target_id,
-        });
+        return Ok(AddrState::with_meta(addr, Some(meta), target_id));
     }
     Err(unsupported())
 }
@@ -248,11 +252,7 @@ fn project_field(
     let next = lowerer.layout_of(target_id)?;
     let unsized_tail = matches!(next.repr, Repr::Memory(Tail::Slice | Tail::TraitObject));
     let meta = if unsized_tail { state.meta } else { None };
-    Ok(AddrState {
-        addr,
-        meta,
-        layout: target_id,
-    })
+    Ok(AddrState::with_meta(addr, meta, target_id))
 }
 
 fn project_index(
@@ -267,11 +267,7 @@ fn project_index(
     };
     let index = read_local_scalar(lowerer, local, types::I64)?;
     let addr = add_scaled_offset(lowerer, state.addr, index, stride)?;
-    Ok(AddrState {
-        addr,
-        meta: None,
-        layout: target_id,
-    })
+    Ok(AddrState::at(addr, target_id))
 }
 
 fn project_const_index(
@@ -288,31 +284,19 @@ fn project_const_index(
     if !from_end {
         let bytes = offset.checked_mul(stride).ok_or_else(unsupported)?;
         let addr = add_const_offset(lowerer, state.addr, bytes)?;
-        return Ok(AddrState {
-            addr,
-            meta: None,
-            layout: target_id,
-        });
+        return Ok(AddrState::at(addr, target_id));
     }
     if base.repr == Repr::Memory(Tail::Slice) {
         let len = state.meta.ok_or_else(unsupported)?;
         let delta = iconst_u64(lowerer, offset)?;
         let index = lowerer.builder.ins().isub(len, delta);
         let addr = add_scaled_offset(lowerer, state.addr, index, stride)?;
-        return Ok(AddrState {
-            addr,
-            meta: None,
-            layout: target_id,
-        });
+        return Ok(AddrState::at(addr, target_id));
     }
     let index = count.checked_sub(offset).ok_or_else(unsupported)?;
     let bytes = index.checked_mul(stride).ok_or_else(unsupported)?;
     let addr = add_const_offset(lowerer, state.addr, bytes)?;
-    Ok(AddrState {
-        addr,
-        meta: None,
-        layout: target_id,
-    })
+    Ok(AddrState::at(addr, target_id))
 }
 
 fn project_subslice(
@@ -329,19 +313,11 @@ fn project_subslice(
     let addr = add_const_offset(lowerer, state.addr, start_bytes)?;
     let next = lowerer.layout_of(target_id)?;
     if next.repr != Repr::Memory(Tail::Slice) {
-        return Ok(AddrState {
-            addr,
-            meta: None,
-            layout: target_id,
-        });
+        return Ok(AddrState::at(addr, target_id));
     }
     let base_owned = base.clone();
     let meta = subslice_len(lowerer, &base_owned, state.meta, spec, count)?;
-    Ok(AddrState {
-        addr,
-        meta: Some(meta),
-        layout: target_id,
-    })
+    Ok(AddrState::with_meta(addr, Some(meta), target_id))
 }
 
 fn subslice_len(

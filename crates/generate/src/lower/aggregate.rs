@@ -34,17 +34,39 @@ pub(super) fn lower_aggregate(
 ) -> Lowered<()> {
     let dest_layout = lowerer.layout_of(dest_id)?;
     if dest_layout.pointee.is_some() {
-        return lower_wide_pointer_aggregate(lowerer, dest, dest_id, operands);
+        return lower_wide_pointer_aggregate(
+            lowerer,
+            dest,
+            dest_id,
+            operands,
+        );
     }
     if let PlaceRef::Var(_) = place::resolve_place(lowerer, dest)? {
-        return lower_scalar_unit_aggregate(lowerer, dest, dest_id, spec, operands);
+        return lower_scalar_unit_aggregate(
+            lowerer,
+            dest,
+            dest_id,
+            spec,
+            operands,
+        );
     }
     let dest_addr = place::expect_memory_place(lowerer, dest)?;
     let dest_layout = lowerer.layout_of(dest_id)?;
     let variant_id = variant_layout_id(dest_id, dest_layout, spec.variant)?;
-    write_aggregate_fields(lowerer, dest_addr, variant_id, spec.union_field, operands)?;
+    write_aggregate_fields(
+        lowerer,
+        dest_addr,
+        variant_id,
+        spec.union_field,
+        operands,
+    )?;
     let dest_layout = lowerer.layout_of(dest_id)?.clone();
-    discriminant::write_discriminant_at(lowerer, dest_addr, &dest_layout, spec.variant)
+    discriminant::write_discriminant_at(
+        lowerer,
+        dest_addr,
+        &dest_layout,
+        spec.variant,
+    )
 }
 
 fn lower_wide_pointer_aggregate(
@@ -144,9 +166,20 @@ fn write_aggregate_fields(
         (Fields::Offsets(members), None) => {
             write_offset_fields(lowerer, dest_addr, &members, operands)
         }
-        (Fields::Array { element, stride, .. }, None) => {
-            write_array_fields(lowerer, dest_addr, element, stride, operands)
-        }
+        (
+            Fields::Array {
+                element,
+                stride,
+                ..
+            },
+            None,
+        ) => write_array_fields(
+            lowerer,
+            dest_addr,
+            element,
+            stride,
+            operands,
+        ),
         (Fields::Primitive, None) if operands.is_empty() => Ok(()),
         _ => Err(unsupported()),
     }
