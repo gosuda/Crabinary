@@ -64,7 +64,7 @@ struct Lowerer<'a> {
     blocks: Vec<Block>,
     ret: Option<Type>,
     default_call_conv: cranelift_codegen::isa::CallConv,
-    indirect_i128_compiler_rt: bool,
+    windows_x86_64_compiler_rt: bool,
 }
 
 /// Lowers one instance to its code record.
@@ -173,7 +173,7 @@ fn compile(
         blocks: Vec::new(),
         ret: signature.ret,
         default_call_conv: isa.default_call_conv(),
-        indirect_i128_compiler_rt: target.triple.binary_format == BinaryFormat::Coff
+        windows_x86_64_compiler_rt: target.triple.binary_format == BinaryFormat::Coff
             && target.triple.architecture == Architecture::X86_64,
     };
     lowerer.declare_locals()?;
