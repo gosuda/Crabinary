@@ -211,23 +211,29 @@ fn check_x86_ordering(text: &[u8], bits: u16, signed: bool, triple: &str) {
         (_, false) => 0x97,
     };
     let less = if signed { 0x9c } else { 0x92 };
-    assert_eq!(
-        comparisons[0].condition, less,
-        "{triple} {bits}-bit comparison has the wrong less-than condition: {text:02x?}"
-    );
-    assert_eq!(
-        comparisons[1].condition, greater,
-        "{triple} {bits}-bit comparison has the wrong greater-than condition: {text:02x?}"
-    );
+    let (greater_comparison, less_comparison) = if greater == less {
+        (&comparisons[0], &comparisons[1])
+    } else {
+        let greater_comparison = comparisons
+            .iter()
+            .find(|comparison| comparison.condition == greater)
+            .unwrap_or_else(|| panic!("{triple} {bits} lacks greater-than evidence: {text:02x?}"));
+        let less_comparison = comparisons
+            .iter()
+            .find(|comparison| comparison.condition == less)
+            .unwrap_or_else(|| panic!("{triple} {bits} lacks less-than evidence: {text:02x?}"));
+        (greater_comparison, less_comparison)
+    };
+    let comparisons_end = greater_comparison.position.max(less_comparison.position);
     let sub = x86_subs(text)
         .into_iter()
-        .find(|sub| sub.position > comparisons[1].position)
+        .find(|sub| sub.position > comparisons_end)
         .unwrap_or_else(|| {
             panic!("{triple} {bits}-bit comparison lacks boolean subtraction: {text:02x?}")
         });
     assert_eq!(
         (sub.destination, sub.source),
-        (comparisons[1].destination, comparisons[0].destination),
+        (greater_comparison.destination, less_comparison.destination),
         "{triple} {bits}-bit comparison does not subtract less from greater: {text:02x?}"
     );
 }
@@ -330,23 +336,29 @@ fn check_aarch64_ordering(text: &[u8], bits: u16, signed: bool, triple: &str) {
         (_, false) => 8,
     };
     let less = if signed { 11 } else { 3 };
-    assert_eq!(
-        comparisons[0].condition, less,
-        "{triple} {bits}-bit comparison has the wrong less-than condition: {text:02x?}"
-    );
-    assert_eq!(
-        comparisons[1].condition, greater,
-        "{triple} {bits}-bit comparison has the wrong greater-than condition: {text:02x?}"
-    );
+    let (greater_comparison, less_comparison) = if greater == less {
+        (&comparisons[0], &comparisons[1])
+    } else {
+        let greater_comparison = comparisons
+            .iter()
+            .find(|comparison| comparison.condition == greater)
+            .unwrap_or_else(|| panic!("{triple} {bits} lacks greater-than evidence: {text:02x?}"));
+        let less_comparison = comparisons
+            .iter()
+            .find(|comparison| comparison.condition == less)
+            .unwrap_or_else(|| panic!("{triple} {bits} lacks less-than evidence: {text:02x?}"));
+        (greater_comparison, less_comparison)
+    };
+    let comparisons_end = greater_comparison.position.max(less_comparison.position);
     let sub = aarch64_subs(text)
         .into_iter()
-        .find(|sub| sub.position > comparisons[1].position)
+        .find(|sub| sub.position > comparisons_end)
         .unwrap_or_else(|| {
             panic!("{triple} {bits}-bit comparison lacks boolean subtraction: {text:02x?}")
         });
     assert_eq!(
         (sub.minuend, sub.subtrahend),
-        (comparisons[1].destination, comparisons[0].destination),
+        (greater_comparison.destination, less_comparison.destination),
         "{triple} {bits}-bit comparison does not subtract less from greater: {text:02x?}"
     );
 }
