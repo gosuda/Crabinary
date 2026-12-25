@@ -8,12 +8,30 @@ pub mod loader;
 #[path = "role/loader_unsupported.rs"]
 pub mod loader;
 
-use std::ffi::{OsString, c_int, c_void};
+use std::ffi::{OsStr, OsString, c_int, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
-use abi::{CallbackTable, Reply};
-use loader::Adapter;
+use receipt::candidate::{CandidateView, decode_candidate};
+use receipt::lane::{GenerationLane, LaneReason};
+
+use crate::role::abi::{CallbackTable, Reply};
+use crate::role::loader::Adapter;
+
+const EMPTY_REASON: &str = "crab: EffectFailed: empty forced lane reason: rebuild the workspace";
+const INVALID_FORCE_LANE: &str =
+    "crab: EffectFailed: invalid CRABINARY_FORCE_LANE: set ProductCode or ReferenceCode";
+const UNFORCED_CANDIDATE_FD: &str =
+    "crab: EffectFailed: unforced CRABINARY_CANDIDATE_FD: unset CRABINARY_CANDIDATE_FD";
+
+type Launch = (u8, Option<Vec<CandidateView>>);
+
+#[derive(Debug, PartialEq, Eq)]
+enum LaunchPlan {
+    Unforced(u8),
+    ForcedReference,
+    ForcedCandidate(u8, GenerationLane),
+}
 
 extern "C" fn verify(
     _state: *mut c_void,
@@ -60,13 +78,68 @@ extern "C" fn report_miss(
     1
 }
 
-fn chosen_lane() -> u8 {
-    if std::env::var_os("CRABINARY_RESTART").is_some_and(|value| !value.is_empty()) {
-        return 1;
+fn forced_reference_lane() -> Result<GenerationLane, &'static str> {
+    Ok(GenerationLane::ReferenceCode {
+        reason: LaneReason::new("forced").ok_or(EMPTY_REASON)?,
+        capability: None,
+    })
+}
+
+fn classify_forced_lane(lane: &OsStr, candidate: bool) -> Result<LaunchPlan, &'static str> {
+    match lane.to_str() {
+        Some("ProductCode") => Ok(LaunchPlan::ForcedCandidate(0, GenerationLane::ProductCode)),
+        Some("ReferenceCode") if candidate => {
+            Ok(LaunchPlan::ForcedCandidate(1, forced_reference_lane()?))
+        }
+        Some("ReferenceCode") => Ok(LaunchPlan::ForcedReference),
+        _ => Err(INVALID_FORCE_LANE),
     }
-    match std::env::var("CRABINARY_FORCE_LANE").as_deref() {
-        Ok("ReferenceCode") => 1,
-        _ => 0,
+}
+
+fn classify_launch(
+    force_lane: Option<&OsStr>,
+    candidate_fd: Option<&OsStr>,
+    restart: Option<&OsStr>,
+) -> Result<LaunchPlan, &'static str> {
+    if let Some(lane) = force_lane {
+        return classify_forced_lane(lane, candidate_fd.is_some());
+    }
+    if candidate_fd.is_some() {
+        return Err(UNFORCED_CANDIDATE_FD);
+    }
+    let lane = u8::from(restart.is_some_and(|value| !value.is_empty()));
+    Ok(LaunchPlan::Unforced(lane))
+}
+
+fn report_launch_error(diagnostic: &str) -> u8 {
+    eprintln!("{diagnostic}");
+    101
+}
+
+fn decode_forced(lane: u8, forced: &GenerationLane) -> Result<Launch, u8> {
+    match decode_candidate(forced) {
+        Ok(views) => Ok((lane, Some(views))),
+        Err(error) => {
+            eprintln!("crab: EffectFailed: {error}: supply a valid candidate record on stdin");
+            Err(101)
+        }
+    }
+}
+
+fn prepare_launch() -> Result<Launch, u8> {
+    let force_lane = std::env::var_os("CRABINARY_FORCE_LANE");
+    let candidate_fd = std::env::var_os("CRABINARY_CANDIDATE_FD");
+    let restart = std::env::var_os("CRABINARY_RESTART");
+    let plan = classify_launch(
+        force_lane.as_deref(),
+        candidate_fd.as_deref(),
+        restart.as_deref(),
+    )
+    .map_err(report_launch_error)?;
+    match plan {
+        LaunchPlan::Unforced(lane) => Ok((lane, None)),
+        LaunchPlan::ForcedReference => Ok((1, None)),
+        LaunchPlan::ForcedCandidate(lane, forced) => decode_forced(lane, &forced),
     }
 }
 
@@ -80,6 +153,7 @@ fn pin_rustc() -> Option<PathBuf> {
 fn version_text() -> Option<String> {
     let output = std::process::Command::new(pin_rustc()?)
         .arg("-vV")
+        .stdin(std::process::Stdio::null())
         .output()
         .ok()?;
     if !output.status.success() {
@@ -112,15 +186,14 @@ fn print_version() -> Option<u8> {
 }
 
 fn version_status(args: &[OsString]) -> Option<u8> {
-    if args.len() == 1 && args[0].as_os_str() == std::ffi::OsStr::new("-vV") {
+    if args.len() == 1 && args[0].as_os_str() == OsStr::new("-vV") {
         return print_version();
     }
     None
 }
 
 fn needs_reexec() -> bool {
-    let has_reexec =
-        std::env::var_os("CRABINARY_TLS_REEXEC").as_deref() == Some(std::ffi::OsStr::new("1"));
+    let has_reexec = std::env::var_os("CRABINARY_TLS_REEXEC").as_deref() == Some(OsStr::new("1"));
     platform::process::glibc_optional_static_tls_reexec_required() && !has_reexec
 }
 
@@ -141,14 +214,33 @@ fn reexec(args: &[OsString]) -> u8 {
     }
 }
 
-fn load_adapter(store_root: Option<&Path>) -> Result<Adapter, u8> {
-    match Adapter::load(store_root) {
+fn load_adapter() -> Result<Adapter, u8> {
+    let result = match std::env::var_os("CRABINARY_ADAPTER_COPY") {
+        Some(copy) => Adapter::load_copy(Path::new(&copy)),
+        None => {
+            let store_root = platform::fs::store_directory();
+            Adapter::load(store_root.as_deref())
+        }
+    };
+    match result {
         Ok(adapter) => Ok(adapter),
         Err(error) => {
-            eprintln!("crab: AdapterDamaged: {error}: check the pinned toolchain and store");
+            eprintln!("{}", error.diagnostic());
             Err(101)
         }
     }
+}
+
+fn invocation_args(args: &[OsString]) -> Vec<OsString> {
+    let mut full_args = Vec::with_capacity(args.len() + 1);
+    full_args.push(
+        platform::process::current_executable()
+            .ok()
+            .and_then(|path| path.file_name().map(OsStr::to_os_string))
+            .unwrap_or_default(),
+    );
+    full_args.extend(args.iter().cloned());
+    full_args
 }
 
 /// Runs the compiler role for `args` and returns its exit status.
@@ -163,14 +255,16 @@ pub fn run(args: &[OsString]) -> u8 {
         eprintln!("crab: EffectFailed: empty generator stage version: rebuild the workspace");
         return 101;
     }
-    let store_root = platform::fs::store_directory();
-    let adapter = match load_adapter(store_root.as_deref()) {
+    let (lane, mut candidate_views) = match prepare_launch() {
+        Ok(launch) => launch,
+        Err(status) => return status,
+    };
+    let adapter = match load_adapter() {
         Ok(adapter) => adapter,
         Err(status) => return status,
     };
-    let mut state = 0u8;
     let table = CallbackTable {
-        state: std::ptr::addr_of_mut!(state).cast(),
+        state: std::ptr::addr_of_mut!(candidate_views).cast(),
         verify,
         generate,
         read_instance,
@@ -181,14 +275,60 @@ pub fn run(args: &[OsString]) -> u8 {
         .ok()
         .and_then(|value| value.parse::<c_int>().ok())
         .unwrap_or(-1);
-    let mut full_args = Vec::with_capacity(args.len() + 1);
-    full_args.push(
-        platform::process::current_executable()
-            .ok()
-            .and_then(|path| path.file_name().map(std::ffi::OsStr::to_os_string))
-            .unwrap_or_default(),
-    );
-    full_args.extend(args.iter().cloned());
-    let code = adapter.invoke(&full_args, chosen_lane(), &table, report_fd);
+    let full_args = invocation_args(args);
+    let code = adapter.invoke(&full_args, lane, &table, report_fd);
     u8::try_from(code).unwrap_or(101)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsStr;
+
+    use receipt::lane::GenerationLane;
+
+    use super::{
+        INVALID_FORCE_LANE, LaunchPlan, UNFORCED_CANDIDATE_FD, classify_launch,
+        forced_reference_lane,
+    };
+
+    #[test]
+    fn unforced_launches_select_product_or_restart_reference_lane() {
+        check_unforced_launches_select_product_or_restart_reference_lane();
+    }
+
+    fn check_unforced_launches_select_product_or_restart_reference_lane() {
+        let empty = OsStr::new("");
+        let missed = OsStr::new("generate.core");
+        assert_eq!(classify_launch(None, None, None), Ok(LaunchPlan::Unforced(0)));
+        assert_eq!(classify_launch(None, None, Some(empty)), Ok(LaunchPlan::Unforced(0)));
+        assert_eq!(classify_launch(None, None, Some(missed)), Ok(LaunchPlan::Unforced(1)));
+    }
+
+    #[test]
+    fn unforced_launches_reject_a_candidate_descriptor() {
+        check_unforced_launches_reject_a_candidate_descriptor();
+    }
+
+    fn check_unforced_launches_reject_a_candidate_descriptor() {
+        let fd = OsStr::new("0");
+        assert_eq!(classify_launch(None, Some(fd), None), Err(UNFORCED_CANDIDATE_FD));
+    }
+
+    #[test]
+    fn forced_launches_classify_known_lanes_and_descriptors() {
+        check_forced_launches_classify_known_lanes_and_descriptors();
+    }
+
+    fn check_forced_launches_classify_known_lanes_and_descriptors() {
+        let fd = OsStr::new("0");
+        let product = OsStr::new("ProductCode");
+        let reference = OsStr::new("ReferenceCode");
+        let product_plan = LaunchPlan::ForcedCandidate(0, GenerationLane::ProductCode);
+        let reference_plan = LaunchPlan::ForcedCandidate(1, forced_reference_lane().unwrap());
+        assert_eq!(classify_launch(Some(product), None, None), Ok(product_plan));
+        assert_eq!(classify_launch(Some(reference), None, None), Ok(LaunchPlan::ForcedReference));
+        assert_eq!(classify_launch(Some(reference), Some(fd), None), Ok(reference_plan));
+        assert_eq!(classify_launch(Some(OsStr::new("")), None, None), Err(INVALID_FORCE_LANE));
+        assert_eq!(classify_launch(Some(OsStr::new("bad")), None, None), Err(INVALID_FORCE_LANE));
+    }
 }
