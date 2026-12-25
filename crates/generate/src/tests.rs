@@ -20,6 +20,7 @@ mod apple_deployment;
 mod calling_conventions;
 mod cmp_ordering;
 mod float_narrow;
+mod float_remainder;
 mod frame_pointers;
 mod i128_abi;
 mod i128_cast;
@@ -32,7 +33,6 @@ mod srem_overflow;
 mod static_relocations;
 mod target_cpu;
 use crate::{CodeRecord, generate};
-
 const U32: LayoutId = LayoutId(0);
 const X86_64_LINUX: &str = "x86_64-unknown-linux-gnu";
 const AARCH64_LINUX: &str = "aarch64-unknown-linux-gnu";
