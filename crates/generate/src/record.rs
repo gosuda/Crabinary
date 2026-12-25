@@ -122,16 +122,33 @@ pub struct RelocationRecord {
     pub addend: i64,
 }
 
-/// The Apple platform and deployment version of a Mach-O object.
+/// The Mach-O load command that carries the deployment version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MachOVersionCommand {
+    Build,
+    MinMacOS,
+    MinIOS,
+}
+
+/// The Apple platform, deployment version and version command of a Mach-O object.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct MachOTarget {
     platform: macho::Platform,
     minos: macho::Version,
+    command: MachOVersionCommand,
 }
 
 impl MachOTarget {
-    pub(crate) fn new(platform: macho::Platform, minos: macho::Version) -> MachOTarget {
-        MachOTarget { platform, minos }
+    pub(crate) fn new(
+        platform: macho::Platform,
+        minos: macho::Version,
+        command: MachOVersionCommand,
+    ) -> MachOTarget {
+        MachOTarget {
+            platform,
+            minos,
+            command,
+        }
     }
 
     pub(crate) fn platform(self) -> macho::Platform {
@@ -140,6 +157,10 @@ impl MachOTarget {
 
     pub(crate) fn minos(self) -> macho::Version {
         self.minos
+    }
+
+    pub(crate) fn command(self) -> MachOVersionCommand {
+        self.command
     }
 }
 

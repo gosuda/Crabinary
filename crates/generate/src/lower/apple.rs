@@ -1,15 +1,36 @@
 use object::macho;
 use target_lexicon::{Architecture, DeploymentTarget, Environment, OperatingSystem, Triple};
 
-use crate::record::MachOTarget;
+use crate::record::{MachOTarget, MachOVersionCommand};
 
 pub(super) fn target(triple: &Triple) -> Option<MachOTarget> {
     let platform = apple_platform(triple)?;
     let deployment = apple_deployment(triple.operating_system);
+    let version = apple_version(triple, deployment);
     Some(MachOTarget::new(
         platform,
-        apple_version(triple, deployment),
+        version,
+        apple_command(triple, version),
     ))
+}
+
+fn apple_command(triple: &Triple, version: macho::Version) -> MachOVersionCommand {
+    if triple.environment == Environment::Macabi {
+        return MachOVersionCommand::Build;
+    }
+    match triple.operating_system {
+        OperatingSystem::Darwin(_) | OperatingSystem::MacOSX(_)
+            if version_below(version, 10, 14, 0) =>
+        {
+            MachOVersionCommand::MinMacOS
+        }
+        OperatingSystem::IOS(_) if version_below(version, 12, 0, 0) => MachOVersionCommand::MinIOS,
+        _ => MachOVersionCommand::Build,
+    }
+}
+
+fn version_below(version: macho::Version, major: u16, minor: u8, patch: u8) -> bool {
+    (version.major(), version.minor(), version.update()) < (major, minor, patch)
 }
 
 fn apple_deployment(os: OperatingSystem) -> Option<DeploymentTarget> {
