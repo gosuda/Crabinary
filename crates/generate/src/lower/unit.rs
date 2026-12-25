@@ -9,6 +9,7 @@ use instance::body::{
 use instance::constant::{AllocId, RelocTarget as ConstantRelocTarget};
 use receipt::capability::capability_for_generate_construct;
 
+use super::compiler_rt::{COMPILER_RT_NAMESPACE, compiler_rt_symbol};
 use super::{Lowered, unsupported};
 use crate::record::{
     CodeRecord, ObjectFormat, RelocKind, RelocationRecord, SectionKind, SectionRecord, SymbolKind,
@@ -221,7 +222,7 @@ pub(super) fn function_record(
     let mut relocations = Vec::new();
     for reloc in compiled.buffer.relocs() {
         let name = referenced_name(body, func, reloc)?;
-        let symbol = symbol_index(&mut symbols, name);
+        let symbol = symbol_index(&mut symbols, &name);
         relocations.push(RelocationRecord {
             section: 0,
             offset: u64::from(reloc.offset),
@@ -254,8 +255,8 @@ fn defined_symbol(body: &Body, kind: SymbolKind, section: &SectionRecord) -> Low
     })
 }
 
-/// The body symbol that a relocation names; library calls have no lowering.
-fn referenced_name<'a>(body: &'a Body, func: &Function, reloc: &MachReloc) -> Lowered<&'a str> {
+/// The body or compiler-runtime symbol that a relocation names.
+fn referenced_name(body: &Body, func: &Function, reloc: &MachReloc) -> Lowered<String> {
     let RelocTarget::ExternalName(ExternalName::User(reference)) = &reloc.target else {
         return Err(unsupported());
     };
@@ -264,10 +265,18 @@ fn referenced_name<'a>(body: &'a Body, func: &Function, reloc: &MachReloc) -> Lo
         .user_named_funcs()
         .get(*reference)
         .ok_or_else(unsupported)?;
+    if name.namespace == COMPILER_RT_NAMESPACE {
+        return compiler_rt_symbol(name.index)
+            .map(str::to_owned)
+            .ok_or_else(unsupported);
+    }
+    if name.namespace != 0 {
+        return Err(unsupported());
+    }
     let symbol = body
         .symbol_ref(SymbolId(name.index))
         .ok_or_else(unsupported)?;
-    Ok(&symbol.name)
+    Ok(symbol.name.clone())
 }
 
 /// The index of the symbol with this name, adding an import when it is new.

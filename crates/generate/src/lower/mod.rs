@@ -5,6 +5,7 @@
 //! because no unwind rows are written.
 
 mod apple;
+mod compiler_rt;
 mod target_isa;
 mod terminator;
 mod unit;
@@ -63,6 +64,7 @@ struct Lowerer<'a> {
     blocks: Vec<Block>,
     ret: Option<Type>,
     default_call_conv: cranelift_codegen::isa::CallConv,
+    indirect_i128_compiler_rt: bool,
 }
 
 /// Lowers one instance to its code record.
@@ -80,7 +82,7 @@ pub(crate) fn generate(
         BodyKind::Static(data) => unit::static_record(&body, *data, target.format),
         BodyKind::Function(code) | BodyKind::Shim(code) => {
             let isa = target_isa::build(&body, &target.triple, options)?;
-            compile(&body, code, abis, &*isa, target.format)
+            compile(&body, code, abis, &*isa, &target)
         }
     }
 }
@@ -155,7 +157,7 @@ fn compile(
     code: &Code,
     abis: AbiRecords,
     isa: &dyn TargetIsa,
-    format: ObjectFormat,
+    target: &CompilationTarget,
 ) -> Lowered<CodeRecord> {
     let record = abis.get(code.abi).ok_or_else(unsupported)?;
     let signature = crate::abi::lower(record, &body.layouts, isa.default_call_conv())?;
@@ -171,6 +173,8 @@ fn compile(
         blocks: Vec::new(),
         ret: signature.ret,
         default_call_conv: isa.default_call_conv(),
+        indirect_i128_compiler_rt: target.triple.binary_format == BinaryFormat::Coff
+            && target.triple.architecture == Architecture::X86_64,
     };
     lowerer.declare_locals()?;
     lowerer.entry(&signature)?;
@@ -182,7 +186,7 @@ fn compile(
         .compile(isa, &mut ControlPlane::default())
         .map_err(|_| unsupported())?;
     let compiled = context.compiled_code().ok_or_else(unsupported)?;
-    unit::function_record(body, &context.func, compiled, format)
+    unit::function_record(body, &context.func, compiled, target.format)
 }
 
 impl Lowerer<'_> {
