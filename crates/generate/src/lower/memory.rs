@@ -225,10 +225,70 @@ pub(super) fn copy_operand_to_addr(
     }
 }
 
-fn pair_second_offset(first: Type, second: Type) -> u64 {
+/// The byte offset of the second scalar of a pair in memory.
+pub(super) fn pair_second_offset(first: Type, second: Type) -> u64 {
     let first_bytes = u64::from(first.bytes());
     let second_bytes = u64::from(second.bytes());
     first_bytes.div_ceil(second_bytes) * second_bytes
+}
+
+fn pair_offset_i32(first: Type, second: Type) -> Lowered<i32> {
+    i32::try_from(pair_second_offset(first, second)).map_err(|_| unsupported())
+}
+
+/// Reads the two scalar-register words of a pair operand.
+pub(super) fn read_pair_operand(
+    lowerer: &mut Lowerer<'_>,
+    operand: &Operand,
+    types: (Type, Type),
+) -> Lowered<(Value, Value)> {
+    match operand {
+        Operand::Copy(place) | Operand::Move(place) => read_pair_place(lowerer, place, types),
+        Operand::Constant(id) => read_pair_constant(lowerer, *id, types),
+    }
+}
+
+fn read_pair_place(
+    lowerer: &mut Lowerer<'_>,
+    place: &Place,
+    types: (Type, Type),
+) -> Lowered<(Value, Value)> {
+    let addr = place::expect_memory_place(lowerer, place)?;
+    let first = lowerer.load_mem(types.0, addr, 0);
+    let second_offset = pair_offset_i32(types.0, types.1)?;
+    let second = lowerer.load_mem(types.1, addr, second_offset);
+    Ok((first, second))
+}
+
+fn read_pair_constant(
+    lowerer: &mut Lowerer<'_>,
+    id: ConstId,
+    types: (Type, Type),
+) -> Lowered<(Value, Value)> {
+    let constant = lowerer.body.constant(id).ok_or_else(unsupported)?;
+    let ConstValue::Pair(first, second) = &constant.value else {
+        return Err(capability_for_generate_construct("scalar-constant"));
+    };
+    let first = lowerer.const_scalar_value(first, types.0)?;
+    let second = lowerer.const_scalar_value(second, types.1)?;
+    Ok((first, second))
+}
+
+/// Writes the two scalar-register words of a pair to a MIR place.
+pub(super) fn write_pair_place(
+    lowerer: &mut Lowerer<'_>,
+    place: &Place,
+    values: (Value, Value),
+    types: (Type, Type),
+) -> Lowered<()> {
+    if lowerer.type_of(values.0) != types.0 || lowerer.type_of(values.1) != types.1 {
+        return Err(unsupported());
+    }
+    let addr = place::expect_memory_place(lowerer, place)?;
+    lowerer.store_mem(values.0, addr, 0);
+    let second_offset = pair_offset_i32(types.0, types.1)?;
+    lowerer.store_mem(values.1, addr, second_offset);
+    Ok(())
 }
 
 fn write_constant_to_addr(
