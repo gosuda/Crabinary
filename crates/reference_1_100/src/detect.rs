@@ -11,7 +11,7 @@ use std::path::PathBuf;
 
 use instance::abi::{AbiRecord, AbiRecords};
 use instance::body::{Body, BodyKind, SymbolKind};
-use instance::layout::{Repr, Scalar};
+use instance::layout::{LayoutTable, Repr, Scalar};
 use instance::mir::{Block, Rvalue, StatementKind};
 use instance::record::InstanceBody;
 use instance::terminator::{Callee, TerminatorKind, UnwindAction};
@@ -176,6 +176,11 @@ fn is_i128(scalar: Scalar) -> bool {
     matches!(scalar, Scalar::Int { bits: 128, .. })
 }
 
+/// Whether a scalar is an integer or pointer scalar.
+fn is_integer_scalar(scalar: Scalar) -> bool {
+    matches!(scalar, Scalar::Int { .. } | Scalar::Pointer)
+}
+
 /// Whether a layout repr holds a 128-bit integer scalar.
 fn repr_is_i128(repr: &Repr) -> bool {
     match repr {
@@ -183,6 +188,26 @@ fn repr_is_i128(repr: &Repr) -> bool {
         Repr::ScalarPair(first, second) => is_i128(*first) || is_i128(*second),
         Repr::Memory(_) | Repr::Vector { .. } => false,
     }
+}
+
+/// Whether a variadic record needs the `c-variadic-call` capability: some
+/// argument past the fixed arguments is not an integer scalar. A missing
+/// layout counts, because the lowering would refuse it.
+fn variadic_needs_capability(record: &AbiRecord, layouts: &LayoutTable) -> bool {
+    record
+        .args
+        .iter()
+        .skip(
+            usize::try_from(record.fixed_count)
+                .ok()
+                .unwrap_or(usize::MAX),
+        )
+        .any(|arg| match layouts.get(arg.layout) {
+            Some(layout) => {
+                !matches!(&layout.repr, Repr::Scalar(scalar) if is_integer_scalar(*scalar))
+            }
+            None => true,
+        })
 }
 
 /// Add the capability for a thread-local static, if the body has one.
@@ -258,7 +283,7 @@ fn body_capabilities(body: &Body, required: &mut BTreeSet<Capability>) {
 /// Add the capabilities the ABI records require.
 fn abi_capabilities(body: &Body, records: &[AbiRecord], required: &mut BTreeSet<Capability>) {
     for record in records {
-        if record.variadic {
+        if record.variadic && variadic_needs_capability(record, &body.layouts) {
             required.insert(capability_for_generate_construct("c-variadic-call"));
         }
         if record.can_unwind {
