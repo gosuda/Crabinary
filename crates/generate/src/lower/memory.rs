@@ -239,7 +239,12 @@ fn write_constant_to_addr(
     let layout = lowerer.layout_of(layout_id)?;
     let size = layout.size;
     let repr = layout.repr.clone();
-    let value = lowerer.body.constant(id).ok_or_else(unsupported)?.value.clone();
+    let value = lowerer
+        .body
+        .constant(id)
+        .ok_or_else(unsupported)?
+        .value
+        .clone();
     match value {
         ConstValue::ZeroSized => Ok(()),
         ConstValue::Pair(first, second) => {

@@ -65,12 +65,7 @@ impl Lowerer<'_> {
         Ok(())
     }
 
-    fn switch(
-        &mut self,
-        discr: &Operand,
-        cases: &[SwitchCase],
-        otherwise: BlockId,
-    ) -> Lowered<()> {
+    fn switch(&mut self, discr: &Operand, cases: &[SwitchCase], otherwise: BlockId) -> Lowered<()> {
         let value = self.operand(discr)?;
         let ty = self.builder.func.dfg.value_type(value);
         if !ty.is_int() {

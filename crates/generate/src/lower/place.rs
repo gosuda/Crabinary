@@ -135,7 +135,10 @@ pub(super) fn read_local_scalar(
     expected: Type,
 ) -> Lowered<Value> {
     let value = match local_storage(lowerer, local)? {
-        LocalStorage::Var(var) => lowerer.builder.try_use_var(var).map_err(|_| unsupported())?,
+        LocalStorage::Var(var) => lowerer
+            .builder
+            .try_use_var(var)
+            .map_err(|_| unsupported())?,
         LocalStorage::Slot(slot) => {
             let addr = lowerer.stack_slot_addr(slot);
             lowerer.load_mem(expected, addr, 0)

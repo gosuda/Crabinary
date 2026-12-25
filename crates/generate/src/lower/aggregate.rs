@@ -158,9 +158,7 @@ fn write_aggregate_fields(
     match fields {
         Fields::Offsets(members) => write_offset_fields(lowerer, dest_addr, &members, operands),
         Fields::Array {
-            element,
-            stride,
-            ..
+            element, stride, ..
         } => write_array_fields(lowerer, dest_addr, element, stride, operands),
         Fields::Primitive if operands.is_empty() => Ok(()),
         Fields::Primitive | Fields::Union(_) => Err(unsupported()),
