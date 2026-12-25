@@ -106,8 +106,7 @@ impl Lowerer<'_> {
         match ty {
             types::F32 => self.f32_constant(bits),
             types::F64 => self.f64_constant(bits),
-            types::I128 => self.i128_constant(bits),
-            _ => self.narrow_int_constant(bits, ty),
+            _ => self.int_constant(bits, ty),
         }
     }
 
@@ -133,6 +132,13 @@ impl Lowerer<'_> {
             .ins()
             .iconst(types::I64, i64::from_ne_bytes(high.to_ne_bytes()));
         Ok(self.builder.ins().iconcat(low, high))
+    }
+
+    pub(super) fn int_constant(&mut self, bits: u128, ty: Type) -> Lowered<Value> {
+        if ty == types::I128 {
+            return self.i128_constant(bits);
+        }
+        self.narrow_int_constant(bits, ty)
     }
 
     fn narrow_int_constant(&mut self, bits: u128, ty: Type) -> Lowered<Value> {

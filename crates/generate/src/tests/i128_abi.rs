@@ -14,7 +14,7 @@ use receipt::keys::Pin;
 use super::{LOC, block, cpu_for_triple, object_bytes, options, place};
 use crate::{CodeRecord, generate};
 
-const I128: LayoutId = LayoutId(0);
+pub(super) const I128: LayoutId = LayoutId(0);
 const X86_64_LINUX: &str = "x86_64-unknown-linux-gnu";
 const X86_64_WINDOWS: &str = "x86_64-pc-windows-msvc";
 const AARCH64_LINUX: &str = "aarch64-unknown-linux-gnu";
@@ -36,7 +36,7 @@ fn i128_layout() -> Layout {
     }
 }
 
-fn direct() -> ArgAbi {
+pub(super) fn direct() -> ArgAbi {
     ArgAbi {
         layout: I128,
         mode: PassMode::Direct(Extension::None),
@@ -118,7 +118,7 @@ fn constant_code() -> Code {
     }
 }
 
-fn constant_raw(triple: &str) -> RawInstance {
+pub(super) fn constant_raw(triple: &str) -> RawInstance {
     let mut raw = second_raw(triple);
     raw.body.symbol = "constant".to_owned();
     raw.body.kind = BodyKind::Function(constant_code());
@@ -144,7 +144,7 @@ fn constant_record(triple: &str) -> Result<CodeRecord, receipt::capability::Capa
     generate(body, abis, options())
 }
 
-fn text_bytes(object_bytes: &[u8]) -> Vec<u8> {
+pub(super) fn text_bytes(object_bytes: &[u8]) -> Vec<u8> {
     let object = object::File::parse(object_bytes).expect("the i128 object parses");
     let section = object
         .sections()
@@ -153,13 +153,13 @@ fn text_bytes(object_bytes: &[u8]) -> Vec<u8> {
     section.data().expect("the text section has bytes").to_vec()
 }
 
-fn has_sequence(bytes: &[u8], sequence: &[u8]) -> bool {
+pub(super) fn has_sequence(bytes: &[u8], sequence: &[u8]) -> bool {
     bytes
         .windows(sequence.len())
         .any(|window| window == sequence)
 }
 
-fn position(bytes: &[u8], sequence: &[u8]) -> Option<usize> {
+pub(super) fn position(bytes: &[u8], sequence: &[u8]) -> Option<usize> {
     bytes
         .windows(sequence.len())
         .position(|window| window == sequence)

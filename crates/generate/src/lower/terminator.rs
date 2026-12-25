@@ -10,7 +10,7 @@ use instance::mir::{BlockId, Operand, Place};
 use instance::terminator::{Callee, SwitchCase, TerminatorKind, UnwindAction};
 use receipt::capability::capability_for_generate_construct;
 
-use super::value::{mask_bits, to_i64};
+use super::value::mask_bits;
 use super::{Lowered, Lowerer, unsupported};
 use crate::abi::CallSignature;
 
@@ -70,8 +70,7 @@ impl Lowerer<'_> {
         }
         for case in cases {
             let target = self.block_of(case.target)?;
-            let imm = to_i64(mask_bits(case.value, ty.bytes()))?;
-            let expected = self.builder.ins().iconst(ty, imm);
+            let expected = self.int_constant(mask_bits(case.value, ty.bytes()), ty)?;
             let hit = self.builder.ins().icmp(IntCC::Equal, tested, expected);
             let next = self.builder.create_block();
             self.builder.ins().brif(hit, target, &[], next, &[]);
