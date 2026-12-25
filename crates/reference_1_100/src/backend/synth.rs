@@ -165,7 +165,11 @@ impl<'tcx> Synth<'tcx> {
             .collect::<Option<Vec<_>>>()?;
         let record = AbiRecord {
             convention,
-            fixed_count: index(args.len())?,
+            fixed_count: if abi.c_variadic {
+                abi.fixed_count
+            } else {
+                index(args.len())?
+            },
             args,
             ret: self.arg(&abi.ret)?,
             variadic: abi.c_variadic,

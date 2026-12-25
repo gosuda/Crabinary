@@ -88,6 +88,7 @@ const GENERAL: &[(&str, Handler)] = &[
         lowerer.reinterpret(operand, call.dest)
     }),
     ("assert_inhabited", |_, _| Ok(Val::None)),
+    ("assert_zero_valid", |_, _| Ok(Val::None)),
     ("integer_max", |lowerer, call| {
         lowerer.integer_extreme(call, Ordering::Maximum)
     }),

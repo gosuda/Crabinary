@@ -120,9 +120,6 @@ fn compile_to_context(
     abis: AbiRecords,
     isa: &dyn TargetIsa,
 ) -> Lowered<(Context, Vec<&'static str>, Vec<SourceLoc>)> {
-    if abis.get(code.abi).ok_or_else(unsupported)?.variadic {
-        return Err(capability_for_generate_construct("c-variadic-call"));
-    }
     let signature = crate::abi::lower(abis.get(code.abi).ok_or_else(unsupported)?, &body.layouts)?;
     let srclocs = collect_srclocs(code);
     let mut func =

@@ -18,7 +18,7 @@ pub(crate) fn scalar_type(scalar: Scalar) -> Lowered<Type> {
     ty.ok_or_else(unsupported)
 }
 
-/// The type of a layout passed in one register: a scalar or a 128-bit vector.
+/// The type of a layout passed in one register: a scalar or a vector of at most 128 bits.
 pub(crate) fn register_type(layout: &Layout) -> Lowered<Type> {
     match layout.repr {
         Repr::Scalar(scalar) => scalar_type(scalar),
@@ -31,7 +31,7 @@ fn vector_type(element: Scalar, count: u64) -> Lowered<Type> {
     let lane = scalar_type(element)?;
     let count = u32::try_from(count).map_err(|_| unsupported())?;
     let ty = lane.by(count).ok_or_else(unsupported)?;
-    ensure(ty.bits() == 128)?;
+    ensure(ty.bits() <= 128)?;
     Ok(ty)
 }
 
