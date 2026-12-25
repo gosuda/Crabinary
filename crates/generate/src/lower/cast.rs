@@ -123,9 +123,6 @@ impl Lowerer<'_> {
         if to == types::I128 {
             return self.float_to_i128(value, signedness);
         }
-        if to != types::I32 && to != types::I64 {
-            return Err(unsupported());
-        }
         Ok(match signedness {
             Signedness::Signed => self.builder.ins().fcvt_to_sint_sat(to, value),
             Signedness::Unsigned => self.builder.ins().fcvt_to_uint_sat(to, value),
