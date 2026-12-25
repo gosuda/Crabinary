@@ -92,12 +92,36 @@ impl Lowerer<'_> {
         let meta = match self.layout(layout)?.repr {
             Repr::Memory(Tail::Slice) => cursor.meta,
             Repr::Memory(Tail::TraitObject) => return Err(unsupported()),
+            _ if self.slice_tailed(layout, &mut Vec::new())? => cursor.meta,
             _ => None,
         };
         Ok(Cursor {
             addr: self.add_offset(cursor.addr, offset),
             meta,
             layout,
+        })
+    }
+
+    /// Whether `layout` is, or ends in, a slice.
+    fn slice_tailed(&self, layout: LayoutId, seen: &mut Vec<LayoutId>) -> Lowered<bool> {
+        if seen.contains(&layout) {
+            return Ok(false);
+        }
+        seen.push(layout);
+        let current = self.layout(layout)?;
+        if is_slice(current) {
+            return Ok(true);
+        }
+        let fields: Vec<LayoutId> = match &current.fields {
+            Fields::Offsets(fields) => fields.iter().map(|field| field.layout).collect(),
+            _ => return Ok(false),
+        };
+        self.any_slice_tailed(&fields, seen)
+    }
+
+    fn any_slice_tailed(&self, fields: &[LayoutId], seen: &mut Vec<LayoutId>) -> Lowered<bool> {
+        fields.iter().try_fold(false, |found, field| {
+            Ok(found || self.slice_tailed(*field, seen)?)
         })
     }
 

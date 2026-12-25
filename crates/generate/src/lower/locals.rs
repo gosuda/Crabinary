@@ -2,12 +2,12 @@
 
 use cranelift_codegen::ir::{Block, Value, types};
 use instance::body::Code;
-use instance::layout::{LayoutId, Repr};
+use instance::layout::{Layout, LayoutId, Repr};
 use instance::mir::{LocalId, Operand, Place, ProjectionKind, Rvalue, StatementKind};
 use instance::terminator::{Callee, TerminatorKind};
 
 use super::memory::Val;
-use super::{Local, Lowered, Lowerer, register_type, scalar_type, unsupported};
+use super::{Local, Lowered, Lowerer, ensure, pair_types, register_type, scalar_type, unsupported};
 use crate::abi::{CastPlan, Passing};
 
 /// How a statement reaches a place.
@@ -230,11 +230,26 @@ impl Lowerer<'_> {
             Local::Pair(first, second) => {
                 Ok(Val::Pair(self.use_var(first)?, self.use_var(second)?))
             }
-            Local::Memory(address) => {
-                let id = self.local_layout(index)?;
-                self.load(address, id)
-            }
+            Local::Memory(address) => self.read_memory_local(index, address),
         }
+    }
+
+    fn read_memory_local(&mut self, index: usize, address: Value) -> Lowered<Val> {
+        let id = self.local_layout(index)?;
+        let layout = self.layout(id)?;
+        match layout.repr {
+            Repr::ScalarPair(..) => self.read_pair_local(address, layout),
+            _ => self.load(address, id),
+        }
+    }
+
+    fn read_pair_local(&mut self, address: Value, layout: &Layout) -> Lowered<Val> {
+        let parts = pair_types(layout)?;
+        ensure(layout.size >= parts.offset + u64::from(parts.second.bytes()))?;
+        let first = self.load_as(parts.first, address);
+        let second_at = self.add_offset(address, parts.offset);
+        let second = self.load_as(parts.second, second_at);
+        Ok(Val::Pair(first, second))
     }
 
     fn use_var(&mut self, var: cranelift_frontend::Variable) -> Lowered<Value> {
