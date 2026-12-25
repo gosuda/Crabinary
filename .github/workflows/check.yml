@@ -297,8 +297,35 @@ jobs:
             echo "typecheck $target"
             CRABINARY_ADAPTER_PATH="$adapter" scripts/offline cargo check --workspace --exclude reference_1_100 --target "$target" --locked --offline
           done
+      - name: "Install Android NDK r28"
+        timeout-minutes: 4
+        run: |
+          set -eu
+          ndk_root="$HOME/.cache/crabinary-android-ndk"
+          ndk_home="$ndk_root/android-ndk-r28"
+          ndk_bin="$ndk_home/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          complete="$ndk_home/.crabinary-complete"
+          if [ ! -f "$complete" ]; then
+            archive=$(mktemp)
+            trap 'rm -f "$archive"' EXIT
+            curl -fL --retry 2 -o "$archive" "https://dl.google.com/android/repository/android-ndk-r28-linux.zip"
+            printf '%s  %s\n' a186b67e8810cb949514925e4f7a2255548fb55f5e9b0824a6430d012c1b695b "$archive" | sha256sum -c -
+            printf '%s  %s\n' 894f469c5192a116d21f412de27966140a530ebc "$archive" | sha1sum -c -
+            rm -rf "$ndk_home"
+            mkdir -p "$ndk_root"
+            unzip -q "$archive" -d "$ndk_root"
+            touch "$complete"
+          fi
+          for linker in \
+            aarch64-linux-android21-clang \
+            armv7a-linux-androideabi21-clang \
+            i686-linux-android21-clang \
+            x86_64-linux-android21-clang; do
+            [ -x "$ndk_bin/$linker" ] || { echo "infrastructure: missing Android NDK linker $linker" >&2; exit 1; }
+          done
+          echo "CRAB_ANDROID_NDK_BIN=$ndk_bin" >> "$GITHUB_ENV"
       - name: "Compilation-target evidence through crab"
-        timeout-minutes: 3
+        timeout-minutes: 4
         run: |
           set -eu
           adapter="$PWD/target/adapter/reference_1_100.so"
@@ -334,11 +361,17 @@ jobs:
           exec qemu-arm -L /usr/arm-linux-gnueabihf "$@"
           EOF
           chmod +x "$fixture/run-armv7"
-          for target in wasm32-wasip1 wasm32-wasip2 wasm32-wasip3; do
-            printf '[target.%s]\nrunner = "%s/run-wasi"\n\n' "$target" "$fixture"
-          done > "$fixture/.cargo/config.toml"
-          printf '[target.aarch64-unknown-linux-gnu]\nlinker = "aarch64-linux-gnu-gcc"\nrunner = "%s/run-aarch64"\n\n' "$fixture" >> "$fixture/.cargo/config.toml"
-          printf '[target.armv7-unknown-linux-gnueabihf]\nlinker = "arm-linux-gnueabihf-gcc"\nrunner = "%s/run-armv7"\n\n' "$fixture" >> "$fixture/.cargo/config.toml"
+          {
+            for target in wasm32-wasip1 wasm32-wasip2 wasm32-wasip3; do
+              printf '[target.%s]\nrunner = "%s/run-wasi"\n\n' "$target" "$fixture"
+            done
+            printf '[target.aarch64-unknown-linux-gnu]\nlinker = "aarch64-linux-gnu-gcc"\nrunner = "%s/run-aarch64"\n\n' "$fixture"
+            printf '[target.armv7-unknown-linux-gnueabihf]\nlinker = "arm-linux-gnueabihf-gcc"\nrunner = "%s/run-armv7"\n\n' "$fixture"
+            printf '[target.i686-linux-android]\nlinker = "%s/i686-linux-android21-clang"\n\n' "$CRAB_ANDROID_NDK_BIN"
+            printf '[target.x86_64-linux-android]\nlinker = "%s/x86_64-linux-android21-clang"\n\n' "$CRAB_ANDROID_NDK_BIN"
+            printf '[target.armv7-linux-androideabi]\nlinker = "%s/armv7a-linux-androideabi21-clang"\n\n' "$CRAB_ANDROID_NDK_BIN"
+            printf '[target.aarch64-linux-android]\nlinker = "%s/aarch64-linux-android21-clang"\n\n' "$CRAB_ANDROID_NDK_BIN"
+          } > "$fixture/.cargo/config.toml"
           cd "$fixture"
           artifacts="$fixture/artifacts"
           assert_elf_executable() {
@@ -389,6 +422,20 @@ jobs:
             rm -rf "target/$target"
             env CARGO="$sysroot/bin/cargo" "$repo/scripts/offline" "$repo/target/debug/crab" build --lib --target "$target"
             assert_object_bytes "$target" "$byte_offset" "$byte_count" "$expected" || { echo "failed: invalid $target object" >&2; exit 1; }
+          done
+          android_targets='i686-linux-android:01:0300:/system/bin/linker x86_64-linux-android:02:3e00:/system/bin/linker64 armv7-linux-androideabi:01:2800:/system/bin/linker aarch64-linux-android:02:b700:/system/bin/linker64'
+          for android_target in $android_targets; do
+            target=${android_target%%:*}
+            android_spec=${android_target#*:}
+            elf_class=${android_spec%%:*}
+            android_spec=${android_spec#*:}
+            machine=${android_spec%%:*}
+            interpreter=${android_spec#*:}
+            echo "crab build Android $target"
+            env CARGO="$sysroot/bin/cargo" "$repo/scripts/offline" "$repo/target/debug/crab" build --target "$target"
+            executable="target/$target/debug/crossprobe"
+            assert_elf_executable "$executable" "$elf_class" "$machine" || { echo "failed: invalid $target Android executable" >&2; exit 1; }
+            readelf -l "$executable" | grep -F "program interpreter: $interpreter]" >/dev/null || { echo "failed: invalid $target Android interpreter" >&2; exit 1; }
           done
           echo "crab run x86_64-unknown-linux-gnu"
           run_output="$fixture/run-output"
