@@ -18,6 +18,7 @@ use receipt::keys::Pin;
 mod aggregates_and_enums;
 mod apple_deployment;
 mod calling_conventions;
+mod cmp_ordering;
 mod frame_pointers;
 mod i128_abi;
 mod i128_cast;
