@@ -12,8 +12,8 @@ use instance::terminator::{Callee, SwitchCase, TerminatorKind, UnwindAction};
 use receipt::capability::capability_for_generate_construct;
 
 use super::value::mask_bits;
-use super::{Lowered, Lowerer, place, unsupported};
-use crate::abi::CallSignature;
+use super::{Lowered, Lowerer, memory, place, unsupported};
+use crate::abi::{CallSignature, Passing};
 
 /// The parts of one call terminator that do not name the callee.
 struct CallSite<'a> {
@@ -83,12 +83,24 @@ impl Lowerer<'_> {
 
     fn return_local(&mut self) -> Lowered<()> {
         let mut values: Vec<Value> = Vec::new();
-        if let Some(ty) = self.ret {
-            let ret_place = Place {
-                local: LocalId(0),
-                projection: Vec::new(),
-            };
-            values.push(self.typed_operand(&Operand::Copy(ret_place), ty)?);
+        let ret_place = Place {
+            local: LocalId(0),
+            projection: Vec::new(),
+        };
+        match self.ret {
+            Passing::Ignore => {}
+            Passing::One(ty) => {
+                values.push(self.typed_operand(&Operand::Copy(ret_place.clone()), ty)?);
+            }
+            Passing::Pair(first_ty, second_ty) => {
+                let pair = memory::read_pair_operand(
+                    self,
+                    &Operand::Copy(ret_place),
+                    (first_ty, second_ty),
+                )?;
+                values.push(pair.0);
+                values.push(pair.1);
+            }
         }
         self.builder.ins().return_(&values);
         Ok(())
@@ -104,7 +116,7 @@ impl Lowerer<'_> {
         let signature = CallSignature {
             signature: Signature::new(self.default_call_conv),
             args: Vec::new(),
-            ret: None,
+            ret: Passing::Ignore,
         };
         let function = self.import_symbol(symbol, &signature)?;
         self.builder.ins().call(function, &[]);
@@ -213,10 +225,24 @@ impl Lowerer<'_> {
         let Some(target) = site.target else {
             return self.trap();
         };
-        if signature.ret.is_some() {
-            let result = self.builder.inst_results(inst).first().copied();
-            let result = result.ok_or_else(unsupported)?;
-            place::write_scalar_place(self, site.destination, result)?;
+        match signature.ret {
+            Passing::Ignore => {}
+            Passing::One(_) => {
+                let result = self.builder.inst_results(inst).first().copied();
+                let result = result.ok_or_else(unsupported)?;
+                place::write_scalar_place(self, site.destination, result)?;
+            }
+            Passing::Pair(first_ty, second_ty) => {
+                let results = self.builder.inst_results(inst);
+                let first = results.first().copied().ok_or_else(unsupported)?;
+                let second = results.get(1).copied().ok_or_else(unsupported)?;
+                memory::write_pair_place(
+                    self,
+                    site.destination,
+                    (first, second),
+                    (first_ty, second_ty),
+                )?;
+            }
         }
         self.goto(target)
     }
@@ -228,9 +254,15 @@ fn call_values(
     site: &CallSite<'_>,
 ) -> Lowered<Vec<Value>> {
     let mut values = Vec::with_capacity(site.args.len());
-    for (operand, expected) in site.args.iter().zip(&signature.args) {
-        if let Some(ty) = *expected {
-            values.push(lowerer.typed_operand(operand, ty)?);
+    for (operand, passing) in site.args.iter().zip(&signature.args) {
+        match *passing {
+            Passing::Ignore => {}
+            Passing::One(ty) => values.push(lowerer.typed_operand(operand, ty)?),
+            Passing::Pair(first_ty, second_ty) => {
+                let pair = memory::read_pair_operand(lowerer, operand, (first_ty, second_ty))?;
+                values.push(pair.0);
+                values.push(pair.1);
+            }
         }
     }
     Ok(values)
