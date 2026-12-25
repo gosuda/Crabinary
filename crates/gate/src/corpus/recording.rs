@@ -53,7 +53,7 @@ pub(super) fn record_build(
 /// The replay outcome for a unit, refused if recording missed it.
 pub(super) fn refused(unit: &str, output: &Output) -> Outcome {
     let detail = missed(output).map_or_else(
-        || last_line(&output.stderr).unwrap_or_else(|| output.status.to_string()),
+        || failure_line(&output.stderr).unwrap_or_else(|| output.status.to_string()),
         |capability| format!("miss {}", String::from(capability)),
     );
     outcome(
@@ -63,18 +63,18 @@ pub(super) fn refused(unit: &str, output: &Output) -> Outcome {
     )
 }
 
-fn last_line(stderr: &[u8]) -> Option<String> {
+fn failure_line(stderr: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(stderr);
     let truncated = |line: &str| -> String {
         line.trim()
             .char_indices()
-            .take_while(|(index, _)| *index < 4000)
+            .take_while(|(index, _)| *index < 200)
             .map(|(_, character)| character)
             .collect()
     };
     for line in text.lines() {
         if line.contains("\"level\":\"error\"") && !line.contains("aborting due to") {
-            return Some(truncated(line));
+            return json_message(line).or_else(|| Some(truncated(line)));
         }
     }
     for line in text.lines().rev() {
@@ -85,4 +85,16 @@ fn last_line(stderr: &[u8]) -> Option<String> {
         return Some(truncated(line));
     }
     None
+}
+
+fn json_message(line: &str) -> Option<String> {
+    let rest = line.split_once("\"message\":\"")?.1;
+    let message = rest.split_once('"')?.0;
+    Some(
+        message
+            .char_indices()
+            .take_while(|(index, _)| *index < 200)
+            .map(|(_, character)| character)
+            .collect(),
+    )
 }
