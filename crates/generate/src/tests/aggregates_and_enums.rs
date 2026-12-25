@@ -362,12 +362,12 @@ fn check_aggregates_projections_slices_and_niche_enums_lower() {
         let record = compile_aggregate_case(triple)
             .expect("aggregates, slices, repeat, overflow pair and niche enum lower");
         let bytes = object_bytes(&record);
-        let parsed = object::File::parse(&bytes).expect("the emitted object parses");
+        let parsed = object::File::parse(bytes.as_slice()).expect("the emitted object parses");
         let text = parsed
             .sections()
             .find(|sec| sec.kind() == SectionKind::Text)
             .expect("the object contains a text section");
-        assert!(!text.data().expect("text data").is_empty());
+        assert_ne!(text.data().expect("text data").len(), 0);
     }
 }
 

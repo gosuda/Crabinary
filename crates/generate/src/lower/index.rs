@@ -86,7 +86,7 @@ pub(super) fn project_subslice(
     spec: SubsliceSpec,
     target_id: LayoutId,
 ) -> Lowered<AddrState> {
-    let base = lowerer.layout_of(state.layout)?;
+    let base = lowerer.layout_of(state.layout)?.clone();
     let Fields::Array { stride, count, .. } = base.fields else {
         return Err(unsupported());
     };
@@ -95,8 +95,7 @@ pub(super) fn project_subslice(
     if next.repr != Repr::Memory(Tail::Slice) {
         return Ok(AddrState::at(addr, target_id));
     }
-    let base_owned = base.clone();
-    let meta = subslice_len(lowerer, &base_owned, state.meta, spec, count)?;
+    let meta = subslice_len(lowerer, &base, state.meta, spec, count)?;
     Ok(AddrState::with_meta(addr, Some(meta), target_id))
 }
 

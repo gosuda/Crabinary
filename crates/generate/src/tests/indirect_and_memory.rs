@@ -97,7 +97,7 @@ fn compile_checked(
 
 fn text_section(record: &CodeRecord) -> Vec<u8> {
     let bytes = object_bytes(record);
-    let parsed = object::File::parse(&bytes).expect("the generated object parses");
+    let parsed = object::File::parse(bytes.as_slice()).expect("the generated object parses");
     let section = parsed
         .sections()
         .find(|sec| sec.kind() == SectionKind::Text)
@@ -150,8 +150,8 @@ fn indirect_call_instance(can_unwind: bool) -> (Code, Vec<AbiRecord>) {
 }
 
 fn has_aarch64_blr(bytes: &[u8]) -> bool {
-    bytes.chunks_exact(4).any(|word| {
-        let inst = u32::from_le_bytes([word[0], word[1], word[2], word[3]]);
+    bytes.as_chunks::<4>().0.iter().any(|word| {
+        let inst = u32::from_le_bytes(*word);
         inst & 0xffff_fc1f == 0xd63f_0000
     })
 }
@@ -166,13 +166,13 @@ fn check_indirect_call_emits_register_call_without_relocations() {
     let (x86_code, x86_abis) = indirect_call_instance(false);
     let x86 = compile_checked(X86_64_LINUX, x86_code, Vec::new(), x86_abis)
         .expect("x86-64 indirect call lowers");
-    assert!(x86.relocations().is_empty());
+    assert_eq!(x86.relocations(), []);
     assert!(has_x86_indirect_call(&text_section(&x86)));
 
     let (arm_code, arm_abis) = indirect_call_instance(false);
     let arm = compile_checked(AARCH64_LINUX, arm_code, Vec::new(), arm_abis)
         .expect("AArch64 indirect call lowers");
-    assert!(arm.relocations().is_empty());
+    assert_eq!(arm.relocations(), []);
     assert!(has_aarch64_blr(&text_section(&arm)));
 }
 
@@ -292,7 +292,7 @@ fn check_deref_offset_address_of_and_copy_nonoverlapping_lower() {
         let (code, constants, abis) = deref_offset_and_copy_code();
         let record = compile_checked(triple, code, constants, abis)
             .expect("pointer offset, deref, stack address-of and copy_nonoverlapping lower");
-        assert!(!text_section(&record).is_empty());
+        assert_ne!(text_section(&record).len(), 0);
     }
 }
 
