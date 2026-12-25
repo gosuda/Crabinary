@@ -1,0 +1,166 @@
+use instance::abi::{AbiId, AbiRecord, AbiRecords, ArgAbi, Convention, Extension, PassMode};
+use instance::body::{Body, BodyKind, Code, Linkage, TargetDescriptor, Visibility};
+use instance::layout::{Fields, Layout, LayoutId, LayoutTable, Repr, Scalar, Variants};
+use instance::mir::{Operand, Rvalue, Statement, StatementKind};
+use instance::record::RawInstance;
+use instance::terminator::TerminatorKind;
+use instance::verify::verify;
+use object::Object;
+use object::read::ObjectSection;
+use receipt::digest::Digest;
+use receipt::keys::Pin;
+
+use super::{LOC, block, cpu_for_triple, object_bytes, options, place};
+use crate::{CodeRecord, generate};
+
+const I128: LayoutId = LayoutId(0);
+const X86_64_LINUX: &str = "x86_64-unknown-linux-gnu";
+const X86_64_WINDOWS: &str = "x86_64-pc-windows-msvc";
+const AARCH64_LINUX: &str = "aarch64-unknown-linux-gnu";
+
+fn i128_layout() -> Layout {
+    Layout {
+        size: 16,
+        align: 16,
+        repr: Repr::Scalar(Scalar::Int {
+            bits: 128,
+            signed: false,
+        }),
+        fields: Fields::Primitive,
+        variants: Variants::Single {
+            index: 0,
+            discriminant: 0,
+        },
+        pointee: None,
+    }
+}
+
+fn direct() -> ArgAbi {
+    ArgAbi {
+        layout: I128,
+        mode: PassMode::Direct(Extension::None),
+    }
+}
+
+fn second_code() -> Code {
+    let mut source = block(TerminatorKind::Return);
+    source.statements.push(Statement {
+        loc: LOC,
+        kind: StatementKind::Assign {
+            place: place(0),
+            value: Rvalue::Use(Operand::Copy(place(2))),
+        },
+    });
+    Code {
+        abi: AbiId(0),
+        locals: vec![I128, I128, I128],
+        arg_count: 2,
+        blocks: vec![source],
+    }
+}
+
+fn second_raw(triple: &str) -> RawInstance {
+    let direct = direct();
+    let body = Body {
+        kind: BodyKind::Function(second_code()),
+        symbol: "second".to_owned(),
+        linkage: Linkage::External,
+        visibility: Visibility::Hidden,
+        section: None,
+        layouts: LayoutTable(vec![i128_layout()]),
+        constants: Vec::new(),
+        allocations: Vec::new(),
+        symbols: Vec::new(),
+        files: vec!["src/lib.rs".to_owned()],
+        target: TargetDescriptor {
+            triple: triple.to_owned(),
+            cpu: cpu_for_triple(triple).to_owned(),
+            features: Vec::new(),
+            pic: true,
+        },
+    };
+    RawInstance {
+        pin: Pin::new(Digest::of(b"crab generate i128 test")),
+        body,
+        abis: AbiRecords(vec![AbiRecord {
+            convention: Convention::Rust,
+            args: vec![direct.clone(), direct.clone()],
+            ret: direct,
+            variadic: false,
+            fixed_count: 2,
+            can_unwind: false,
+        }]),
+    }
+}
+
+fn second_record(triple: &str) -> Result<CodeRecord, receipt::capability::Capability> {
+    let raw = second_raw(triple);
+    let pin = raw.pin;
+    let (body, abis) = verify(raw, &pin).expect("the i128 second instance verifies");
+    generate(body, abis, options())
+}
+
+fn text_bytes(object_bytes: &[u8]) -> Vec<u8> {
+    let object = object::File::parse(object_bytes).expect("the i128 object parses");
+    let section = object
+        .sections()
+        .find(|section| section.name() == Ok(".text"))
+        .expect("the i128 object has one text section");
+    section.data().expect("the text section has bytes").to_vec()
+}
+
+fn has_sequence(bytes: &[u8], sequence: &[u8]) -> bool {
+    bytes
+        .windows(sequence.len())
+        .any(|window| window == sequence)
+}
+
+fn position(bytes: &[u8], sequence: &[u8]) -> Option<usize> {
+    bytes
+        .windows(sequence.len())
+        .position(|window| window == sequence)
+}
+
+fn check_i128_second_arguments_use_llvm_register_pairs() {
+    let linux = second_record(X86_64_LINUX).expect("Linux i128 generation succeeds");
+    let linux_text = text_bytes(&object_bytes(&linux));
+    let low = position(&linux_text, &[0x48, 0x89, 0xd0])
+        .or_else(|| position(&linux_text, &[0x48, 0x8b, 0xc2]))
+        .expect("Linux i128 second does not move rdx into rax");
+    let high = position(&linux_text, &[0x48, 0x89, 0xca])
+        .or_else(|| position(&linux_text, &[0x48, 0x8b, 0xd1]))
+        .expect("Linux i128 second does not move rcx into rdx");
+    assert!(
+        low < high,
+        "Linux i128 second overwrites rdx before moving it into rax: {linux_text:02x?}"
+    );
+
+    let windows = second_record(X86_64_WINDOWS).expect("Windows i128 generation succeeds");
+    let windows_text = text_bytes(&object_bytes(&windows));
+    assert!(
+        has_sequence(&windows_text, &[0x4c, 0x89, 0xc0])
+            || has_sequence(&windows_text, &[0x4c, 0x8b, 0xc2]),
+        "Windows i128 second does not move r8 into rax: {windows_text:02x?}"
+    );
+    assert!(
+        has_sequence(&windows_text, &[0x4c, 0x89, 0xca])
+            || has_sequence(&windows_text, &[0x4c, 0x8b, 0xd1]),
+        "Windows i128 second does not move r9 into rdx: {windows_text:02x?}"
+    );
+
+    let aarch64 = second_record(AARCH64_LINUX).expect("AArch64 i128 generation succeeds");
+    let aarch64_text = text_bytes(&object_bytes(&aarch64));
+    assert!(
+        has_sequence(&aarch64_text, &[0xe0, 0x03, 0x02, 0xaa]),
+        "AArch64 i128 second does not move x2 into x0: {aarch64_text:02x?}"
+    );
+    assert!(
+        has_sequence(&aarch64_text, &[0xe1, 0x03, 0x03, 0xaa]),
+        "AArch64 i128 second does not move x3 into x1: {aarch64_text:02x?}"
+    );
+}
+
+#[test]
+fn i128_second_arguments_use_llvm_register_pairs() {
+    check_i128_second_arguments_use_llvm_register_pairs();
+}
