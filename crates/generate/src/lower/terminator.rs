@@ -2,8 +2,8 @@
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
-    Block, ExtFuncData, ExternalName, FuncRef, Inst, InstBuilder, TrapCode, UserExternalName,
-    Value, types,
+    Block, ExtFuncData, ExternalName, FuncRef, Inst, InstBuilder, Signature, TrapCode,
+    UserExternalName, Value, types,
 };
 use instance::abi::AbiId;
 use instance::body::{SymbolId, SymbolKind};
@@ -35,7 +35,7 @@ impl Lowerer<'_> {
             TerminatorKind::Return => self.return_local(),
             TerminatorKind::Unreachable => self.trap(),
             TerminatorKind::Resume => Err(capability_for_generate_construct("unwind")),
-            TerminatorKind::Abort(_) => Err(unsupported()),
+            TerminatorKind::Abort(symbol) => self.abort(*symbol),
             TerminatorKind::Call {
                 callee,
                 args,
@@ -100,6 +100,17 @@ impl Lowerer<'_> {
         Ok(())
     }
 
+    fn abort(&mut self, symbol: SymbolId) -> Lowered<()> {
+        let signature = CallSignature {
+            signature: Signature::new(self.default_call_conv),
+            args: Vec::new(),
+            ret: None,
+        };
+        let function = self.import_symbol(symbol, &signature)?;
+        self.builder.ins().call(function, &[]);
+        self.trap()
+    }
+
     fn call(&mut self, callee: &Callee, unwind: UnwindAction, site: &CallSite<'_>) -> Lowered<()> {
         match callee {
             Callee::Direct { symbol, abi } => self.direct_call(*symbol, *abi, unwind, site),
@@ -159,6 +170,16 @@ impl Lowerer<'_> {
     }
 
     fn import(&mut self, symbol: SymbolId, abi: AbiId) -> Lowered<(FuncRef, CallSignature)> {
+        let record = self.abis.get(abi).ok_or_else(unsupported)?;
+        if record.can_unwind {
+            return Err(capability_for_generate_construct("unwind"));
+        }
+        let signature = crate::abi::lower(record, &self.body.layouts, self.default_call_conv)?;
+        let function = self.import_symbol(symbol, &signature)?;
+        Ok((function, signature))
+    }
+
+    fn import_symbol(&mut self, symbol: SymbolId, signature: &CallSignature) -> Lowered<FuncRef> {
         let referenced = self.body.symbol_ref(symbol).ok_or_else(unsupported)?;
         match referenced.kind {
             SymbolKind::Function if !referenced.weak => {}
@@ -167,11 +188,6 @@ impl Lowerer<'_> {
             }
             SymbolKind::Function | SymbolKind::Data => return Err(unsupported()),
         }
-        let record = self.abis.get(abi).ok_or_else(unsupported)?;
-        if record.can_unwind {
-            return Err(capability_for_generate_construct("unwind"));
-        }
-        let signature = crate::abi::lower(record, &self.body.layouts, self.default_call_conv)?;
         let name = self
             .builder
             .func
@@ -180,13 +196,12 @@ impl Lowerer<'_> {
             .builder
             .func
             .import_signature(signature.signature.clone());
-        let function = self.builder.import_function(ExtFuncData {
+        Ok(self.builder.import_function(ExtFuncData {
             name: ExternalName::user(name),
             signature: signature_ref,
             colocated: false,
             patchable: false,
-        });
-        Ok((function, signature))
+        }))
     }
 
     fn finish_call(
