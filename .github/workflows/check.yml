@@ -369,10 +369,12 @@ jobs:
             [ "$magic" = "0061736d" ] || { echo "failed: invalid $target Wasm binary" >&2; exit 1; }
           done
           assert_object_prefix() {
-            find "target/$1/debug/incremental" -type f -name '*.o' -print > "$artifacts"
+            archive="target/$1/debug/libcrossprobe.rlib"
+            [ -s "$archive" ] || return 1
+            ar t "$archive" | grep '\.o$' > "$artifacts"
             [ -s "$artifacts" ] || return 1
-            while IFS= read -r artifact; do
-              [ "$(od -An -tx1 -N"$2" "$artifact" | tr -d ' \n')" = "$3" ] || return 1
+            while IFS= read -r member; do
+              [ "$(ar p "$archive" "$member" | od -An -tx1 -N"$2" | tr -d ' \n')" = "$3" ] || return 1
             done < "$artifacts"
           }
           object_targets='x86_64-pc-windows-msvc:2:6486 aarch64-pc-windows-msvc:2:64aa x86_64-apple-darwin:8:cffaedfe07000001 aarch64-apple-darwin:8:cffaedfe0c000001'
