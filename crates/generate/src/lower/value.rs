@@ -56,7 +56,7 @@ impl Lowerer<'_> {
         }
     }
 
-    fn type_of(&self, value: Value) -> Type {
+    pub(super) fn type_of(&self, value: Value) -> Type {
         self.builder.func.dfg.value_type(value)
     }
 
@@ -110,12 +110,12 @@ impl Lowerer<'_> {
         }
     }
 
-    fn f32_constant(&mut self, bits: u128) -> Lowered<Value> {
+    pub(super) fn f32_constant(&mut self, bits: u128) -> Lowered<Value> {
         let raw = u32::try_from(bits).map_err(|_| unsupported())?;
         Ok(self.builder.ins().f32const(Ieee32::with_bits(raw)))
     }
 
-    fn f64_constant(&mut self, bits: u128) -> Lowered<Value> {
+    pub(super) fn f64_constant(&mut self, bits: u128) -> Lowered<Value> {
         let raw = u64::try_from(bits).map_err(|_| unsupported())?;
         Ok(self.builder.ins().f64const(Ieee64::with_bits(raw)))
     }
@@ -219,10 +219,15 @@ impl Lowerer<'_> {
         })
     }
 
-    /// Saturating conversion; narrow targets have no lowering.
+    /// Saturating conversion; unsupported widths have no lowering.
     fn float_to_int(&mut self, value: Value, to: Type, signedness: Signedness) -> Lowered<Value> {
-        let wide_target = to == types::I32 || to == types::I64;
-        if !self.type_of(value).is_float() || !wide_target {
+        if !self.type_of(value).is_float() {
+            return Err(unsupported());
+        }
+        if to == types::I128 {
+            return self.float_to_i128(value, signedness);
+        }
+        if to != types::I32 && to != types::I64 {
             return Err(unsupported());
         }
         Ok(match signedness {

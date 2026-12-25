@@ -148,7 +148,7 @@ pub(super) fn text_bytes(object_bytes: &[u8]) -> Vec<u8> {
     let object = object::File::parse(object_bytes).expect("the i128 object parses");
     let section = object
         .sections()
-        .find(|section| section.name() == Ok(".text"))
+        .find(|section| matches!(section.name(), Ok(".text" | "__text")))
         .expect("the i128 object has one text section");
     section.data().expect("the text section has bytes").to_vec()
 }
