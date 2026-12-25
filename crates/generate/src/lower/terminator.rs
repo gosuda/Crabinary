@@ -1,17 +1,18 @@
-//! Block terminators: jumps, switches, returns and non-unwinding direct calls.
+//! Block terminators: jumps, switches, returns and non-unwinding direct or indirect calls.
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
-    Block, ExtFuncData, ExternalName, FuncRef, InstBuilder, TrapCode, UserExternalName, Value,
+    Block, ExtFuncData, ExternalName, FuncRef, Inst, InstBuilder, TrapCode, UserExternalName,
+    Value, types,
 };
 use instance::abi::AbiId;
 use instance::body::{SymbolId, SymbolKind};
-use instance::mir::{BlockId, Operand, Place};
+use instance::mir::{BlockId, LocalId, Operand, Place};
 use instance::terminator::{Callee, SwitchCase, TerminatorKind, UnwindAction};
 use receipt::capability::capability_for_generate_construct;
 
 use super::value::{mask_bits, to_i64};
-use super::{Lowered, Lowerer, unsupported};
+use super::{Lowered, Lowerer, place, unsupported};
 use crate::abi::CallSignature;
 
 /// The parts of one call terminator that do not name the callee.
@@ -83,26 +84,14 @@ impl Lowerer<'_> {
     fn return_local(&mut self) -> Lowered<()> {
         let mut values: Vec<Value> = Vec::new();
         if let Some(ty) = self.ret {
-            let place = Place {
-                local: instance::mir::LocalId(0),
+            let ret_place = Place {
+                local: LocalId(0),
                 projection: Vec::new(),
             };
-            values.push(self.typed_operand(&Operand::Copy(place), ty)?);
+            values.push(self.typed_operand(&Operand::Copy(ret_place), ty)?);
         }
         self.builder.ins().return_(&values);
         Ok(())
-    }
-
-    fn typed_operand(
-        &mut self,
-        operand: &Operand,
-        ty: cranelift_codegen::ir::Type,
-    ) -> Lowered<Value> {
-        let value = self.operand(operand)?;
-        if self.builder.func.dfg.value_type(value) != ty {
-            return Err(unsupported());
-        }
-        Ok(value)
     }
 
     fn trap(&mut self) -> Lowered<()> {
@@ -112,18 +101,61 @@ impl Lowerer<'_> {
     }
 
     fn call(&mut self, callee: &Callee, unwind: UnwindAction, site: &CallSite<'_>) -> Lowered<()> {
-        let (symbol, abi) = match callee {
-            Callee::Direct { symbol, abi } => (*symbol, *abi),
+        match callee {
+            Callee::Direct { symbol, abi } => self.direct_call(*symbol, *abi, unwind, site),
+            Callee::Indirect { pointer, abi } => self.indirect_call(pointer, *abi, unwind, site),
             Callee::Intrinsic { name, .. } if name.starts_with("atomic_") => {
-                return Err(capability_for_generate_construct("atomic"));
+                Err(capability_for_generate_construct("atomic"))
             }
-            Callee::Indirect { .. } | Callee::Intrinsic { .. } => return Err(unsupported()),
-        };
+            Callee::Intrinsic { .. } => Err(unsupported()),
+        }
+    }
+
+    fn direct_call(
+        &mut self,
+        symbol: SymbolId,
+        abi: AbiId,
+        unwind: UnwindAction,
+        site: &CallSite<'_>,
+    ) -> Lowered<()> {
         let (function, signature) = self.import(symbol, abi)?;
         if unwind != UnwindAction::Unreachable {
             return Err(capability_for_generate_construct("unwind"));
         }
-        self.emit_call(function, &signature, site)
+        if site.args.len() != signature.args.len() {
+            return Err(unsupported());
+        }
+        let values = call_values(self, &signature, site)?;
+        let inst = self.builder.ins().call(function, &values);
+        self.finish_call(inst, &signature, site)
+    }
+
+    fn indirect_call(
+        &mut self,
+        pointer: &Operand,
+        abi: AbiId,
+        unwind: UnwindAction,
+        site: &CallSite<'_>,
+    ) -> Lowered<()> {
+        let record = self.abis.get(abi).ok_or_else(unsupported)?;
+        if record.can_unwind || unwind != UnwindAction::Unreachable {
+            return Err(capability_for_generate_construct("unwind"));
+        }
+        let signature = crate::abi::lower(record, &self.body.layouts, self.default_call_conv)?;
+        if site.args.len() != signature.args.len() {
+            return Err(unsupported());
+        }
+        let callee_val = self.typed_operand(pointer, types::I64)?;
+        let values = call_values(self, &signature, site)?;
+        let sig_ref = self
+            .builder
+            .func
+            .import_signature(signature.signature.clone());
+        let inst = self
+            .builder
+            .ins()
+            .call_indirect(sig_ref, callee_val, &values);
+        self.finish_call(inst, &signature, site)
     }
 
     fn import(&mut self, symbol: SymbolId, abi: AbiId) -> Lowered<(FuncRef, CallSignature)> {
@@ -157,27 +189,19 @@ impl Lowerer<'_> {
         Ok((function, signature))
     }
 
-    fn emit_call(
+    fn finish_call(
         &mut self,
-        function: FuncRef,
+        inst: Inst,
         signature: &CallSignature,
         site: &CallSite<'_>,
     ) -> Lowered<()> {
-        if site.args.len() != signature.args.len() {
-            return Err(unsupported());
-        }
-        let values = call_values(self, signature, site)?;
-        let call = self.builder.ins().call(function, &values);
         let Some(target) = site.target else {
             return self.trap();
         };
         if signature.ret.is_some() {
-            let result = self.builder.inst_results(call).first().copied();
+            let result = self.builder.inst_results(inst).first().copied();
             let result = result.ok_or_else(unsupported)?;
-            let var = self.scalar_var(site.destination)?;
-            self.builder
-                .try_def_var(var, result)
-                .map_err(|_| unsupported())?;
+            place::write_scalar_place(self, site.destination, result)?;
         }
         self.goto(target)
     }

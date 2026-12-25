@@ -15,8 +15,10 @@ use object::{Object, elf};
 use receipt::digest::Digest;
 use receipt::keys::Pin;
 
+mod aggregates_and_enums;
 mod calling_conventions;
 mod frame_pointers;
+mod indirect_and_memory;
 mod object_formats;
 mod target_cpu;
 

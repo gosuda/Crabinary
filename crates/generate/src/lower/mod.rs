@@ -1,9 +1,13 @@
 //! Lowering of one B5 instance to Cranelift IR (S1 task 14).
-//! Each scalar local is one SSA variable of its exact width. A construct
-//! without a lowering returns the capability that owns it, or
-//! `generate.unknown` (D45). Calls are lowered only when they cannot unwind,
-//! because no unwind rows are written.
+//! Unaddressed primitive scalar locals map to SSA variables of their exact
+//! width, while addressed, projected, `ScalarPair` and sized memory locals use
+//! explicit Cranelift stack slots. A construct without a lowering returns the
+//! capability that owns it, or `generate.unknown` (D45). Calls are lowered
+//! only when they cannot unwind, because no unwind rows are written.
 
+mod aggregate;
+mod memory;
+mod place;
 mod target_isa;
 mod terminator;
 mod unit;
@@ -11,14 +15,17 @@ mod value;
 
 use cranelift_codegen::Context;
 use cranelift_codegen::control::ControlPlane;
-use cranelift_codegen::ir::{Block, Function, InstBuilder, Type, UserFuncName, types};
-use cranelift_codegen::isa::TargetIsa;
+use cranelift_codegen::ir::{
+    Block, Function, InstBuilder, MemFlags, StackSlot, StackSlotData, StackSlotKind, Type,
+    UserFuncName, Value, types,
+};
+use cranelift_codegen::isa::{CallConv, TargetIsa};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use instance::abi::AbiRecords;
 use instance::body::{Body, BodyKind, Code};
 use instance::key::Options;
-use instance::layout::{Layout, Repr, Scalar};
-use instance::mir::{Place, Rvalue, Statement, StatementKind};
+use instance::layout::{Layout, LayoutId, Repr, Scalar, Tail};
+use instance::mir::{Statement, StatementKind};
 use instance::record::InstanceBody;
 use object::Architecture as ObjectArchitecture;
 use object::macho;
@@ -39,12 +46,9 @@ pub(crate) fn unsupported() -> Capability {
     capability_for_generate_construct("unknown")
 }
 
-/// The register type of a scalar layout, or `None` for any other layout.
-pub(crate) fn scalar_type(layout: &Layout) -> Lowered<Option<Type>> {
-    let Repr::Scalar(scalar) = &layout.repr else {
-        return Ok(None);
-    };
-    Ok(Some(match *scalar {
+/// The Cranelift register type of one primitive scalar.
+pub(super) fn scalar_value_type(scalar: Scalar) -> Lowered<Type> {
+    Ok(match scalar {
         Scalar::Int { bits: 8, .. } => types::I8,
         Scalar::Int { bits: 16, .. } => types::I16,
         Scalar::Int { bits: 32, .. } => types::I32,
@@ -55,7 +59,28 @@ pub(crate) fn scalar_type(layout: &Layout) -> Lowered<Option<Type>> {
         Scalar::Float { bits: 32 } => types::F32,
         Scalar::Float { bits: 64 } => types::F64,
         Scalar::Int { .. } | Scalar::Float { .. } => return Err(unsupported()),
-    }))
+    })
+}
+
+/// The register type of a scalar layout, or `None` for any other layout.
+pub(crate) fn scalar_type(layout: &Layout) -> Lowered<Option<Type>> {
+    match layout.repr {
+        Repr::Scalar(scalar) => scalar_value_type(scalar).map(Some),
+        Repr::ScalarPair(first, second) => {
+            scalar_value_type(first)?;
+            scalar_value_type(second)?;
+            Ok(None)
+        }
+        Repr::Memory(_) | Repr::Vector { .. } => Ok(None),
+    }
+}
+
+/// How one MIR local is represented in Cranelift IR.
+#[derive(Clone, Copy)]
+pub(super) enum LocalStorage {
+    ZeroSized,
+    Var(Variable),
+    Slot(StackSlot),
 }
 
 /// The state of lowering one function.
@@ -64,10 +89,10 @@ struct Lowerer<'a> {
     body: &'a Body,
     abis: AbiRecords,
     code: &'a Code,
-    vars: Vec<Option<Variable>>,
+    locals: Vec<LocalStorage>,
     blocks: Vec<Block>,
     ret: Option<Type>,
-    default_call_conv: cranelift_codegen::isa::CallConv,
+    default_call_conv: CallConv,
 }
 
 /// Lowers one instance to its code record.
@@ -251,7 +276,7 @@ fn compile(
         body,
         abis,
         code,
-        vars: Vec::new(),
+        locals: Vec::new(),
         blocks: Vec::new(),
         ret: signature.ret,
         default_call_conv: isa.default_call_conv(),
@@ -269,12 +294,51 @@ fn compile(
     unit::function_record(body, &context.func, compiled, format)
 }
 
+pub(super) fn create_stack_slot(
+    builder: &mut FunctionBuilder<'_>,
+    size_bytes: u64,
+    align_bytes: u64,
+) -> Lowered<StackSlot> {
+    if !align_bytes.is_power_of_two() {
+        return Err(unsupported());
+    }
+    let align_shift = u8::try_from(align_bytes.trailing_zeros()).map_err(|_| unsupported())?;
+    let size = u32::try_from(size_bytes.max(1)).map_err(|_| unsupported())?;
+    let data = StackSlotData::new(StackSlotKind::ExplicitSlot, size, align_shift);
+    Ok(builder.create_sized_stack_slot(data))
+}
+
+fn declare_one_local(
+    builder: &mut FunctionBuilder<'_>,
+    body: &Body,
+    id: LayoutId,
+    force_stack: bool,
+) -> Lowered<LocalStorage> {
+    let layout = body.layouts.get(id).ok_or_else(unsupported)?;
+    if matches!(
+        layout.repr,
+        Repr::Vector { .. } | Repr::Memory(Tail::Slice | Tail::TraitObject)
+    ) {
+        return Err(unsupported());
+    }
+    let scalar = scalar_type(layout)?;
+    if layout.size == 0 && !force_stack {
+        return Ok(LocalStorage::ZeroSized);
+    }
+    if !force_stack && let Some(ty) = scalar {
+        return Ok(LocalStorage::Var(builder.declare_var(ty)));
+    }
+    let slot = create_stack_slot(builder, layout.size, layout.align)?;
+    Ok(LocalStorage::Slot(slot))
+}
+
 impl Lowerer<'_> {
     fn declare_locals(&mut self) -> Lowered<()> {
-        for id in &self.code.locals {
-            let layout = self.body.layouts.get(*id).ok_or_else(unsupported)?;
-            let var = scalar_type(layout)?.map(|ty| self.builder.declare_var(ty));
-            self.vars.push(var);
+        let on_stack = place::stack_locals(self.body, self.code)?;
+        for (index, id) in self.code.locals.iter().copied().enumerate() {
+            let force = on_stack.get(index).copied().unwrap_or(false);
+            let storage = declare_one_local(&mut self.builder, self.body, id, force)?;
+            self.locals.push(storage);
         }
         Ok(())
     }
@@ -299,24 +363,23 @@ impl Lowerer<'_> {
         Ok(())
     }
 
-    fn define_local(
-        &mut self,
-        index: usize,
-        value: cranelift_codegen::ir::Value,
-        ty: Type,
-    ) -> Lowered<()> {
-        let var = self
-            .vars
-            .get(index)
-            .copied()
-            .flatten()
-            .ok_or_else(unsupported)?;
+    fn define_local(&mut self, index: usize, value: Value, ty: Type) -> Lowered<()> {
         if self.builder.func.dfg.value_type(value) != ty {
             return Err(unsupported());
         }
-        self.builder
-            .try_def_var(var, value)
-            .map_err(|_| unsupported())
+        let storage = self.locals.get(index).copied().ok_or_else(unsupported)?;
+        match storage {
+            LocalStorage::Var(var) => self
+                .builder
+                .try_def_var(var, value)
+                .map_err(|_| unsupported()),
+            LocalStorage::Slot(slot) => {
+                let addr = self.builder.ins().stack_addr(types::I64, slot, 0);
+                self.builder.ins().store(MemFlags::new(), value, addr, 0);
+                Ok(())
+            }
+            LocalStorage::ZeroSized => Err(unsupported()),
+        }
     }
 
     fn blocks(&mut self) -> Lowered<()> {
@@ -332,18 +395,17 @@ impl Lowerer<'_> {
 
     fn statement(&mut self, statement: &Statement) -> Lowered<()> {
         match &statement.kind {
-            StatementKind::Assign { place, value } => assign_statement(self, place, value),
+            StatementKind::Assign { place, value } => memory::assign_statement(self, place, value),
             StatementKind::Assume(_) => Ok(()),
-            StatementKind::SetDiscriminant { .. } | StatementKind::CopyNonOverlapping { .. } => {
-                Err(capability_for_generate_construct("memory-access"))
+            StatementKind::SetDiscriminant { place, variant } => {
+                aggregate::set_discriminant(self, place, *variant)
             }
+            StatementKind::CopyNonOverlapping {
+                source,
+                destination,
+                count,
+            } => memory::copy_non_overlapping(self, source, destination, count),
         }
-    }
-
-    fn is_zero_sized(&self, place: &instance::mir::Place) -> Lowered<bool> {
-        let id = self.code.place_layout(place).ok_or_else(unsupported)?;
-        let layout = self.body.layouts.get(id).ok_or_else(unsupported)?;
-        Ok(layout.size == 0)
     }
 }
 
@@ -366,16 +428,4 @@ fn lower_statements(lowerer: &mut Lowerer<'_>, statements: &[Statement]) -> Lowe
         lowerer.statement(statement)?;
     }
     Ok(())
-}
-
-fn assign_statement(lowerer: &mut Lowerer<'_>, place: &Place, value: &Rvalue) -> Lowered<()> {
-    if lowerer.is_zero_sized(place)? {
-        return Ok(());
-    }
-    let var = lowerer.scalar_var(place)?;
-    let result = lowerer.rvalue(value)?;
-    lowerer
-        .builder
-        .try_def_var(var, result)
-        .map_err(|_| unsupported())
 }
