@@ -29,6 +29,7 @@ mod i128_switch;
 mod indirect_and_memory;
 mod object_formats;
 mod pointer_constants;
+mod pointer_offsets;
 mod probestack;
 mod srem_overflow;
 mod static_relocations;

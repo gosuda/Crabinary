@@ -143,13 +143,19 @@ impl Lowerer<'_> {
 
     fn pointer_global_value(&mut self, name: UserExternalName, addend: i64) -> Value {
         let name = self.builder.func.declare_imported_user_function(name);
+        let relocation_addend = i32::try_from(addend).map_or(0, i64::from);
         let global = self.builder.create_global_value(GlobalValueData::Symbol {
             name: ExternalName::user(name),
-            offset: Imm64::new(addend),
+            offset: Imm64::new(relocation_addend),
             colocated: false,
             tls: false,
         });
-        self.builder.ins().symbol_value(types::I64, global)
+        let base = self.builder.ins().symbol_value(types::I64, global);
+        if relocation_addend == addend {
+            return base;
+        }
+        let offset = self.builder.ins().iconst(types::I64, addend);
+        self.builder.ins().iadd(base, offset)
     }
 
     fn constant_value(&mut self, id: ConstId) -> Lowered<Value> {

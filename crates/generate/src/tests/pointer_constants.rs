@@ -103,7 +103,7 @@ fn pointer_raw(triple: &str, target: RelocTarget, addend: i64, kind: SymbolKind)
     raw
 }
 
-fn pointer_record(
+pub(super) fn pointer_record(
     triple: &str,
     target: RelocTarget,
     addend: i64,
@@ -162,11 +162,11 @@ fn has_add_three(triple: &str, text: &[u8]) -> bool {
     }
 }
 
-fn expected_relocations(triple: &str) -> usize {
+pub(super) fn expected_relocations(triple: &str) -> usize {
     if triple.starts_with("aarch64") { 2 } else { 1 }
 }
 
-fn check_relocation_targets(
+pub(super) fn check_relocation_targets(
     record: &CodeRecord,
     expected_count: usize,
     expected_name: &str,
