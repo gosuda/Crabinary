@@ -320,6 +320,32 @@ jobs:
             [ -x "$ndk_bin/$linker" ] || { echo "infrastructure: missing Android NDK linker $linker" >&2; exit 1; }
           done
           echo "CRAB_ANDROID_NDK_BIN=$ndk_bin" >> "$GITHUB_ENV"
+      - name: "Install Emscripten 7.0.5"
+        timeout-minutes: 4
+        run: |
+          set -eu
+          em_root="$RUNNER_TEMP/crabinary-emscripten"
+          em_home="$em_root/upstream/install"
+          archive=$(mktemp)
+          trap 'rm -f "$archive"' EXIT
+          rm -rf "$em_root"
+          mkdir -p "$em_root/upstream"
+          curl -fL --retry 2 -o "$archive" "https://storage.googleapis.com/webassembly/emscripten-releases-builds/linux/0c579737e35d4ae5609d3984dbda51ac113f7dff/wasm-binaries.tar.xz"
+          printf '%s  %s\n' 7f9040402eddaa48a673ba1d4268a83b3271222fe6534d7d579f8607e715ebd0 "$archive" | sha256sum -c -
+          tar -xJf "$archive" -C "$em_root/upstream"
+          node_path=$(command -v node) || { echo "infrastructure: missing node" >&2; exit 1; }
+          [ -x "$em_home/emscripten/emcc" ] || { echo "infrastructure: missing Emscripten emcc" >&2; exit 1; }
+          [ -x "$em_home/bin/wasm-ld" ] || { echo "infrastructure: missing Emscripten wasm-ld" >&2; exit 1; }
+          cat > "$em_root/em_config" <<EOF
+          import os
+          ROOT_DIR = '$em_home'
+          BINARYEN_ROOT = ROOT_DIR
+          LLVM_ROOT = os.path.join(ROOT_DIR, 'bin')
+          NODE_JS = '$node_path'
+          EOF
+          echo "EM_CONFIG=$em_root/em_config" >> "$GITHUB_ENV"
+          echo "$em_home/emscripten" >> "$GITHUB_PATH"
+          echo "$em_home/bin" >> "$GITHUB_PATH"
       - name: "Compilation-target evidence through crab"
         timeout-minutes: 4
         run: |
@@ -357,6 +383,14 @@ jobs:
           exec qemu-arm -L /usr/arm-linux-gnueabihf "$@"
           EOF
           chmod +x "$fixture/run-armv7"
+          cat > "$fixture/run-emscripten" <<'EOF'
+          #!/bin/sh
+          if [ -n "${CRAB_EMSCRIPTEN_RUNNER_PROOF:-}" ]; then
+            printf '%s\n' "$1" > "$CRAB_EMSCRIPTEN_RUNNER_PROOF"
+          fi
+          exec node "$@"
+          EOF
+          chmod +x "$fixture/run-emscripten"
           {
             for target in wasm32-wasip1 wasm32-wasip2 wasm32-wasip3; do
               printf '[target.%s]\nrunner = "%s/run-wasi"\n\n' "$target" "$fixture"
@@ -367,6 +401,7 @@ jobs:
             printf '[target.x86_64-linux-android]\nlinker = "%s/x86_64-linux-android21-clang"\n\n' "$CRAB_ANDROID_NDK_BIN"
             printf '[target.armv7-linux-androideabi]\nlinker = "%s/armv7a-linux-androideabi21-clang"\n\n' "$CRAB_ANDROID_NDK_BIN"
             printf '[target.aarch64-linux-android]\nlinker = "%s/aarch64-linux-android21-clang"\n\n' "$CRAB_ANDROID_NDK_BIN"
+            printf '[target.wasm32-unknown-emscripten]\nrunner = "%s/run-emscripten"\n\n' "$fixture"
           } > "$fixture/.cargo/config.toml"
           cd "$fixture"
           artifacts="$fixture/artifacts"
@@ -397,6 +432,15 @@ jobs:
             magic=$(od -An -tx1 -N4 "$binary" | tr -d ' ')
             [ "$magic" = "0061736d" ] || { echo "failed: invalid $target Wasm binary" >&2; exit 1; }
           done
+          echo "crab build wasm32-unknown-emscripten"
+          env CARGO="$sysroot/bin/cargo" "$repo/scripts/offline" "$repo/target/debug/crab" build --target wasm32-unknown-emscripten
+          emscripten_js=target/wasm32-unknown-emscripten/debug/crossprobe.js
+          emscripten_wasm=target/wasm32-unknown-emscripten/debug/crossprobe.wasm
+          [ -s "$emscripten_js" ] || { echo "failed: no Emscripten JavaScript executable" >&2; exit 1; }
+          [ -s "$emscripten_wasm" ] || { echo "failed: no Emscripten Wasm binary" >&2; exit 1; }
+          magic=$(od -An -tx1 -N4 "$emscripten_wasm" | tr -d ' ')
+          [ "$magic" = "0061736d" ] || { echo "failed: invalid Emscripten Wasm binary" >&2; exit 1; }
+          grep -F 'crossprobe.wasm' "$emscripten_js" >/dev/null || { echo "failed: Emscripten JavaScript does not load the Wasm binary" >&2; exit 1; }
           assert_object_bytes() {
             archive="target/$1/debug/libcrossprobe.rlib"
             [ -s "$archive" ] || return 1
@@ -501,6 +545,20 @@ jobs:
           assert_elf_executable "$armv7_executable" 01 2800 || { echo "failed: no ARMv7 Linux target executable" >&2; exit 1; }
           [ -s "$armv7_proof" ] || { echo "failed: ARMv7 runner did not start" >&2; exit 1; }
           [ "$(cat "$armv7_proof")" = "target/armv7-unknown-linux-gnueabihf/debug/crossprobe" ] || { echo "failed: ARMv7 runner target artifact" >&2; exit 1; }
+          echo "crab run wasm32-unknown-emscripten"
+          emscripten_output="$fixture/emscripten-run-output"
+          emscripten_proof="$fixture/emscripten-runner-proof"
+          rm -f "$emscripten_proof"
+          if env CARGO="$sysroot/bin/cargo" CRAB_EMSCRIPTEN_RUNNER_PROOF="$emscripten_proof" "$repo/scripts/offline" "$repo/target/debug/crab" run --target wasm32-unknown-emscripten >"$emscripten_output" 2>&1; then
+            cat "$emscripten_output"
+          else
+            cat "$emscripten_output" >&2
+            echo "failed: Emscripten target run" >&2
+            exit 1
+          fi
+          grep -q '^ok$' "$emscripten_output" || { echo "failed: Emscripten target run output" >&2; exit 1; }
+          [ -s "$emscripten_proof" ] || { echo "failed: Emscripten runner did not start" >&2; exit 1; }
+          [ "$(cat "$emscripten_proof")" = "target/wasm32-unknown-emscripten/debug/crossprobe.js" ] || { echo "failed: Emscripten runner target artifact" >&2; exit 1; }
           for target in wasm32-wasip1 wasm32-wasip2 wasm32-wasip3; do
             echo "crab run $target"
             wasi_output="$fixture/wasi-run-output-$target"
