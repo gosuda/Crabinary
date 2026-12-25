@@ -219,14 +219,13 @@ fn reexec(args: &[OsString]) -> u8 {
 }
 
 fn load_adapter() -> Result<Adapter, u8> {
-    let result = match std::env::var_os("CRABINARY_ADAPTER_COPY") {
-        Some(copy) => Adapter::load_copy(Path::new(&copy)),
-        None => {
-            let store_root = platform::fs::store_directory();
-            Adapter::load(store_root.as_deref())
-        }
+    let loaded = if let Some(copy) = std::env::var_os("CRABINARY_ADAPTER_COPY") {
+        Adapter::load_copy(Path::new(&copy))
+    } else {
+        let store_root = platform::fs::store_directory();
+        Adapter::load(store_root.as_deref())
     };
-    match result {
+    match loaded {
         Ok(adapter) => Ok(adapter),
         Err(error) => {
             eprintln!("{}", error.diagnostic());
@@ -334,13 +333,13 @@ mod tests {
         let product_plan = LaunchPlan::ForcedCandidate(0, GenerationLane::ProductCode);
         let reference_plan = LaunchPlan::ForcedCandidate(1, forced_reference_lane().unwrap());
         assert_eq!(classify_launch(Some(product), None, None), Ok(product_plan));
-        let plain_ref = classify_launch(Some(reference), None, None);
-        assert_eq!(plain_ref, Ok(LaunchPlan::ForcedReference));
-        let cand_ref = classify_launch(Some(reference), Some(fd), None);
-        assert_eq!(cand_ref, Ok(reference_plan));
-        let empty = classify_launch(Some(OsStr::new("")), None, None);
-        assert_eq!(empty, Err(INVALID_FORCE_LANE));
-        let bad = classify_launch(Some(OsStr::new("bad")), None, None);
-        assert_eq!(bad, Err(INVALID_FORCE_LANE));
+        let without_fd = classify_launch(Some(reference), None, None);
+        assert_eq!(without_fd, Ok(LaunchPlan::ForcedReference));
+        let with_fd = classify_launch(Some(reference), Some(fd), None);
+        assert_eq!(with_fd, Ok(reference_plan));
+        let empty_lane = classify_launch(Some(OsStr::new("")), None, None);
+        assert_eq!(empty_lane, Err(INVALID_FORCE_LANE));
+        let unknown_lane = classify_launch(Some(OsStr::new("bad")), None, None);
+        assert_eq!(unknown_lane, Err(INVALID_FORCE_LANE));
     }
 }
