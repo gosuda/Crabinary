@@ -13,6 +13,7 @@ use object::read::ObjectSection;
 use object::{Architecture, BinaryFormat, Object};
 use receipt::digest::Digest;
 
+mod constant;
 mod dataflow;
 
 use dataflow::{aarch64_pair_dataflow_is_ordered, x64_pair_dataflow_is_ordered};
@@ -26,6 +27,7 @@ use crate::{CodeRecord, generate};
 const WIDE: LayoutId = LayoutId(0);
 const SLICE_U8: LayoutId = LayoutId(1);
 const U8: LayoutId = LayoutId(2);
+const PAIR64: LayoutId = LayoutId(3);
 const X86_64_MACOS: &str = "x86_64-apple-darwin";
 const AARCH64_MACOS: &str = "aarch64-apple-darwin";
 const X86_64_WINDOWS: &str = "x86_64-pc-windows-msvc";
@@ -76,7 +78,14 @@ fn pair_layouts() -> LayoutTable {
         None,
     );
     let byte = single(1, 1, Repr::Scalar(unsigned_int(8)), Fields::Primitive, None);
-    LayoutTable(vec![wide, slice, byte])
+    let pair64 = single(
+        16,
+        8,
+        Repr::ScalarPair(unsigned_int(64), unsigned_int(64)),
+        Fields::Primitive,
+        None,
+    );
+    LayoutTable(vec![wide, slice, byte, pair64])
 }
 
 fn pair_arg() -> ArgAbi {
@@ -182,7 +191,13 @@ fn wide_pair_layouts(wide_second: bool) -> LayoutTable {
     } else {
         (wide, narrow)
     };
-    let wide = single(24, 8, Repr::ScalarPair(first, second), Fields::Primitive, None);
+    let wide = single(
+        24,
+        8,
+        Repr::ScalarPair(first, second),
+        Fields::Primitive,
+        None,
+    );
     LayoutTable(vec![wide])
 }
 
@@ -283,6 +298,21 @@ fn check_windows_x64_pair_call_uses_oracle_argument_and_return_registers() {
 #[test]
 fn wide_pair_components_are_typed_refusals() {
     check_wide_pair_components_are_typed_refusals();
+}
+
+#[test]
+fn indirect_pair_constant_reaches_call_arguments_in_order() {
+    constant::check_indirect_pair_constant_reaches_call_arguments_in_order();
+}
+
+#[test]
+fn relocated_indirect_pair_constant_is_a_typed_refusal() {
+    constant::check_relocated_indirect_pair_constant_is_a_typed_refusal();
+}
+
+#[test]
+fn truncated_indirect_pair_constant_is_a_typed_refusal() {
+    constant::check_truncated_indirect_pair_constant_is_a_typed_refusal();
 }
 
 #[test]
