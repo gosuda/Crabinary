@@ -81,43 +81,37 @@ fn prim_scalar_layout(size: u64, repr: Scalar, pointee: Option<LayoutId>) -> Lay
     )
 }
 
+fn field_entry(offset: u64, id: LayoutId) -> Field {
+    Field {
+        offset,
+        layout: id,
+    }
+}
+
+fn array_fields(element: LayoutId, stride: u64, count: u64) -> Fields {
+    Fields::Array {
+        element,
+        stride,
+        count,
+    }
+}
+
 fn aggregate_layouts() -> LayoutTable {
-    let pair = single_layout(
-        8,
-        4,
-        Repr::ScalarPair(int_scalar(32), int_scalar(8)),
-        Fields::Offsets(vec![
-            Field {
-                offset: 0,
-                layout: U32,
-            },
-            Field {
-                offset: 4,
-                layout: BOOL,
-            },
-        ]),
-        None,
-    );
+    let pair_repr = Repr::ScalarPair(int_scalar(32), int_scalar(8));
+    let pair_fields = Fields::Offsets(vec![field_entry(0, U32), field_entry(4, BOOL)]);
+    let pair = single_layout(8, 4, pair_repr, pair_fields, None);
     let array4 = single_layout(
         16,
         4,
         Repr::Memory(Tail::Sized),
-        Fields::Array {
-            element: U32,
-            stride: 4,
-            count: 4,
-        },
+        array_fields(U32, 4, 4),
         None,
     );
     let slice_u32 = single_layout(
         0,
         4,
         Repr::Memory(Tail::Slice),
-        Fields::Array {
-            element: U32,
-            stride: 4,
-            count: 0,
-        },
+        array_fields(U32, 4, 0),
         None,
     );
     let wide_ptr = single_layout(
@@ -127,16 +121,8 @@ fn aggregate_layouts() -> LayoutTable {
         Fields::Primitive,
         Some(SLICE_U32),
     );
-    let some_var = single_layout(
-        1,
-        1,
-        Repr::Scalar(int_scalar(8)),
-        Fields::Offsets(vec![Field {
-            offset: 0,
-            layout: BOOL,
-        }]),
-        None,
-    );
+    let some_fields = Fields::Offsets(vec![field_entry(0, BOOL)]);
+    let some_var = single_layout(1, 1, Repr::Scalar(int_scalar(8)), some_fields, None);
     let none_var = single_layout(
         1,
         1,
@@ -160,6 +146,14 @@ fn aggregate_layouts() -> LayoutTable {
 }
 
 fn niche_opt_bool_layout() -> Layout {
+    let none = Variant {
+        layout: NICHE_NONE_VAR,
+        discriminant: 0,
+    };
+    let some = Variant {
+        layout: NICHE_SOME_VAR,
+        discriminant: 1,
+    };
     Layout {
         size: 1,
         align: 1,
@@ -174,16 +168,7 @@ fn niche_opt_bool_layout() -> Layout {
                 last: 0,
                 niche_start: 2,
             },
-            variants: vec![
-                Variant {
-                    layout: NICHE_NONE_VAR,
-                    discriminant: 0,
-                },
-                Variant {
-                    layout: NICHE_SOME_VAR,
-                    discriminant: 1,
-                },
-            ],
+            variants: vec![none, some],
         },
         pointee: None,
     }
@@ -199,6 +184,13 @@ fn assign(dest: Place, value: Rvalue) -> Statement {
     }
 }
 
+fn step(kind: ProjectionKind, target: LayoutId) -> Projection {
+    Projection {
+        kind,
+        layout: target,
+    }
+}
+
 fn projected(local: u32, steps: Vec<Projection>) -> Place {
     Place {
         local: LocalId(local),
@@ -206,13 +198,14 @@ fn projected(local: u32, steps: Vec<Projection>) -> Place {
     }
 }
 
-fn field_proj(local: u32, index: u32, target: LayoutId) -> Place {
-    projected(
-        local,
-        vec![Projection {
-            kind: ProjectionKind::Field(index),
+fn cast_local(dest: u32, kind: CastKind, src: u32, target: LayoutId) -> Statement {
+    assign(
+        place(dest),
+        Rvalue::Cast {
+            kind,
+            operand: Operand::Copy(place(src)),
             layout: target,
-        }],
+        },
     )
 }
 
@@ -238,21 +231,13 @@ fn build_aggregate_slice_and_niche_code() -> (Code, Vec<Constant>, AbiRecord) {
         otherwise: BlockId(2),
     });
     b0.statements = first_block_statements();
+    let tail_idx = ProjectionKind::ConstantIndex {
+        offset: 1,
+        from_end: true,
+    };
     let slice_last = projected(
         5,
-        vec![
-            Projection {
-                kind: ProjectionKind::Deref,
-                layout: SLICE_U32,
-            },
-            Projection {
-                kind: ProjectionKind::ConstantIndex {
-                    offset: 1,
-                    from_end: true,
-                },
-                layout: U32,
-            },
-        ],
+        vec![step(ProjectionKind::Deref, SLICE_U32), step(tail_idx, U32)],
     );
     let mut b1 = block(TerminatorKind::Return);
     b1.statements.push(assign(
@@ -264,18 +249,12 @@ fn build_aggregate_slice_and_niche_code() -> (Code, Vec<Constant>, AbiRecord) {
         },
     ));
     let mut b2 = block(TerminatorKind::Return);
-    let fallback = Rvalue::Use(Operand::Constant(ConstId(0)));
-    b2.statements.push(assign(place(0), fallback));
-    let constants = vec![
-        Constant {
-            layout: U32,
-            value: ConstValue::Scalar(ConstScalar::Int(3)),
-        },
-        Constant {
-            layout: USIZE,
-            value: ConstValue::Scalar(ConstScalar::Int(4)),
-        },
-    ];
+    b2.statements
+        .push(assign(place(0), Rvalue::Use(Operand::Constant(ConstId(0)))));
+    let c0 = Constant {
+        layout: U32,
+        value: ConstValue::Scalar(ConstScalar::Int(3)),
+    };
     let code = Code {
         abi: AbiId(0),
         locals: vec![
@@ -293,33 +272,23 @@ fn build_aggregate_slice_and_niche_code() -> (Code, Vec<Constant>, AbiRecord) {
         arg_count: 1,
         blocks: vec![b0, b1, b2],
     };
-    (code, constants, abi)
+    (code, vec![c0], abi)
 }
 
 fn first_block_statements() -> Vec<Statement> {
-    let pair_sum = field_proj(2, 0, U32);
-    let pair_flag = field_proj(2, 1, BOOL);
-    let arr_elem0 = projected(
-        3,
-        vec![Projection {
-            kind: ProjectionKind::ConstantIndex {
-                offset: 0,
-                from_end: false,
-            },
-            layout: U32,
-        }],
-    );
-    let arr_subslice = projected(
-        3,
-        vec![Projection {
-            kind: ProjectionKind::Subslice {
-                from: 1,
-                to: 1,
-                from_end: true,
-            },
-            layout: SLICE_U32,
-        }],
-    );
+    let pair_sum = projected(2, vec![step(ProjectionKind::Field(0), U32)]);
+    let pair_flag = projected(2, vec![step(ProjectionKind::Field(1), BOOL)]);
+    let elem0_kind = ProjectionKind::ConstantIndex {
+        offset: 0,
+        from_end: false,
+    };
+    let arr_elem0 = projected(3, vec![step(elem0_kind, U32)]);
+    let sub_kind = ProjectionKind::Subslice {
+        from: 1,
+        to: 1,
+        from_end: true,
+    };
+    let arr_subslice = projected(3, vec![step(sub_kind, SLICE_U32)]);
     vec![
         assign(
             place(2),
@@ -345,22 +314,8 @@ fn first_block_statements() -> Vec<Statement> {
                 operand: Operand::Copy(place(5)),
             },
         ),
-        assign(
-            place(4),
-            Rvalue::Cast {
-                kind: CastKind::PtrToPtr,
-                operand: Operand::Copy(place(5)),
-                layout: PTR_U32,
-            },
-        ),
-        assign(
-            place(6),
-            Rvalue::Cast {
-                kind: CastKind::IntToInt,
-                operand: Operand::Copy(place(9)),
-                layout: U32,
-            },
-        ),
+        cast_local(4, CastKind::PtrToPtr, 5, PTR_U32),
+        cast_local(6, CastKind::IntToInt, 9, U32),
         assign(
             place(7),
             Rvalue::Aggregate {
