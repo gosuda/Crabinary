@@ -3,7 +3,7 @@
 use std::fs;
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 
 const CONTROL_VARIABLES: [&str; 6] = [
     "CRABINARY_FORCE_LANE",
@@ -14,24 +14,22 @@ const CONTROL_VARIABLES: [&str; 6] = [
     "CRABINARY_ADAPTER_COPY",
 ];
 
-const MISMATCHED_CANDIDATE: &[u8] = concat!(
+const MISMATCHED_CANDIDATE: &str = concat!(
     "{\"capabilities\":[\"generate.core\"],",
     "\"capability\":\"generate.core\",",
     "\"front\":\"ReferenceFront\",",
     "\"lane\":\"ReferenceCode\"}\n",
-)
-.as_bytes();
+);
 
 #[cfg(target_os = "linux")]
-const VALID_PRODUCT_CANDIDATE: &[u8] = concat!(
+const VALID_PRODUCT_CANDIDATE: &str = concat!(
     "{\"capabilities\":[\"generate.core\"],",
     "\"capability\":\"generate.core\",",
     "\"front\":\"ReferenceFront\",",
     "\"lane\":\"ProductCode\"}\n",
-)
-.as_bytes();
+);
 
-fn empty_directory(name: &str) -> io::Result<PathBuf> {
+fn role_temp_dir(name: &str) -> io::Result<PathBuf> {
     let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
     if directory.exists() {
         fs::remove_dir_all(&directory)?;
@@ -43,7 +41,15 @@ fn empty_directory(name: &str) -> io::Result<PathBuf> {
 fn role_command(cwd: &Path, source: &Path, output: &Path) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_crab"));
     command
-        .args(["--crate-name", "sample", "--crate-type", "rlib", "--edition", "2024", "-o"])
+        .args([
+            "--crate-name",
+            "sample",
+            "--crate-type",
+            "rlib",
+            "--edition",
+            "2024",
+            "-o",
+        ])
         .arg(output)
         .arg(source)
         .current_dir(cwd)
@@ -54,22 +60,28 @@ fn role_command(cwd: &Path, source: &Path, output: &Path) -> Command {
     command
 }
 
+fn write_child_stdin(child: &mut Child, input: Option<&[u8]>) -> io::Result<()> {
+    let Some(bytes) = input else {
+        return Ok(());
+    };
+    if let Some(mut pipe) = child.stdin.take() {
+        pipe.write_all(bytes)?;
+    }
+    Ok(())
+}
+
 fn run_with_stdin(mut command: Command, input: Option<&[u8]>) -> io::Result<Output> {
     let stdin = input.map_or_else(Stdio::null, |_| Stdio::piped());
     command.stdin(stdin);
     command.stdout(Stdio::piped());
     command.stderr(Stdio::piped());
     let mut child = command.spawn()?;
-    if let Some(bytes) = input
-        && let Some(mut pipe) = child.stdin.take()
-    {
-        pipe.write_all(bytes)?;
-    }
+    write_child_stdin(&mut child, input)?;
     child.wait_with_output()
 }
 
 fn check_unforced_role_rejects_candidate_descriptor() -> io::Result<()> {
-    let cwd = empty_directory("role-unforced-candidate-fd")?;
+    let cwd = role_temp_dir("role-unforced-candidate-fd")?;
     let source = cwd.join("lib.rs");
     let output_rlib = cwd.join("libsample.rlib");
     fs::write(&source, b"pub fn answer() -> u32 { 42 }\n")?;
@@ -85,7 +97,7 @@ fn check_unforced_role_rejects_candidate_descriptor() -> io::Result<()> {
 }
 
 fn check_forced_role_rejects_invalid_candidate_authority() -> io::Result<()> {
-    let cwd = empty_directory("role-forced-invalid-candidate")?;
+    let cwd = role_temp_dir("role-forced-invalid-candidate")?;
     let source = cwd.join("lib.rs");
     let output_rlib = cwd.join("libsample.rlib");
     fs::write(&source, b"pub fn answer() -> u32 { 42 }\n")?;
@@ -100,7 +112,8 @@ fn check_forced_role_rejects_invalid_candidate_authority() -> io::Result<()> {
     let mut wrong_lane = role_command(&cwd, &source, &output_rlib);
     wrong_lane.env("CRABINARY_FORCE_LANE", "ProductCode");
     wrong_lane.env("CRABINARY_CANDIDATE_FD", "0");
-    let mismatched = run_with_stdin(wrong_lane, Some(MISMATCHED_CANDIDATE))?;
+    let candidate = MISMATCHED_CANDIDATE.as_bytes();
+    let mismatched = run_with_stdin(wrong_lane, Some(candidate))?;
     assert_eq!(mismatched.status.code(), Some(101));
     let stderr = String::from_utf8_lossy(&mismatched.stderr);
     assert!(stderr.starts_with("crab: EffectFailed: "), "{stderr}");
@@ -128,7 +141,7 @@ fn first_file(directory: &Path) -> io::Result<PathBuf> {
 
 #[cfg(target_os = "linux")]
 fn check_forced_candidate_and_no_store_adapter_copy() -> io::Result<()> {
-    let cwd = empty_directory("role-forced-and-copy")?;
+    let cwd = role_temp_dir("role-forced-and-copy")?;
     let source = cwd.join("lib.rs");
     let store = cwd.join("store");
     let forced_out = cwd.join("libforced.rlib");
@@ -138,7 +151,8 @@ fn check_forced_candidate_and_no_store_adapter_copy() -> io::Result<()> {
     forced.env("CRABINARY_STORE", &store);
     forced.env("CRABINARY_FORCE_LANE", "ProductCode");
     forced.env("CRABINARY_CANDIDATE_FD", "0");
-    let output = run_with_stdin(forced, Some(VALID_PRODUCT_CANDIDATE))?;
+    let candidate = VALID_PRODUCT_CANDIDATE.as_bytes();
+    let output = run_with_stdin(forced, Some(candidate))?;
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     assert!(forced_out.is_file());
 
@@ -182,20 +196,26 @@ fn check_damaged_adapter_copy_is_not_repaired(
 }
 
 #[cfg(target_os = "linux")]
+fn non_empty_env(name: &str) -> Option<PathBuf> {
+    let value = std::env::var_os(name)?;
+    (!value.is_empty()).then(|| PathBuf::from(value))
+}
+
+#[cfg(target_os = "linux")]
 fn resolved_rustup_home() -> io::Result<PathBuf> {
-    if let Some(rustup) = std::env::var_os("RUSTUP_HOME").filter(|value| !value.is_empty()) {
-        return Ok(PathBuf::from(rustup));
+    if let Some(rustup) = non_empty_env("RUSTUP_HOME") {
+        return Ok(rustup);
     }
-    let home = std::env::var_os("HOME")
-        .filter(|value| !value.is_empty())
-        .ok_or_else(|| io::Error::other("neither RUSTUP_HOME nor HOME is set"))?;
-    Ok(PathBuf::from(home).join(".rustup"))
+    let Some(home) = non_empty_env("HOME") else {
+        return Err(io::Error::other("neither RUSTUP_HOME nor HOME is set"));
+    };
+    Ok(home.join(".rustup"))
 }
 
 #[cfg(target_os = "linux")]
 fn check_missing_store_reports_store_write_failed() -> io::Result<()> {
     let rustup = resolved_rustup_home()?;
-    let cwd = empty_directory("role-missing-store")?;
+    let cwd = role_temp_dir("role-missing-store")?;
     let source = cwd.join("lib.rs");
     let output_rlib = cwd.join("libmissing.rlib");
     fs::write(&source, b"pub fn answer() -> u32 { 42 }\n")?;

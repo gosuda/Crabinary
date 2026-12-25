@@ -12,11 +12,10 @@ use std::ffi::{OsStr, OsString, c_int, c_void};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 
+use abi::{CallbackTable, Reply};
+use loader::Adapter;
 use receipt::candidate::{CandidateView, decode_candidate};
 use receipt::lane::{GenerationLane, LaneReason};
-
-use crate::role::abi::{CallbackTable, Reply};
-use crate::role::loader::Adapter;
 
 const EMPTY_REASON: &str = "crab: EffectFailed: empty forced lane reason: rebuild the workspace";
 const INVALID_FORCE_LANE: &str =
@@ -79,17 +78,22 @@ extern "C" fn report_miss(
 }
 
 fn forced_reference_lane() -> Result<GenerationLane, &'static str> {
+    let reason = LaneReason::new("forced").ok_or(EMPTY_REASON)?;
     Ok(GenerationLane::ReferenceCode {
-        reason: LaneReason::new("forced").ok_or(EMPTY_REASON)?,
+        reason,
         capability: None,
     })
 }
 
 fn classify_forced_lane(lane: &OsStr, candidate: bool) -> Result<LaunchPlan, &'static str> {
     match lane.to_str() {
-        Some("ProductCode") => Ok(LaunchPlan::ForcedCandidate(0, GenerationLane::ProductCode)),
+        Some("ProductCode") => {
+            let forced = GenerationLane::ProductCode;
+            Ok(LaunchPlan::ForcedCandidate(0, forced))
+        }
         Some("ReferenceCode") if candidate => {
-            Ok(LaunchPlan::ForcedCandidate(1, forced_reference_lane()?))
+            let forced = forced_reference_lane()?;
+            Ok(LaunchPlan::ForcedCandidate(1, forced))
         }
         Some("ReferenceCode") => Ok(LaunchPlan::ForcedReference),
         _ => Err(INVALID_FORCE_LANE),
@@ -130,12 +134,12 @@ fn prepare_launch() -> Result<Launch, u8> {
     let force_lane = std::env::var_os("CRABINARY_FORCE_LANE");
     let candidate_fd = std::env::var_os("CRABINARY_CANDIDATE_FD");
     let restart = std::env::var_os("CRABINARY_RESTART");
-    let plan = classify_launch(
+    let classified = classify_launch(
         force_lane.as_deref(),
         candidate_fd.as_deref(),
         restart.as_deref(),
-    )
-    .map_err(report_launch_error)?;
+    );
+    let plan = classified.map_err(report_launch_error)?;
     match plan {
         LaunchPlan::Unforced(lane) => Ok((lane, None)),
         LaunchPlan::ForcedReference => Ok((1, None)),
@@ -299,9 +303,12 @@ mod tests {
     fn check_unforced_launches_select_product_or_restart_reference_lane() {
         let empty = OsStr::new("");
         let missed = OsStr::new("generate.core");
-        assert_eq!(classify_launch(None, None, None), Ok(LaunchPlan::Unforced(0)));
-        assert_eq!(classify_launch(None, None, Some(empty)), Ok(LaunchPlan::Unforced(0)));
-        assert_eq!(classify_launch(None, None, Some(missed)), Ok(LaunchPlan::Unforced(1)));
+        let plain = classify_launch(None, None, None);
+        assert_eq!(plain, Ok(LaunchPlan::Unforced(0)));
+        let blank_restart = classify_launch(None, None, Some(empty));
+        assert_eq!(blank_restart, Ok(LaunchPlan::Unforced(0)));
+        let active_restart = classify_launch(None, None, Some(missed));
+        assert_eq!(active_restart, Ok(LaunchPlan::Unforced(1)));
     }
 
     #[test]
@@ -311,7 +318,8 @@ mod tests {
 
     fn check_unforced_launches_reject_a_candidate_descriptor() {
         let fd = OsStr::new("0");
-        assert_eq!(classify_launch(None, Some(fd), None), Err(UNFORCED_CANDIDATE_FD));
+        let rejected = classify_launch(None, Some(fd), None);
+        assert_eq!(rejected, Err(UNFORCED_CANDIDATE_FD));
     }
 
     #[test]
@@ -326,9 +334,13 @@ mod tests {
         let product_plan = LaunchPlan::ForcedCandidate(0, GenerationLane::ProductCode);
         let reference_plan = LaunchPlan::ForcedCandidate(1, forced_reference_lane().unwrap());
         assert_eq!(classify_launch(Some(product), None, None), Ok(product_plan));
-        assert_eq!(classify_launch(Some(reference), None, None), Ok(LaunchPlan::ForcedReference));
-        assert_eq!(classify_launch(Some(reference), Some(fd), None), Ok(reference_plan));
-        assert_eq!(classify_launch(Some(OsStr::new("")), None, None), Err(INVALID_FORCE_LANE));
-        assert_eq!(classify_launch(Some(OsStr::new("bad")), None, None), Err(INVALID_FORCE_LANE));
+        let plain_ref = classify_launch(Some(reference), None, None);
+        assert_eq!(plain_ref, Ok(LaunchPlan::ForcedReference));
+        let cand_ref = classify_launch(Some(reference), Some(fd), None);
+        assert_eq!(cand_ref, Ok(reference_plan));
+        let empty = classify_launch(Some(OsStr::new("")), None, None);
+        assert_eq!(empty, Err(INVALID_FORCE_LANE));
+        let bad = classify_launch(Some(OsStr::new("bad")), None, None);
+        assert_eq!(bad, Err(INVALID_FORCE_LANE));
     }
 }
