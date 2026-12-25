@@ -14,9 +14,9 @@ use object::read::{ObjectSection, RelocationFlags};
 use object::{Object, elf};
 use receipt::digest::Digest;
 use receipt::keys::Pin;
-
 mod apple_deployment;
 mod calling_conventions;
+mod cmp_ordering;
 mod frame_pointers;
 mod i128_abi;
 mod i128_cast;

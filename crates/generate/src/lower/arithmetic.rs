@@ -54,6 +54,9 @@ impl Lowerer<'_> {
         rhs: Value,
         signedness: Signedness,
     ) -> Lowered<Value> {
+        if op == BinaryOp::Cmp {
+            return self.compare_ordering(lhs, rhs, signedness);
+        }
         if let Some(condition) = int_condition(op, signedness) {
             return Ok(self.builder.ins().icmp(condition, lhs, rhs));
         }
@@ -84,6 +87,28 @@ impl Lowerer<'_> {
             BinaryOp::BitOr => self.builder.ins().bor(lhs, rhs),
             _ => return Err(unsupported()),
         })
+    }
+
+    fn compare_ordering(
+        &mut self,
+        lhs: Value,
+        rhs: Value,
+        signedness: Signedness,
+    ) -> Lowered<Value> {
+        if !self.type_of(lhs).is_int() {
+            return Err(unsupported());
+        }
+        let less = self.builder.ins().icmp(
+            signedness.pick(IntCC::SignedLessThan, IntCC::UnsignedLessThan),
+            lhs,
+            rhs,
+        );
+        let greater = self.builder.ins().icmp(
+            signedness.pick(IntCC::SignedGreaterThan, IntCC::UnsignedGreaterThan),
+            lhs,
+            rhs,
+        );
+        Ok(self.builder.ins().isub(greater, less))
     }
 
     fn divide(
