@@ -19,14 +19,15 @@ const REMOVED_VARIABLES: [&str; 6] = [
 /// Cargo's typed configuration lookup is case-sensitive even on Windows.
 #[must_use]
 pub fn cargo_build_target() -> Option<OsString> {
-    cargo_build_target_in(&std::env::vars_os().collect::<Vec<_>>())
+    cargo_build_target_in(std::env::vars_os())
 }
 
-fn cargo_build_target_in(entries: &[(OsString, OsString)]) -> Option<OsString> {
+fn cargo_build_target_in(
+    mut entries: impl Iterator<Item = (OsString, OsString)>,
+) -> Option<OsString> {
     entries
-        .iter()
         .find(|(key, _)| key == "CARGO_BUILD_TARGET")
-        .map(|(_, value)| value.clone())
+        .map(|(_, value)| value)
 }
 
 /// The compilation targets requested by Cargo's command line, environment,
@@ -287,10 +288,13 @@ mod tests {
             ),
         ];
         assert_eq!(
-            super::cargo_build_target_in(&entries),
+            super::cargo_build_target_in(entries.iter().cloned()),
             Some(OsString::from("aarch64-unknown-linux-gnu"))
         );
-        assert_eq!(super::cargo_build_target_in(&entries[..1]), None);
+        assert_eq!(
+            super::cargo_build_target_in(entries[..1].iter().cloned()),
+            None
+        );
     }
 
     #[test]
