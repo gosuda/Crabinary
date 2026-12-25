@@ -18,6 +18,7 @@ use receipt::keys::Pin;
 mod calling_conventions;
 mod frame_pointers;
 mod object_formats;
+mod probestack;
 mod target_cpu;
 
 use crate::{CodeRecord, generate};
