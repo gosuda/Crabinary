@@ -24,6 +24,7 @@ mod i128_div;
 mod i128_switch;
 mod object_formats;
 mod probestack;
+mod srem_overflow;
 mod static_relocations;
 mod target_cpu;
 
