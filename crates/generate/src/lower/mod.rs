@@ -39,7 +39,8 @@ use receipt::capability::{Capability, capability_for_generate_construct};
 use crate::abi::CallSignature;
 use crate::record::{CodeRecord, ObjectFormat};
 
-/// The result of a lowering step: the capability that owns the construct.\npub(crate) type Lowered<T> = Result<T, Capability>;
+/// The result of a lowering step: the capability that owns the construct.
+pub(crate) type Lowered<T> = Result<T, Capability>;
 
 /// The capability of a construct with no lowering in this crate.
 pub(crate) fn unsupported() -> Capability {
