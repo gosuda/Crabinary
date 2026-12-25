@@ -51,12 +51,18 @@ fn int_scalar(bits: u16) -> Scalar {
     }
 }
 
-fn scalar_layout(size: u64, repr: Scalar, pointee: Option<LayoutId>) -> Layout {
+fn single_layout(
+    size: u64,
+    align: u64,
+    repr: Repr,
+    fields: Fields,
+    pointee: Option<LayoutId>,
+) -> Layout {
     Layout {
         size,
-        align: size,
-        repr: Repr::Scalar(repr),
-        fields: Fields::Primitive,
+        align,
+        repr,
+        fields,
         variants: Variants::Single {
             index: 0,
             discriminant: 0,
@@ -66,11 +72,11 @@ fn scalar_layout(size: u64, repr: Scalar, pointee: Option<LayoutId>) -> Layout {
 }
 
 fn aggregate_layouts() -> LayoutTable {
-    let pair = Layout {
-        size: 8,
-        align: 4,
-        repr: Repr::ScalarPair(int_scalar(32), int_scalar(8)),
-        fields: Fields::Offsets(vec![
+    let pair = single_layout(
+        8,
+        4,
+        Repr::ScalarPair(int_scalar(32), int_scalar(8)),
+        Fields::Offsets(vec![
             Field {
                 offset: 0,
                 layout: U32,
@@ -80,78 +86,54 @@ fn aggregate_layouts() -> LayoutTable {
                 layout: BOOL,
             },
         ]),
-        variants: Variants::Single {
-            index: 0,
-            discriminant: 0,
-        },
-        pointee: None,
-    };
-    let array4 = Layout {
-        size: 16,
-        align: 4,
-        repr: Repr::Memory(Tail::Sized),
-        fields: Fields::Array {
+        None,
+    );
+    let array4 = single_layout(
+        16,
+        4,
+        Repr::Memory(Tail::Sized),
+        Fields::Array {
             element: U32,
             stride: 4,
             count: 4,
         },
-        variants: Variants::Single {
-            index: 0,
-            discriminant: 0,
-        },
-        pointee: None,
-    };
-    let slice_u32 = Layout {
-        size: 0,
-        align: 4,
-        repr: Repr::Memory(Tail::Slice),
-        fields: Fields::Array {
+        None,
+    );
+    let slice_u32 = single_layout(
+        0,
+        4,
+        Repr::Memory(Tail::Slice),
+        Fields::Array {
             element: U32,
             stride: 4,
             count: 0,
         },
-        variants: Variants::Single {
-            index: 0,
-            discriminant: 0,
-        },
-        pointee: None,
-    };
-    let wide_ptr = Layout {
-        size: 16,
-        align: 8,
-        repr: Repr::ScalarPair(Scalar::Pointer, int_scalar(64)),
-        fields: Fields::Primitive,
-        variants: Variants::Single {
-            index: 0,
-            discriminant: 0,
-        },
-        pointee: Some(SLICE_U32),
-    };
-    let some_var = Layout {
-        size: 1,
-        align: 1,
-        repr: Repr::Scalar(int_scalar(8)),
-        fields: Fields::Offsets(vec![Field {
+        None,
+    );
+    let wide_ptr = single_layout(
+        16,
+        8,
+        Repr::ScalarPair(Scalar::Pointer, int_scalar(64)),
+        Fields::Primitive,
+        Some(SLICE_U32),
+    );
+    let some_var = single_layout(
+        1,
+        1,
+        Repr::Scalar(int_scalar(8)),
+        Fields::Offsets(vec![Field {
             offset: 0,
             layout: BOOL,
         }]),
-        variants: Variants::Single {
-            index: 0,
-            discriminant: 0,
-        },
-        pointee: None,
-    };
-    let none_var = Layout {
-        size: 1,
-        align: 1,
-        repr: Repr::Scalar(int_scalar(8)),
-        fields: Fields::Offsets(Vec::new()),
-        variants: Variants::Single {
-            index: 0,
-            discriminant: 0,
-        },
-        pointee: None,
-    };
+        None,
+    );
+    let none_var = single_layout(
+        1,
+        1,
+        Repr::Scalar(int_scalar(8)),
+        Fields::Offsets(Vec::new()),
+        None,
+    );
     let niche_enum = Layout {
         size: 1,
         align: 1,
@@ -181,9 +163,9 @@ fn aggregate_layouts() -> LayoutTable {
     };
     LayoutTable(vec![
         layout(),
-        scalar_layout(1, int_scalar(8), None),
-        scalar_layout(8, int_scalar(64), None),
-        scalar_layout(8, Scalar::Pointer, Some(U32)),
+        single_layout(1, 1, Repr::Scalar(int_scalar(8)), Fields::Primitive, None),
+        single_layout(8, 8, Repr::Scalar(int_scalar(64)), Fields::Primitive, None),
+        single_layout(8, 8, Repr::Scalar(Scalar::Pointer), Fields::Primitive, Some(U32)),
         pair,
         array4,
         slice_u32,
@@ -230,33 +212,34 @@ fn build_aggregate_slice_and_niche_code() -> (Code, Vec<Constant>, AbiRecord) {
         otherwise: BlockId(2),
     });
     b0.statements = first_block_statements();
+    let slice_last = projected(
+        5,
+        vec![
+            Projection {
+                kind: ProjectionKind::Deref,
+                layout: SLICE_U32,
+            },
+            Projection {
+                kind: ProjectionKind::ConstantIndex {
+                    offset: 1,
+                    from_end: true,
+                },
+                layout: U32,
+            },
+        ],
+    );
     let mut b1 = block(TerminatorKind::Return);
     b1.statements.push(assign(
         place(0),
         Rvalue::Binary {
             op: BinaryOp::Add,
             left: Operand::Copy(place(6)),
-            right: Operand::Copy(projected(
-                5,
-                vec![
-                    Projection {
-                        kind: ProjectionKind::Deref,
-                        layout: SLICE_U32,
-                    },
-                    Projection {
-                        kind: ProjectionKind::ConstantIndex {
-                            offset: 1,
-                            from_end: true,
-                        },
-                        layout: U32,
-                    },
-                ],
-            )),
+            right: Operand::Copy(slice_last),
         },
     ));
     let mut b2 = block(TerminatorKind::Return);
-    b2.statements
-        .push(assign(place(0), Rvalue::Use(Operand::Constant(ConstId(0)))));
+    let fallback = Rvalue::Use(Operand::Constant(ConstId(0)));
+    b2.statements.push(assign(place(0), fallback));
     let constants = vec![
         Constant {
             layout: U32,

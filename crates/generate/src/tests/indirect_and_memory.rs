@@ -16,7 +16,9 @@ use receipt::capability::Capability;
 use receipt::digest::Digest;
 use receipt::keys::Pin;
 
-use super::{AARCH64_LINUX, LOC, U32, X86_64_LINUX, block, cpu_for_triple, layout, object_bytes, place};
+use super::{
+    AARCH64_LINUX, LOC, U32, X86_64_LINUX, block, cpu_for_triple, layout, object_bytes, place,
+};
 use crate::{CodeRecord, generate};
 
 const PTR_U32: LayoutId = LayoutId(1);

@@ -6,8 +6,13 @@
 //! only when they cannot unwind, because no unwind rows are written.
 
 mod aggregate;
+mod bulk;
+mod cast;
+mod discriminant;
+mod locals;
 mod memory;
 mod place;
+mod target_format;
 mod target_isa;
 mod terminator;
 mod unit;
@@ -25,18 +30,12 @@ use instance::abi::AbiRecords;
 use instance::body::{Body, BodyKind, Code};
 use instance::key::Options;
 use instance::layout::{Layout, LayoutId, Repr, Scalar, Tail};
-use instance::mir::{Statement, StatementKind};
+use instance::mir::{Operand, Place, Statement, StatementKind};
 use instance::record::InstanceBody;
-use object::Architecture as ObjectArchitecture;
-use object::macho;
 use receipt::capability::{Capability, capability_for_generate_construct};
-use target_lexicon::{
-    Aarch64Architecture, Architecture, BinaryFormat, DeploymentTarget, Environment,
-    OperatingSystem, PointerWidth, Triple,
-};
 
 use crate::abi::CallSignature;
-use crate::record::{CodeRecord, MachOTarget, ObjectFormat};
+use crate::record::{CodeRecord, ObjectFormat};
 
 /// The result of a lowering step: the capability that owns the construct.
 pub(crate) type Lowered<T> = Result<T, Capability>;
@@ -105,7 +104,7 @@ pub(crate) fn generate(
     if options.debug_lines {
         return Err(capability_for_generate_construct("line-info"));
     }
-    let target = compilation_target(&body)?;
+    let target = target_format::compilation_target(&body)?;
     match &body.kind {
         BodyKind::Static(data) => unit::static_record(&body, *data, target.format),
         BodyKind::Function(code) | BodyKind::Shim(code) => {
@@ -113,150 +112,6 @@ pub(crate) fn generate(
             compile(&body, code, abis, &*isa, target.format)
         }
     }
-}
-
-struct CompilationTarget {
-    triple: Triple,
-    format: ObjectFormat,
-}
-
-fn compilation_target(body: &Body) -> Lowered<CompilationTarget> {
-    let triple = body
-        .target
-        .triple
-        .parse::<Triple>()
-        .map_err(|_| unsupported())?;
-    if triple.pointer_width() != Ok(PointerWidth::U64) {
-        return Err(unsupported());
-    }
-    let aarch64 = matches!(
-        triple.architecture,
-        Architecture::Aarch64(Aarch64Architecture::Aarch64)
-    );
-    let format = object_format(&triple, aarch64)?;
-    Ok(CompilationTarget { triple, format })
-}
-
-fn object_format(triple: &Triple, aarch64: bool) -> Lowered<ObjectFormat> {
-    match triple.binary_format {
-        BinaryFormat::Elf => elf_format(triple, aarch64),
-        BinaryFormat::Macho => macho_object_format(triple, aarch64),
-        BinaryFormat::Coff => coff_format(triple, aarch64),
-        _ => Err(unsupported()),
-    }
-}
-
-fn elf_format(triple: &Triple, aarch64: bool) -> Lowered<ObjectFormat> {
-    if triple.architecture == Architecture::X86_64 {
-        return Ok(ObjectFormat::ELF_X86_64);
-    }
-    if aarch64 {
-        return Ok(ObjectFormat::ELF_AARCH64);
-    }
-    Err(unsupported())
-}
-
-fn macho_object_format(triple: &Triple, aarch64: bool) -> Lowered<ObjectFormat> {
-    let architecture = if triple.architecture == Architecture::X86_64 {
-        ObjectArchitecture::X86_64
-    } else if aarch64 {
-        ObjectArchitecture::Aarch64
-    } else {
-        return Err(unsupported());
-    };
-    macho_format(architecture, triple)
-}
-
-fn coff_format(triple: &Triple, aarch64: bool) -> Lowered<ObjectFormat> {
-    match (triple.architecture, aarch64) {
-        (Architecture::X86_64, _) => Ok(ObjectFormat::COFF_X86_64),
-        (_, true) => Ok(ObjectFormat::COFF_AARCH64),
-        _ => Err(unsupported()),
-    }
-}
-
-fn macho_format(architecture: ObjectArchitecture, triple: &Triple) -> Lowered<ObjectFormat> {
-    let target = apple_target(triple).ok_or_else(unsupported)?;
-    Ok(ObjectFormat::macho(architecture, target))
-}
-
-fn apple_target(triple: &Triple) -> Option<MachOTarget> {
-    let platform = apple_platform(triple)?;
-    let deployment = apple_deployment(triple.operating_system);
-    Some(MachOTarget::new(platform, apple_version(deployment)))
-}
-
-fn apple_deployment(os: OperatingSystem) -> Option<DeploymentTarget> {
-    use OperatingSystem as Os;
-    match os {
-        Os::Darwin(version)
-        | Os::MacOSX(version)
-        | Os::IOS(version)
-        | Os::TvOS(version)
-        | Os::VisionOS(version)
-        | Os::WatchOS(version)
-        | Os::XROS(version) => version,
-        _ => None,
-    }
-}
-
-fn apple_platform(triple: &Triple) -> Option<macho::Platform> {
-    use OperatingSystem as Os;
-    if matches!(triple.operating_system, Os::Darwin(_) | Os::MacOSX(_)) {
-        return Some(macho::PLATFORM_MACOS);
-    }
-    if triple.environment == Environment::Macabi {
-        return Some(macho::PLATFORM_MACCATALYST);
-    }
-    if matches!(triple.operating_system, Os::IOS(_))
-        && matches!(
-            triple.architecture,
-            Architecture::X86_32(_) | Architecture::X86_64
-        )
-    {
-        return Some(macho::PLATFORM_IOSSIMULATOR);
-    }
-    match triple.operating_system {
-        Os::IOS(_) => Some(simulator_platform(
-            macho::PLATFORM_IOS,
-            macho::PLATFORM_IOSSIMULATOR,
-            triple.environment,
-        )),
-        Os::TvOS(_) => Some(simulator_platform(
-            macho::PLATFORM_TVOS,
-            macho::PLATFORM_TVOSSIMULATOR,
-            triple.environment,
-        )),
-        Os::VisionOS(_) | Os::XROS(_) => Some(simulator_platform(
-            macho::PLATFORM_XROS,
-            macho::PLATFORM_XROSSIMULATOR,
-            triple.environment,
-        )),
-        Os::WatchOS(_) => Some(simulator_platform(
-            macho::PLATFORM_WATCHOS,
-            macho::PLATFORM_WATCHOSSIMULATOR,
-            triple.environment,
-        )),
-        _ => None,
-    }
-}
-
-fn simulator_platform(
-    device: macho::Platform,
-    simulator: macho::Platform,
-    environment: Environment,
-) -> macho::Platform {
-    if environment == Environment::Sim {
-        simulator
-    } else {
-        device
-    }
-}
-
-fn apple_version(deployment: Option<DeploymentTarget>) -> macho::Version {
-    deployment.map_or(macho::Version(0), |version| {
-        macho::Version::new(version.major, version.minor, version.patch)
-    })
 }
 
 fn compile(
@@ -267,9 +122,10 @@ fn compile(
     format: ObjectFormat,
 ) -> Lowered<CodeRecord> {
     let record = abis.get(code.abi).ok_or_else(unsupported)?;
-    let signature = crate::abi::lower(record, &body.layouts, isa.default_call_conv())?;
-    let mut func =
-        Function::with_name_signature(UserFuncName::user(1, 0), signature.signature.clone());
+    let default_call_conv = isa.default_call_conv();
+    let signature = crate::abi::lower(record, &body.layouts, default_call_conv)?;
+    let func_name = UserFuncName::user(1, 0);
+    let mut func = Function::with_name_signature(func_name, signature.signature.clone());
     let mut frontend = FunctionBuilderContext::new();
     let mut lowerer = Lowerer {
         builder: FunctionBuilder::new(&mut func, &mut frontend),
@@ -279,7 +135,7 @@ fn compile(
         locals: Vec::new(),
         blocks: Vec::new(),
         ret: signature.ret,
-        default_call_conv: isa.default_call_conv(),
+        default_call_conv,
     };
     lowerer.declare_locals()?;
     lowerer.entry(&signature)?;
@@ -333,8 +189,31 @@ fn declare_one_local(
 }
 
 impl Lowerer<'_> {
+    pub(super) fn place_layout(&self, place: &Place) -> Lowered<LayoutId> {
+        self.code.place_layout(place).ok_or_else(unsupported)
+    }
+
+    pub(super) fn operand_layout(&self, operand: &Operand) -> Lowered<LayoutId> {
+        let found = self.code.operand_layout(self.body, operand);
+        found.ok_or_else(unsupported)
+    }
+
+    pub(super) fn load_mem(&mut self, ty: Type, addr: Value, offset: i32) -> Value {
+        self.builder.ins().load(ty, MemFlags::new(), addr, offset)
+    }
+
+    pub(super) fn store_mem(&mut self, value: Value, addr: Value, offset: i32) {
+        self.builder
+            .ins()
+            .store(MemFlags::new(), value, addr, offset);
+    }
+
+    pub(super) fn stack_slot_addr(&mut self, slot: StackSlot) -> Value {
+        self.builder.ins().stack_addr(types::I64, slot, 0)
+    }
+
     fn declare_locals(&mut self) -> Lowered<()> {
-        let on_stack = place::stack_locals(self.body, self.code)?;
+        let on_stack = locals::stack_locals(self.body, self.code)?;
         for (index, id) in self.code.locals.iter().copied().enumerate() {
             let force = on_stack.get(index).copied().unwrap_or(false);
             let storage = declare_one_local(&mut self.builder, self.body, id, force)?;
@@ -374,8 +253,8 @@ impl Lowerer<'_> {
                 .try_def_var(var, value)
                 .map_err(|_| unsupported()),
             LocalStorage::Slot(slot) => {
-                let addr = self.builder.ins().stack_addr(types::I64, slot, 0);
-                self.builder.ins().store(MemFlags::new(), value, addr, 0);
+                let addr = self.stack_slot_addr(slot);
+                self.store_mem(value, addr, 0);
                 Ok(())
             }
             LocalStorage::ZeroSized => Err(unsupported()),
@@ -398,13 +277,13 @@ impl Lowerer<'_> {
             StatementKind::Assign { place, value } => memory::assign_statement(self, place, value),
             StatementKind::Assume(_) => Ok(()),
             StatementKind::SetDiscriminant { place, variant } => {
-                aggregate::set_discriminant(self, place, *variant)
+                discriminant::set_discriminant(self, place, *variant)
             }
             StatementKind::CopyNonOverlapping {
                 source,
                 destination,
                 count,
-            } => memory::copy_non_overlapping(self, source, destination, count),
+            } => bulk::copy_non_overlapping(self, source, destination, count),
         }
     }
 }

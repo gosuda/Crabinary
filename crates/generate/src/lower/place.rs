@@ -1,16 +1,13 @@
-//! Local storage selection and place projection addressing.
+//! Place resolution and projection byte-offset calculation.
 
-use cranelift_codegen::ir::{InstBuilder, MemFlags, Value, types};
+use cranelift_codegen::ir::{InstBuilder, Type, Value, types};
 use cranelift_frontend::Variable;
-use instance::body::{Body, Code};
-use instance::layout::{Fields, Layout, LayoutId, Repr, Scalar, Tail, Variants};
-use instance::mir::{
-    Block, LocalId, Operand, Place, Projection, ProjectionKind, Rvalue, StatementKind,
-};
-use instance::terminator::{Callee, TerminatorKind};
+use instance::layout::{Fields, Layout, LayoutId, Repr, Tail};
+use instance::mir::{LocalId, Place, Projection, ProjectionKind};
 
+use super::locals::is_wide_pointer;
 use super::value::to_i64;
-use super::{LocalStorage, Lowered, Lowerer, scalar_type, scalar_value_type, unsupported};
+use super::{LocalStorage, Lowered, Lowerer, scalar_type, unsupported};
 
 /// Where a resolved MIR place lives.
 #[derive(Clone, Copy)]
@@ -28,165 +25,24 @@ pub(super) struct AddrState {
     pub layout: LayoutId,
 }
 
-/// Whether `layout` is a 16-byte wide pointer `(data_ptr, metadata)`.
-pub(super) fn is_wide_pointer(layout: &Layout) -> Lowered<bool> {
-    if layout.pointee.is_none() || layout.size != 16 {
-        return Ok(false);
-    }
-    let Repr::ScalarPair(Scalar::Pointer, second) = layout.repr else {
-        return Ok(false);
-    };
-    Ok(scalar_value_type(second)? == types::I64)
-}
-
-/// Marks each local that requires an explicit Cranelift stack slot.
-pub(super) fn stack_locals(body: &Body, code: &Code) -> Lowered<Vec<bool>> {
-    let mut flags = Vec::with_capacity(code.locals.len());
-    for id in &code.locals {
-        let layout = body.layouts.get(*id).ok_or_else(unsupported)?;
-        flags.push(layout_needs_slot(layout));
-    }
-    for block in &code.blocks {
-        mark_block_places(block, &mut flags)?;
-    }
-    Ok(flags)
-}
-
-fn layout_needs_slot(layout: &Layout) -> bool {
-    if layout.size == 0 {
-        return false;
-    }
-    let non_primitive_fields = !matches!(layout.fields, Fields::Primitive);
-    let non_trivial_variants = !matches!(
-        layout.variants,
-        Variants::Single {
-            index: 0,
-            discriminant: 0,
-        }
-    );
-    let compound_repr = matches!(
-        layout.repr,
-        Repr::Memory(Tail::Sized) | Repr::ScalarPair(_, _)
-    );
-    compound_repr || non_primitive_fields || non_trivial_variants
-}
-
-fn mark_local(flags: &mut [bool], local: LocalId) -> Lowered<()> {
-    let index = usize::try_from(local.0).map_err(|_| unsupported())?;
-    let slot = flags.get_mut(index).ok_or_else(unsupported)?;
-    *slot = true;
-    Ok(())
-}
-
-fn starts_with_deref(place: &Place) -> bool {
-    place
-        .projection
-        .first()
-        .is_some_and(|step| step.kind == ProjectionKind::Deref)
-}
-
-fn mark_place(place: &Place, force_base: bool, flags: &mut [bool]) -> Lowered<()> {
-    if !starts_with_deref(place) && (force_base || !place.projection.is_empty()) {
-        mark_local(flags, place.local)?;
-    }
-    Ok(())
-}
-
-fn mark_operand(operand: &Operand, flags: &mut [bool]) -> Lowered<()> {
-    if let Operand::Copy(place) | Operand::Move(place) = operand {
-        mark_place(place, false, flags)?;
-    }
-    Ok(())
-}
-
-fn mark_rvalue(value: &Rvalue, flags: &mut [bool]) -> Lowered<()> {
-    match value {
-        Rvalue::Use(op) | Rvalue::Repeat { value: op, .. } => mark_operand(op, flags),
-        Rvalue::Cast { operand, .. } | Rvalue::Unary { operand, .. } => {
-            mark_operand(operand, flags)
-        }
-        Rvalue::Binary { left, right, .. } => {
-            mark_operand(left, flags)?;
-            mark_operand(right, flags)
-        }
-        Rvalue::AddressOf(place) | Rvalue::Discriminant(place) => mark_place(place, true, flags),
-        Rvalue::Aggregate { fields, .. } => {
-            for field in fields {
-                mark_operand(field, flags)?;
-            }
-            Ok(())
-        }
-        Rvalue::ThreadLocalAddress(_) => Ok(()),
-    }
-}
-
-fn mark_block_places(block: &Block, flags: &mut [bool]) -> Lowered<()> {
-    for statement in &block.statements {
-        mark_statement_places(&statement.kind, flags)?;
-    }
-    mark_terminator_places(&block.terminator.kind, flags)
-}
-
-fn mark_statement_places(kind: &StatementKind, flags: &mut [bool]) -> Lowered<()> {
-    match kind {
-        StatementKind::Assign { place, value } => {
-            mark_place(place, false, flags)?;
-            mark_rvalue(value, flags)
-        }
-        StatementKind::SetDiscriminant { place, .. } => mark_place(place, true, flags),
-        StatementKind::Assume(op) => mark_operand(op, flags),
-        StatementKind::CopyNonOverlapping {
-            source,
-            destination,
-            count,
-        } => {
-            mark_operand(source, flags)?;
-            mark_operand(destination, flags)?;
-            mark_operand(count, flags)
-        }
-    }
-}
-
-fn mark_terminator_places(kind: &TerminatorKind, flags: &mut [bool]) -> Lowered<()> {
-    match kind {
-        TerminatorKind::Switch { value, .. } => mark_operand(value, flags),
-        TerminatorKind::Call {
-            callee,
-            args,
-            destination,
-            ..
-        } => {
-            if let Callee::Indirect { pointer, .. } = callee {
-                mark_operand(pointer, flags)?;
-            }
-            for arg in args {
-                mark_operand(arg, flags)?;
-            }
-            mark_place(destination, false, flags)
-        }
-        TerminatorKind::Goto(_)
-        | TerminatorKind::Return
-        | TerminatorKind::Unreachable
-        | TerminatorKind::Resume
-        | TerminatorKind::Abort(_) => Ok(()),
-    }
+#[derive(Clone, Copy)]
+struct SubsliceSpec {
+    from: u64,
+    to: u64,
+    from_end: bool,
 }
 
 /// Resolves a place to its zero-sized marker, SSA variable or runtime memory address.
 pub(super) fn resolve_place(lowerer: &mut Lowerer<'_>, place: &Place) -> Lowered<PlaceRef> {
-    let final_id = lowerer.code.place_layout(place).ok_or_else(unsupported)?;
-    let final_layout = lowerer.layout_of(final_id)?;
-    if final_layout.size == 0 {
+    let final_id = lowerer.place_layout(place)?;
+    if lowerer.layout_of(final_id)?.size == 0 {
         return Ok(PlaceRef::ZeroSized);
     }
     if place.projection.is_empty() {
         return match local_storage(lowerer, place.local)? {
             LocalStorage::ZeroSized => Ok(PlaceRef::ZeroSized),
             LocalStorage::Var(var) => Ok(PlaceRef::Var(var)),
-            LocalStorage::Slot(slot) => {
-                let addr = lowerer.builder.ins().stack_addr(types::I64, slot, 0);
-                Ok(PlaceRef::Memory(addr))
-            }
+            LocalStorage::Slot(slot) => Ok(PlaceRef::Memory(lowerer.stack_slot_addr(slot))),
         };
     }
     let state = place_addr_state(lowerer, place)?;
@@ -201,24 +57,24 @@ pub(super) fn expect_memory_place(lowerer: &mut Lowerer<'_>, place: &Place) -> L
     }
 }
 
-/// Reads a scalar value from any MIR place (SSA variable, stack slot or projected address).
+/// Reads a scalar value from any MIR place.
 pub(super) fn read_scalar_place(lowerer: &mut Lowerer<'_>, place: &Place) -> Lowered<Value> {
-    let id = lowerer.code.place_layout(place).ok_or_else(unsupported)?;
+    let id = lowerer.place_layout(place)?;
     let ty = lowerer.layout_type(id)?;
     match resolve_place(lowerer, place)? {
         PlaceRef::Var(var) => lowerer.builder.try_use_var(var).map_err(|_| unsupported()),
-        PlaceRef::Memory(addr) => Ok(lowerer.builder.ins().load(ty, MemFlags::new(), addr, 0)),
+        PlaceRef::Memory(addr) => Ok(lowerer.load_mem(ty, addr, 0)),
         PlaceRef::ZeroSized => Err(unsupported()),
     }
 }
 
-/// Writes a scalar value to any MIR place (SSA variable, stack slot or projected address).
+/// Writes a scalar value to any MIR place.
 pub(super) fn write_scalar_place(
     lowerer: &mut Lowerer<'_>,
     place: &Place,
     value: Value,
 ) -> Lowered<()> {
-    let id = lowerer.code.place_layout(place).ok_or_else(unsupported)?;
+    let id = lowerer.place_layout(place)?;
     let ty = lowerer.layout_type(id)?;
     if lowerer.type_of(value) != ty {
         return Err(unsupported());
@@ -229,14 +85,14 @@ pub(super) fn write_scalar_place(
             .try_def_var(var, value)
             .map_err(|_| unsupported()),
         PlaceRef::Memory(addr) => {
-            lowerer.builder.ins().store(MemFlags::new(), value, addr, 0);
+            lowerer.store_mem(value, addr, 0);
             Ok(())
         }
         PlaceRef::ZeroSized => Ok(()),
     }
 }
 
-/// Walks all projections of `place`, yielding its runtime address and optional slice/trait metadata.
+/// Walks all projections of `place`, yielding its runtime address and optional slice metadata.
 pub(super) fn place_addr_state(lowerer: &mut Lowerer<'_>, place: &Place) -> Lowered<AddrState> {
     let local_id = lowerer.code.local(place.local).ok_or_else(unsupported)?;
     if let [first, rest @ ..] = place.projection.as_slice()
@@ -248,9 +104,8 @@ pub(super) fn place_addr_state(lowerer: &mut Lowerer<'_>, place: &Place) -> Lowe
     let LocalStorage::Slot(slot) = local_storage(lowerer, place.local)? else {
         return Err(unsupported());
     };
-    let addr = lowerer.builder.ins().stack_addr(types::I64, slot, 0);
     let initial = AddrState {
-        addr,
+        addr: lowerer.stack_slot_addr(slot),
         meta: None,
         layout: local_id,
     };
@@ -262,19 +117,12 @@ fn local_storage(lowerer: &Lowerer<'_>, local: LocalId) -> Lowered<LocalStorage>
     lowerer.locals.get(index).copied().ok_or_else(unsupported)
 }
 
-fn read_local_scalar(
-    lowerer: &mut Lowerer<'_>,
-    local: LocalId,
-    expected: cranelift_codegen::ir::Type,
-) -> Lowered<Value> {
+fn read_local_scalar(lowerer: &mut Lowerer<'_>, local: LocalId, expected: Type) -> Lowered<Value> {
     let value = match local_storage(lowerer, local)? {
         LocalStorage::Var(var) => lowerer.builder.try_use_var(var).map_err(|_| unsupported())?,
         LocalStorage::Slot(slot) => {
-            let addr = lowerer.builder.ins().stack_addr(types::I64, slot, 0);
-            lowerer
-                .builder
-                .ins()
-                .load(expected, MemFlags::new(), addr, 0)
+            let addr = lowerer.stack_slot_addr(slot);
+            lowerer.load_mem(expected, addr, 0)
         }
         LocalStorage::ZeroSized => return Err(unsupported()),
     };
@@ -303,15 +151,9 @@ fn deref_local(
         let LocalStorage::Slot(slot) = local_storage(lowerer, local)? else {
             return Err(unsupported());
         };
-        let slot_addr = lowerer.builder.ins().stack_addr(types::I64, slot, 0);
-        let addr = lowerer
-            .builder
-            .ins()
-            .load(types::I64, MemFlags::new(), slot_addr, 0);
-        let meta = lowerer
-            .builder
-            .ins()
-            .load(types::I64, MemFlags::new(), slot_addr, 8);
+        let slot_addr = lowerer.stack_slot_addr(slot);
+        let addr = lowerer.load_mem(types::I64, slot_addr, 0);
+        let meta = lowerer.load_mem(types::I64, slot_addr, 8);
         return Ok(AddrState {
             addr,
             meta: Some(meta),
@@ -350,7 +192,8 @@ fn project_step(
             project_const_index(lowerer, state, offset, from_end, step.layout)
         }
         ProjectionKind::Subslice { from, to, from_end } => {
-            project_subslice(lowerer, state, from, to, from_end, step.layout)
+            let spec = SubsliceSpec { from, to, from_end };
+            project_subslice(lowerer, state, spec, step.layout)
         }
     }
 }
@@ -362,10 +205,7 @@ fn project_deref(
 ) -> Lowered<AddrState> {
     let base = lowerer.layout_of(state.layout)?;
     if scalar_type(base)? == Some(types::I64) {
-        let addr = lowerer
-            .builder
-            .ins()
-            .load(types::I64, MemFlags::new(), state.addr, 0);
+        let addr = lowerer.load_mem(types::I64, state.addr, 0);
         return Ok(AddrState {
             addr,
             meta: None,
@@ -373,14 +213,8 @@ fn project_deref(
         });
     }
     if is_wide_pointer(base)? {
-        let addr = lowerer
-            .builder
-            .ins()
-            .load(types::I64, MemFlags::new(), state.addr, 0);
-        let meta = lowerer
-            .builder
-            .ins()
-            .load(types::I64, MemFlags::new(), state.addr, 8);
+        let addr = lowerer.load_mem(types::I64, state.addr, 0);
+        let meta = lowerer.load_mem(types::I64, state.addr, 8);
         return Ok(AddrState {
             addr,
             meta: Some(meta),
@@ -393,10 +227,10 @@ fn project_deref(
 fn field_offset(fields: &Fields, index: u32) -> Lowered<u64> {
     let idx = usize::try_from(index).map_err(|_| unsupported())?;
     match fields {
-        Fields::Offsets(members) => members
-            .get(idx)
-            .map(|field| field.offset)
-            .ok_or_else(unsupported),
+        Fields::Offsets(members) => {
+            let member = members.get(idx).ok_or_else(unsupported)?;
+            Ok(member.offset)
+        }
         Fields::Union(members) if idx < members.len() => Ok(0),
         Fields::Primitive | Fields::Union(_) | Fields::Array { .. } => Err(unsupported()),
     }
@@ -484,16 +318,14 @@ fn project_const_index(
 fn project_subslice(
     lowerer: &mut Lowerer<'_>,
     state: AddrState,
-    from: u64,
-    to: u64,
-    from_end: bool,
+    spec: SubsliceSpec,
     target_id: LayoutId,
 ) -> Lowered<AddrState> {
     let base = lowerer.layout_of(state.layout)?;
     let Fields::Array { stride, count, .. } = base.fields else {
         return Err(unsupported());
     };
-    let start_bytes = from.checked_mul(stride).ok_or_else(unsupported)?;
+    let start_bytes = spec.from.checked_mul(stride).ok_or_else(unsupported)?;
     let addr = add_const_offset(lowerer, state.addr, start_bytes)?;
     let next = lowerer.layout_of(target_id)?;
     if next.repr != Repr::Memory(Tail::Slice) {
@@ -503,7 +335,8 @@ fn project_subslice(
             layout: target_id,
         });
     }
-    let meta = subslice_len(lowerer, base, state.meta, from, to, from_end, count)?;
+    let base_owned = base.clone();
+    let meta = subslice_len(lowerer, &base_owned, state.meta, spec, count)?;
     Ok(AddrState {
         addr,
         meta: Some(meta),
@@ -515,16 +348,14 @@ fn subslice_len(
     lowerer: &mut Lowerer<'_>,
     base: &Layout,
     meta: Option<Value>,
-    from: u64,
-    to: u64,
-    from_end: bool,
+    spec: SubsliceSpec,
     count: u64,
 ) -> Lowered<Value> {
-    if !from_end {
-        let len = to.checked_sub(from).ok_or_else(unsupported)?;
+    if !spec.from_end {
+        let len = spec.to.checked_sub(spec.from).ok_or_else(unsupported)?;
         return iconst_u64(lowerer, len);
     }
-    let trimmed = from.checked_add(to).ok_or_else(unsupported)?;
+    let trimmed = spec.from.checked_add(spec.to).ok_or_else(unsupported)?;
     if base.repr == Repr::Memory(Tail::Slice) {
         let old_len = meta.ok_or_else(unsupported)?;
         let delta = iconst_u64(lowerer, trimmed)?;
