@@ -51,29 +51,7 @@ fn run(args: &[OsString]) -> io::Result<u8> {
             Ok(0)
         }
         cli::Invocation::Doctor => doctor(pin),
-        cli::Invocation::Cargo => {
-            let environment_target = std::env::var_os("CARGO_BUILD_TARGET");
-            let requested =
-                cargo::requested_compilation_targets(args, environment_target.as_deref());
-            if let Some(target) = requested.iter().find(|target| !cargo::matrix_row(target)) {
-                return foreign_target(pin, args, target);
-            }
-            let targets = if requested.is_empty() {
-                vec![platform::host::HOST_TRIPLE.to_owned()]
-            } else {
-                requested
-            };
-            if let Some(target) = targets.iter().find(|target| {
-                !platform::readiness::target_stdlib_present(
-                    &platform::host::pin_directory(),
-                    target,
-                )
-            }) {
-                return target_standard_library_missing(pin, args, target);
-            }
-            let policy = policy_snapshot(pin, &targets);
-            cargo::run(args, policy.as_deref())
-        }
+        cli::Invocation::Cargo => cargo_invocation(pin, args),
         cli::Invocation::Refuse(refusal) => {
             receipt_line(&refusal.command, &args[refusal.words..], pin).map(|line| {
                 eprint!("{}{line}", refusal.diagnostic());
@@ -81,6 +59,27 @@ fn run(args: &[OsString]) -> io::Result<u8> {
             })
         }
     }
+}
+
+/// Runs a Cargo command after validating every requested compilation target.
+fn cargo_invocation(pin: Pin, args: &[OsString]) -> io::Result<u8> {
+    let environment_target = cargo::cargo_build_target();
+    let requested = cargo::requested_compilation_targets(args, environment_target.as_deref())?;
+    if let Some(target) = requested.iter().find(|target| !cargo::matrix_row(target)) {
+        return foreign_target(pin, args, target);
+    }
+    let targets = if requested.is_empty() {
+        vec![platform::host::HOST_TRIPLE.to_owned()]
+    } else {
+        requested
+    };
+    if let Some(target) = targets.iter().find(|target| {
+        !platform::readiness::target_stdlib_present(&platform::host::pin_directory(), target)
+    }) {
+        return target_standard_library_missing(pin, args, target);
+    }
+    let policy = policy_snapshot(pin, &targets);
+    cargo::run(args, policy.as_deref())
 }
 
 /// The pre-effect refusal of a compilation target outside the D61 matrix.

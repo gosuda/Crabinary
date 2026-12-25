@@ -3,6 +3,8 @@
 use std::ffi::{OsStr, OsString};
 use std::process::Command;
 
+mod config;
+
 const REMOVED_VARIABLES: [&str; 6] = [
     "CRABINARY_FORCE_LANE",
     "CRABINARY_CANDIDATE_FD",
@@ -12,20 +14,59 @@ const REMOVED_VARIABLES: [&str; 6] = [
     "CRABINARY_REQUEST_POLICY",
 ];
 
-/// The compilation targets requested by Cargo's command line or
-/// `CARGO_BUILD_TARGET` environment variable. The command line wins.
+/// Cargo's exact `CARGO_BUILD_TARGET` environment value.
+///
+/// Cargo's typed configuration lookup is case-sensitive even on Windows.
 #[must_use]
+pub fn cargo_build_target() -> Option<OsString> {
+    cargo_build_target_in(&std::env::vars_os().collect::<Vec<_>>())
+}
+
+fn cargo_build_target_in(entries: &[(OsString, OsString)]) -> Option<OsString> {
+    entries
+        .iter()
+        .find(|(key, _)| key == "CARGO_BUILD_TARGET")
+        .map(|(_, value)| value.clone())
+}
+
+/// The compilation targets requested by Cargo's command line, environment,
+/// or configuration. Explicit command-line targets win over every other source.
+///
+/// # Errors
+///
+/// Returns an error when Cargo configuration cannot be read or merged.
 pub fn requested_compilation_targets(
     args: &[OsString],
     environment_target: Option<&OsStr>,
-) -> Vec<String> {
+) -> std::io::Result<Vec<String>> {
+    let cwd = platform::process::working_directory()?;
+    let cargo_home = platform::artifact::cargo_home()?;
+    requested_compilation_targets_in(args, environment_target, &cwd, &cargo_home)
+}
+
+fn requested_compilation_targets_in(
+    args: &[OsString],
+    environment_target: Option<&OsStr>,
+    cwd: &std::path::Path,
+    cargo_home: &std::path::Path,
+) -> std::io::Result<Vec<String>> {
     let targets = explicit_compilation_targets(args);
     if !targets.is_empty() {
-        return targets;
+        return Ok(normalize_targets(targets));
     }
-    environment_target
-        .map(|target| target.to_string_lossy().into_owned())
+    config::configured_targets(args, environment_target, cwd, cargo_home).map(normalize_targets)
+}
+
+fn normalize_targets(targets: Vec<String>) -> Vec<String> {
+    targets
         .into_iter()
+        .map(|target| {
+            if target == "host-tuple" {
+                platform::host::HOST_TRIPLE.to_owned()
+            } else {
+                target
+            }
+        })
         .collect()
 }
 
@@ -110,10 +151,41 @@ pub fn run(args: &[OsString], policy: Option<&str>) -> std::io::Result<u8> {
 mod tests {
     use std::ffi::OsString;
 
-    use super::requested_compilation_targets;
-
     fn words(words: &[&str]) -> Vec<OsString> {
         words.iter().map(OsString::from).collect()
+    }
+
+    fn isolated_targets(args: &[&str], environment: Option<&std::ffi::OsStr>) -> Vec<String> {
+        isolated_targets_with_config(args, environment, None)
+    }
+
+    fn isolated_targets_with_config(
+        args: &[&str],
+        environment: Option<&std::ffi::OsStr>,
+        config: Option<&str>,
+    ) -> Vec<String> {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!(
+            "crabinary-target-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let cwd = root.join("cwd");
+        let home = root.join("home");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        if let Some(config) = config {
+            let directory = cwd.join(".cargo");
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("config.toml"), config).unwrap();
+        }
+        let result =
+            super::requested_compilation_targets_in(&words(args), environment, &cwd, &home)
+                .unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        result
     }
 
     #[test]
@@ -122,25 +194,19 @@ mod tests {
     }
 
     fn check_command_line_targets_keep_their_order_before_double_dash() {
+        assert_eq!(isolated_targets(&["build"], None), Vec::<String>::new());
         assert_eq!(
-            requested_compilation_targets(&words(&["build"]), None),
-            Vec::<String>::new()
-        );
-        assert_eq!(
-            requested_compilation_targets(
-                &words(&["build", "--target", "aarch64-unknown-linux-gnu"]),
-                None,
-            ),
+            isolated_targets(&["build", "--target", "aarch64-unknown-linux-gnu"], None),
             ["aarch64-unknown-linux-gnu".to_owned()]
         );
         assert_eq!(
-            requested_compilation_targets(
-                &words(&[
+            isolated_targets(
+                &[
                     "build",
                     "--target=x86_64-unknown-linux-gnu",
                     "--target",
                     "aarch64-unknown-linux-gnu",
-                ]),
+                ],
                 None,
             ),
             [
@@ -149,11 +215,31 @@ mod tests {
             ]
         );
         assert_eq!(
-            requested_compilation_targets(
-                &words(&["run", "--", "--target", "aarch64-unknown-linux-gnu"]),
-                None,
+            isolated_targets(
+                &["run", "--", "--target", "aarch64-unknown-linux-gnu"],
+                None
             ),
             Vec::<String>::new()
+        );
+        assert_eq!(
+            isolated_targets(&["build", "--target", "host-tuple"], None),
+            [platform::host::HOST_TRIPLE.to_owned()]
+        );
+    }
+
+    #[test]
+    fn project_configuration_reaches_requested_compilation_targets() {
+        check_project_configuration_reaches_requested_compilation_targets();
+    }
+
+    fn check_project_configuration_reaches_requested_compilation_targets() {
+        assert_eq!(
+            isolated_targets_with_config(
+                &["build"],
+                None,
+                Some("[build]\ntarget = \"aarch64-unknown-linux-gnu\"\n"),
+            ),
+            ["aarch64-unknown-linux-gnu".to_owned()]
         );
     }
 
@@ -165,27 +251,46 @@ mod tests {
     fn check_the_environment_target_applies_only_without_a_command_line_target() {
         let environment = Some(std::ffi::OsStr::new("aarch64-unknown-linux-gnu"));
         assert_eq!(
-            requested_compilation_targets(&words(&["build"]), environment),
+            isolated_targets(&["build"], environment),
             ["aarch64-unknown-linux-gnu".to_owned()]
         );
         assert_eq!(
-            requested_compilation_targets(
-                &words(&["build", "--target", "x86_64-unknown-linux-gnu"]),
-                environment,
+            isolated_targets(
+                &["build", "--target", "x86_64-unknown-linux-gnu"],
+                environment
             ),
             ["x86_64-unknown-linux-gnu".to_owned()]
         );
         assert_eq!(
-            requested_compilation_targets(
-                &words(&["run", "--", "--target", "x86_64-unknown-linux-gnu"]),
+            isolated_targets(
+                &["run", "--", "--target", "x86_64-unknown-linux-gnu"],
                 environment,
             ),
             ["aarch64-unknown-linux-gnu".to_owned()]
         );
+    }
+
+    #[test]
+    fn cargo_build_target_lookup_is_exact_even_for_near_case_matches() {
+        check_cargo_build_target_lookup_is_exact_even_for_near_case_matches();
+    }
+
+    fn check_cargo_build_target_lookup_is_exact_even_for_near_case_matches() {
+        let entries = [
+            (
+                OsString::from("cargo_build_target"),
+                OsString::from("riscv64gc-unknown-linux-gnu"),
+            ),
+            (
+                OsString::from("CARGO_BUILD_TARGET"),
+                OsString::from("aarch64-unknown-linux-gnu"),
+            ),
+        ];
         assert_eq!(
-            requested_compilation_targets(&words(&["build"]), Some(std::ffi::OsStr::new(""))),
-            [String::new()]
+            super::cargo_build_target_in(&entries),
+            Some(OsString::from("aarch64-unknown-linux-gnu"))
         );
+        assert_eq!(super::cargo_build_target_in(&entries[..1]), None);
     }
 
     #[test]
