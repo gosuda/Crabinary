@@ -1,6 +1,7 @@
 //! Intrinsic calls. An intrinsic without a lowering is a capability miss,
 //! never a run-time trap (D45).
 
+use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{InstBuilder, types};
 use instance::layout::{Layout, LayoutId};
 use instance::mir::{BinaryOp, Operand};
@@ -86,6 +87,13 @@ const GENERAL: &[(&str, Handler)] = &[
         let operand = call.args.first().ok_or_else(unsupported)?;
         lowerer.reinterpret(operand, call.dest)
     }),
+    ("assert_inhabited", |_, _| Ok(Val::None)),
+    ("integer_max", |lowerer, call| {
+        lowerer.integer_extreme(call, Ordering::Maximum)
+    }),
+    ("integer_min", |lowerer, call| {
+        lowerer.integer_extreme(call, Ordering::Minimum)
+    }),
 ];
 
 fn missing(name: &str) -> Capability {
@@ -110,6 +118,13 @@ fn handler(name: &str) -> Option<Handler> {
         .or_else(|| find(float::HANDLERS, name))
         .or_else(|| find(atomic::HANDLERS, name))
         .or_else(|| find(vector::HANDLERS, name))
+}
+
+/// Selects which operand an integer extreme returns.
+#[derive(Clone, Copy)]
+enum Ordering {
+    Minimum,
+    Maximum,
 }
 
 impl<'a> Lowerer<'a> {
@@ -220,6 +235,22 @@ impl<'a> Lowerer<'a> {
             }
             _ => Err(unsupported()),
         }
+    }
+
+    fn integer_extreme(&mut self, call: &Intrinsic<'_>, ordering: Ordering) -> Lowered<Val> {
+        let a = self.scalar_argument(call, 0)?;
+        let b = self.scalar_argument(call, 1)?;
+        let code = if self.is_signed(&call.args[0])? {
+            IntCC::SignedLessThan
+        } else {
+            IntCC::UnsignedLessThan
+        };
+        let less = self.builder.ins().icmp(code, a, b);
+        let (first, second) = match ordering {
+            Ordering::Maximum => (b, a),
+            Ordering::Minimum => (a, b),
+        };
+        Ok(Val::Scalar(self.builder.ins().select(less, first, second)))
     }
 
     fn vtable_entry(&mut self, call: &Intrinsic<'_>, offset: u64) -> Lowered<Val> {
