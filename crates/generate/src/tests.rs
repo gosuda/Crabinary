@@ -17,6 +17,7 @@ use receipt::keys::Pin;
 mod apple_deployment;
 mod calling_conventions;
 mod cmp_ordering;
+mod float_narrow;
 mod frame_pointers;
 mod i128_abi;
 mod i128_cast;
@@ -27,7 +28,6 @@ mod probestack;
 mod srem_overflow;
 mod static_relocations;
 mod target_cpu;
-
 use crate::{CodeRecord, generate};
 
 const U32: LayoutId = LayoutId(0);
