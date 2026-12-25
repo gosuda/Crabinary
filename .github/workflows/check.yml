@@ -298,7 +298,7 @@ jobs:
             CRABINARY_ADAPTER_PATH="$adapter" scripts/offline cargo check --workspace --exclude reference_1_100 --target "$target" --locked --offline
           done
       - name: "Compilation-target evidence through crab"
-        timeout-minutes: 2
+        timeout-minutes: 3
         run: |
           set -eu
           adapter="$PWD/target/adapter/reference_1_100.so"
@@ -367,6 +367,26 @@ jobs:
             [ -s "$binary" ] || { echo "failed: no $target Wasm binary" >&2; exit 1; }
             magic=$(od -An -tx1 -N4 "$binary" | tr -d ' ')
             [ "$magic" = "0061736d" ] || { echo "failed: invalid $target Wasm binary" >&2; exit 1; }
+          done
+          assert_object_prefix() {
+            archive="target/$1/debug/libcrossprobe.rlib"
+            [ -s "$archive" ] || return 1
+            ar t "$archive" | grep '\.o$' > "$artifacts"
+            [ -s "$artifacts" ] || return 1
+            while IFS= read -r member; do
+              [ "$(ar p "$archive" "$member" | od -An -tx1 -N"$2" | tr -d ' \n')" = "$3" ] || return 1
+            done < "$artifacts"
+          }
+          object_targets='x86_64-pc-windows-msvc:2:6486 aarch64-pc-windows-msvc:2:64aa x86_64-apple-darwin:8:cffaedfe07000001 aarch64-apple-darwin:8:cffaedfe0c000001'
+          for object_target in $object_targets; do
+            target=${object_target%%:*}
+            object_spec=${object_target#*:}
+            byte_count=${object_spec%%:*}
+            expected=${object_spec#*:}
+            echo "crab build library object $target"
+            rm -rf "target/$target"
+            env CARGO="$sysroot/bin/cargo" "$repo/scripts/offline" "$repo/target/debug/crab" build --lib --target "$target"
+            assert_object_prefix "$target" "$byte_count" "$expected" || { echo "failed: invalid $target object" >&2; exit 1; }
           done
           echo "crab run x86_64-unknown-linux-gnu"
           run_output="$fixture/run-output"
