@@ -328,6 +328,83 @@ jobs:
             [ -x "$ndk_bin/$linker" ] || { echo "infrastructure: missing Android NDK linker $linker" >&2; exit 1; }
           done
           echo "CRAB_ANDROID_NDK_BIN=$ndk_bin" >> "$GITHUB_ENV"
+      - name: "Install Android Bionic runtimes"
+        timeout-minutes: 4
+        run: |
+          set -eu
+          runtime_root="$RUNNER_TEMP/crabinary-android-runtimes"
+          work="$RUNNER_TEMP/crabinary-android-runtime-download"
+          rm -rf "$runtime_root" "$work"
+          mkdir -p "$runtime_root" "$work"
+          extract_runtime() {
+            url=$1
+            sha1=$2
+            sha256=$3
+            member=$4
+            output=$5
+            files=$6
+            linkers=$7
+            archive="$work/image.zip"
+            extraction="$work/extract"
+            rm -rf "$extraction" "$archive"
+            mkdir -p "$extraction" "$output"
+            curl -fL --retry 2 -o "$archive" "$url"
+            printf '%s  %s\n' "$sha256" "$archive" | sha256sum -c -
+            printf '%s  %s\n' "$sha1" "$archive" | sha1sum -c -
+            unzip -q "$archive" "$member" -d "$extraction"
+            image="$extraction/$member"
+            [ -s "$image" ] || { echo "infrastructure: missing Android system image $member" >&2; exit 1; }
+            for path in $files; do
+              mkdir -p "$output/${path%/*}"
+              debugfs -R "dump /$path $output/$path" "$image" >/dev/null 2>&1
+              [ -s "$output/$path" ] || { echo "infrastructure: missing Android runtime $path" >&2; exit 1; }
+            done
+            for linker in $linkers; do
+              chmod 0755 "$output/$linker"
+            done
+            ln -s . "$output/system"
+            rm -rf "$extraction" "$archive"
+          }
+          assert_elf_file() {
+            [ -s "$1" ] || return 1
+            [ "$(od -An -tx1 -N4 "$1" | tr -d ' \n')" = "7f454c46" ] || return 1
+            [ "$(od -An -tx1 -j4 -N1 "$1" | tr -d ' \n')" = "$2" ] || return 1
+            [ "$(od -An -tx1 -j18 -N2 "$1" | tr -d ' \n')" = "$3" ]
+          }
+          extract_runtime \
+            "https://dl.google.com/android/repository/sys-img/android/x86_64-23_r10.zip" \
+            7cbc291483ca07dc67b71268c5f08a5755f50f51 \
+            0689c24bb379c08b7bb5db10feb92b15b71b3be1f6ad2b8ee7a3e9ab346f4739 \
+            x86_64/system.img \
+            "$runtime_root/x86" \
+            "bin/linker64 bin/linker lib64/libc.so lib64/libdl.so lib64/libm.so lib/libc.so lib/libdl.so lib/libm.so" \
+            "bin/linker64 bin/linker"
+          extract_runtime \
+            "https://dl.google.com/android/repository/sys-img/android/arm64-v8a-24_r09.zip" \
+            e88ebdf4533efa0370603ee4ab0e7834e0cc364f \
+            3c3a70dcffe8c162984ec190fc3388bf237b241b3ba80bf7aa5c86e130d8f59b \
+            arm64-v8a/system.img \
+            "$runtime_root/arm64" \
+            "bin/linker64 lib64/libc.so lib64/libdl.so lib64/libm.so" \
+            "bin/linker64"
+          extract_runtime \
+            "https://dl.google.com/android/repository/sys-img/android/armeabi-v7a-24_r07.zip" \
+            3454546b4eed2d6c3dd06d47757d6da9f4176033 \
+            42690977fe4b97b0643da11a2b42742b2e3d5b8849dcdd6893e0b92d6618c91d \
+            armeabi-v7a/system.img \
+            "$runtime_root/armv7" \
+            "bin/linker lib/libc.so lib/libdl.so lib/libm.so" \
+            "bin/linker"
+          assert_elf_file "$runtime_root/x86/bin/linker64" 02 3e00 || { echo "infrastructure: invalid Android x86-64 linker" >&2; exit 1; }
+          assert_elf_file "$runtime_root/x86/bin/linker" 01 0300 || { echo "infrastructure: invalid Android i686 linker" >&2; exit 1; }
+          assert_elf_file "$runtime_root/arm64/bin/linker64" 02 b700 || { echo "infrastructure: invalid Android AArch64 linker" >&2; exit 1; }
+          assert_elf_file "$runtime_root/armv7/bin/linker" 01 2800 || { echo "infrastructure: invalid Android ARMv7 linker" >&2; exit 1; }
+          {
+            echo "CRAB_ANDROID_X86_RUNTIME=$runtime_root/x86"
+            echo "CRAB_ANDROID_ARM64_RUNTIME=$runtime_root/arm64"
+            echo "CRAB_ANDROID_ARMV7_RUNTIME=$runtime_root/armv7"
+          } >> "$GITHUB_ENV"
+          rmdir "$work"
       - name: "Install Emscripten 7.0.5"
         timeout-minutes: 4
         run: |
@@ -407,16 +484,30 @@ jobs:
           exec node "$@"
           EOF
           chmod +x "$fixture/run-emscripten"
+          write_android_runner() {
+            cat > "$fixture/$1" <<EOF
+          #!/bin/sh
+          if [ -n "\${CRAB_ANDROID_RUNNER_PROOF:-}" ]; then
+            printf '%s\\n' "\$1" > "\$CRAB_ANDROID_RUNNER_PROOF"
+          fi
+          exec unshare -Urfp --mount-proc $2 -cpu max -L "$3" "\$@"
+          EOF
+            chmod +x "$fixture/$1"
+          }
+          write_android_runner run-android-i686 qemu-i386 "$CRAB_ANDROID_X86_RUNTIME"
+          write_android_runner run-android-x86-64 qemu-x86_64 "$CRAB_ANDROID_X86_RUNTIME"
+          write_android_runner run-android-armv7 qemu-arm "$CRAB_ANDROID_ARMV7_RUNTIME"
+          write_android_runner run-android-aarch64 qemu-aarch64 "$CRAB_ANDROID_ARM64_RUNTIME"
           {
             for target in wasm32-wasip1 wasm32-wasip2 wasm32-wasip3; do
               printf '[target.%s]\nrunner = "%s/run-wasi"\n\n' "$target" "$fixture"
             done
             printf '[target.aarch64-unknown-linux-gnu]\nlinker = "aarch64-linux-gnu-gcc"\nrunner = "%s/run-aarch64"\n\n' "$fixture"
             printf '[target.armv7-unknown-linux-gnueabihf]\nlinker = "arm-linux-gnueabihf-gcc"\nrunner = "%s/run-armv7"\n\n' "$fixture"
-            printf '[target.i686-linux-android]\nlinker = "%s/i686-linux-android21-clang"\n\n' "$CRAB_ANDROID_NDK_BIN"
-            printf '[target.x86_64-linux-android]\nlinker = "%s/x86_64-linux-android21-clang"\n\n' "$CRAB_ANDROID_NDK_BIN"
-            printf '[target.armv7-linux-androideabi]\nlinker = "%s/armv7a-linux-androideabi21-clang"\n\n' "$CRAB_ANDROID_NDK_BIN"
-            printf '[target.aarch64-linux-android]\nlinker = "%s/aarch64-linux-android21-clang"\n\n' "$CRAB_ANDROID_NDK_BIN"
+            printf '[target.i686-linux-android]\nlinker = "%s/i686-linux-android21-clang"\nrunner = "%s/run-android-i686"\n\n' "$CRAB_ANDROID_NDK_BIN" "$fixture"
+            printf '[target.x86_64-linux-android]\nlinker = "%s/x86_64-linux-android21-clang"\nrunner = "%s/run-android-x86-64"\n\n' "$CRAB_ANDROID_NDK_BIN" "$fixture"
+            printf '[target.armv7-linux-androideabi]\nlinker = "%s/armv7a-linux-androideabi21-clang"\nrunner = "%s/run-android-armv7"\n\n' "$CRAB_ANDROID_NDK_BIN" "$fixture"
+            printf '[target.aarch64-linux-android]\nlinker = "%s/aarch64-linux-android21-clang"\nrunner = "%s/run-android-aarch64"\n\n' "$CRAB_ANDROID_NDK_BIN" "$fixture"
             printf '[target.wasm32-unknown-emscripten]\nrunner = "%s/run-emscripten"\n\n' "$fixture"
             printf '[target.wasm32-wasip1-threads]\nrunner = "%s/run-wasi-threads"\n\n' "$fixture"
           } > "$fixture/.cargo/config.toml"
@@ -493,6 +584,20 @@ jobs:
             executable="target/$target/debug/crossprobe"
             assert_elf_executable "$executable" "$elf_class" "$machine" || { echo "failed: invalid $target Android executable" >&2; exit 1; }
             readelf -l "$executable" | grep -F "program interpreter: $interpreter]" >/dev/null || { echo "failed: invalid $target Android interpreter" >&2; exit 1; }
+            echo "crab run Android $target"
+            android_output="$fixture/android-run-output-$target"
+            android_proof="$fixture/android-runner-proof-$target"
+            rm -f "$android_proof"
+            if env CARGO="$sysroot/bin/cargo" CRAB_ANDROID_RUNNER_PROOF="$android_proof" "$repo/scripts/offline" "$repo/target/debug/crab" run --target "$target" >"$android_output" 2>&1; then
+              cat "$android_output"
+            else
+              cat "$android_output" >&2
+              echo "failed: Android $target run" >&2
+              exit 1
+            fi
+            grep -q '^ok$' "$android_output" || { echo "failed: Android $target run output" >&2; exit 1; }
+            [ -s "$android_proof" ] || { echo "failed: Android $target runner did not start" >&2; exit 1; }
+            [ "$(cat "$android_proof")" = "target/$target/debug/crossprobe" ] || { echo "failed: Android $target runner target artifact" >&2; exit 1; }
           done
           echo "crab run x86_64-unknown-linux-gnu"
           run_output="$fixture/run-output"
