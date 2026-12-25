@@ -19,6 +19,8 @@ pub(super) fn build(body: &Body, triple: &Triple, options: Options) -> Lowered<A
             "preserve_frame_pointers",
             preserve_frame_pointers(triple).to_string(),
         ),
+        ("enable_probestack", uses_stack_probes(triple).to_string()),
+        ("probestack_strategy", "inline".to_string()),
     ];
     for (name, value) in values {
         flags.set(name, &value).map_err(|_| unsupported())?;
@@ -45,5 +47,12 @@ fn preserve_frame_pointers(triple: &Triple) -> bool {
             | "aarch64-apple-ios-sim"
             | "x86_64-apple-darwin"
             | "x86_64-apple-ios"
+    )
+}
+
+fn uses_stack_probes(triple: &Triple) -> bool {
+    matches!(
+        triple.architecture,
+        Architecture::Aarch64(_) | Architecture::X86_64
     )
 }
