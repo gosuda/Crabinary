@@ -64,18 +64,25 @@ pub(super) fn refused(unit: &str, output: &Output) -> Outcome {
 }
 
 fn last_line(stderr: &[u8]) -> Option<String> {
-    for line in String::from_utf8_lossy(stderr).lines().rev() {
+    let text = String::from_utf8_lossy(stderr);
+    let truncated = |line: &str| -> String {
+        line.trim()
+            .char_indices()
+            .take_while(|(index, _)| *index < 4000)
+            .map(|(_, character)| character)
+            .collect()
+    };
+    for line in text.lines() {
+        if line.contains("\"level\":\"error\"") && !line.contains("aborting due to") {
+            return Some(truncated(line));
+        }
+    }
+    for line in text.lines().rev() {
         let trimmed = line.trim();
         if trimmed.is_empty() {
             continue;
         }
-        return Some(
-            trimmed
-                .char_indices()
-                .take_while(|(index, _)| *index < 200)
-                .map(|(_, character)| character)
-                .collect(),
-        );
+        return Some(truncated(line));
     }
     None
 }
