@@ -1,0 +1,243 @@
+//! B5 projection of monomorphic functions, shims and statics (S1 task 10, D4).
+//!
+//! Converts monomorphic items of the pinned compiler into [`RawInstance`]
+//! values without leaking any `rustc_*` type across the boundary.
+
+mod abi;
+mod call;
+mod coercion;
+mod constant;
+mod drop_assert;
+mod function;
+mod layout;
+mod mir;
+mod rvalue;
+mod tables;
+mod terminator;
+#[cfg(test)]
+mod tests;
+
+use std::collections::BTreeSet;
+use std::fmt;
+
+use instance::body::{Linkage, TargetDescriptor, Visibility};
+use instance::record::RawInstance;
+use receipt::capability::{Capability, capability_for_generate_construct};
+use receipt::keys::Pin;
+use rustc_hir::attrs::Linkage as HirLinkage;
+use rustc_hir::def_id::DefId;
+use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
+use rustc_middle::mono::{MonoItem, MonoItemData, Visibility as MonoVisibility};
+use rustc_middle::ty::TyCtxt;
+use rustc_session::Session;
+use rustc_span::Symbol as SpanSymbol;
+use rustc_target::spec::RelocModel;
+
+use self::tables::ItemMeta;
+
+/// Why one monomorphic item could not be projected to a B5 [`RawInstance`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectionError {
+    capability: Capability,
+    detail: String,
+}
+
+impl ProjectionError {
+    /// Builds an error attributed to a named `generate.*` construct.
+    #[must_use]
+    pub fn construct(construct: &str, detail: impl Into<String>) -> ProjectionError {
+        ProjectionError {
+            capability: capability_for_generate_construct(construct),
+            detail: detail.into(),
+        }
+    }
+
+    /// Builds an error attributed to `generate.unknown`.
+    #[must_use]
+    pub fn unknown(detail: impl Into<String>) -> ProjectionError {
+        Self::construct("unknown", detail)
+    }
+
+    /// The `generate.*` capability that owns the unsupported construct.
+    #[must_use]
+    pub fn capability(&self) -> &Capability {
+        &self.capability
+    }
+
+    /// Human-readable description of the construct that blocked projection.
+    #[must_use]
+    pub fn detail(&self) -> &str {
+        &self.detail
+    }
+}
+
+impl fmt::Display for ProjectionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}: {}",
+            String::from(self.capability.clone()),
+            self.detail
+        )
+    }
+}
+
+impl std::error::Error for ProjectionError {}
+
+/// Extracts the B5 [`TargetDescriptor`] from the active compiler session.
+#[must_use]
+pub fn target_descriptor(sess: &Session) -> TargetDescriptor {
+    let triple = rustc_codegen_ssa::back::versioned_llvm_target(sess).into_owned();
+    let cpu = sess
+        .opts
+        .cg
+        .target_cpu
+        .clone()
+        .unwrap_or_else(|| sess.target.cpu.to_string());
+    let features: BTreeSet<String> = sess
+        .internal_target_features
+        .iter()
+        .map(|feature| feature.as_str().to_owned())
+        .collect();
+    let pic = !matches!(
+        sess.relocation_model(),
+        RelocModel::Static | RelocModel::DynamicNoPic
+    );
+    TargetDescriptor {
+        triple,
+        cpu,
+        features: features.into_iter().collect(),
+        pic,
+    }
+}
+
+/// Collects and projects every monomorphic item of the current crate unit.
+///
+/// # Errors
+///
+/// Returns [`ProjectionError`] on the first construct without a B5 form.
+pub fn project_unit(tcx: TyCtxt<'_>, pin: &Pin) -> Result<Vec<RawInstance>, ProjectionError> {
+    let partitions = tcx.collect_and_partition_mono_items(());
+    let mut seen = BTreeSet::new();
+    let mut instances = Vec::new();
+    for cgu in partitions.codegen_units {
+        project_cgu_into(tcx, cgu.name(), pin, &mut seen, &mut instances)?;
+    }
+    Ok(instances)
+}
+
+fn project_cgu_into(
+    tcx: TyCtxt<'_>,
+    cgu_name: SpanSymbol,
+    pin: &Pin,
+    seen: &mut BTreeSet<String>,
+    instances: &mut Vec<RawInstance>,
+) -> Result<(), ProjectionError> {
+    let cgu = tcx.codegen_unit(cgu_name);
+    for (item, data) in cgu.items_in_deterministic_order(tcx) {
+        let projected = project_mono_item(tcx, item, data, pin)?;
+        if seen.insert(projected.body.symbol.clone()) {
+            instances.push(projected);
+        }
+    }
+    Ok(())
+}
+
+/// Projects every monomorphic item of one codegen unit in deterministic order.
+///
+/// # Errors
+///
+/// Returns [`ProjectionError`] on the first construct without a B5 form.
+pub fn project_cgu(
+    tcx: TyCtxt<'_>,
+    cgu_name: SpanSymbol,
+    pin: &Pin,
+) -> Result<Vec<RawInstance>, ProjectionError> {
+    let cgu = tcx.codegen_unit(cgu_name);
+    let items = cgu.items_in_deterministic_order(tcx);
+    let mut instances = Vec::with_capacity(items.len());
+    for (item, data) in items {
+        instances.push(project_mono_item(tcx, item, data, pin)?);
+    }
+    Ok(instances)
+}
+
+/// Projects one monomorphic function, shim or static item into a [`RawInstance`].
+///
+/// # Errors
+///
+/// Returns [`ProjectionError`] when the item uses assembly or an unsupported representation.
+pub fn project_mono_item<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    item: MonoItem<'tcx>,
+    data: MonoItemData,
+    pin: &Pin,
+) -> Result<RawInstance, ProjectionError> {
+    match item {
+        MonoItem::Fn(instance) => {
+            let attrs = tcx.codegen_instance_attrs(instance.def);
+            if attrs.flags.contains(CodegenFnAttrFlags::NAKED) {
+                return Err(ProjectionError::construct(
+                    "inline-asm",
+                    "naked function requires assembly lowering",
+                ));
+            }
+            let meta = ItemMeta {
+                symbol: tcx.symbol_name(instance).name.to_owned(),
+                linkage: map_linkage(data.linkage)?,
+                visibility: map_visibility(data.visibility),
+                section: attrs.link_section.map(|sym| sym.as_str().to_owned()),
+            };
+            function::project_instance(tcx, instance, meta, pin)
+        }
+        MonoItem::Static(def_id) => {
+            let meta = static_meta(tcx, def_id, data)?;
+            constant::project_static(tcx, def_id, meta, pin)
+        }
+        MonoItem::GlobalAsm(_) => Err(ProjectionError::construct(
+            "global-asm",
+            "module-level global_asm item cannot project to B5",
+        )),
+    }
+}
+
+fn static_meta(
+    tcx: TyCtxt<'_>,
+    def_id: DefId,
+    data: MonoItemData,
+) -> Result<ItemMeta, ProjectionError> {
+    let instance = rustc_middle::ty::Instance::mono(tcx, def_id);
+    let attrs = tcx.codegen_fn_attrs(def_id);
+    let linkage = match attrs.linkage {
+        Some(explicit) => map_linkage(explicit)?,
+        None => map_linkage(data.linkage)?,
+    };
+    Ok(ItemMeta {
+        symbol: tcx.symbol_name(instance).name.to_owned(),
+        linkage,
+        visibility: map_visibility(data.visibility),
+        section: attrs.link_section.map(|sym| sym.as_str().to_owned()),
+    })
+}
+
+pub(super) fn map_linkage(linkage: HirLinkage) -> Result<Linkage, ProjectionError> {
+    match linkage {
+        HirLinkage::External => Ok(Linkage::External),
+        HirLinkage::Internal => Ok(Linkage::Internal),
+        HirLinkage::LinkOnceODR => Ok(Linkage::LinkOnceOdr),
+        HirLinkage::WeakODR => Ok(Linkage::WeakOdr),
+        HirLinkage::LinkOnceAny => Ok(Linkage::LinkOnceAny),
+        HirLinkage::WeakAny | HirLinkage::ExternalWeak => Ok(Linkage::WeakAny),
+        other => Err(ProjectionError::unknown(format!(
+            "unsupported linkage {other:?}"
+        ))),
+    }
+}
+
+pub(super) fn map_visibility(visibility: MonoVisibility) -> Visibility {
+    match visibility {
+        MonoVisibility::Default => Visibility::Default,
+        MonoVisibility::Hidden => Visibility::Hidden,
+        MonoVisibility::Protected => Visibility::Protected,
+    }
+}
