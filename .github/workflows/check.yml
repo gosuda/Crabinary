@@ -377,7 +377,7 @@ jobs:
               [ "$(ar p "$archive" "$member" | od -An -tx1 -j"$2" -N"$3" | tr -d ' \n')" = "$4" ] || return 1
             done < "$artifacts"
           }
-          object_targets='x86_64-pc-windows-msvc:0:2:6486 aarch64-pc-windows-msvc:0:2:64aa x86_64-apple-darwin:0:8:cffaedfe07000001 aarch64-apple-darwin:0:8:cffaedfe0c000001 x86_64-linux-android:18:2:3e00 aarch64-linux-android:18:2:b700 x86_64-apple-ios:0:8:cffaedfe07000001 aarch64-apple-ios:0:8:cffaedfe0c000001 aarch64-apple-ios-sim:0:8:cffaedfe0c000001'
+          object_targets='i686-pc-windows-msvc:0:2:4c01 x86_64-pc-windows-msvc:0:2:6486 aarch64-pc-windows-msvc:0:2:64aa x86_64-apple-darwin:0:8:cffaedfe07000001 aarch64-apple-darwin:0:8:cffaedfe0c000001 i686-linux-android:18:2:0300 x86_64-linux-android:18:2:3e00 armv7-linux-androideabi:18:2:2800 aarch64-linux-android:18:2:b700 x86_64-apple-ios:0:8:cffaedfe07000001 aarch64-apple-ios:0:8:cffaedfe0c000001 aarch64-apple-ios-sim:0:8:cffaedfe0c000001'
           for object_target in $object_targets; do
             target=${object_target%%:*}
             object_spec=${object_target#*:}
