@@ -209,6 +209,58 @@ fn static_relocation_raw(triple: &str) -> RawInstance {
     raw
 }
 
+fn static_allocation_relocation_raw(triple: &str) -> RawInstance {
+    let mut raw = static_raw(triple);
+    raw.body.allocations = vec![
+        Allocation {
+            bytes: vec![0; 8],
+            align: 8,
+            mutable: false,
+            relocations: vec![Relocation {
+                offset: 0,
+                target: RelocTarget::Alloc(AllocId(1)),
+                addend: 3,
+            }],
+        },
+        Allocation {
+            bytes: vec![9, 8, 7, 6],
+            align: 4,
+            mutable: false,
+            relocations: Vec::new(),
+        },
+    ];
+    raw
+}
+
+fn nested_allocation_relocation_raw(triple: &str) -> RawInstance {
+    let mut raw = static_allocation_relocation_raw(triple);
+    raw.body.allocations[1].bytes.resize(8, 0);
+    raw.body.allocations[1].relocations = vec![Relocation {
+        offset: 0,
+        target: RelocTarget::Alloc(AllocId(1)),
+        addend: 0,
+    }];
+    raw
+}
+
+fn nested_allocation_relocation_record(
+    triple: &str,
+) -> Result<CodeRecord, receipt::capability::Capability> {
+    let raw = nested_allocation_relocation_raw(triple);
+    let pin = raw.pin;
+    let (body, abis) = verify(raw, &pin).expect("the nested allocation relocation verifies");
+    generate(body, abis, options())
+}
+
+fn static_allocation_relocation_record(
+    triple: &str,
+) -> Result<CodeRecord, receipt::capability::Capability> {
+    let raw = static_allocation_relocation_raw(triple);
+    let pin = raw.pin;
+    let (body, abis) = verify(raw, &pin).expect("the allocation-relocated static verifies");
+    generate(body, abis, options())
+}
+
 fn static_relocation_record(triple: &str) -> Result<CodeRecord, receipt::capability::Capability> {
     let raw = static_relocation_raw(triple);
     let pin = raw.pin;
