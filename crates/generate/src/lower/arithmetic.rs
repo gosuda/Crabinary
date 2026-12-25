@@ -174,6 +174,7 @@ impl Lowerer<'_> {
             BinaryOp::Sub => self.builder.ins().fsub(lhs, rhs),
             BinaryOp::Mul => self.builder.ins().fmul(lhs, rhs),
             BinaryOp::Div => self.builder.ins().fdiv(lhs, rhs),
+            BinaryOp::Rem => return self.float_remainder(lhs, rhs),
             _ => return Err(unsupported()),
         })
     }

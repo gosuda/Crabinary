@@ -24,7 +24,9 @@ const DIVTI3: u32 = 8;
 const MODTI3: u32 = 9;
 const UDIVTI3: u32 = 10;
 const UMODTI3: u32 = 11;
-const COMPILER_RT_SYMBOLS: [&str; 12] = [
+const FMODF: u32 = 12;
+const FMOD: u32 = 13;
+const COMPILER_RT_SYMBOLS: [&str; 14] = [
     "__floattisf",
     "__floattidf",
     "__floatuntisf",
@@ -37,6 +39,8 @@ const COMPILER_RT_SYMBOLS: [&str; 12] = [
     "__modti3",
     "__udivti3",
     "__umodti3",
+    "fmodf",
+    "fmod",
 ];
 
 pub(super) fn compiler_rt_symbol(index: u32) -> Option<&'static str> {
@@ -73,6 +77,26 @@ fn division_index(op: BinaryOp, signedness: Signedness) -> Lowered<u32> {
 }
 
 impl Lowerer<'_> {
+    /// Floating remainder uses the same `fmod` operation as the pinned compiler.
+    pub(super) fn float_remainder(&mut self, lhs: Value, rhs: Value) -> Lowered<Value> {
+        let ty = self.type_of(lhs);
+        if ty != self.type_of(rhs) {
+            return Err(unsupported());
+        }
+        let index = match ty {
+            types::F32 => FMODF,
+            types::F64 => FMOD,
+            _ => return Err(unsupported()),
+        };
+        let function = self.compiler_rt_function(index, &[ty, ty], ty);
+        let call = self.builder.ins().call(function, &[lhs, rhs]);
+        self.builder
+            .inst_results(call)
+            .first()
+            .copied()
+            .ok_or_else(unsupported)
+    }
+
     pub(super) fn i128_to_float(
         &mut self,
         value: Value,
