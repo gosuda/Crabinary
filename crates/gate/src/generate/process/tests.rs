@@ -50,10 +50,10 @@ fn a_timed_out_unit_returns_within_its_grace() {
 
 fn check_a_timed_out_unit_returns_within_its_grace() {
     let mut command = Command::new("sh");
-    command.arg("-c").arg("sleep 30 & sleep 30");
+    command.arg("-c").arg("sleep 8 & sleep 8");
     let started = Instant::now();
     let output = run_within(&mut command, None, Duration::from_millis(200)).unwrap();
-    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(started.elapsed() < Duration::from_secs(6));
     assert!(!output.status.success());
     assert_eq!(output.stdout, Vec::<u8>::new());
     assert_eq!(output.stderr, Vec::<u8>::new());
