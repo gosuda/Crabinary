@@ -1,6 +1,6 @@
 //! Assignment statements, address-of lowering, transmutes and constant memory writes.
 
-use cranelift_codegen::ir::{InstBuilder, MemFlags, Type, Value, types};
+use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Type, Value, types};
 use instance::constant::{AllocId, Allocation, ConstId, ConstScalar, ConstValue};
 use instance::layout::{LayoutId, Repr, Scalar, Tail};
 use instance::mir::{BinaryOp, CastKind, Operand, Place, Rvalue};
@@ -170,7 +170,7 @@ fn bitcast_scalar_assign(
     to_ty: Type,
 ) -> Lowered<()> {
     let value = lowerer.typed_operand(operand, from_ty)?;
-    let flags = MemFlags::new();
+    let flags = MemFlagsData::new();
     let cast = if from_ty == to_ty {
         value
     } else {

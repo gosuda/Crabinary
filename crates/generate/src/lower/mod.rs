@@ -23,7 +23,7 @@ mod value;
 use cranelift_codegen::Context;
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::{
-    Block, Function, InstBuilder, MemFlags, StackSlot, StackSlotData, StackSlotKind, Type,
+    Block, Function, InstBuilder, MemFlagsData, StackSlot, StackSlotData, StackSlotKind, Type,
     UserFuncName, Value, types,
 };
 use cranelift_codegen::isa::{CallConv, TargetIsa};
@@ -205,13 +205,13 @@ impl Lowerer<'_> {
     }
 
     pub(super) fn load_mem(&mut self, ty: Type, addr: Value, offset: i32) -> Value {
-        self.builder.ins().load(ty, MemFlags::new(), addr, offset)
+        let flags = MemFlagsData::new();
+        self.builder.ins().load(ty, flags, addr, offset)
     }
 
     pub(super) fn store_mem(&mut self, value: Value, addr: Value, offset: i32) {
-        self.builder
-            .ins()
-            .store(MemFlags::new(), value, addr, offset);
+        let flags = MemFlagsData::new();
+        self.builder.ins().store(flags, value, addr, offset);
     }
 
     pub(super) fn stack_slot_addr(&mut self, slot: StackSlot) -> Value {
