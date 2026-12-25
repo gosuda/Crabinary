@@ -4,7 +4,7 @@
 //! scalar registers have a lowering. Every other pass mode returns
 //! `generate.unknown`.
 
-use cranelift_codegen::ir::{AbiParam, Signature, Type};
+use cranelift_codegen::ir::{AbiParam, Signature, Type, types};
 use cranelift_codegen::isa::CallConv;
 use instance::abi::{AbiRecord, ArgAbi, Convention, Extension, PassMode};
 use instance::layout::{LayoutTable, Repr};
@@ -101,6 +101,9 @@ fn pair_register(
     };
     let first_ty = scalar_value_type(first)?;
     let second_ty = scalar_value_type(second)?;
+    if first_ty == types::I128 || second_ty == types::I128 {
+        return Err(unsupported());
+    }
     let params = vec![
         scalar_param(first_ty, first_extension),
         scalar_param(second_ty, second_extension),

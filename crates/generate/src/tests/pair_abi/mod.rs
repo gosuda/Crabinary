@@ -171,6 +171,46 @@ fn text_bytes(bytes: &[u8]) -> Vec<u8> {
     section.data().expect("the text section has bytes").to_vec()
 }
 
+fn wide_pair_layouts(wide_second: bool) -> LayoutTable {
+    let wide = Scalar::Int {
+        bits: 128,
+        signed: false,
+    };
+    let narrow = unsigned_int(64);
+    let (first, second) = if wide_second {
+        (narrow, wide)
+    } else {
+        (wide, narrow)
+    };
+    let wide = single(24, 8, Repr::ScalarPair(first, second), Fields::Primitive, None);
+    LayoutTable(vec![wide])
+}
+
+fn check_wide_pair_components_are_typed_refusals() {
+    for wide_second in [false, true] {
+        let abi = AbiRecord {
+            convention: Convention::Rust,
+            args: vec![ArgAbi {
+                layout: LayoutId(0),
+                mode: PassMode::Pair(Extension::None, Extension::None),
+            }],
+            ret: ArgAbi {
+                layout: LayoutId(0),
+                mode: PassMode::Ignore,
+            },
+            variadic: false,
+            fixed_count: 1,
+            can_unwind: false,
+        };
+        let Err(capability) =
+            crate::abi::lower(&abi, &wide_pair_layouts(wide_second), CallConv::SystemV)
+        else {
+            panic!("a wide scalar-pair boundary case is refused");
+        };
+        assert_eq!(capability.name(), "unknown");
+    }
+}
+
 fn check_pair_signature_uses_two_machine_words_in_order() {
     let lowered = crate::abi::lower(&pair_abi(), &pair_layouts(), CallConv::SystemV)
         .expect("the scalar-pair ABI lowers");
@@ -238,6 +278,11 @@ fn check_windows_x64_pair_call_uses_oracle_argument_and_return_registers() {
         x64_pair_dataflow_is_ordered(&text, RCX, RDX),
         "pair words are not forwarded in oracle order: {text:02x?}"
     );
+}
+
+#[test]
+fn wide_pair_components_are_typed_refusals() {
+    check_wide_pair_components_are_typed_refusals();
 }
 
 #[test]
