@@ -1,12 +1,11 @@
 //! Operands, rvalues and scalar casts over SSA variables.
 
-use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::immediates::{Ieee32, Ieee64};
 use cranelift_codegen::ir::{InstBuilder, Type, Value, types};
 use cranelift_frontend::Variable;
 use instance::constant::{ConstId, ConstScalar, ConstValue};
 use instance::layout::{LayoutId, Repr, Scalar};
-use instance::mir::{BinaryOp, CastKind, Operand, Place, ProjectionKind, Rvalue, UnaryOp};
+use instance::mir::{CastKind, Operand, Place, ProjectionKind, Rvalue, UnaryOp};
 use receipt::capability::capability_for_generate_construct;
 
 use super::{Lowered, Lowerer, scalar_type, unsupported};
@@ -19,7 +18,7 @@ pub(super) enum Signedness {
 }
 
 impl Signedness {
-    fn pick<T>(self, signed: T, unsigned: T) -> T {
+    pub(super) fn pick<T>(self, signed: T, unsigned: T) -> T {
         match self {
             Signedness::Signed => signed,
             Signedness::Unsigned => unsigned,
@@ -72,7 +71,7 @@ impl Lowerer<'_> {
         }
     }
 
-    fn operand_signedness(&self, operand: &Operand) -> Lowered<Signedness> {
+    pub(super) fn operand_signedness(&self, operand: &Operand) -> Lowered<Signedness> {
         let id = self
             .code
             .operand_layout(self.body, operand)
@@ -265,122 +264,6 @@ impl Lowerer<'_> {
             UnaryOp::Not | UnaryOp::Neg | UnaryOp::PtrMetadata => Err(unsupported()),
         }
     }
-
-    fn binary(&mut self, op: BinaryOp, left: &Operand, right: &Operand) -> Lowered<Value> {
-        let signedness = self.operand_signedness(left)?;
-        let lhs = self.operand(left)?;
-        let rhs = self.operand(right)?;
-        if is_shift(op) {
-            return self.shift(op, lhs, rhs, signedness);
-        }
-        if self.type_of(lhs) != self.type_of(rhs) {
-            return Err(unsupported());
-        }
-        if self.type_of(lhs).is_float() {
-            return self.float_binary(op, lhs, rhs);
-        }
-        self.int_binary(op, lhs, rhs, signedness)
-    }
-
-    /// Cranelift masks the shift amount by the width of the shifted value.
-    fn shift(
-        &mut self,
-        op: BinaryOp,
-        lhs: Value,
-        rhs: Value,
-        signedness: Signedness,
-    ) -> Lowered<Value> {
-        if !self.type_of(lhs).is_int() || !self.type_of(rhs).is_int() {
-            return Err(unsupported());
-        }
-        Ok(match (op, signedness) {
-            (BinaryOp::Shl | BinaryOp::ShlUnchecked, _) => self.builder.ins().ishl(lhs, rhs),
-            (_, Signedness::Signed) => self.builder.ins().sshr(lhs, rhs),
-            (_, Signedness::Unsigned) => self.builder.ins().ushr(lhs, rhs),
-        })
-    }
-
-    fn int_binary(
-        &mut self,
-        op: BinaryOp,
-        lhs: Value,
-        rhs: Value,
-        signedness: Signedness,
-    ) -> Lowered<Value> {
-        if let Some(condition) = int_condition(op, signedness) {
-            return Ok(self.builder.ins().icmp(condition, lhs, rhs));
-        }
-        Ok(match op {
-            BinaryOp::Add | BinaryOp::AddUnchecked => self.builder.ins().iadd(lhs, rhs),
-            BinaryOp::Sub | BinaryOp::SubUnchecked => self.builder.ins().isub(lhs, rhs),
-            BinaryOp::Mul | BinaryOp::MulUnchecked => self.builder.ins().imul(lhs, rhs),
-            BinaryOp::Div | BinaryOp::Rem => self.divide(op, lhs, rhs, signedness),
-            BinaryOp::BitXor => self.builder.ins().bxor(lhs, rhs),
-            BinaryOp::BitAnd => self.builder.ins().band(lhs, rhs),
-            BinaryOp::BitOr => self.builder.ins().bor(lhs, rhs),
-            _ => return Err(unsupported()),
-        })
-    }
-
-    fn divide(&mut self, op: BinaryOp, lhs: Value, rhs: Value, signedness: Signedness) -> Value {
-        match (op == BinaryOp::Div, signedness) {
-            (true, Signedness::Signed) => self.builder.ins().sdiv(lhs, rhs),
-            (true, Signedness::Unsigned) => self.builder.ins().udiv(lhs, rhs),
-            (false, Signedness::Signed) => self.builder.ins().srem(lhs, rhs),
-            (false, Signedness::Unsigned) => self.builder.ins().urem(lhs, rhs),
-        }
-    }
-
-    /// Cranelift has no float remainder, so `Rem` has no lowering.
-    fn float_binary(&mut self, op: BinaryOp, lhs: Value, rhs: Value) -> Lowered<Value> {
-        if let Some(condition) = float_condition(op) {
-            return Ok(self.builder.ins().fcmp(condition, lhs, rhs));
-        }
-        Ok(match op {
-            BinaryOp::Add => self.builder.ins().fadd(lhs, rhs),
-            BinaryOp::Sub => self.builder.ins().fsub(lhs, rhs),
-            BinaryOp::Mul => self.builder.ins().fmul(lhs, rhs),
-            BinaryOp::Div => self.builder.ins().fdiv(lhs, rhs),
-            _ => return Err(unsupported()),
-        })
-    }
-}
-
-fn is_shift(op: BinaryOp) -> bool {
-    matches!(
-        op,
-        BinaryOp::Shl | BinaryOp::ShlUnchecked | BinaryOp::Shr | BinaryOp::ShrUnchecked
-    )
-}
-
-fn int_condition(op: BinaryOp, signedness: Signedness) -> Option<IntCC> {
-    Some(match op {
-        BinaryOp::Eq => IntCC::Equal,
-        BinaryOp::Ne => IntCC::NotEqual,
-        BinaryOp::Lt => signedness.pick(IntCC::SignedLessThan, IntCC::UnsignedLessThan),
-        BinaryOp::Le => {
-            signedness.pick(IntCC::SignedLessThanOrEqual, IntCC::UnsignedLessThanOrEqual)
-        }
-        BinaryOp::Gt => signedness.pick(IntCC::SignedGreaterThan, IntCC::UnsignedGreaterThan),
-        BinaryOp::Ge => signedness.pick(
-            IntCC::SignedGreaterThanOrEqual,
-            IntCC::UnsignedGreaterThanOrEqual,
-        ),
-        _ => return None,
-    })
-}
-
-/// Rust float comparisons are false on NaN, except `!=`.
-fn float_condition(op: BinaryOp) -> Option<FloatCC> {
-    Some(match op {
-        BinaryOp::Eq => FloatCC::Equal,
-        BinaryOp::Ne => FloatCC::NotEqual,
-        BinaryOp::Lt => FloatCC::LessThan,
-        BinaryOp::Le => FloatCC::LessThanOrEqual,
-        BinaryOp::Gt => FloatCC::GreaterThan,
-        BinaryOp::Ge => FloatCC::GreaterThanOrEqual,
-        _ => return None,
-    })
 }
 
 /// Masks raw bits to a byte width.

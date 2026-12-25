@@ -1,10 +1,12 @@
-//! Compiler-runtime conversion calls used by scalar lowering.
+//! Compiler-runtime calls used by scalar lowering.
 
-use cranelift_codegen::ir::condcodes::FloatCC;
+use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
     AbiParam, Endianness, ExtFuncData, ExternalName, FuncRef, InstBuilder, MemFlagsData, Signature,
-    StackSlotData, StackSlotKind, Type, UserExternalName, Value, types,
+    StackSlotData, StackSlotKind, TrapCode, Type, UserExternalName, Value, types,
 };
+
+use instance::mir::BinaryOp;
 
 use super::value::Signedness;
 use super::{Lowered, Lowerer, unsupported};
@@ -18,19 +20,29 @@ const FIXSFTI: u32 = 4;
 const FIXDFTI: u32 = 5;
 const FIXUNSSFTI: u32 = 6;
 const FIXUNSDFTI: u32 = 7;
+const DIVTI3: u32 = 8;
+const MODTI3: u32 = 9;
+const UDIVTI3: u32 = 10;
+const UMODTI3: u32 = 11;
+const COMPILER_RT_SYMBOLS: [&str; 12] = [
+    "__floattisf",
+    "__floattidf",
+    "__floatuntisf",
+    "__floatuntidf",
+    "__fixsfti",
+    "__fixdfti",
+    "__fixunssfti",
+    "__fixunsdfti",
+    "__divti3",
+    "__modti3",
+    "__udivti3",
+    "__umodti3",
+];
 
 pub(super) fn compiler_rt_symbol(index: u32) -> Option<&'static str> {
-    match index {
-        FLOATTI_SF => Some("__floattisf"),
-        FLOATTI_DF => Some("__floattidf"),
-        FLOATUNTI_SF => Some("__floatuntisf"),
-        FLOATUNTI_DF => Some("__floatuntidf"),
-        FIXSFTI => Some("__fixsfti"),
-        FIXDFTI => Some("__fixdfti"),
-        FIXUNSSFTI => Some("__fixunssfti"),
-        FIXUNSDFTI => Some("__fixunsdfti"),
-        _ => None,
-    }
+    COMPILER_RT_SYMBOLS
+        .get(usize::try_from(index).ok()?)
+        .copied()
 }
 
 fn conversion_bounds(signedness: Signedness, ty: Type) -> Lowered<(u64, u64)> {
@@ -50,6 +62,16 @@ fn conversion_extremes(signedness: Signedness) -> (u128, u128) {
     }
 }
 
+fn division_index(op: BinaryOp, signedness: Signedness) -> Lowered<u32> {
+    match (op, signedness) {
+        (BinaryOp::Div, Signedness::Signed) => Ok(DIVTI3),
+        (BinaryOp::Rem, Signedness::Signed) => Ok(MODTI3),
+        (BinaryOp::Div, Signedness::Unsigned) => Ok(UDIVTI3),
+        (BinaryOp::Rem, Signedness::Unsigned) => Ok(UMODTI3),
+        _ => Err(unsupported()),
+    }
+}
+
 impl Lowerer<'_> {
     pub(super) fn i128_to_float(
         &mut self,
@@ -65,7 +87,7 @@ impl Lowerer<'_> {
             _ => return Err(unsupported()),
         };
         let (argument, argument_type) = self.compiler_rt_argument(value);
-        let function = self.compiler_rt_function(index, argument_type, to);
+        let function = self.compiler_rt_function(index, &[argument_type], to);
         let call = self.builder.ins().call(function, &[argument]);
         self.builder
             .inst_results(call)
@@ -88,7 +110,7 @@ impl Lowerer<'_> {
         } else {
             types::I128
         };
-        let function = self.compiler_rt_function(index, from, returned);
+        let function = self.compiler_rt_function(index, &[from], returned);
         let call = self.builder.ins().call(function, &[value]);
         let converted = self
             .builder
@@ -106,6 +128,71 @@ impl Lowerer<'_> {
             converted
         };
         self.saturate_i128_conversion(converted, value, signedness)
+    }
+
+    pub(super) fn i128_divide(
+        &mut self,
+        op: BinaryOp,
+        lhs: Value,
+        rhs: Value,
+        signedness: Signedness,
+    ) -> Lowered<Value> {
+        if self.type_of(lhs) != types::I128 || self.type_of(rhs) != types::I128 {
+            return Err(unsupported());
+        }
+        self.guard_i128_division(lhs, rhs, signedness)?;
+        let index = division_index(op, signedness)?;
+        let (dividend, dividend_type) = self.compiler_rt_argument(lhs);
+        let (divisor, divisor_type) = self.compiler_rt_argument(rhs);
+        let returned = if self.windows_x86_64_compiler_rt {
+            types::I64X2
+        } else {
+            types::I128
+        };
+        let function = self.compiler_rt_function(index, &[dividend_type, divisor_type], returned);
+        let call = self.builder.ins().call(function, &[dividend, divisor]);
+        let result = self
+            .builder
+            .inst_results(call)
+            .first()
+            .copied()
+            .ok_or_else(unsupported)?;
+        if returned != types::I64X2 {
+            return Ok(result);
+        }
+        Ok(self.builder.ins().bitcast(
+            types::I128,
+            MemFlagsData::new().with_endianness(Endianness::Little),
+            result,
+        ))
+    }
+
+    fn guard_i128_division(
+        &mut self,
+        lhs: Value,
+        rhs: Value,
+        signedness: Signedness,
+    ) -> Lowered<()> {
+        let zero = self.int_constant(0, types::I128)?;
+        let divisor_zero = self.builder.ins().icmp(IntCC::Equal, rhs, zero);
+        self.builder
+            .ins()
+            .trapnz(divisor_zero, TrapCode::INTEGER_DIVISION_BY_ZERO);
+        if signedness != Signedness::Signed {
+            return Ok(());
+        }
+        let minimum = self.int_constant(1_u128 << 127, types::I128)?;
+        let negative_one = self.int_constant(u128::MAX, types::I128)?;
+        let dividend_minimum = self.builder.ins().icmp(IntCC::Equal, lhs, minimum);
+        let divisor_negative_one = self.builder.ins().icmp(IntCC::Equal, rhs, negative_one);
+        let overflow = self
+            .builder
+            .ins()
+            .band(dividend_minimum, divisor_negative_one);
+        self.builder
+            .ins()
+            .trapnz(overflow, TrapCode::INTEGER_OVERFLOW);
+        Ok(())
     }
 
     fn saturate_i128_conversion(
@@ -157,9 +244,11 @@ impl Lowerer<'_> {
         (address, types::I64)
     }
 
-    fn compiler_rt_function(&mut self, index: u32, argument: Type, returned: Type) -> FuncRef {
+    fn compiler_rt_function(&mut self, index: u32, arguments: &[Type], returned: Type) -> FuncRef {
         let mut signature = Signature::new(self.default_call_conv);
-        signature.params.push(AbiParam::new(argument));
+        for argument in arguments {
+            signature.params.push(AbiParam::new(*argument));
+        }
         signature.returns.push(AbiParam::new(returned));
         let signature = self.builder.func.import_signature(signature);
         let name = self

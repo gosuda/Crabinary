@@ -6,8 +6,8 @@ use instance::mir::{Operand, Rvalue, Statement, StatementKind};
 use instance::record::RawInstance;
 use instance::terminator::TerminatorKind;
 use instance::verify::verify;
-use object::Object;
 use object::read::ObjectSection;
+use object::{Object, ObjectSymbol as _};
 use receipt::digest::Digest;
 use receipt::keys::Pin;
 
@@ -19,7 +19,7 @@ const X86_64_LINUX: &str = "x86_64-unknown-linux-gnu";
 const X86_64_WINDOWS: &str = "x86_64-pc-windows-msvc";
 const AARCH64_LINUX: &str = "aarch64-unknown-linux-gnu";
 
-fn i128_layout() -> Layout {
+pub(super) fn i128_layout() -> Layout {
     Layout {
         size: 16,
         align: 16,
@@ -142,6 +142,25 @@ fn constant_record(triple: &str) -> Result<CodeRecord, receipt::capability::Capa
     let pin = raw.pin;
     let (body, abis) = verify(raw, &pin).expect("the i128 constant instance verifies");
     generate(body, abis, options())
+}
+
+pub(super) fn relocation_names(bytes: &[u8]) -> Vec<String> {
+    let object = object::File::parse(bytes).expect("the i128 object parses");
+    object
+        .sections()
+        .flat_map(|section| section.relocations())
+        .map(|(_, relocation)| {
+            let object::read::RelocationTarget::Symbol(index) = relocation.target() else {
+                panic!("the i128 relocation targets a symbol");
+            };
+            object
+                .symbol_by_index(index)
+                .expect("the relocation target symbol parses")
+                .name()
+                .expect("the relocation target symbol has a name")
+                .to_owned()
+        })
+        .collect()
 }
 
 pub(super) fn text_bytes(object_bytes: &[u8]) -> Vec<u8> {
