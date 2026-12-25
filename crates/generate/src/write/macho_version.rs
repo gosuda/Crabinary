@@ -1,11 +1,12 @@
 use object::macho;
+use object::read::macho::{LoadCommandData, LoadCommandVariant};
 
 use super::RecordError;
 use crate::record::{MachOTarget, MachOVersionCommand};
 
-const HEADER64_SIZE: usize = 32;
-const COMMAND64_SIZE: usize = 8;
-const SEGMENT64_NSECTS: usize = 64;
+type MachOObject<'data> = object::read::macho::MachOFile64<'data, object::Endianness>;
+
+const HEADER_COMMANDS_SIZE: usize = 20;
 const SECTION64_OFFSET: usize = 48;
 const SECTION64_RELOFFSET: usize = 56;
 const SECTION64_SIZE: usize = 80;
@@ -32,131 +33,64 @@ pub(super) fn rewrite(bytes: Vec<u8>, target: MachOTarget) -> Result<Vec<u8>, Re
     if target.command() == MachOVersionCommand::Build {
         return Ok(bytes);
     }
-    let shape = parse(&bytes)?;
+    let shape = shape(&bytes)?;
     rewrite_version_min(&bytes, &shape, target)
 }
 
-fn parse(bytes: &[u8]) -> Result<Shape, RecordError> {
-    let commands_end = parse_header(bytes)?;
+fn shape(bytes: &[u8]) -> Result<Shape, RecordError> {
+    let file = MachOObject::parse(bytes).map_err(|_| malformed())?;
     let mut shape = Shape::default();
-    parse_commands(bytes, commands_end, &mut shape)?;
+    collect_shape(&file, &mut shape)?;
     if shape.build.is_none() {
         return Err(malformed());
     }
     Ok(shape)
 }
 
-fn parse_header(bytes: &[u8]) -> Result<usize, RecordError> {
-    if bytes.len() < HEADER64_SIZE || read_u32(bytes, 0)? != macho::MH_MAGIC_64 {
-        return Err(malformed());
-    }
-    let commands_size = usize::try_from(read_u32(bytes, 20)?).map_err(|_| malformed())?;
-    HEADER64_SIZE
-        .checked_add(commands_size)
-        .filter(|end| *end <= bytes.len())
-        .ok_or_else(malformed)
-}
-
-fn parse_commands(bytes: &[u8], commands_end: usize, shape: &mut Shape) -> Result<(), RecordError> {
-    let command_count = read_u32(bytes, 16)?;
-    let mut offset = HEADER64_SIZE;
-    for _ in 0..command_count {
-        let size = command_size(bytes, offset, commands_end)?;
-        parse_command(bytes, offset, size, shape)?;
-        offset = offset.checked_add(size).ok_or_else(malformed)?;
-    }
-    if offset != commands_end {
-        return Err(malformed());
+fn collect_shape(file: &MachOObject<'_>, shape: &mut Shape) -> Result<(), RecordError> {
+    let mut commands = file.macho_load_commands().map_err(|_| malformed())?;
+    while let Some(command) = commands.next().map_err(|_| malformed())? {
+        command_shape(&command, file.endian(), shape)?;
     }
     Ok(())
 }
 
-fn command_size(bytes: &[u8], offset: usize, commands_end: usize) -> Result<usize, RecordError> {
-    let size = usize::try_from(read_u32(bytes, offset + 4)?).map_err(|_| malformed())?;
-    if size < COMMAND64_SIZE {
-        return Err(malformed());
-    }
-    offset
-        .checked_add(size)
-        .filter(|end| *end <= commands_end)
-        .ok_or_else(malformed)?;
-    Ok(size)
-}
-
-fn parse_command(
-    bytes: &[u8],
-    offset: usize,
-    size: usize,
+fn command_shape(
+    command: &LoadCommandData<'_, object::Endianness>,
+    endian: object::Endianness,
     shape: &mut Shape,
 ) -> Result<(), RecordError> {
-    let end = offset.checked_add(size).ok_or_else(malformed)?;
-    parse_command_kind(read_u32(bytes, offset)?, bytes, offset, size, end, shape)
+    let offset = usize::try_from(command.offset()).map_err(|_| malformed())?;
+    match command.variant().map_err(|_| malformed())? {
+        LoadCommandVariant::Segment64(segment, _) => {
+            set_once(&mut shape.segment, offset)?;
+            parse_sections(shape, offset, segment.nsects.get(endian))
+        }
+        LoadCommandVariant::BuildVersion(..) if command.cmdsize() == 24 => {
+            set_once(&mut shape.build, offset)
+        }
+        LoadCommandVariant::BuildVersion(..) => Err(malformed()),
+        LoadCommandVariant::Symtab(_) => set_once(&mut shape.symtab, offset),
+        LoadCommandVariant::Dysymtab(_) => set_once(&mut shape.dysymtab, offset),
+        _ => Ok(()),
+    }
 }
 
-fn parse_command_kind(
-    command: u32,
-    bytes: &[u8],
-    offset: usize,
-    size: usize,
-    end: usize,
-    shape: &mut Shape,
-) -> Result<(), RecordError> {
-    if command == macho::LC_SEGMENT_64.0 {
-        return parse_segment(bytes, offset, end, shape);
-    }
-    if command == macho::LC_BUILD_VERSION.0 {
-        return parse_build_version(bytes, offset, size, shape);
-    }
-    if command == macho::LC_SYMTAB.0 {
-        return set_once(&mut shape.symtab, offset);
-    }
-    if command == macho::LC_DYSYMTAB.0 {
-        return set_once(&mut shape.dysymtab, offset);
+fn parse_sections(shape: &mut Shape, segment: usize, count: u32) -> Result<(), RecordError> {
+    for index in 0..count {
+        let index = usize::try_from(index).map_err(|_| malformed())?;
+        let section = index
+            .checked_mul(SECTION64_SIZE)
+            .and_then(|size| segment.checked_add(SEGMENT64_SECTIONS + size))
+            .ok_or_else(malformed)?;
+        shape.sections.push(section);
     }
     Ok(())
-}
-
-fn parse_build_version(
-    bytes: &[u8],
-    offset: usize,
-    size: usize,
-    shape: &mut Shape,
-) -> Result<(), RecordError> {
-    if size != BUILD_VERSION_SIZE || read_u32(bytes, offset + 20)? != 0 {
-        return Err(malformed());
-    }
-    set_once(&mut shape.build, offset)
 }
 
 fn set_once(slot: &mut Option<usize>, offset: usize) -> Result<(), RecordError> {
     if slot.replace(offset).is_some() {
         return Err(malformed());
-    }
-    Ok(())
-}
-
-fn parse_segment(
-    bytes: &[u8],
-    offset: usize,
-    end: usize,
-    shape: &mut Shape,
-) -> Result<(), RecordError> {
-    if shape.segment.replace(offset).is_some() {
-        return Err(malformed());
-    }
-    let count =
-        usize::try_from(read_u32(bytes, offset + SEGMENT64_NSECTS)?).map_err(|_| malformed())?;
-    for index in 0..count {
-        let section = offset
-            .checked_add(SEGMENT64_SECTIONS)
-            .and_then(|start| {
-                index
-                    .checked_mul(SECTION64_SIZE)
-                    .and_then(|size| start.checked_add(size))
-            })
-            .filter(|section| section.saturating_add(SECTION64_SIZE) <= end)
-            .ok_or_else(malformed)?;
-        shape.sections.push(section);
     }
     Ok(())
 }
@@ -167,26 +101,33 @@ fn rewrite_version_min(
     target: MachOTarget,
 ) -> Result<Vec<u8>, RecordError> {
     let build = shape.build.ok_or_else(malformed)?;
-    let command = match target.command() {
-        MachOVersionCommand::MinMacOS => macho::LC_VERSION_MIN_MACOSX.0,
-        MachOVersionCommand::MinIOS => macho::LC_VERSION_MIN_IPHONEOS.0,
-        MachOVersionCommand::Build => return Err(malformed()),
-    };
+    let command = legacy_command(target)?;
+    let build_end = build
+        .checked_add(BUILD_VERSION_SIZE)
+        .filter(|end| *end <= bytes.len())
+        .ok_or_else(malformed)?;
     let mut output = Vec::with_capacity(bytes.len() - DELTA as usize);
     output.extend_from_slice(&bytes[..build]);
     output.resize(output.len() + VERSION_MIN_SIZE, 0);
-    output.extend_from_slice(&bytes[build + BUILD_VERSION_SIZE..]);
+    output.extend_from_slice(&bytes[build_end..]);
     put_u32(&mut output, build, command)?;
     put_u32(&mut output, build + 4, VERSION_MIN_SIZE_U32)?;
     put_u32(&mut output, build + 8, target.minos().0)?;
     shift_offsets(&mut output, shape, build)?;
-    object::read::macho::MachOFile64::<object::Endianness>::parse(output.as_slice())
-        .map_err(|_| malformed())?;
+    MachOObject::parse(output.as_slice()).map_err(|_| malformed())?;
     Ok(output)
 }
 
+fn legacy_command(target: MachOTarget) -> Result<u32, RecordError> {
+    match target.command() {
+        MachOVersionCommand::MinMacOS => Ok(macho::LC_VERSION_MIN_MACOSX.0),
+        MachOVersionCommand::MinIOS => Ok(macho::LC_VERSION_MIN_IPHONEOS.0),
+        MachOVersionCommand::Build => Err(malformed()),
+    }
+}
+
 fn shift_offsets(output: &mut [u8], shape: &Shape, build: usize) -> Result<(), RecordError> {
-    sub_u32(output, 20)?;
+    sub_u32(output, HEADER_COMMANDS_SIZE)?;
     let segment = shifted(shape.segment.ok_or_else(malformed)?, build);
     sub_u64(output, segment + SEGMENT64_FILEOFF)?;
     shift_sections(output, shape, build)?;
