@@ -323,17 +323,14 @@ fn store_constant_slice(lowerer: &mut Lowerer<'_>, dest_addr: Value, bytes: &[u8
 }
 
 fn chunk_value(chunk: &[u8]) -> Lowered<(Type, u128)> {
-    Ok(match chunk {
-        [b0] => (types::I8, u128::from(*b0)),
-        [b0, b1] => (types::I16, u128::from(u16::from_le_bytes([*b0, *b1]))),
-        [b0, b1, b2, b3] => (
-            types::I32,
-            u128::from(u32::from_le_bytes([*b0, *b1, *b2, *b3])),
-        ),
-        [b0, b1, b2, b3, b4, b5, b6, b7] => (
-            types::I64,
-            u128::from(u64::from_le_bytes([*b0, *b1, *b2, *b3, *b4, *b5, *b6, *b7])),
-        ),
+    Ok(match *chunk {
+        [b0] => (types::I8, u128::from(b0)),
+        [b0, b1] => (types::I16, u128::from(u16::from_le_bytes([b0, b1]))),
+        [b0, b1, b2, b3] => (types::I32, u128::from(u32::from_le_bytes([b0, b1, b2, b3]))),
+        [b0, b1, b2, b3, b4, b5, b6, b7] => {
+            let word = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
+            (types::I64, u128::from(word))
+        }
         _ => return Err(unsupported()),
     })
 }

@@ -183,6 +183,16 @@ fn check_unwinding_indirect_call_reports_unwind_capability() {
     assert_eq!(err.name(), "unwind");
 }
 
+fn deref_u32(local: u32) -> Place {
+    Place {
+        local: LocalId(local),
+        projection: vec![Projection {
+            kind: ProjectionKind::Deref,
+            layout: U32,
+        }],
+    }
+}
+
 fn deref_offset_and_copy_code() -> (Code, Vec<Constant>, Vec<AbiRecord>) {
     let ptr_arg = ArgAbi {
         layout: PTR_U32,
@@ -203,13 +213,6 @@ fn deref_offset_and_copy_code() -> (Code, Vec<Constant>, Vec<AbiRecord>) {
         variadic: false,
         fixed_count: 3,
         can_unwind: false,
-    };
-    let deref_p = |local: u32| Place {
-        local: LocalId(local),
-        projection: vec![Projection {
-            kind: ProjectionKind::Deref,
-            layout: U32,
-        }],
     };
     let mut entry = block(TerminatorKind::Return);
     entry.statements = vec![
@@ -236,7 +239,7 @@ fn deref_offset_and_copy_code() -> (Code, Vec<Constant>, Vec<AbiRecord>) {
             loc: LOC,
             kind: StatementKind::Assign {
                 place: place(5),
-                value: Rvalue::Use(Operand::Copy(deref_p(4))),
+                value: Rvalue::Use(Operand::Copy(deref_u32(4))),
             },
         },
         Statement {
@@ -249,10 +252,10 @@ fn deref_offset_and_copy_code() -> (Code, Vec<Constant>, Vec<AbiRecord>) {
         Statement {
             loc: LOC,
             kind: StatementKind::Assign {
-                place: deref_p(6),
+                place: deref_u32(6),
                 value: Rvalue::Binary {
                     op: BinaryOp::Add,
-                    left: Operand::Copy(deref_p(6)),
+                    left: Operand::Copy(deref_u32(6)),
                     right: Operand::Constant(ConstId(1)),
                 },
             },

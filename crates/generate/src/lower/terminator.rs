@@ -1,9 +1,10 @@
 //! Block terminators: jumps, switches, returns and non-unwinding direct or indirect calls.
 
+use cranelift_codegen::ir::Inst;
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{
-    Block, ExtFuncData, ExternalName, FuncRef, Inst, InstBuilder, TrapCode, UserExternalName,
-    Value, types,
+    Block, ExtFuncData, ExternalName, FuncRef, InstBuilder, TrapCode, UserExternalName, Value,
+    types,
 };
 use instance::abi::AbiId;
 use instance::body::{SymbolId, SymbolKind};
@@ -23,6 +24,7 @@ struct CallSite<'a> {
 }
 
 impl Lowerer<'_> {
+    /// Emits the terminator of the current block.
     pub(super) fn terminator(&mut self, kind: &TerminatorKind) -> Lowered<()> {
         match kind {
             TerminatorKind::Goto(target) => self.goto(*target),
@@ -33,8 +35,6 @@ impl Lowerer<'_> {
             } => self.switch(value, cases, *otherwise),
             TerminatorKind::Return => self.return_local(),
             TerminatorKind::Unreachable => self.trap(),
-            TerminatorKind::Resume => Err(capability_for_generate_construct("unwind")),
-            TerminatorKind::Abort(_) => Err(unsupported()),
             TerminatorKind::Call {
                 callee,
                 args,
@@ -49,32 +49,41 @@ impl Lowerer<'_> {
                 };
                 self.call(callee, *unwind, &site)
             }
+            TerminatorKind::Resume => Err(capability_for_generate_construct("unwind")),
+            TerminatorKind::Abort(_) => Err(unsupported()),
         }
     }
 
-    fn block_of(&self, id: BlockId) -> Lowered<Block> {
+    fn block(&self, id: BlockId) -> Lowered<Block> {
         let index = usize::try_from(id.0).map_err(|_| unsupported())?;
         self.blocks.get(index).copied().ok_or_else(unsupported)
     }
 
-    fn goto(&mut self, id: BlockId) -> Lowered<()> {
-        let target = self.block_of(id)?;
-        self.builder.ins().jump(target, &[]);
+    fn goto(&mut self, target: BlockId) -> Lowered<()> {
+        let block = self.block(target)?;
+        self.builder.ins().jump(block, &[]);
         Ok(())
     }
 
-    fn switch(&mut self, value: &Operand, cases: &[SwitchCase], otherwise: BlockId) -> Lowered<()> {
-        let tested = self.operand(value)?;
-        let ty = self.builder.func.dfg.value_type(tested);
+    fn switch(
+        &mut self,
+        discr: &Operand,
+        cases: &[SwitchCase],
+        otherwise: BlockId,
+    ) -> Lowered<()> {
+        let value = self.operand(discr)?;
+        let ty = self.builder.func.dfg.value_type(value);
         if !ty.is_int() {
             return Err(unsupported());
         }
         for case in cases {
-            let target = self.block_of(case.target)?;
-            let imm = to_i64(mask_bits(case.value, ty.bytes()))?;
-            let expected = self.builder.ins().iconst(ty, imm);
-            let hit = self.builder.ins().icmp(IntCC::Equal, tested, expected);
+            let target = self.block(case.target)?;
+            if mask_bits(case.value, ty.bytes()) != case.value {
+                continue;
+            }
             let next = self.builder.create_block();
+            let imm = to_i64(case.value)?;
+            let hit = self.builder.ins().icmp_imm(IntCC::Equal, value, imm);
             self.builder.ins().brif(hit, target, &[], next, &[]);
             self.builder.switch_to_block(next);
         }
@@ -159,30 +168,24 @@ impl Lowerer<'_> {
     }
 
     fn import(&mut self, symbol: SymbolId, abi: AbiId) -> Lowered<(FuncRef, CallSignature)> {
-        let referenced = self.body.symbol_ref(symbol).ok_or_else(unsupported)?;
-        match referenced.kind {
-            SymbolKind::Function if !referenced.weak => {}
-            SymbolKind::ThreadLocal => {
-                return Err(capability_for_generate_construct("thread-local"));
-            }
-            SymbolKind::Function | SymbolKind::Data => return Err(unsupported()),
+        let target = self.body.symbol(symbol).ok_or_else(unsupported)?;
+        if target.kind != SymbolKind::Function {
+            return Err(unsupported());
         }
         let record = self.abis.get(abi).ok_or_else(unsupported)?;
         if record.can_unwind {
             return Err(capability_for_generate_construct("unwind"));
         }
         let signature = crate::abi::lower(record, &self.body.layouts, self.default_call_conv)?;
-        let name = self
-            .builder
-            .func
-            .declare_imported_user_function(UserExternalName::new(0, symbol.0));
-        let signature_ref = self
+        let name = UserExternalName::new(0, symbol.0);
+        let name_ref = self.builder.func.declare_imported_user_function(name);
+        let sig_ref = self
             .builder
             .func
             .import_signature(signature.signature.clone());
-        let function = self.builder.import_function(ExtFuncData {
-            name: ExternalName::user(name),
-            signature: signature_ref,
+        let function = self.builder.func.import_function(ExtFuncData {
+            name: ExternalName::User(name_ref),
+            signature: sig_ref,
             colocated: false,
             patchable: false,
         });
@@ -212,9 +215,9 @@ fn call_values(
     signature: &CallSignature,
     site: &CallSite<'_>,
 ) -> Lowered<Vec<Value>> {
-    let mut values = Vec::with_capacity(site.args.len());
-    for (operand, ty) in site.args.iter().zip(&signature.args) {
-        if let Some(ty) = *ty {
+    let mut values = Vec::new();
+    for (operand, expected) in site.args.iter().zip(&signature.args) {
+        if let Some(ty) = *expected {
             values.push(lowerer.typed_operand(operand, ty)?);
         }
     }
