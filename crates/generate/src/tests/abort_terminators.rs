@@ -2,7 +2,7 @@ use instance::body::{BodyKind, SymbolId};
 use instance::record::RawInstance;
 use instance::terminator::TerminatorKind;
 use instance::verify::verify;
-use object::read::{ObjectSection, ObjectSymbol as _, RelocationTarget};
+use object::read::{ObjectSection, ObjectSymbol as _, RelocationTarget, SymbolIndex};
 use object::{Architecture, BinaryFormat, Object};
 use receipt::capability::Capability;
 
@@ -51,6 +51,41 @@ fn text_has_no_fallthrough(bytes: &[u8], architecture: Architecture) -> bool {
     }
 }
 
+fn relocation_symbol_is_abortee(object: &object::File<'_>, index: SymbolIndex) -> bool {
+    object
+        .symbol_by_index(index)
+        .ok()
+        .and_then(|symbol| symbol.name().ok())
+        .is_some_and(abortee_name)
+}
+
+fn refptr_targets_abortee(object: &object::File<'_>, index: SymbolIndex) -> bool {
+    let Ok(symbol) = object.symbol_by_index(index) else {
+        return false;
+    };
+    let Ok(name) = symbol.name() else {
+        return false;
+    };
+    if symbol.is_undefined() || !name.strip_prefix(".refptr.").is_some_and(abortee_name) {
+        return false;
+    }
+    let Some(section_index) = symbol.section_index() else {
+        return false;
+    };
+    let Ok(section) = object.section_by_index(section_index) else {
+        return false;
+    };
+    section.relocations().any(|(offset, relocation)| {
+        if offset != 0 {
+            return false;
+        }
+        let RelocationTarget::Symbol(target) = relocation.target() else {
+            return false;
+        };
+        relocation_symbol_is_abortee(object, target)
+    })
+}
+
 fn text_relocation_reaches_abortee(bytes: &[u8]) -> bool {
     let object = object::File::parse(bytes).expect("the emitted bytes parse as an object");
     let text = object
@@ -61,31 +96,8 @@ fn text_relocation_reaches_abortee(bytes: &[u8]) -> bool {
         let RelocationTarget::Symbol(index) = relocation.target() else {
             return false;
         };
-        object
-            .symbol_by_index(index)
-            .ok()
-            .and_then(|symbol| symbol.name().ok())
-            .is_some_and(|name| {
-                abortee_name(name) || name.strip_prefix(".refptr.").is_some_and(abortee_name)
-            })
+        relocation_symbol_is_abortee(&object, index) || refptr_targets_abortee(&object, index)
     })
-}
-
-fn relocation_targets_abortee(bytes: &[u8]) -> bool {
-    let object = object::File::parse(bytes).expect("the emitted bytes parse as an object");
-    object
-        .sections()
-        .flat_map(|section| section.relocations())
-        .any(|(_, relocation)| {
-            let RelocationTarget::Symbol(index) = relocation.target() else {
-                return false;
-            };
-            object
-                .symbol_by_index(index)
-                .ok()
-                .and_then(|symbol| symbol.name().ok())
-                .is_some_and(abortee_name)
-        })
 }
 
 fn check_weak_abort_symbols_are_typed_refusals() {
@@ -115,7 +127,6 @@ fn check_abort_terminators_emit_targeted_calls_across_object_formats() {
             (format, architecture)
         );
         assert!(text_relocation_reaches_abortee(&bytes));
-        assert!(relocation_targets_abortee(&bytes));
         assert!(text_has_no_fallthrough(&bytes, architecture));
     }
 }
