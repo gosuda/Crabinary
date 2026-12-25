@@ -199,7 +199,6 @@ One row per external crate name and version of the root `Cargo.lock` (D23). The 
 | `zerocopy-derive` | 0.8.66 | BSD-2-Clause OR Apache-2.0 OR MIT | `f89bca3b96ceb3cfcb4572790402f977442270d252b9a8504ebc258760c55f94` | closure of `sonic-rs` (D53) |
 | `zmij` | 1.0.23 | MIT | `29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b` | closure of `sonic-rs` (D53) |
 | `allocator-api2` | 0.2.22 | MIT OR Apache-2.0 | `57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014` | closure of `generate` (D1) |
-| `anyhow` | 1.0.105 | MIT OR Apache-2.0 | `2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902` | closure of `generate` (D1) |
 | `arbitrary` | 1.5.0 | MIT OR Apache-2.0 | `3bc62ac97cc33321f50863d514c3bc38a453947a8f9e781137e47c7401020aed` | closure of `generate` (D1) |
 | `cranelift-assembler-x64` | 0.139.0 | Apache-2.0 WITH LLVM-exception | `97657ff4e6e5431e1de91fcf6ba204e3671f56dd7119b09430ba80fc1a3fc47d` | closure of `generate` (D1) |
 | `cranelift-assembler-x64-meta` | 0.139.0 | Apache-2.0 WITH LLVM-exception | `30f4fee340117aebbc085d16281088681a1687730adc9469d0fd76184d7ef154` | closure of `generate` (D1) |
@@ -212,12 +211,10 @@ One row per external crate name and version of the root `Cargo.lock` (D23). The 
 | `cranelift-entity` | 0.139.0 | Apache-2.0 WITH LLVM-exception | `154749b168a7ee52b33cf0a07993ca362f9a864c4beb97f15e0c52842bac176e` | closure of `generate` (D1) |
 | `cranelift-frontend` | 0.139.0 | Apache-2.0 WITH LLVM-exception | `302c86596f9a017387532b07952570576dcb303742a9cb69a511fad53a8fb83c` | D1 generator, direct |
 | `cranelift-isle` | 0.139.0 | Apache-2.0 WITH LLVM-exception | `c5e33458103c6ba2dd35ef2532438182a25000ab4651f7ef6fdec1415d3a69e3` | closure of `generate` (D1) |
-| `cranelift-module` | 0.139.0 | Apache-2.0 WITH LLVM-exception | `24d1b19692bd84129a2460636f330793a2e157050cec08cd66285ea32884fb52` | D1 generator, direct |
-| `cranelift-object` | 0.139.0 | Apache-2.0 WITH LLVM-exception | `a2c0cbf86b524e4f044de92a53ab6d4e0a1b1878b36f5d9aba5d2cfb9adf588e` | D1 generator, direct |
 | `cranelift-srcgen` | 0.139.0 | Apache-2.0 WITH LLVM-exception | `41923edf9430d8aa609e4d751a06cc1892bf6b55bf49a746cef33b2618ad3faa` | closure of `generate` (D1) |
 | `crc32fast` | 1.5.6 | MIT OR Apache-2.0 | `fd9ae8fcb3ea71b0b26338b4ffb13006bb175de8fd07921089a906ce7e5e6945` | closure of `generate` (D1) |
 | `foldhash` | 0.2.0 | Zlib | `77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb` | closure of `generate` (D1) |
-| `gimli` | 0.33.0 | MIT OR Apache-2.0 | `0bf7f043f89559805f8c7cacc432749b2fa0d0a0a9ee46ce47164ed5ba7f126c` | D23 record write support |
+| `gimli` | 0.33.0 | MIT OR Apache-2.0 | `0bf7f043f89559805f8c7cacc432749b2fa0d0a0a9ee46ce47164ed5ba7f126c` | closure of `generate` (D1) |
 | `hashbrown` | 0.16.1 | MIT OR Apache-2.0 | `841d1cc9bed7f9236f321df977030373f4a4163ae1a7dbfe1a51a2c1a51d9100` | closure of `generate` (D1) |
 | `heck` | 0.5.0 | MIT OR Apache-2.0 | `2304e00983f87ffb38b55b444b5e3b60a884b5d30c0fca7d82fe33449bbe55ea` | closure of `generate` (D1) |
 | `libm` | 0.2.16 | MIT | `b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981` | closure of `generate` (D1) |

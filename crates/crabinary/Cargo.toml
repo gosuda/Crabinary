@@ -15,11 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 receipt = { path = "../receipt" }
-instance = { path = "../instance" }
-generate = { path = "../generate" }
 platform = { path = "../platform" }
-serde = { version = "1.0.230", features = ["derive"] }
-sonic-rs = "0.5.12"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.192"

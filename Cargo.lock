@@ -23,12 +23,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
-name = "anyhow"
-version = "1.0.105"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
-
-[[package]]
 name = "arbitrary"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -155,13 +149,9 @@ dependencies = [
 name = "crabinary"
 version = "0.1.0"
 dependencies = [
- "generate",
- "instance",
  "libc",
  "platform",
  "receipt",
- "serde",
- "sonic-rs",
 ]
 
 [[package]]
@@ -284,34 +274,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c5e33458103c6ba2dd35ef2532438182a25000ab4651f7ef6fdec1415d3a69e3"
 
 [[package]]
-name = "cranelift-module"
-version = "0.139.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "24d1b19692bd84129a2460636f330793a2e157050cec08cd66285ea32884fb52"
-dependencies = [
- "anyhow",
- "cranelift-codegen",
- "cranelift-control",
- "hashbrown 0.17.2",
-]
-
-[[package]]
-name = "cranelift-object"
-version = "0.139.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a2c0cbf86b524e4f044de92a53ab6d4e0a1b1878b36f5d9aba5d2cfb9adf588e"
-dependencies = [
- "anyhow",
- "cranelift-codegen",
- "cranelift-control",
- "cranelift-module",
- "gimli",
- "log",
- "object",
- "target-lexicon",
-]
-
-[[package]]
 name = "cranelift-srcgen"
 version = "0.139.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -432,12 +394,8 @@ version = "0.1.6"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
- "cranelift-module",
- "cranelift-object",
- "gimli",
  "instance",
  "object",
- "proptest",
  "receipt",
  "target-lexicon",
 ]
