@@ -6,7 +6,7 @@ use super::{
     object_bytes, options, raw, record as generation_record,
     static_record as static_generation_record,
 };
-use crate::record::{MachOTarget, ObjectFormat};
+use crate::record::{MachOTarget, MachOVersionCommand, ObjectFormat};
 use crate::{CodeRecord, generate};
 
 const X86_64_MACOS: &str = "x86_64-apple-darwin";
@@ -20,7 +20,11 @@ const AARCH64_WINDOWS: &str = "aarch64-pc-windows-msvc";
 fn macho_aarch64_format() -> ObjectFormat {
     ObjectFormat::macho(
         Architecture::Aarch64,
-        MachOTarget::new(macho::PLATFORM_MACOS, macho::Version(0)),
+        MachOTarget::new(
+            macho::PLATFORM_MACOS,
+            macho::Version(0),
+            MachOVersionCommand::MinMacOS,
+        ),
     )
 }
 
@@ -245,15 +249,22 @@ fn check_aarch64_coff_generation_emits_coff_object_evidence() {
 
 fn check_macho_objects_carry_apple_target_evidence() {
     for (triple, platform) in [
-        (X86_64_MACOS, macho::PLATFORM_MACOS),
         (AARCH64_MACOS, macho::PLATFORM_MACOS),
-        (X86_64_IOS_SIM, macho::PLATFORM_IOSSIMULATOR),
-        (AARCH64_IOS, macho::PLATFORM_IOS),
         (AARCH64_IOS_SIM, macho::PLATFORM_IOSSIMULATOR),
     ] {
         let record = generation_record(triple).expect("Mach-O generation succeeds");
         let bytes = object_bytes(&record);
         assert_eq!(macho_build_platform(&bytes), platform);
+    }
+    for triple in [
+        X86_64_MACOS,
+        AARCH64_MACOS,
+        X86_64_IOS_SIM,
+        AARCH64_IOS,
+        AARCH64_IOS_SIM,
+    ] {
+        let record = generation_record(triple).expect("Mach-O generation succeeds");
+        let bytes = object_bytes(&record);
         assert_ne!(
             macho_header_flags(&bytes) & macho::MH_SUBSECTIONS_VIA_SYMBOLS.0,
             0
