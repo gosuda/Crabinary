@@ -220,16 +220,19 @@ jobs:
           tar -xJf "$tmp_dir/wasmtime.tar.xz" -C "$tmp_dir" wasmtime-v52.0.1-x86_64-linux/wasmtime
           install -m 0755 "$tmp_dir/wasmtime-v52.0.1-x86_64-linux/wasmtime" "$HOME/.local/bin/wasmtime"
           [ "$(wasmtime --version)" = "wasmtime 52.0.1 (f2806c6e8 2026-12-22)" ]
-      - name: "Install i686 Linux multilib"
+      - name: "Install Linux cross-target toolchains"
         run: |
           set -eu
           sudo apt-get update -qq
           sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends gcc-multilib
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends gcc-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user
           tmp_dir=$(mktemp -d)
           trap 'rm -rf "$tmp_dir"' EXIT
           printf 'int main(void) { return 0; }\n' > "$tmp_dir/probe.c"
-          cc -m32 "$tmp_dir/probe.c" -o "$tmp_dir/probe"
-          "$tmp_dir/probe"
+          cc -m32 "$tmp_dir/probe.c" -o "$tmp_dir/probe-i686"
+          "$tmp_dir/probe-i686"
+          aarch64-linux-gnu-gcc "$tmp_dir/probe.c" -o "$tmp_dir/probe-aarch64"
+          qemu-aarch64 -L /usr/aarch64-linux-gnu "$tmp_dir/probe-aarch64"
       - name: "Restore target cache"
         if: "github.event_name == 'pull_request'"
         uses: "actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9" # v6.1.0
@@ -312,16 +315,25 @@ jobs:
           exec wasmtime run "$@"
           EOF
           chmod +x "$fixture/run-wasi"
+          cat > "$fixture/run-aarch64" <<'EOF'
+          #!/bin/sh
+          if [ -n "${CRAB_AARCH64_RUNNER_PROOF:-}" ]; then
+            printf '%s\n' "$1" > "$CRAB_AARCH64_RUNNER_PROOF"
+          fi
+          exec qemu-aarch64 -L /usr/aarch64-linux-gnu "$@"
+          EOF
+          chmod +x "$fixture/run-aarch64"
           for target in wasm32-wasip1 wasm32-wasip2 wasm32-wasip3; do
             printf '[target.%s]\nrunner = "%s/run-wasi"\n\n' "$target" "$fixture"
           done > "$fixture/.cargo/config.toml"
+          printf '[target.aarch64-unknown-linux-gnu]\nlinker = "aarch64-linux-gnu-gcc"\nrunner = "%s/run-aarch64"\n\n' "$fixture" >> "$fixture/.cargo/config.toml"
           cd "$fixture"
           artifacts="$fixture/artifacts"
-          assert_i686_executable() {
+          assert_elf_executable() {
             [ -x "$1" ] || return 1
             [ "$(od -An -tx1 -N4 "$1" | tr -d ' \n')" = "7f454c46" ] || return 1
-            [ "$(od -An -tx1 -j4 -N1 "$1" | tr -d ' \n')" = "01" ] || return 1
-            [ "$(od -An -tx1 -j18 -N2 "$1" | tr -d ' \n')" = "0300" ]
+            [ "$(od -An -tx1 -j4 -N1 "$1" | tr -d ' \n')" = "$2" ] || return 1
+            [ "$(od -An -tx1 -j18 -N2 "$1" | tr -d ' \n')" = "$3" ]
           }
           for target in $COMPILATION_TARGETS; do
             echo "crab check $target"
@@ -359,7 +371,7 @@ jobs:
           echo "crab build i686-unknown-linux-gnu"
           env CARGO="$sysroot/bin/cargo" "$repo/scripts/offline" "$repo/target/debug/crab" build --target i686-unknown-linux-gnu
           i686_executable=target/i686-unknown-linux-gnu/debug/crossprobe
-          assert_i686_executable "$i686_executable" || { echo "failed: invalid i686 Linux target executable" >&2; exit 1; }
+          assert_elf_executable "$i686_executable" 01 0300 || { echo "failed: invalid i686 Linux target executable" >&2; exit 1; }
           rm -rf target/i686-unknown-linux-gnu
           echo "crab run i686-unknown-linux-gnu"
           i686_output="$fixture/i686-run-output"
@@ -371,7 +383,27 @@ jobs:
             exit 1
           fi
           grep -q '^ok$' "$i686_output" || { echo "failed: i686 Linux target run output" >&2; exit 1; }
-          assert_i686_executable "$i686_executable" || { echo "failed: no i686 Linux target executable" >&2; exit 1; }
+          assert_elf_executable "$i686_executable" 01 0300 || { echo "failed: no i686 Linux target executable" >&2; exit 1; }
+          echo "crab build aarch64-unknown-linux-gnu"
+          env CARGO="$sysroot/bin/cargo" "$repo/scripts/offline" "$repo/target/debug/crab" build --target aarch64-unknown-linux-gnu
+          aarch64_executable=target/aarch64-unknown-linux-gnu/debug/crossprobe
+          assert_elf_executable "$aarch64_executable" 02 b700 || { echo "failed: invalid AArch64 Linux target executable" >&2; exit 1; }
+          rm -rf target/aarch64-unknown-linux-gnu
+          echo "crab run aarch64-unknown-linux-gnu"
+          aarch64_output="$fixture/aarch64-run-output"
+          aarch64_proof="$fixture/aarch64-runner-proof"
+          rm -f "$aarch64_proof"
+          if env CARGO="$sysroot/bin/cargo" CRAB_AARCH64_RUNNER_PROOF="$aarch64_proof" "$repo/scripts/offline" "$repo/target/debug/crab" run --target aarch64-unknown-linux-gnu >"$aarch64_output" 2>&1; then
+            cat "$aarch64_output"
+          else
+            cat "$aarch64_output" >&2
+            echo "failed: AArch64 Linux target run" >&2
+            exit 1
+          fi
+          grep -q '^ok$' "$aarch64_output" || { echo "failed: AArch64 Linux target run output" >&2; exit 1; }
+          assert_elf_executable "$aarch64_executable" 02 b700 || { echo "failed: no AArch64 Linux target executable" >&2; exit 1; }
+          [ -s "$aarch64_proof" ] || { echo "failed: AArch64 runner did not start" >&2; exit 1; }
+          [ "$(cat "$aarch64_proof")" = "target/aarch64-unknown-linux-gnu/debug/crossprobe" ] || { echo "failed: AArch64 runner target artifact" >&2; exit 1; }
           for target in wasm32-wasip1 wasm32-wasip2 wasm32-wasip3; do
             echo "crab run $target"
             wasi_output="$fixture/wasi-run-output-$target"
