@@ -106,9 +106,8 @@ impl<'tcx> Projection<'tcx> {
                     false,
                 )))
             }
-            MirTerminatorKind::Yield { .. } | MirTerminatorKind::CoroutineDrop => {
-                Err(ProjectError::Unsupported("coroutine"))
-            }
+            MirTerminatorKind::Yield { .. } => Err(ProjectError::Unsupported("coroutine-yield")),
+            MirTerminatorKind::CoroutineDrop => Err(ProjectError::Unsupported("coroutine-drop")),
             MirTerminatorKind::TailCall { .. } => Err(ProjectError::Unsupported("tail-call")),
             MirTerminatorKind::InlineAsm { .. } => Err(ProjectError::Unsupported("inline-asm")),
             _ => Err(ProjectError::Unsupported("MIR terminator")),

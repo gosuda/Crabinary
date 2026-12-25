@@ -17,6 +17,7 @@ mod assert;
 mod call;
 mod callee;
 mod coercion;
+mod coroutine;
 mod dispatch;
 mod drop_term;
 mod place;
@@ -139,37 +140,43 @@ impl<'tcx> Projection<'tcx> {
         if !context.live {
             return self.unreachable_block(tables, block);
         }
-        let mut statements: Vec<Statement> = block
-            .statements
-            .iter()
-            .map(|statement| self.statement(tables, body, statement))
-            .collect::<Result<Vec<_>, _>>()?
-            .into_iter()
-            .flatten()
-            .collect();
+        let mut statements = Vec::with_capacity(block.statements.len());
+        for statement in &block.statements {
+            self.push_statement(tables, body, statement, &mut statements)?;
+        }
         let terminator = block
             .terminator
             .as_ref()
             .ok_or(ProjectError::Unsupported("missing MIR terminator"))?;
         context.cleanup = block.is_cleanup;
-        let (prefix, terminator) = match &terminator.kind {
-            MirTerminatorKind::Drop { .. } => {
-                self.drop_terminator(tables, body, terminator, context)?
-            }
-            MirTerminatorKind::Call { .. } => {
-                self.call_terminator(tables, body, terminator, context)?
-            }
-            _ => (
-                Vec::new(),
-                self.terminator(tables, body, terminator, context)?,
-            ),
-        };
+        let (prefix, terminator) = self.block_terminator(tables, body, terminator, context)?;
         statements.extend(prefix);
         Ok(Block {
             statements,
             terminator,
             cleanup: block.is_cleanup,
         })
+    }
+
+    fn block_terminator(
+        &mut self,
+        tables: &mut super::Tables,
+        body: &MirBody<'tcx>,
+        terminator: &MirTerminator<'tcx>,
+        context: &mut BlockContext<'_>,
+    ) -> Result<(Vec<Statement>, Terminator), ProjectError> {
+        match &terminator.kind {
+            MirTerminatorKind::Drop { .. } => {
+                self.drop_terminator(tables, body, terminator, context)
+            }
+            MirTerminatorKind::Call { .. } => {
+                self.call_terminator(tables, body, terminator, context)
+            }
+            _ => Ok((
+                Vec::new(),
+                self.terminator(tables, body, terminator, context)?,
+            )),
+        }
     }
 
     pub(super) fn source_loc(

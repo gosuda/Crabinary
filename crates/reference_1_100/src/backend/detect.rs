@@ -80,7 +80,7 @@ pub(super) fn reference(tcx: TyCtxt<'_>, args: &[String], fns: CallbackFns) -> b
         let Ok((body, abis)) = verify(raw, &pin) else {
             return stop_for(fns, &capability_for_generate_construct("unknown"), &sources);
         };
-        required.extend(required_capabilities(&options, &[body], &[abis]));
+        required.extend(required_capabilities(&options, &[(body, abis)]));
     }
     for capability in required {
         match ask(fns, &capability, &sources) {

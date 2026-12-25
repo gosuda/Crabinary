@@ -280,12 +280,6 @@ impl<'tcx> Projection<'tcx> {
         kind: &AggregateKind<'tcx>,
         fields: &[MirOperand<'tcx>],
     ) -> Result<Rvalue, ProjectError> {
-        if matches!(
-            kind,
-            AggregateKind::Coroutine(_, _) | AggregateKind::CoroutineClosure(_, _)
-        ) {
-            return Err(ProjectError::Unsupported("coroutine"));
-        }
         if let AggregateKind::RawPtr(_, _) = kind {
             return self.raw_pointer_rvalue(tables, body, fields);
         }

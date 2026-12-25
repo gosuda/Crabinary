@@ -245,11 +245,6 @@ fn block_capabilities(block: &Block, required: &mut BTreeSet<Capability>) {
 /// The capabilities one body requires: `core` for its code, plus the named
 /// capability of each construct the body table maps elsewhere.
 fn body_capabilities(body: &Body, required: &mut BTreeSet<Capability>) {
-    for layout in &body.layouts.0 {
-        if repr_is_i128(&layout.repr) {
-            required.insert(capability_for_generate_construct("abi-i128"));
-        }
-    }
     add_static_capability(body, required);
     let Some(code) = body.code() else {
         return;
@@ -261,13 +256,23 @@ fn body_capabilities(body: &Body, required: &mut BTreeSet<Capability>) {
 }
 
 /// Add the capabilities the ABI records require.
-fn abi_capabilities(records: &[AbiRecord], required: &mut BTreeSet<Capability>) {
+fn abi_capabilities(body: &Body, records: &[AbiRecord], required: &mut BTreeSet<Capability>) {
     for record in records {
         if record.variadic {
             required.insert(capability_for_generate_construct("c-variadic-call"));
         }
         if record.can_unwind {
             add_unwind_capability(required);
+        }
+    }
+    for arg in records
+        .iter()
+        .flat_map(|record| record.args.iter().chain(std::iter::once(&record.ret)))
+    {
+        if let Some(layout) = body.layouts.get(arg.layout)
+            && repr_is_i128(&layout.repr)
+        {
+            required.insert(capability_for_generate_construct("abi-i128"));
         }
     }
 }
@@ -277,8 +282,7 @@ fn abi_capabilities(records: &[AbiRecord], required: &mut BTreeSet<Capability>) 
 #[must_use]
 pub fn required_capabilities(
     options: &SessionOptions,
-    bodies: &[InstanceBody],
-    abis: &[AbiRecords],
+    pairs: &[(InstanceBody, AbiRecords)],
 ) -> Vec<Capability> {
     let mut required = BTreeSet::new();
     if !options.needs_codegen {
@@ -296,11 +300,9 @@ pub fn required_capabilities(
     if options.debug_vars {
         required.insert(generate_debug_vars_capability(opt_level_of(&options.args)));
     }
-    for body in bodies {
+    for (body, records) in pairs {
         body_capabilities(body.body(), &mut required);
-    }
-    for records in abis {
-        abi_capabilities(&records.0, &mut required);
+        abi_capabilities(body.body(), &records.0, &mut required);
     }
     required.into_iter().collect()
 }
@@ -313,12 +315,11 @@ pub fn required_capabilities(
 pub fn check_grants(
     unit_key: UnitKey,
     options: &SessionOptions,
-    bodies: &[InstanceBody],
-    abis: &[AbiRecords],
+    pairs: &[(InstanceBody, AbiRecords)],
     sources: Vec<(PathBuf, Digest)>,
     granted: &BTreeSet<Capability>,
 ) -> Result<Vec<Capability>, CapabilityMiss> {
-    let required = required_capabilities(options, bodies, abis);
+    let required = required_capabilities(options, pairs);
     for capability in &required {
         if !granted.contains(capability) {
             return Err(CapabilityMiss::new(unit_key, capability.clone(), sources));

@@ -83,7 +83,7 @@ pub(super) fn product_module(
     let Ok((body, abis)) = verify(raw, &context.pin) else {
         raise_miss(context.fns, "generate.unknown", &sources);
     };
-    let required = crate::detect::required_capabilities(&context.options, &[body], &[abis]);
+    let required = crate::detect::required_capabilities(&context.options, &[(body, abis)]);
     let request = encode_generate_request(&required, context.generated, &bytes);
     let Ok(object) = invoke_callback(context.fns.generate, &request) else {
         raise_miss(context.fns, "generate.unknown", &sources);
