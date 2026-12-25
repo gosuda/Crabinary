@@ -301,21 +301,17 @@ jobs:
         timeout-minutes: 4
         run: |
           set -eu
-          ndk_root="$HOME/.cache/crabinary-android-ndk"
+          ndk_root="$RUNNER_TEMP/crabinary-android-ndk"
           ndk_home="$ndk_root/android-ndk-r28"
           ndk_bin="$ndk_home/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          complete="$ndk_home/.crabinary-complete"
-          if [ ! -f "$complete" ]; then
-            archive=$(mktemp)
-            trap 'rm -f "$archive"' EXIT
-            curl -fL --retry 2 -o "$archive" "https://dl.google.com/android/repository/android-ndk-r28-linux.zip"
-            printf '%s  %s\n' a186b67e8810cb949514925e4f7a2255548fb55f5e9b0824a6430d012c1b695b "$archive" | sha256sum -c -
-            printf '%s  %s\n' 894f469c5192a116d21f412de27966140a530ebc "$archive" | sha1sum -c -
-            rm -rf "$ndk_home"
-            mkdir -p "$ndk_root"
-            unzip -q "$archive" -d "$ndk_root"
-            touch "$complete"
-          fi
+          archive=$(mktemp)
+          trap 'rm -f "$archive"' EXIT
+          rm -rf "$ndk_root"
+          mkdir -p "$ndk_root"
+          curl -fL --retry 2 -o "$archive" "https://dl.google.com/android/repository/android-ndk-r28-linux.zip"
+          printf '%s  %s\n' a186b67e8810cb949514925e4f7a2255548fb55f5e9b0824a6430d012c1b695b "$archive" | sha256sum -c -
+          printf '%s  %s\n' 894f469c5192a116d21f412de27966140a530ebc "$archive" | sha1sum -c -
+          unzip -q "$archive" -d "$ndk_root"
           for linker in \
             aarch64-linux-android21-clang \
             armv7a-linux-androideabi21-clang \
