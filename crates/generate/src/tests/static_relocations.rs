@@ -1,10 +1,13 @@
+use instance::body::{Symbol, SymbolId, SymbolKind};
+use instance::constant::{AllocId, Allocation, RelocTarget, Relocation};
+use instance::record::RawInstance;
+use instance::verify::verify;
 use object::read::{ObjectSection, ObjectSymbol as _, RelocationFlags, RelocationTarget};
 use object::{Object, elf, macho, pe};
+use receipt::capability::Capability;
 
-use super::{
-    nested_allocation_relocation_record, object_bytes, static_allocation_relocation_record,
-    static_relocation_record,
-};
+use super::{object_bytes, options, static_raw};
+use crate::{CodeRecord, generate};
 
 const X86_64_LINUX: &str = "x86_64-unknown-linux-gnu";
 const AARCH64_LINUX: &str = "aarch64-unknown-linux-gnu";
@@ -12,6 +15,81 @@ const X86_64_MACOS: &str = "x86_64-apple-darwin";
 const AARCH64_MACOS: &str = "aarch64-apple-darwin";
 const X86_64_WINDOWS: &str = "x86_64-pc-windows-msvc";
 const AARCH64_WINDOWS: &str = "aarch64-pc-windows-msvc";
+
+fn static_relocation_raw(triple: &str) -> RawInstance {
+    let mut raw = static_raw(triple);
+    raw.body.allocations[0] = Allocation {
+        bytes: vec![0; 8],
+        align: 8,
+        mutable: false,
+        relocations: vec![Relocation {
+            offset: 0,
+            target: RelocTarget::Symbol(SymbolId(0)),
+            addend: 3,
+        }],
+    };
+    raw.body.symbols = vec![Symbol {
+        name: "callee".to_owned(),
+        kind: SymbolKind::Function,
+        weak: false,
+    }];
+    raw
+}
+
+fn static_allocation_relocation_raw(triple: &str) -> RawInstance {
+    let mut raw = static_raw(triple);
+    raw.body.allocations = vec![
+        Allocation {
+            bytes: vec![0; 8],
+            align: 8,
+            mutable: false,
+            relocations: vec![Relocation {
+                offset: 0,
+                target: RelocTarget::Alloc(AllocId(1)),
+                addend: 3,
+            }],
+        },
+        Allocation {
+            bytes: vec![9, 8, 7, 6],
+            align: 4,
+            mutable: false,
+            relocations: Vec::new(),
+        },
+    ];
+    raw
+}
+
+fn nested_allocation_relocation_raw(triple: &str) -> RawInstance {
+    let mut raw = static_allocation_relocation_raw(triple);
+    raw.body.allocations[1].bytes.resize(8, 0);
+    raw.body.allocations[1].relocations = vec![Relocation {
+        offset: 0,
+        target: RelocTarget::Alloc(AllocId(1)),
+        addend: 0,
+    }];
+    raw
+}
+
+fn nested_allocation_relocation_record(triple: &str) -> Result<CodeRecord, Capability> {
+    let raw = nested_allocation_relocation_raw(triple);
+    let pin = raw.pin;
+    let (body, abis) = verify(raw, &pin).expect("the nested allocation relocation verifies");
+    generate(body, abis, options())
+}
+
+fn static_allocation_relocation_record(triple: &str) -> Result<CodeRecord, Capability> {
+    let raw = static_allocation_relocation_raw(triple);
+    let pin = raw.pin;
+    let (body, abis) = verify(raw, &pin).expect("the allocation-relocated static verifies");
+    generate(body, abis, options())
+}
+
+fn static_relocation_record(triple: &str) -> Result<CodeRecord, Capability> {
+    let raw = static_relocation_raw(triple);
+    let pin = raw.pin;
+    let (body, abis) = verify(raw, &pin).expect("the relocated static instance verifies");
+    generate(body, abis, options())
+}
 
 fn first_relocation(bytes: &[u8], section_name: &str) -> object::read::Relocation {
     let object = object::File::parse(bytes).expect("the emitted bytes parse as an object");
@@ -192,9 +270,20 @@ fn check_leaf_allocation_relocations_stay_in_target_sections() {
         .filter(|section| section.name() == Ok(".rdata"))
         .map(|section| section.index())
         .collect::<Vec<_>>();
-    let target = relocation_defined_section(&bytes, &relocation);
+    target_in_candidates(
+        &candidates,
+        relocation_defined_section(&bytes, &relocation),
+        &bytes,
+    );
+}
+
+fn target_in_candidates(
+    candidates: &[object::read::SectionIndex],
+    target: object::read::SectionIndex,
+    bytes: &[u8],
+) {
     assert!(candidates.contains(&target));
-    assert_eq!(section_bytes(&bytes, target), [9, 8, 7, 6]);
+    assert_eq!(section_bytes(bytes, target), [9, 8, 7, 6]);
 }
 
 #[test]
