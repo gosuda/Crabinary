@@ -53,7 +53,7 @@ pub(super) fn record_build(
 /// The replay outcome for a unit, refused if recording missed it.
 pub(super) fn refused(unit: &str, output: &Output) -> Outcome {
     let detail = missed(output).map_or_else(
-        || output.status.to_string(),
+        || last_line(&output.stderr).unwrap_or_else(|| output.status.to_string()),
         |capability| format!("miss {}", String::from(capability)),
     );
     outcome(
@@ -61,4 +61,21 @@ pub(super) fn refused(unit: &str, output: &Output) -> Outcome {
         Lane::ProductCode,
         format!("{unit}: {detail}"),
     )
+}
+
+fn last_line(stderr: &[u8]) -> Option<String> {
+    for line in String::from_utf8_lossy(stderr).lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        return Some(
+            trimmed
+                .char_indices()
+                .take_while(|(index, _)| *index < 200)
+                .map(|(_, character)| character)
+                .collect(),
+        );
+    }
+    None
 }
