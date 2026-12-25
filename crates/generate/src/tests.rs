@@ -3,7 +3,7 @@ use instance::body::{
     Body, BodyKind, Code, Linkage, StaticData, Symbol, SymbolId, SymbolKind, TargetDescriptor,
     Visibility,
 };
-use instance::constant::{AllocId, Allocation};
+use instance::constant::{AllocId, Allocation, RelocTarget, Relocation};
 use instance::key::{OptLevel, Options};
 use instance::layout::{Fields, Layout, LayoutId, LayoutTable, Repr, Scalar, Variants};
 use instance::mir::{Block, BlockId, LocalId, Place, SourceLoc};
@@ -20,6 +20,7 @@ mod calling_conventions;
 mod frame_pointers;
 mod object_formats;
 mod probestack;
+mod static_relocations;
 mod target_cpu;
 
 use crate::{CodeRecord, generate};
@@ -186,6 +187,33 @@ fn static_raw(triple: &str) -> RawInstance {
         body,
         abis: AbiRecords::default(),
     }
+}
+
+fn static_relocation_raw(triple: &str) -> RawInstance {
+    let mut raw = static_raw(triple);
+    raw.body.allocations[0] = Allocation {
+        bytes: vec![0; 8],
+        align: 8,
+        mutable: false,
+        relocations: vec![Relocation {
+            offset: 0,
+            target: RelocTarget::Symbol(SymbolId(0)),
+            addend: 3,
+        }],
+    };
+    raw.body.symbols = vec![Symbol {
+        name: "callee".to_owned(),
+        kind: SymbolKind::Function,
+        weak: false,
+    }];
+    raw
+}
+
+fn static_relocation_record(triple: &str) -> Result<CodeRecord, receipt::capability::Capability> {
+    let raw = static_relocation_raw(triple);
+    let pin = raw.pin;
+    let (body, abis) = verify(raw, &pin).expect("the relocated static instance verifies");
+    generate(body, abis, options())
 }
 
 fn static_record(triple: &str) -> Result<CodeRecord, receipt::capability::Capability> {

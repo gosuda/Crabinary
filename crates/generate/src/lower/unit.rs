@@ -3,7 +3,10 @@
 use cranelift_codegen::binemit::Reloc;
 use cranelift_codegen::ir::{ExternalName, Function};
 use cranelift_codegen::{CompiledCode, MachReloc, RelocTarget};
-use instance::body::{Body, Linkage, StaticData, SymbolId, Visibility};
+use instance::body::{
+    Body, Linkage, StaticData, Symbol, SymbolId, SymbolKind as BodySymbolKind, Visibility,
+};
+use instance::constant::RelocTarget as ConstantRelocTarget;
 use receipt::capability::capability_for_generate_construct;
 
 use super::{Lowered, unsupported};
@@ -31,7 +34,7 @@ fn linkage_of(body: &Body) -> SymbolLinkage {
 
 /// The code record of a static body from its allocation.
 ///
-/// A static with relocations and a thread-local static have no lowering yet.
+/// Relocations into other allocations and thread-local statics have no lowering yet.
 pub(super) fn static_record(
     body: &Body,
     data: StaticData,
@@ -41,11 +44,15 @@ pub(super) fn static_record(
         return Err(capability_for_generate_construct("thread-local"));
     }
     let memory = body.allocation(data.alloc).ok_or_else(unsupported)?;
-    if !memory.relocations.is_empty() {
-        return Err(unsupported());
-    }
+    let relocated = !memory.relocations.is_empty();
     let (kind, default_name) = if memory.mutable {
         (SectionKind::Data, ".data")
+    } else if relocated {
+        let name = match format.binary_format() {
+            object::BinaryFormat::Coff => ".rdata",
+            _ => ".data.rel.ro",
+        };
+        (SectionKind::ReadOnlyDataWithRel, name)
     } else {
         (SectionKind::ReadOnlyData, ".rodata")
     };
@@ -55,13 +62,63 @@ pub(super) fn static_record(
         align: memory.align.max(1),
         bytes: memory.bytes.clone(),
     };
-    let symbol = defined_symbol(body, SymbolKind::Data, &section)?;
-    Ok(CodeRecord::new(
-        format,
-        vec![section],
-        vec![symbol],
-        Vec::new(),
-    ))
+    let mut symbols = vec![defined_symbol(body, SymbolKind::Data, &section)?];
+    let relocations = static_relocations(body, memory, &mut symbols)?;
+    Ok(CodeRecord::new(format, vec![section], symbols, relocations))
+}
+
+fn static_relocations(
+    body: &Body,
+    memory: &instance::constant::Allocation,
+    symbols: &mut Vec<SymbolRecord>,
+) -> Lowered<Vec<RelocationRecord>> {
+    memory
+        .relocations
+        .iter()
+        .map(|relocation| static_relocation(body, relocation, symbols))
+        .collect()
+}
+
+fn static_relocation(
+    body: &Body,
+    relocation: &instance::constant::Relocation,
+    symbols: &mut Vec<SymbolRecord>,
+) -> Lowered<RelocationRecord> {
+    let ConstantRelocTarget::Symbol(id) = relocation.target else {
+        return Err(unsupported());
+    };
+    let referenced = body.symbol_ref(id).ok_or_else(unsupported)?;
+    let symbol = imported_symbol_index(symbols, referenced)?;
+    Ok(RelocationRecord {
+        section: 0,
+        offset: relocation.offset,
+        symbol,
+        kind: RelocKind::Abs8,
+        addend: relocation.addend,
+    })
+}
+
+fn imported_symbol_index(symbols: &mut Vec<SymbolRecord>, referenced: &Symbol) -> Lowered<usize> {
+    if let Some(index) = symbols
+        .iter()
+        .position(|symbol| symbol.name == referenced.name)
+    {
+        return Ok(index);
+    }
+    let kind = match referenced.kind {
+        BodySymbolKind::Function => SymbolKind::Function,
+        BodySymbolKind::Data => SymbolKind::Data,
+        BodySymbolKind::ThreadLocal => return Err(unsupported()),
+    };
+    symbols.push(SymbolRecord {
+        name: referenced.name.clone(),
+        kind,
+        linkage: SymbolLinkage::Import,
+        section: None,
+        offset: 0,
+        size: 0,
+    });
+    Ok(symbols.len() - 1)
 }
 
 /// The code record of a compiled function.
