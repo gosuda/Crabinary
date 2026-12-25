@@ -60,7 +60,7 @@ fn second_code() -> Code {
     }
 }
 
-fn second_raw(triple: &str) -> RawInstance {
+pub(super) fn second_raw(triple: &str) -> RawInstance {
     let direct = direct();
     let body = Body {
         kind: BodyKind::Function(second_code()),

@@ -13,7 +13,7 @@ use super::{Lowered, Lowerer, scalar_type, unsupported};
 
 /// How the integers of an operation are read.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Signedness {
+pub(super) enum Signedness {
     Signed,
     Unsigned,
 }
@@ -208,6 +208,9 @@ impl Lowerer<'_> {
     fn int_to_float(&mut self, value: Value, to: Type, signedness: Signedness) -> Lowered<Value> {
         if !to.is_float() {
             return Err(unsupported());
+        }
+        if self.type_of(value) == types::I128 {
+            return self.i128_to_float(value, to, signedness);
         }
         let wide = self.resize_int(value, types::I64, signedness)?;
         Ok(match signedness {
