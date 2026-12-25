@@ -15,6 +15,7 @@ use object::{Object, elf};
 use receipt::digest::Digest;
 use receipt::keys::Pin;
 
+mod calling_conventions;
 mod object_formats;
 
 use crate::{CodeRecord, generate};

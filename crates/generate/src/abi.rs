@@ -22,11 +22,15 @@ pub(crate) struct CallSignature {
 }
 
 /// Lowers one ABI record.
-pub(crate) fn lower(record: &AbiRecord, layouts: &LayoutTable) -> Lowered<CallSignature> {
+pub(crate) fn lower(
+    record: &AbiRecord,
+    layouts: &LayoutTable,
+    default_call_conv: CallConv,
+) -> Lowered<CallSignature> {
     if record.variadic {
         return Err(capability_for_generate_construct("c-variadic-call"));
     }
-    let mut signature = Signature::new(call_conv(record.convention)?);
+    let mut signature = Signature::new(call_conv(record.convention, default_call_conv)?);
     let mut args = Vec::with_capacity(record.args.len());
     for arg in &record.args {
         let param = register(arg, layouts)?;
@@ -42,12 +46,12 @@ pub(crate) fn lower(record: &AbiRecord, layouts: &LayoutTable) -> Lowered<CallSi
     })
 }
 
-fn call_conv(convention: Convention) -> Lowered<CallConv> {
+fn call_conv(convention: Convention, default: CallConv) -> Lowered<CallConv> {
     match convention {
-        Convention::Rust | Convention::C | Convention::Cold | Convention::SysV64 => {
-            Ok(CallConv::SystemV)
-        }
-        Convention::PreserveNone | Convention::Win64 => Err(unsupported()),
+        Convention::Rust | Convention::C | Convention::Cold => Ok(default),
+        Convention::SysV64 => Ok(CallConv::SystemV),
+        Convention::Win64 => Ok(CallConv::WindowsFastcall),
+        Convention::PreserveNone => Err(unsupported()),
     }
 }
 
