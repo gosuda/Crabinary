@@ -51,18 +51,7 @@ fn run(args: &[OsString]) -> io::Result<u8> {
             Ok(0)
         }
         cli::Invocation::Doctor => doctor(pin),
-        cli::Invocation::Cargo => {
-            let explicit = cargo::explicit_compilation_target(args);
-            if let Some(target) = explicit
-                .as_deref()
-                .filter(|target| !cargo::matrix_row(target))
-            {
-                return foreign_target(pin, args, target);
-            }
-            let target = explicit.unwrap_or_else(|| platform::host::HOST_TRIPLE.to_owned());
-            let policy = policy_snapshot(pin, &target);
-            cargo::run(args, policy.as_deref())
-        }
+        cli::Invocation::Cargo => cargo_invocation(pin, args),
         cli::Invocation::Refuse(refusal) => {
             receipt_line(&refusal.command, &args[refusal.words..], pin).map(|line| {
                 eprint!("{}{line}", refusal.diagnostic());
@@ -70,6 +59,27 @@ fn run(args: &[OsString]) -> io::Result<u8> {
             })
         }
     }
+}
+
+/// Runs a Cargo command after validating every requested compilation target.
+fn cargo_invocation(pin: Pin, args: &[OsString]) -> io::Result<u8> {
+    let environment_target = cargo::cargo_build_target();
+    let requested = cargo::requested_compilation_targets(args, environment_target.as_deref())?;
+    if let Some(target) = requested.iter().find(|target| !cargo::matrix_row(target)) {
+        return foreign_target(pin, args, target);
+    }
+    let targets = if requested.is_empty() {
+        vec![platform::host::HOST_TRIPLE.to_owned()]
+    } else {
+        requested
+    };
+    if let Some(target) = targets.iter().find(|target| {
+        !platform::readiness::target_stdlib_present(&platform::host::pin_directory(), target)
+    }) {
+        return target_standard_library_missing(pin, args, target);
+    }
+    let policy = policy_snapshot(pin, &targets);
+    cargo::run(args, policy.as_deref())
 }
 
 /// The pre-effect refusal of a compilation target outside the D61 matrix.
@@ -84,15 +94,28 @@ fn foreign_target(pin: Pin, args: &[OsString], target: &str) -> io::Result<u8> {
     })
 }
 
+/// The pre-effect typed error of a matrix target without standard-library evidence.
+fn target_standard_library_missing(pin: Pin, args: &[OsString], target: &str) -> io::Result<u8> {
+    let command = args[0].to_string_lossy();
+    receipt_line(&command, &args[1..], pin).map(|line| {
+        eprint!(
+            "crab: TargetPrerequisiteMissing: {} is missing target standard library: install rust-std for {} in the pinned toolchain\n{line}",
+            cli::escaped(target),
+            cli::escaped(target),
+        );
+        101
+    })
+}
+
 /// The expected bindings from the rows that `build.rs` generated.
 fn expected_bindings(
     rows: &[(&str, &str, &str, bool)],
-    target: &str,
+    targets: &[impl AsRef<str>],
 ) -> io::Result<ExpectedBindings> {
     let mut explicit = Vec::new();
     let mut prospective = Vec::new();
     for (capability, row_target, binding, entry) in rows {
-        if *row_target != target {
+        if !targets.iter().any(|target| target.as_ref() == *row_target) {
             continue;
         }
         let capability: Capability = capability.parse().map_err(io::Error::other)?;
@@ -107,8 +130,8 @@ fn expected_bindings(
 }
 
 /// The policy snapshot computed from the live grants, if they parse.
-fn policy_snapshot(pin: Pin, target: &str) -> Option<String> {
-    let expected = expected_bindings(EXPECTED, target).ok()?;
+fn policy_snapshot(pin: Pin, targets: &[String]) -> Option<String> {
+    let expected = expected_bindings(EXPECTED, targets).ok()?;
     let grants = Grant::parse(GRANTS, &pin, &expected).ok()?;
     let authority = platform::fs::authority_directory();
     policy::compute(authority.as_deref(), &grants).ok()
@@ -116,7 +139,8 @@ fn policy_snapshot(pin: Pin, target: &str) -> Option<String> {
 
 /// Runs `doctor`: 0 without a finding, 1 with one (D50).
 fn doctor(pin: Pin) -> io::Result<u8> {
-    let expected = expected_bindings(EXPECTED, BOOTSTRAP_TARGET)?;
+    let bootstrap_target = [BOOTSTRAP_TARGET];
+    let expected = expected_bindings(EXPECTED, &bootstrap_target)?;
     let grants = Grant::parse(GRANTS, &pin, &expected).map_err(io::Error::other)?;
     let table = canonical::from_slice(GRANTS).map_err(io::Error::other)?;
     let authority = platform::fs::authority_directory();
@@ -211,7 +235,7 @@ mod tests {
                 .iter()
                 .map(|row| (row.0.as_str(), row.1, row.2.as_str(), row.3))
                 .collect();
-            let expected = expected_bindings(&rows, target).unwrap();
+            let expected = expected_bindings(&rows, &[target]).unwrap();
             let rows = BTreeMap::from([(capability(), binding.clone())]);
             let table = GrantTable::new(rows).to_vec().unwrap();
             Grant::parse(&table, &pin(), &expected).unwrap().len()
@@ -266,7 +290,7 @@ mod tests {
             .iter()
             .map(|row| (row.0.as_str(), row.1, row.2.as_str(), row.3))
             .collect();
-        let expected = expected_bindings(&rows, BOOTSTRAP_TARGET).unwrap();
+        let expected = expected_bindings(&rows, &[BOOTSTRAP_TARGET]).unwrap();
         assert_eq!(inputs.corpus, Some(digest(r#"{"cases":[]}"#)));
         assert_eq!(
             expected.get(&capability(), BOOTSTRAP_TARGET),
