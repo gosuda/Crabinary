@@ -17,6 +17,7 @@ use receipt::keys::Pin;
 
 mod calling_conventions;
 mod object_formats;
+mod target_cpu;
 
 use crate::{CodeRecord, generate};
 
@@ -40,6 +41,16 @@ fn options() -> Options {
         enable_verifier: true,
         opt_level: OptLevel::None,
         regalloc_checker: false,
+    }
+}
+
+fn cpu_for_triple(triple: &str) -> &'static str {
+    if triple.starts_with("x86_64-apple") {
+        "penryn"
+    } else if triple.starts_with("x86_64") {
+        "x86-64"
+    } else {
+        "generic"
     }
 }
 
@@ -128,7 +139,7 @@ fn raw(triple: &str, pic: bool) -> RawInstance {
         files: vec!["src/lib.rs".to_owned()],
         target: TargetDescriptor {
             triple: triple.to_owned(),
-            cpu: "generic".to_owned(),
+            cpu: cpu_for_triple(triple).to_owned(),
             features: Vec::new(),
             pic,
         },
@@ -162,7 +173,7 @@ fn static_raw(triple: &str) -> RawInstance {
         files: Vec::new(),
         target: TargetDescriptor {
             triple: triple.to_owned(),
-            cpu: "generic".to_owned(),
+            cpu: cpu_for_triple(triple).to_owned(),
             features: Vec::new(),
             pic: true,
         },

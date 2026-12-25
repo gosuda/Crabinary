@@ -4,17 +4,15 @@
 //! `generate.unknown` (D45). Calls are lowered only when they cannot unwind,
 //! because no unwind rows are written.
 
+mod target_isa;
 mod terminator;
 mod unit;
 mod value;
 
-use std::sync::Arc;
-
 use cranelift_codegen::Context;
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::{Block, Function, InstBuilder, Type, UserFuncName, types};
-use cranelift_codegen::isa::{self, TargetIsa};
-use cranelift_codegen::settings::{self, Configurable};
+use cranelift_codegen::isa::TargetIsa;
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use instance::abi::AbiRecords;
 use instance::body::{Body, BodyKind, Code};
@@ -86,7 +84,7 @@ pub(crate) fn generate(
     match &body.kind {
         BodyKind::Static(data) => unit::static_record(&body, *data, target.format),
         BodyKind::Function(code) | BodyKind::Shim(code) => {
-            let isa = target_isa(&body, &target.triple, options)?;
+            let isa = target_isa::build(&body, &target.triple, options)?;
             compile(&body, code, abis, &*isa, target.format)
         }
     }
@@ -234,23 +232,6 @@ fn apple_version(deployment: Option<DeploymentTarget>) -> macho::Version {
     deployment.map_or(macho::Version(0), |version| {
         macho::Version::new(version.major, version.minor, version.patch)
     })
-}
-
-fn target_isa(body: &Body, triple: &Triple, options: Options) -> Lowered<Arc<dyn TargetIsa>> {
-    let mut flags = settings::builder();
-    let values = [
-        ("opt_level", options.opt_level.name().to_string()),
-        ("enable_verifier", options.enable_verifier.to_string()),
-        ("regalloc_checker", options.regalloc_checker.to_string()),
-        ("is_pic", body.target.pic.to_string()),
-    ];
-    for (name, value) in values {
-        flags.set(name, &value).map_err(|_| unsupported())?;
-    }
-    isa::lookup(triple.clone())
-        .map_err(|_| unsupported())?
-        .finish(settings::Flags::new(flags))
-        .map_err(|_| unsupported())
 }
 
 fn compile(
