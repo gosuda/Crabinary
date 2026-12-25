@@ -5,6 +5,7 @@
 //! because no unwind rows are written.
 
 mod apple;
+mod arithmetic;
 mod compiler_rt;
 mod target_isa;
 mod terminator;

@@ -5,10 +5,8 @@ use instance::mir::{CastKind, Operand, Rvalue, Statement, StatementKind};
 use instance::record::RawInstance;
 use instance::terminator::TerminatorKind;
 use instance::verify::verify;
-use object::read::{ObjectSection, RelocationTarget};
-use object::{Object, ObjectSymbol as _};
 
-use super::i128_abi::{has_sequence, position, second_raw, text_bytes};
+use super::i128_abi::{has_sequence, position, relocation_names, second_raw, text_bytes};
 use super::{LOC, block, object_bytes, options, place};
 use crate::{CodeRecord, generate};
 
@@ -101,25 +99,6 @@ fn cast_record(
     let pin = raw.pin;
     let (body, abis) = verify(raw, &pin).expect("the i128 cast instance verifies");
     generate(body, abis, options())
-}
-
-fn relocation_names(bytes: &[u8]) -> Vec<String> {
-    let object = object::File::parse(bytes).expect("the i128 cast object parses");
-    object
-        .sections()
-        .flat_map(|section| section.relocations())
-        .map(|(_, relocation)| {
-            let RelocationTarget::Symbol(index) = relocation.target() else {
-                panic!("the i128 conversion relocation targets a symbol");
-            };
-            object
-                .symbol_by_index(index)
-                .expect("the conversion target symbol parses")
-                .name()
-                .expect("the conversion target symbol has a name")
-                .to_owned()
-        })
-        .collect()
 }
 
 fn check_cast(triple: &str, signed: bool, float_bits: u16, base_symbol: &str) {
