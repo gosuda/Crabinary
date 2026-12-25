@@ -91,6 +91,30 @@ fn unrolled_copy(
     Ok(())
 }
 
+fn pointee_element_size(lowerer: &Lowerer<'_>, ptr_operand: &Operand) -> Lowered<u64> {
+    let src_id = lowerer.operand_layout(ptr_operand)?;
+    let pointee_id = lowerer.layout_of(src_id)?.pointee.ok_or_else(unsupported)?;
+    Ok(lowerer.layout_of(pointee_id)?.size)
+}
+
+fn count_as_i64(lowerer: &mut Lowerer<'_>, count: &Operand) -> Lowered<Value> {
+    let raw = lowerer.operand(count)?;
+    let sign = lowerer.operand_signedness(count)?;
+    lowerer.resize_int(raw, types::I64, sign)
+}
+
+fn scaled_byte_total(
+    lowerer: &mut Lowerer<'_>,
+    count_val: Value,
+    elem_size: u64,
+) -> Lowered<Value> {
+    if elem_size == 1 {
+        return Ok(count_val);
+    }
+    let scale = place::iconst_u64(lowerer, elem_size)?;
+    Ok(lowerer.builder.ins().imul(count_val, scale))
+}
+
 /// Lowers `StatementKind::CopyNonOverlapping`.
 pub(super) fn copy_non_overlapping(
     lowerer: &mut Lowerer<'_>,
@@ -98,23 +122,14 @@ pub(super) fn copy_non_overlapping(
     destination: &Operand,
     count: &Operand,
 ) -> Lowered<()> {
-    let src_id = lowerer.operand_layout(source)?;
-    let pointee_id = lowerer.layout_of(src_id)?.pointee.ok_or_else(unsupported)?;
-    let elem_size = lowerer.layout_of(pointee_id)?.size;
+    let elem_size = pointee_element_size(lowerer, source)?;
     let source_addr = lowerer.typed_operand(source, types::I64)?;
     let dest_addr = lowerer.typed_operand(destination, types::I64)?;
-    let count_raw = lowerer.operand(count)?;
-    let count_sign = lowerer.operand_signedness(count)?;
-    let count_val = lowerer.resize_int(count_raw, types::I64, count_sign)?;
+    let count_val = count_as_i64(lowerer, count)?;
     if elem_size == 0 {
         return Ok(());
     }
-    let total = if elem_size == 1 {
-        count_val
-    } else {
-        let scale = place::iconst_u64(lowerer, elem_size)?;
-        lowerer.builder.ins().imul(count_val, scale)
-    };
+    let total = scaled_byte_total(lowerer, count_val, elem_size)?;
     emit_copy_loop(lowerer, source_addr, dest_addr, total)
 }
 
@@ -183,6 +198,15 @@ fn emit_chunk_loop(lowerer: &mut Lowerer<'_>, spec: CopyChunkLoop) -> Lowered<Bl
     Ok(exit)
 }
 
+fn array_element_info(lowerer: &Lowerer<'_>, dest_id: LayoutId) -> Lowered<(LayoutId, u64, u64, u64)> {
+    let dest_layout = lowerer.layout_of(dest_id)?;
+    let Fields::Array { element, stride, .. } = dest_layout.fields else {
+        return Err(unsupported());
+    };
+    let elem_layout = lowerer.layout_of(element)?;
+    Ok((element, elem_layout.size, elem_layout.align, stride))
+}
+
 /// Lowers `Rvalue::Repeat { value, count }` into `dest_addr`.
 pub(super) fn lower_repeat(
     lowerer: &mut Lowerer<'_>,
@@ -191,18 +215,7 @@ pub(super) fn lower_repeat(
     value: &Operand,
     count: u64,
 ) -> Lowered<()> {
-    let dest_layout = lowerer.layout_of(dest_id)?;
-    let Fields::Array {
-        element,
-        stride,
-        ..
-    } = dest_layout.fields
-    else {
-        return Err(unsupported());
-    };
-    let elem_layout = lowerer.layout_of(element)?;
-    let elem_size = elem_layout.size;
-    let elem_align = elem_layout.align;
+    let (element, elem_size, elem_align, stride) = array_element_info(lowerer, dest_id)?;
     if count == 0 || elem_size == 0 {
         return Ok(());
     }

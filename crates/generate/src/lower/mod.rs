@@ -1,4 +1,5 @@
 //! Lowering of one B5 instance to Cranelift IR (S1 task 14).
+//!
 //! Unaddressed primitive scalar locals map to SSA variables of their exact
 //! width, while addressed, projected, `ScalarPair` and sized memory locals use
 //! explicit Cranelift stack slots. A construct without a lowering returns the
@@ -108,7 +109,7 @@ pub(crate) fn generate(
     match &body.kind {
         BodyKind::Static(data) => unit::static_record(&body, *data, target.format),
         BodyKind::Function(code) | BodyKind::Shim(code) => {
-            let isa = target_isa::build(&body, &target.triple, options)?;
+            let isa = target_isa::target_isa(&body, target.triple, options)?;
             compile(&body, code, abis, &*isa, target.format)
         }
     }
@@ -164,25 +165,29 @@ pub(super) fn create_stack_slot(
     Ok(builder.create_sized_stack_slot(data))
 }
 
+fn checked_local_layout(body: &Body, id: LayoutId) -> Lowered<&Layout> {
+    let layout = body.layouts.get(id).ok_or_else(unsupported)?;
+    match layout.repr {
+        Repr::Vector { .. } | Repr::Memory(Tail::Slice | Tail::TraitObject) => Err(unsupported()),
+        Repr::Scalar(_) | Repr::ScalarPair(_, _) | Repr::Memory(Tail::Sized) => Ok(layout),
+    }
+}
+
 fn declare_one_local(
     builder: &mut FunctionBuilder<'_>,
     body: &Body,
     id: LayoutId,
     force_stack: bool,
 ) -> Lowered<LocalStorage> {
-    let layout = body.layouts.get(id).ok_or_else(unsupported)?;
-    if matches!(
-        layout.repr,
-        Repr::Vector { .. } | Repr::Memory(Tail::Slice | Tail::TraitObject)
-    ) {
-        return Err(unsupported());
-    }
+    let layout = checked_local_layout(body, id)?;
     let scalar = scalar_type(layout)?;
-    if layout.size == 0 && !force_stack {
-        return Ok(LocalStorage::ZeroSized);
-    }
-    if !force_stack && let Some(ty) = scalar {
-        return Ok(LocalStorage::Var(builder.declare_var(ty)));
+    if !force_stack {
+        if layout.size == 0 {
+            return Ok(LocalStorage::ZeroSized);
+        }
+        if let Some(ty) = scalar {
+            return Ok(LocalStorage::Var(builder.declare_var(ty)));
+        }
     }
     let slot = create_stack_slot(builder, layout.size, layout.align)?;
     Ok(LocalStorage::Slot(slot))

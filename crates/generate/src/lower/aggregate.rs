@@ -34,39 +34,26 @@ pub(super) fn lower_aggregate(
 ) -> Lowered<()> {
     let dest_layout = lowerer.layout_of(dest_id)?;
     if dest_layout.pointee.is_some() {
-        return lower_wide_pointer_aggregate(
-            lowerer,
-            dest,
-            dest_id,
-            operands,
-        );
+        return lower_wide_pointer_aggregate(lowerer, dest, dest_id, operands);
     }
     if let PlaceRef::Var(_) = place::resolve_place(lowerer, dest)? {
-        return lower_scalar_unit_aggregate(
-            lowerer,
-            dest,
-            dest_id,
-            spec,
-            operands,
-        );
+        return lower_scalar_unit_aggregate(lowerer, dest, dest_id, spec, operands);
     }
+    write_memory_aggregate(lowerer, dest, dest_id, spec, operands)
+}
+
+fn write_memory_aggregate(
+    lowerer: &mut Lowerer<'_>,
+    dest: &Place,
+    dest_id: LayoutId,
+    spec: AggregateSpec,
+    operands: &[Operand],
+) -> Lowered<()> {
     let dest_addr = place::expect_memory_place(lowerer, dest)?;
-    let dest_layout = lowerer.layout_of(dest_id)?;
-    let variant_id = variant_layout_id(dest_id, dest_layout, spec.variant)?;
-    write_aggregate_fields(
-        lowerer,
-        dest_addr,
-        variant_id,
-        spec.union_field,
-        operands,
-    )?;
     let dest_layout = lowerer.layout_of(dest_id)?.clone();
-    discriminant::write_discriminant_at(
-        lowerer,
-        dest_addr,
-        &dest_layout,
-        spec.variant,
-    )
+    let variant_id = variant_layout_id(dest_id, &dest_layout, spec.variant)?;
+    write_aggregate_fields(lowerer, dest_addr, variant_id, spec.union_field, operands)?;
+    discriminant::write_discriminant_at(lowerer, dest_addr, &dest_layout, spec.variant)
 }
 
 fn lower_wide_pointer_aggregate(
@@ -102,6 +89,26 @@ fn pointer_data_word(lowerer: &mut Lowerer<'_>, operand: &Operand) -> Lowered<Va
     Err(unsupported())
 }
 
+fn single_unit_discriminant(
+    layout: &Layout,
+    spec: AggregateSpec,
+    operands: &[Operand],
+) -> Lowered<u128> {
+    if spec.union_field.is_some()
+        || !operands.is_empty()
+        || !matches!(layout.fields, Fields::Primitive)
+    {
+        return Err(unsupported());
+    }
+    let Variants::Single { index, discriminant } = layout.variants else {
+        return Err(unsupported());
+    };
+    if index != spec.variant {
+        return Err(unsupported());
+    }
+    Ok(discriminant)
+}
+
 fn lower_scalar_unit_aggregate(
     lowerer: &mut Lowerer<'_>,
     dest: &Place,
@@ -110,22 +117,7 @@ fn lower_scalar_unit_aggregate(
     operands: &[Operand],
 ) -> Lowered<()> {
     let layout = lowerer.layout_of(dest_id)?;
-    if spec.union_field.is_some()
-        || !operands.is_empty()
-        || !matches!(layout.fields, Fields::Primitive)
-    {
-        return Err(unsupported());
-    }
-    let Variants::Single {
-        index,
-        discriminant,
-    } = layout.variants
-    else {
-        return Err(unsupported());
-    };
-    if index != spec.variant {
-        return Err(unsupported());
-    }
+    let discriminant = single_unit_discriminant(layout, spec, operands)?;
     let ty = lowerer.layout_type(dest_id)?;
     let imm = to_i64(mask_bits(discriminant, ty.bytes()))?;
     let val = lowerer.builder.ins().iconst(ty, imm);
@@ -155,34 +147,33 @@ fn write_aggregate_fields(
     let fields = lowerer.layout_of(variant_id)?.fields.clone();
     match (fields, union_field) {
         (Fields::Union(members), Some(index)) => {
-            let idx = usize::try_from(index).map_err(|_| unsupported())?;
-            let member_id = *members.get(idx).ok_or_else(unsupported)?;
-            let [operand] = operands else {
-                return Err(unsupported());
-            };
-            let staged = stage_operand(lowerer, operand, member_id)?;
-            write_staged(lowerer, dest_addr, 0, staged)
+            write_union_field(lowerer, dest_addr, &members, index, operands)
         }
         (Fields::Offsets(members), None) => {
             write_offset_fields(lowerer, dest_addr, &members, operands)
         }
-        (
-            Fields::Array {
-                element,
-                stride,
-                ..
-            },
-            None,
-        ) => write_array_fields(
-            lowerer,
-            dest_addr,
-            element,
-            stride,
-            operands,
-        ),
+        (Fields::Array { element, stride, .. }, None) => {
+            write_array_fields(lowerer, dest_addr, element, stride, operands)
+        }
         (Fields::Primitive, None) if operands.is_empty() => Ok(()),
         _ => Err(unsupported()),
     }
+}
+
+fn write_union_field(
+    lowerer: &mut Lowerer<'_>,
+    dest_addr: Value,
+    members: &[LayoutId],
+    index: u32,
+    operands: &[Operand],
+) -> Lowered<()> {
+    let idx = usize::try_from(index).map_err(|_| unsupported())?;
+    let member_id = *members.get(idx).ok_or_else(unsupported)?;
+    let [operand] = operands else {
+        return Err(unsupported());
+    };
+    let staged = stage_operand(lowerer, operand, member_id)?;
+    write_staged(lowerer, dest_addr, 0, staged)
 }
 
 fn stage_operand(

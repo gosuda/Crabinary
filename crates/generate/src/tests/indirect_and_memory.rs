@@ -64,7 +64,6 @@ fn base_layouts() -> LayoutTable {
 fn compile_checked(
     triple: &str,
     code: Code,
-    layouts: LayoutTable,
     constants: Vec<Constant>,
     abis: Vec<AbiRecord>,
 ) -> Result<CodeRecord, Capability> {
@@ -74,7 +73,7 @@ fn compile_checked(
         linkage: Linkage::External,
         visibility: Visibility::Default,
         section: None,
-        layouts,
+        layouts: base_layouts(),
         constants,
         allocations: Vec::new(),
         symbols: Vec::new(),
@@ -165,40 +164,22 @@ fn has_x86_indirect_call(bytes: &[u8]) -> bool {
 
 fn check_indirect_call_emits_register_call_without_relocations() {
     let (x86_code, x86_abis) = indirect_call_instance(false);
-    let x86 = compile_checked(
-        X86_64_LINUX,
-        x86_code,
-        base_layouts(),
-        Vec::new(),
-        x86_abis,
-    )
-    .expect("x86-64 indirect call lowers");
+    let x86 = compile_checked(X86_64_LINUX, x86_code, Vec::new(), x86_abis)
+        .expect("x86-64 indirect call lowers");
     assert!(x86.relocations().is_empty());
     assert!(has_x86_indirect_call(&text_section(&x86)));
 
     let (arm_code, arm_abis) = indirect_call_instance(false);
-    let arm = compile_checked(
-        AARCH64_LINUX,
-        arm_code,
-        base_layouts(),
-        Vec::new(),
-        arm_abis,
-    )
-    .expect("AArch64 indirect call lowers");
+    let arm = compile_checked(AARCH64_LINUX, arm_code, Vec::new(), arm_abis)
+        .expect("AArch64 indirect call lowers");
     assert!(arm.relocations().is_empty());
     assert!(has_aarch64_blr(&text_section(&arm)));
 }
 
 fn check_unwinding_indirect_call_reports_unwind_capability() {
     let (code, abis) = indirect_call_instance(true);
-    let err = compile_checked(
-        X86_64_LINUX,
-        code,
-        base_layouts(),
-        Vec::new(),
-        abis,
-    )
-    .expect_err("unwinding indirect ABI is refused");
+    let err = compile_checked(X86_64_LINUX, code, Vec::new(), abis)
+        .expect_err("unwinding indirect ABI is refused");
     assert_eq!(err.name(), "unwind");
 }
 
@@ -306,14 +287,8 @@ fn deref_offset_and_copy_code() -> (Code, Vec<Constant>, Vec<AbiRecord>) {
 fn check_deref_offset_address_of_and_copy_nonoverlapping_lower() {
     for triple in [X86_64_LINUX, AARCH64_LINUX] {
         let (code, constants, abis) = deref_offset_and_copy_code();
-        let record = compile_checked(
-            triple,
-            code,
-            base_layouts(),
-            constants,
-            abis,
-        )
-        .expect("pointer offset, deref, stack address-of and copy_nonoverlapping lower");
+        let record = compile_checked(triple, code, constants, abis)
+            .expect("pointer offset, deref, stack address-of and copy_nonoverlapping lower");
         assert!(!text_section(&record).is_empty());
     }
 }

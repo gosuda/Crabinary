@@ -30,10 +30,7 @@ pub(super) fn compilation_target(body: &Body) -> Lowered<CompilationTarget> {
         Architecture::Aarch64(Aarch64Architecture::Aarch64)
     );
     let format = object_format(&triple, aarch64)?;
-    Ok(CompilationTarget {
-        triple,
-        format,
-    })
+    Ok(CompilationTarget { triple, format })
 }
 
 fn object_format(triple: &Triple, aarch64: bool) -> Lowered<ObjectFormat> {

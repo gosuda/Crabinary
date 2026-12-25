@@ -57,14 +57,18 @@ pub(super) fn resolve_place(lowerer: &mut Lowerer<'_>, place: &Place) -> Lowered
         return Ok(PlaceRef::ZeroSized);
     }
     if place.projection.is_empty() {
-        return match local_storage(lowerer, place.local)? {
-            LocalStorage::ZeroSized => Ok(PlaceRef::ZeroSized),
-            LocalStorage::Var(var) => Ok(PlaceRef::Var(var)),
-            LocalStorage::Slot(slot) => Ok(PlaceRef::Memory(lowerer.stack_slot_addr(slot))),
-        };
+        return resolve_local_place(lowerer, place.local);
     }
     let state = place_addr_state(lowerer, place)?;
     Ok(PlaceRef::Memory(state.addr))
+}
+
+fn resolve_local_place(lowerer: &mut Lowerer<'_>, local: LocalId) -> Lowered<PlaceRef> {
+    match local_storage(lowerer, local)? {
+        LocalStorage::ZeroSized => Ok(PlaceRef::ZeroSized),
+        LocalStorage::Var(var) => Ok(PlaceRef::Var(var)),
+        LocalStorage::Slot(slot) => Ok(PlaceRef::Memory(lowerer.stack_slot_addr(slot))),
+    }
 }
 
 /// Resolves a non-ZST memory place to its base address.
@@ -158,15 +162,23 @@ fn deref_local(
         return Ok(AddrState::at(addr, target_id));
     }
     if is_wide_pointer(ptr_layout)? {
-        let LocalStorage::Slot(slot) = local_storage(lowerer, local)? else {
-            return Err(unsupported());
-        };
-        let slot_addr = lowerer.stack_slot_addr(slot);
-        let addr = lowerer.load_mem(types::I64, slot_addr, 0);
-        let meta = lowerer.load_mem(types::I64, slot_addr, 8);
-        return Ok(AddrState::with_meta(addr, Some(meta), target_id));
+        return deref_wide_local(lowerer, local, target_id);
     }
     Err(unsupported())
+}
+
+fn deref_wide_local(
+    lowerer: &mut Lowerer<'_>,
+    local: LocalId,
+    target_id: LayoutId,
+) -> Lowered<AddrState> {
+    let LocalStorage::Slot(slot) = local_storage(lowerer, local)? else {
+        return Err(unsupported());
+    };
+    let slot_addr = lowerer.stack_slot_addr(slot);
+    let addr = lowerer.load_mem(types::I64, slot_addr, 0);
+    let meta = lowerer.load_mem(types::I64, slot_addr, 8);
+    Ok(AddrState::with_meta(addr, Some(meta), target_id))
 }
 
 fn fold_projections(
@@ -191,13 +203,7 @@ fn project_step(
         ProjectionKind::Downcast(_) => Ok(AddrState::at(state.addr, step.layout)),
         ProjectionKind::Index(local) => project_index(lowerer, state, local, step.layout),
         ProjectionKind::ConstantIndex { offset, from_end } => {
-            project_const_index(
-                lowerer,
-                state,
-                offset,
-                from_end,
-                step.layout,
-            )
+            project_const_index(lowerer, state, offset, from_end, step.layout)
         }
         ProjectionKind::Subslice { from, to, from_end } => {
             let spec = SubsliceSpec {
@@ -270,6 +276,16 @@ fn project_index(
     Ok(AddrState::at(addr, target_id))
 }
 
+fn add_indexed_const_offset(
+    lowerer: &mut Lowerer<'_>,
+    addr: Value,
+    index: u64,
+    stride: u64,
+) -> Lowered<Value> {
+    let bytes = index.checked_mul(stride).ok_or_else(unsupported)?;
+    add_const_offset(lowerer, addr, bytes)
+}
+
 fn project_const_index(
     lowerer: &mut Lowerer<'_>,
     state: AddrState,
@@ -282,11 +298,23 @@ fn project_const_index(
         return Err(unsupported());
     };
     if !from_end {
-        let bytes = offset.checked_mul(stride).ok_or_else(unsupported)?;
-        let addr = add_const_offset(lowerer, state.addr, bytes)?;
+        let addr = add_indexed_const_offset(lowerer, state.addr, offset, stride)?;
         return Ok(AddrState::at(addr, target_id));
     }
-    if base.repr == Repr::Memory(Tail::Slice) {
+    let is_slice = base.repr == Repr::Memory(Tail::Slice);
+    const_index_from_end(lowerer, state, (stride, count), offset, is_slice, target_id)
+}
+
+fn const_index_from_end(
+    lowerer: &mut Lowerer<'_>,
+    state: AddrState,
+    array: (u64, u64),
+    offset: u64,
+    is_slice: bool,
+    target_id: LayoutId,
+) -> Lowered<AddrState> {
+    let (stride, count) = array;
+    if is_slice {
         let len = state.meta.ok_or_else(unsupported)?;
         let delta = iconst_u64(lowerer, offset)?;
         let index = lowerer.builder.ins().isub(len, delta);
@@ -294,8 +322,7 @@ fn project_const_index(
         return Ok(AddrState::at(addr, target_id));
     }
     let index = count.checked_sub(offset).ok_or_else(unsupported)?;
-    let bytes = index.checked_mul(stride).ok_or_else(unsupported)?;
-    let addr = add_const_offset(lowerer, state.addr, bytes)?;
+    let addr = add_indexed_const_offset(lowerer, state.addr, index, stride)?;
     Ok(AddrState::at(addr, target_id))
 }
 
@@ -309,8 +336,7 @@ fn project_subslice(
     let Fields::Array { stride, count, .. } = base.fields else {
         return Err(unsupported());
     };
-    let start_bytes = spec.from.checked_mul(stride).ok_or_else(unsupported)?;
-    let addr = add_const_offset(lowerer, state.addr, start_bytes)?;
+    let addr = add_indexed_const_offset(lowerer, state.addr, spec.from, stride)?;
     let next = lowerer.layout_of(target_id)?;
     if next.repr != Repr::Memory(Tail::Slice) {
         return Ok(AddrState::at(addr, target_id));

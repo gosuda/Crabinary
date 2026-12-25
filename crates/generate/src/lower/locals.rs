@@ -32,23 +32,23 @@ pub(super) fn stack_locals(body: &Body, code: &Code) -> Lowered<Vec<bool>> {
     Ok(flags)
 }
 
+fn is_plain_single(variants: &Variants) -> bool {
+    matches!(variants, Variants::Single { index: 0, discriminant: 0 })
+}
+
+fn is_compound_repr(repr: &Repr) -> bool {
+    match repr {
+        Repr::Memory(Tail::Sized) | Repr::ScalarPair(_, _) => true,
+        Repr::Scalar(_) | Repr::Memory(_) | Repr::Vector { .. } => false,
+    }
+}
+
 fn layout_needs_slot(layout: &Layout) -> bool {
     if layout.size == 0 {
         return false;
     }
     let non_primitive_fields = !matches!(layout.fields, Fields::Primitive);
-    let non_trivial_variants = !matches!(
-        layout.variants,
-        Variants::Single {
-            index: 0,
-            discriminant: 0,
-        }
-    );
-    let compound_repr = matches!(
-        layout.repr,
-        Repr::Memory(Tail::Sized) | Repr::ScalarPair(_, _)
-    );
-    compound_repr || non_primitive_fields || non_trivial_variants
+    is_compound_repr(&layout.repr) || non_primitive_fields || !is_plain_single(&layout.variants)
 }
 
 fn mark_local(flags: &mut [bool], local: LocalId) -> Lowered<()> {
@@ -79,6 +79,13 @@ fn mark_operand(operand: &Operand, flags: &mut [bool]) -> Lowered<()> {
     Ok(())
 }
 
+fn mark_operands(operands: &[Operand], flags: &mut [bool]) -> Lowered<()> {
+    for operand in operands {
+        mark_operand(operand, flags)?;
+    }
+    Ok(())
+}
+
 fn mark_rvalue(value: &Rvalue, flags: &mut [bool]) -> Lowered<()> {
     match value {
         Rvalue::Use(op) | Rvalue::Repeat { value: op, .. } => mark_operand(op, flags),
@@ -90,12 +97,7 @@ fn mark_rvalue(value: &Rvalue, flags: &mut [bool]) -> Lowered<()> {
             mark_operand(right, flags)
         }
         Rvalue::AddressOf(place) | Rvalue::Discriminant(place) => mark_place(place, true, flags),
-        Rvalue::Aggregate { fields, .. } => {
-            for field in fields {
-                mark_operand(field, flags)?;
-            }
-            Ok(())
-        }
+        Rvalue::Aggregate { fields, .. } => mark_operands(fields, flags),
         Rvalue::ThreadLocalAddress(_) => Ok(()),
     }
 }
@@ -115,11 +117,7 @@ fn mark_statement_places(kind: &StatementKind, flags: &mut [bool]) -> Lowered<()
         }
         StatementKind::SetDiscriminant { place, .. } => mark_place(place, true, flags),
         StatementKind::Assume(op) => mark_operand(op, flags),
-        StatementKind::CopyNonOverlapping {
-            source,
-            destination,
-            count,
-        } => {
+        StatementKind::CopyNonOverlapping { source, destination, count } => {
             mark_operand(source, flags)?;
             mark_operand(destination, flags)?;
             mark_operand(count, flags)
@@ -130,18 +128,11 @@ fn mark_statement_places(kind: &StatementKind, flags: &mut [bool]) -> Lowered<()
 fn mark_terminator_places(kind: &TerminatorKind, flags: &mut [bool]) -> Lowered<()> {
     match kind {
         TerminatorKind::Switch { value, .. } => mark_operand(value, flags),
-        TerminatorKind::Call {
-            callee,
-            args,
-            destination,
-            ..
-        } => {
+        TerminatorKind::Call { callee, args, destination, .. } => {
             if let Callee::Indirect { pointer, .. } = callee {
                 mark_operand(pointer, flags)?;
             }
-            for arg in args {
-                mark_operand(arg, flags)?;
-            }
+            mark_operands(args, flags)?;
             mark_place(destination, false, flags)
         }
         TerminatorKind::Goto(_)

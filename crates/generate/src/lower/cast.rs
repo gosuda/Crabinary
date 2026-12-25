@@ -37,6 +37,22 @@ impl Lowerer<'_> {
         }
     }
 
+    fn try_wide_to_thin_ptr(
+        &mut self,
+        kind: CastKind,
+        operand: &Operand,
+        to: Type,
+    ) -> Lowered<Option<Value>> {
+        if kind != CastKind::PtrToPtr || to != types::I64 {
+            return Ok(None);
+        }
+        let op_id = self.operand_layout(operand)?;
+        if !is_wide_pointer(self.layout_of(op_id)?)? {
+            return Ok(None);
+        }
+        self.wide_pointer_word(operand, 0).map(Some)
+    }
+
     pub(super) fn cast(
         &mut self,
         kind: CastKind,
@@ -44,21 +60,13 @@ impl Lowerer<'_> {
         layout: LayoutId,
     ) -> Lowered<Value> {
         let to = self.layout_type(layout)?;
-        if kind == CastKind::PtrToPtr && to == types::I64 {
-            let op_id = self.operand_layout(operand)?;
-            if is_wide_pointer(self.layout_of(op_id)?)? {
-                return self.wide_pointer_word(operand, 0);
-            }
+        if let Some(thin) = self.try_wide_to_thin_ptr(kind, operand, to)? {
+            return Ok(thin);
         }
         let value = self.operand(operand)?;
         match kind {
-            CastKind::IntToInt => {
-                let signedness = self.operand_signedness(operand)?;
-                self.resize_int(value, to, signedness)
-            }
-            CastKind::IntToFloat => {
-                let signedness = self.operand_signedness(operand)?;
-                self.int_to_float(value, to, signedness)
+            CastKind::IntToInt | CastKind::IntToFloat => {
+                self.cast_from_int(kind, value, operand, to)
             }
             CastKind::FloatToInt => self.float_to_int(value, to, self.signedness(layout)),
             CastKind::FloatToFloat => self.resize_float(value, to),
@@ -68,6 +76,20 @@ impl Lowerer<'_> {
             | CastKind::AddressToPtr
             | CastKind::Transmute => self.same_type(value, to),
         }
+    }
+
+    fn cast_from_int(
+        &mut self,
+        kind: CastKind,
+        value: Value,
+        operand: &Operand,
+        to: Type,
+    ) -> Lowered<Value> {
+        let signedness = self.operand_signedness(operand)?;
+        if kind == CastKind::IntToInt {
+            return self.resize_int(value, to, signedness);
+        }
+        self.int_to_float(value, to, signedness)
     }
 
     fn same_type(&self, value: Value, ty: Type) -> Lowered<Value> {
@@ -115,6 +137,16 @@ impl Lowerer<'_> {
         })
     }
 
+    fn pair_field_offsets(&self, dest_id: LayoutId) -> Lowered<(u64, u64)> {
+        let Fields::Offsets(ref fields) = self.layout_of(dest_id)?.fields else {
+            return Err(unsupported());
+        };
+        let [first, second] = fields.as_slice() else {
+            return Err(unsupported());
+        };
+        Ok((first.offset, second.offset))
+    }
+
     /// Lowers `AddWithOverflow`, `SubWithOverflow` or `MulWithOverflow` into `(result, bool)`.
     pub(super) fn overflow_binary(
         &mut self,
@@ -124,24 +156,27 @@ impl Lowerer<'_> {
         left: &Operand,
         right: &Operand,
     ) -> Lowered<()> {
-        let Fields::Offsets(ref fields) = self.layout_of(dest_id)?.fields else {
-            return Err(unsupported());
-        };
-        let [first, second] = fields.as_slice() else {
-            return Err(unsupported());
-        };
-        let (off0, off1) = (first.offset, second.offset);
+        let offsets = self.pair_field_offsets(dest_id)?;
         let signedness = self.operand_signedness(left)?;
         let lhs = self.operand(left)?;
         let rhs = self.operand(right)?;
         if !self.type_of(lhs).is_int() || self.type_of(lhs) != self.type_of(rhs) {
             return Err(unsupported());
         }
-        let (result, flag) = self.emit_overflow_op(op, lhs, rhs, signedness)?;
-        let addr0 = place::add_const_offset(self, dest_addr, off0)?;
-        let addr1 = place::add_const_offset(self, dest_addr, off1)?;
-        self.store_mem(result, addr0, 0);
-        self.store_mem(flag, addr1, 0);
+        let pair = self.emit_overflow_op(op, lhs, rhs, signedness)?;
+        self.store_overflow_pair(dest_addr, offsets, pair)
+    }
+
+    fn store_overflow_pair(
+        &mut self,
+        dest_addr: Value,
+        offsets: (u64, u64),
+        pair: (Value, Value),
+    ) -> Lowered<()> {
+        let addr0 = place::add_const_offset(self, dest_addr, offsets.0)?;
+        let addr1 = place::add_const_offset(self, dest_addr, offsets.1)?;
+        self.store_mem(pair.0, addr0, 0);
+        self.store_mem(pair.1, addr1, 0);
         Ok(())
     }
 

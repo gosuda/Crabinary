@@ -1,8 +1,8 @@
 //! Assignment statements, address-of lowering, transmutes and constant memory writes.
 
 use cranelift_codegen::ir::{InstBuilder, MemFlags, Type, Value, types};
-use instance::constant::{AllocId, ConstId, ConstValue};
-use instance::layout::{LayoutId, Repr, Tail};
+use instance::constant::{AllocId, Allocation, ConstId, ConstScalar, ConstValue};
+use instance::layout::{LayoutId, Repr, Scalar, Tail};
 use instance::mir::{BinaryOp, CastKind, Operand, Place, Rvalue};
 use receipt::capability::capability_for_generate_construct;
 
@@ -16,6 +16,20 @@ use super::{
 
 const INDIRECT_CONST_LIMIT: u64 = 64;
 
+fn is_unsupported_dest(repr: &Repr) -> bool {
+    match repr {
+        Repr::Vector { .. } | Repr::Memory(Tail::Slice | Tail::TraitObject) => true,
+        Repr::Scalar(_) | Repr::ScalarPair(_, _) | Repr::Memory(Tail::Sized) => false,
+    }
+}
+
+fn is_overflow_op(op: BinaryOp) -> bool {
+    matches!(
+        op,
+        BinaryOp::AddWithOverflow | BinaryOp::SubWithOverflow | BinaryOp::MulWithOverflow
+    )
+}
+
 /// Lowers `StatementKind::Assign`.
 pub(super) fn assign_statement(
     lowerer: &mut Lowerer<'_>,
@@ -24,10 +38,7 @@ pub(super) fn assign_statement(
 ) -> Lowered<()> {
     let dest_id = lowerer.place_layout(dest)?;
     let dest_layout = lowerer.layout_of(dest_id)?;
-    if matches!(
-        dest_layout.repr,
-        Repr::Vector { .. } | Repr::Memory(Tail::Slice | Tail::TraitObject)
-    ) {
+    if is_unsupported_dest(&dest_layout.repr) {
         return Err(unsupported());
     }
     let dest_scalar = scalar_type(dest_layout)?;
@@ -52,19 +63,8 @@ fn assign_non_empty(
             let dst_addr = place::expect_memory_place(lowerer, dest)?;
             copy_operand_to_addr(lowerer, dst_addr, operand, dest_id)
         }
-        Rvalue::Repeat {
-            value: elem,
-            count,
-        } => {
-            let dst_addr = place::expect_memory_place(lowerer, dest)?;
-            bulk::lower_repeat(lowerer, dst_addr, dest_id, elem, *count)
-        }
         Rvalue::AddressOf(target) => lower_address_of(lowerer, dest, dest_id, target),
-        Rvalue::Aggregate {
-            variant,
-            union_field,
-            fields,
-        } => {
+        Rvalue::Aggregate { variant, union_field, fields } => {
             let spec = AggregateSpec {
                 variant: *variant,
                 union_field: *union_field,
@@ -75,19 +75,25 @@ fn assign_non_empty(
             let discr = discriminant::read_discriminant(lowerer, target, dest_id)?;
             place::write_scalar_place(lowerer, dest, discr)
         }
-        Rvalue::Cast {
-            kind: CastKind::Transmute,
-            operand,
-            layout,
-        } => transmute_assign(lowerer, dest, operand, *layout),
-        Rvalue::Binary {
-            op:
-                op @ (BinaryOp::AddWithOverflow
-                | BinaryOp::SubWithOverflow
-                | BinaryOp::MulWithOverflow),
-            left,
-            right,
-        } => {
+        _ => assign_other_rvalue(lowerer, dest, dest_id, value),
+    }
+}
+
+fn assign_other_rvalue(
+    lowerer: &mut Lowerer<'_>,
+    dest: &Place,
+    dest_id: LayoutId,
+    value: &Rvalue,
+) -> Lowered<()> {
+    match value {
+        Rvalue::Repeat { value: elem, count } => {
+            let dst_addr = place::expect_memory_place(lowerer, dest)?;
+            bulk::lower_repeat(lowerer, dst_addr, dest_id, elem, *count)
+        }
+        Rvalue::Cast { kind: CastKind::Transmute, operand, layout } => {
+            transmute_assign(lowerer, dest, operand, *layout)
+        }
+        Rvalue::Binary { op, left, right } if is_overflow_op(*op) => {
             let dst_addr = place::expect_memory_place(lowerer, dest)?;
             lowerer.overflow_binary(dst_addr, dest_id, *op, left, right)
         }
@@ -110,13 +116,22 @@ fn lower_address_of(
         return place::write_scalar_place(lowerer, dest, state.addr);
     }
     if is_wide_pointer(dest_layout)? {
-        let meta = state.meta.ok_or_else(unsupported)?;
-        let dst_addr = place::expect_memory_place(lowerer, dest)?;
-        lowerer.store_mem(state.addr, dst_addr, 0);
-        lowerer.store_mem(meta, dst_addr, 8);
-        return Ok(());
+        return store_wide_pointer(lowerer, dest, state.addr, state.meta);
     }
     Err(unsupported())
+}
+
+fn store_wide_pointer(
+    lowerer: &mut Lowerer<'_>,
+    dest: &Place,
+    addr: Value,
+    meta: Option<Value>,
+) -> Lowered<()> {
+    let meta_val = meta.ok_or_else(unsupported)?;
+    let dst_addr = place::expect_memory_place(lowerer, dest)?;
+    lowerer.store_mem(addr, dst_addr, 0);
+    lowerer.store_mem(meta_val, dst_addr, 8);
+    Ok(())
 }
 
 fn transmute_assign(
@@ -131,19 +146,41 @@ fn transmute_assign(
     if src_layout.size != dst_layout.size {
         return Err(unsupported());
     }
+    let size = dst_layout.size;
+    let align = src_layout.align.max(dst_layout.align);
     let src_ty = scalar_type(src_layout)?;
     let dst_ty = scalar_type(dst_layout)?;
     if let (Some(from_ty), Some(to_ty)) = (src_ty, dst_ty) {
-        let value = lowerer.typed_operand(operand, from_ty)?;
-        let cast = if from_ty == to_ty {
-            value
-        } else {
-            lowerer.builder.ins().bitcast(to_ty, MemFlags::new(), value)
-        };
-        return place::write_scalar_place(lowerer, dest, cast);
+        return bitcast_scalar_assign(lowerer, dest, operand, from_ty, to_ty);
     }
-    let size = dst_layout.size;
-    let align = src_layout.align.max(dst_layout.align);
+    transmute_via_slot(lowerer, dest, operand, src_id, (size, align), dst_ty)
+}
+
+fn bitcast_scalar_assign(
+    lowerer: &mut Lowerer<'_>,
+    dest: &Place,
+    operand: &Operand,
+    from_ty: Type,
+    to_ty: Type,
+) -> Lowered<()> {
+    let value = lowerer.typed_operand(operand, from_ty)?;
+    let cast = if from_ty == to_ty {
+        value
+    } else {
+        lowerer.builder.ins().bitcast(to_ty, MemFlags::new(), value)
+    };
+    place::write_scalar_place(lowerer, dest, cast)
+}
+
+fn transmute_via_slot(
+    lowerer: &mut Lowerer<'_>,
+    dest: &Place,
+    operand: &Operand,
+    src_id: LayoutId,
+    slot_spec: (u64, u64),
+    dst_ty: Option<Type>,
+) -> Lowered<()> {
+    let (size, align) = slot_spec;
     let slot = create_stack_slot(&mut lowerer.builder, size, align)?;
     let temp_addr = lowerer.stack_slot_addr(slot);
     copy_operand_to_addr(lowerer, temp_addr, operand, src_id)?;
@@ -196,32 +233,41 @@ fn write_constant_to_addr(
     let layout = lowerer.layout_of(layout_id)?;
     let size = layout.size;
     let repr = layout.repr.clone();
-    let constant = lowerer.body.constant(id).ok_or_else(unsupported)?;
-    match &constant.value {
+    let value = lowerer.body.constant(id).ok_or_else(unsupported)?.value.clone();
+    match value {
         ConstValue::ZeroSized => Ok(()),
         ConstValue::Pair(first, second) => {
-            let Repr::ScalarPair(s0, s1) = repr else {
-                return Err(unsupported());
-            };
-            let first_val = first.clone();
-            let second_val = second.clone();
-            let ty0 = scalar_value_type(s0)?;
-            let ty1 = scalar_value_type(s1)?;
-            let v0 = lowerer.const_scalar_value(&first_val, ty0)?;
-            let v1 = lowerer.const_scalar_value(&second_val, ty1)?;
-            let off1 = pair_second_offset(ty0, ty1);
-            let second_addr = place::add_const_offset(lowerer, dest_addr, off1)?;
-            lowerer.store_mem(v0, dest_addr, 0);
-            lowerer.store_mem(v1, second_addr, 0);
-            Ok(())
+            write_pair_constant(lowerer, dest_addr, &repr, (&first, &second))
         }
         ConstValue::Indirect { alloc, offset } => {
-            write_indirect_constant(lowerer, dest_addr, *alloc, *offset, size)
+            write_indirect_constant(lowerer, dest_addr, alloc, offset, size)
         }
         ConstValue::Scalar(_) | ConstValue::Unresolved { .. } => {
             Err(capability_for_generate_construct("scalar-constant"))
         }
     }
+}
+
+fn write_pair_constant(
+    lowerer: &mut Lowerer<'_>,
+    dest_addr: Value,
+    repr: &Repr,
+    scalars: (&ConstScalar, &ConstScalar),
+) -> Lowered<()> {
+    let Repr::ScalarPair(s0, s1) = *repr else {
+        return Err(unsupported());
+    };
+    let (ty0, ty1) = pair_types(s0, s1)?;
+    let v0 = lowerer.const_scalar_value(scalars.0, ty0)?;
+    let v1 = lowerer.const_scalar_value(scalars.1, ty1)?;
+    let second_addr = place::add_const_offset(lowerer, dest_addr, pair_second_offset(ty0, ty1))?;
+    lowerer.store_mem(v0, dest_addr, 0);
+    lowerer.store_mem(v1, second_addr, 0);
+    Ok(())
+}
+
+fn pair_types(first: Scalar, second: Scalar) -> Lowered<(Type, Type)> {
+    Ok((scalar_value_type(first)?, scalar_value_type(second)?))
 }
 
 fn write_indirect_constant(
@@ -235,6 +281,11 @@ fn write_indirect_constant(
         return Err(capability_for_generate_construct("scalar-constant"));
     }
     let memory = lowerer.body.allocation(alloc).ok_or_else(unsupported)?;
+    let slice = slice_allocation_bytes(memory, offset, size)?.to_vec();
+    store_constant_slice(lowerer, dest_addr, &slice)
+}
+
+fn slice_allocation_bytes(memory: &Allocation, offset: u64, size: u64) -> Lowered<&[u8]> {
     let end = offset.checked_add(size).ok_or_else(unsupported)?;
     let has_reloc = memory
         .relocations
@@ -245,20 +296,17 @@ fn write_indirect_constant(
     }
     let start_idx = usize::try_from(offset).map_err(|_| unsupported())?;
     let end_idx = usize::try_from(end).map_err(|_| unsupported())?;
-    let slice = memory
+    memory
         .bytes
         .get(start_idx..end_idx)
-        .ok_or_else(|| capability_for_generate_construct("scalar-constant"))?
-        .to_vec();
-    store_constant_slice(lowerer, dest_addr, &slice)
+        .ok_or_else(|| capability_for_generate_construct("scalar-constant"))
 }
 
 fn store_constant_slice(lowerer: &mut Lowerer<'_>, dest_addr: Value, bytes: &[u8]) -> Lowered<()> {
     let mut cursor = 0usize;
     while cursor < bytes.len() {
         let width = bulk::chunk_width(bytes.len() - cursor);
-        let chunk = &bytes[cursor..cursor + width];
-        let (ty, bits) = chunk_value(chunk)?;
+        let (ty, bits) = chunk_value(&bytes[cursor..cursor + width])?;
         let imm = to_i64(bits)?;
         let val = lowerer.builder.ins().iconst(ty, imm);
         let offset = i32::try_from(cursor).map_err(|_| unsupported())?;

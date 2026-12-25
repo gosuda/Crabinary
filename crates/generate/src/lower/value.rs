@@ -121,12 +121,11 @@ impl Lowerer<'_> {
     pub(super) fn rvalue(&mut self, value: &Rvalue) -> Lowered<Value> {
         match value {
             Rvalue::Use(operand) => self.operand(operand),
-            Rvalue::Cast {
-                kind,
-                operand,
-                layout,
-            } => self.cast(*kind, operand, *layout),
+            Rvalue::Cast { kind, operand, layout } => self.cast(*kind, operand, *layout),
             Rvalue::Binary { op, left, right } => self.binary(*op, left, right),
+            Rvalue::Unary { op: UnaryOp::PtrMetadata, operand } => {
+                self.ptr_metadata_operand(operand)
+            }
             Rvalue::Unary { op, operand } => self.unary(*op, operand),
             Rvalue::ThreadLocalAddress(_) => Err(capability_for_generate_construct("thread-local")),
             Rvalue::AddressOf(_)
@@ -136,26 +135,43 @@ impl Lowerer<'_> {
         }
     }
 
+    fn ptr_metadata_operand(&mut self, operand: &Operand) -> Lowered<Value> {
+        let op_id = self.operand_layout(operand)?;
+        if !is_wide_pointer(self.layout_of(op_id)?)? {
+            return Err(unsupported());
+        }
+        self.wide_pointer_word(operand, 8)
+    }
+
     /// `Not` of an unsigned byte has no lowering: its layout does not tell a
     /// `bool` from a `u8`.
     fn unary(&mut self, op: UnaryOp, operand: &Operand) -> Lowered<Value> {
-        if op == UnaryOp::PtrMetadata {
-            let op_id = self.operand_layout(operand)?;
-            if !is_wide_pointer(self.layout_of(op_id)?)? {
-                return Err(unsupported());
-            }
-            return self.wide_pointer_word(operand, 8);
-        }
         let value = self.operand(operand)?;
         let ty = self.type_of(value);
-        let maybe_bool =
-            ty == types::I8 && self.operand_signedness(operand)? == Signedness::Unsigned;
+        let sign = self.operand_signedness(operand)?;
         match op {
-            UnaryOp::Not if ty.is_int() && !maybe_bool => Ok(self.builder.ins().bnot(value)),
-            UnaryOp::Neg if ty.is_int() => Ok(self.builder.ins().ineg(value)),
-            UnaryOp::Neg if ty.is_float() => Ok(self.builder.ins().fneg(value)),
-            UnaryOp::Not | UnaryOp::Neg | UnaryOp::PtrMetadata => Err(unsupported()),
+            UnaryOp::Not => self.int_not(value, ty, sign),
+            UnaryOp::Neg => self.negate(value, ty),
+            UnaryOp::PtrMetadata => Err(unsupported()),
         }
+    }
+
+    fn int_not(&mut self, value: Value, ty: Type, sign: Signedness) -> Lowered<Value> {
+        let maybe_bool = ty == types::I8 && sign == Signedness::Unsigned;
+        if !ty.is_int() || maybe_bool {
+            return Err(unsupported());
+        }
+        Ok(self.builder.ins().bnot(value))
+    }
+
+    fn negate(&mut self, value: Value, ty: Type) -> Lowered<Value> {
+        if ty.is_int() {
+            return Ok(self.builder.ins().ineg(value));
+        }
+        if ty.is_float() {
+            return Ok(self.builder.ins().fneg(value));
+        }
+        Err(unsupported())
     }
 
     fn binary(&mut self, op: BinaryOp, left: &Operand, right: &Operand) -> Lowered<Value> {
@@ -177,14 +193,20 @@ impl Lowerer<'_> {
         self.int_binary(op, lhs, rhs, signedness)
     }
 
-    fn pointer_offset(&mut self, left: &Operand, right: &Operand) -> Lowered<Value> {
-        let left_id = self.operand_layout(left)?;
+    fn pointee_stride(&self, ptr_operand: &Operand) -> Lowered<u64> {
+        let left_id = self.operand_layout(ptr_operand)?;
         let pointee_id = self.layout_of(left_id)?.pointee.ok_or_else(unsupported)?;
         let pointee = self.layout_of(pointee_id)?;
-        if matches!(pointee.repr, Repr::Memory(Tail::Slice | Tail::TraitObject)) {
-            return Err(unsupported());
+        match pointee.repr {
+            Repr::Memory(Tail::Slice | Tail::TraitObject) => Err(unsupported()),
+            Repr::Scalar(_) | Repr::ScalarPair(_, _) | Repr::Memory(Tail::Sized) | Repr::Vector { .. } => {
+                Ok(pointee.size)
+            }
         }
-        let stride = pointee.size;
+    }
+
+    fn pointer_offset(&mut self, left: &Operand, right: &Operand) -> Lowered<Value> {
+        let stride = self.pointee_stride(left)?;
         let base = self.typed_operand(left, types::I64)?;
         let right_sign = self.operand_signedness(right)?;
         let raw_count = self.operand(right)?;
@@ -217,9 +239,6 @@ impl Lowerer<'_> {
         rhs: Value,
         signedness: Signedness,
     ) -> Lowered<Value> {
-        if op == BinaryOp::Cmp {
-            return Ok(self.three_way_cmp(lhs, rhs, signedness));
-        }
         if let Some(condition) = int_condition(op, signedness) {
             return Ok(self.builder.ins().icmp(condition, lhs, rhs));
         }
@@ -228,11 +247,18 @@ impl Lowerer<'_> {
             BinaryOp::Sub | BinaryOp::SubUnchecked => self.builder.ins().isub(lhs, rhs),
             BinaryOp::Mul | BinaryOp::MulUnchecked => self.builder.ins().imul(lhs, rhs),
             BinaryOp::Div | BinaryOp::Rem => self.divide(op, lhs, rhs, signedness),
-            BinaryOp::BitXor => self.builder.ins().bxor(lhs, rhs),
-            BinaryOp::BitAnd => self.builder.ins().band(lhs, rhs),
-            BinaryOp::BitOr => self.builder.ins().bor(lhs, rhs),
+            BinaryOp::BitXor | BinaryOp::BitAnd | BinaryOp::BitOr => self.bitwise(op, lhs, rhs),
+            BinaryOp::Cmp => self.three_way_cmp(lhs, rhs, signedness),
             _ => return Err(unsupported()),
         })
+    }
+
+    fn bitwise(&mut self, op: BinaryOp, lhs: Value, rhs: Value) -> Value {
+        match op {
+            BinaryOp::BitXor => self.builder.ins().bxor(lhs, rhs),
+            BinaryOp::BitAnd => self.builder.ins().band(lhs, rhs),
+            _ => self.builder.ins().bor(lhs, rhs),
+        }
     }
 
     fn three_way_cmp(&mut self, lhs: Value, rhs: Value, signedness: Signedness) -> Value {

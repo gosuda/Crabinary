@@ -27,6 +27,13 @@ struct NicheDecode {
     niche_start: u128,
 }
 
+fn is_matching_single(variants: &Variants, target: u32) -> bool {
+    match *variants {
+        Variants::Single { index, .. } => index == target,
+        Variants::Empty | Variants::Multiple { .. } => false,
+    }
+}
+
 /// Lowers `StatementKind::SetDiscriminant`.
 pub(super) fn set_discriminant(
     lowerer: &mut Lowerer<'_>,
@@ -35,7 +42,7 @@ pub(super) fn set_discriminant(
 ) -> Lowered<()> {
     let id = lowerer.place_layout(target)?;
     let layout = lowerer.layout_of(id)?.clone();
-    if matches!(layout.variants, Variants::Single { index, .. } if index == variant) {
+    if is_matching_single(&layout.variants, variant) {
         return Ok(());
     }
     let addr = place::place_addr_state(lowerer, target)?.addr;
@@ -49,27 +56,36 @@ pub(super) fn write_discriminant_at(
     layout: &Layout,
     variant: u32,
 ) -> Lowered<()> {
-    let Variants::Multiple {
-        tag,
-        tag_offset,
-        encoding,
-        variants,
-    } = &layout.variants
-    else {
-        return match layout.variants {
-            Variants::Single { index, .. } if index == variant => Ok(()),
-            _ => Err(unsupported()),
-        };
-    };
+    match &layout.variants {
+        Variants::Multiple { tag, tag_offset, encoding, variants } => {
+            let info = TagInfo {
+                tag: *tag,
+                tag_offset: *tag_offset,
+                encoding: *encoding,
+            };
+            write_multiple_tag(lowerer, base_addr, info, variants, variant)
+        }
+        other if is_matching_single(other, variant) => Ok(()),
+        Variants::Empty | Variants::Single { .. } => Err(unsupported()),
+    }
+}
+
+fn write_multiple_tag(
+    lowerer: &mut Lowerer<'_>,
+    base_addr: Value,
+    info: TagInfo,
+    variants: &[Variant],
+    variant: u32,
+) -> Lowered<()> {
     let idx = usize::try_from(variant).map_err(|_| unsupported())?;
     let entry = variants.get(idx).ok_or_else(unsupported)?;
-    let Some(raw_bits) = encoded_tag_bits(*encoding, variant, entry.discriminant)? else {
+    let Some(raw_bits) = encoded_tag_bits(info.encoding, variant, entry.discriminant)? else {
         return Ok(());
     };
-    let tag_ty = tag_int_type(*tag)?;
+    let tag_ty = tag_int_type(info.tag)?;
     let imm = to_i64(mask_bits(raw_bits, tag_ty.bytes()))?;
     let tag_val = lowerer.builder.ins().iconst(tag_ty, imm);
-    let tag_addr = place::add_const_offset(lowerer, base_addr, *tag_offset)?;
+    let tag_addr = place::add_const_offset(lowerer, base_addr, info.tag_offset)?;
     lowerer.store_mem(tag_val, tag_addr, 0);
     Ok(())
 }
@@ -81,12 +97,7 @@ fn encoded_tag_bits(
 ) -> Lowered<Option<u128>> {
     match encoding {
         TagEncoding::Direct => Ok(Some(discriminant)),
-        TagEncoding::Niche {
-            untagged,
-            first,
-            last,
-            niche_start,
-        } => {
+        TagEncoding::Niche { untagged, first, last, niche_start } => {
             if variant == untagged {
                 return Ok(None);
             }
@@ -132,12 +143,7 @@ pub(super) fn read_discriminant(
             let imm = to_i64(mask_bits(discriminant, dest_ty.bytes()))?;
             Ok(lowerer.builder.ins().iconst(dest_ty, imm))
         }
-        Variants::Multiple {
-            tag,
-            tag_offset,
-            encoding,
-            variants,
-        } => {
+        Variants::Multiple { tag, tag_offset, encoding, variants } => {
             let info = TagInfo {
                 tag,
                 tag_offset,
@@ -161,12 +167,7 @@ fn read_multiple_discriminant(
     let raw_tag = lowerer.load_mem(tag_ty, tag_addr, 0);
     match info.encoding {
         TagEncoding::Direct => lowerer.resize_int(raw_tag, dest_ty, tag_signedness(info.tag)),
-        TagEncoding::Niche {
-            untagged,
-            first,
-            last,
-            niche_start,
-        } => {
+        TagEncoding::Niche { untagged, first, last, niche_start } => {
             let spec = NicheDecode {
                 tag_ty,
                 dest_ty,
@@ -261,10 +262,8 @@ fn cascade_custom_niche(
         }
         let pos = usize::try_from(index).map_err(|_| unsupported())?;
         let discr = variants.get(pos).ok_or_else(unsupported)?.discriminant;
-        let offset_imm = to_i64(mask_bits(
-            u128::from(index - spec.first),
-            spec.tag_ty.bytes(),
-        ))?;
+        let rel_bits = mask_bits(u128::from(index - spec.first), spec.tag_ty.bytes());
+        let offset_imm = to_i64(rel_bits)?;
         let expected = lowerer.builder.ins().iconst(spec.tag_ty, offset_imm);
         let hit = lowerer.builder.ins().icmp(IntCC::Equal, relative, expected);
         let discr_imm = to_i64(mask_bits(discr, spec.dest_ty.bytes()))?;
