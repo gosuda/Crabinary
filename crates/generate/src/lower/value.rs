@@ -1,14 +1,17 @@
 //! Scalar operands, full-width constants and unary operations.
 
-use cranelift_codegen::ir::immediates::{Ieee32, Ieee64};
-use cranelift_codegen::ir::{InstBuilder, Type, Value, types};
-use instance::constant::{ConstId, ConstScalar, ConstValue};
+use cranelift_codegen::ir::immediates::{Ieee32, Ieee64, Imm64};
+use cranelift_codegen::ir::{
+    ExternalName, GlobalValueData, InstBuilder, Type, UserExternalName, Value, types,
+};
+use instance::body::SymbolKind;
+use instance::constant::{ConstId, ConstScalar, ConstValue, RelocTarget};
 use instance::layout::{Layout, LayoutId, Repr, Scalar};
 use instance::mir::{Operand, Rvalue, UnaryOp};
 use receipt::capability::capability_for_generate_construct;
 
 use super::locals::is_wide_pointer;
-use super::{Lowered, Lowerer, place, scalar_type, unsupported};
+use super::{ALLOCATION_NAMESPACE, Lowered, Lowerer, place, scalar_type, unsupported};
 
 /// How the integers of an operation are read.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -91,14 +94,62 @@ impl Lowerer<'_> {
     }
 
     pub(super) fn const_scalar_value(&mut self, val: &ConstScalar, ty: Type) -> Lowered<Value> {
-        let ConstScalar::Int(bits) = *val else {
-            return Err(capability_for_generate_construct("scalar-constant"));
-        };
-        match ty {
-            types::F32 => self.f32_constant(bits),
-            types::F64 => self.f64_constant(bits),
-            _ => self.int_constant(bits, ty),
+        match val {
+            ConstScalar::Int(bits) => match ty {
+                types::F32 => self.f32_constant(*bits),
+                types::F64 => self.f64_constant(*bits),
+                _ => self.int_constant(*bits, ty),
+            },
+            ConstScalar::Pointer { target, addend } => self.pointer_constant(*target, *addend, ty),
         }
+    }
+
+    fn pointer_constant(&mut self, target: RelocTarget, addend: i64, ty: Type) -> Lowered<Value> {
+        if ty != types::I64 {
+            return Err(unsupported());
+        }
+        match target {
+            RelocTarget::Symbol(id) => self.symbol_pointer_constant(id, addend),
+            RelocTarget::Alloc(id) => self.allocation_pointer_constant(id, addend),
+        }
+    }
+
+    fn symbol_pointer_constant(
+        &mut self,
+        id: instance::body::SymbolId,
+        addend: i64,
+    ) -> Lowered<Value> {
+        let symbol = self.body.symbol_ref(id).ok_or_else(unsupported)?;
+        if symbol.kind == SymbolKind::ThreadLocal {
+            return Err(capability_for_generate_construct("thread-local"));
+        }
+        if symbol.weak {
+            return Err(unsupported());
+        }
+        Ok(self.pointer_global_value(UserExternalName::new(0, id.0), addend))
+    }
+
+    fn allocation_pointer_constant(
+        &mut self,
+        id: instance::constant::AllocId,
+        addend: i64,
+    ) -> Lowered<Value> {
+        let memory = self.body.allocation(id).ok_or_else(unsupported)?;
+        if !memory.relocations.is_empty() {
+            return Err(capability_for_generate_construct("scalar-constant"));
+        }
+        Ok(self.pointer_global_value(UserExternalName::new(ALLOCATION_NAMESPACE, id.0), addend))
+    }
+
+    fn pointer_global_value(&mut self, name: UserExternalName, addend: i64) -> Value {
+        let name = self.builder.func.declare_imported_user_function(name);
+        let global = self.builder.create_global_value(GlobalValueData::Symbol {
+            name: ExternalName::user(name),
+            offset: Imm64::new(addend),
+            colocated: false,
+            tls: false,
+        });
+        self.builder.ins().symbol_value(types::I64, global)
     }
 
     fn constant_value(&mut self, id: ConstId) -> Lowered<Value> {
