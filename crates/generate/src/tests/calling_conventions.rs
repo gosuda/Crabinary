@@ -66,7 +66,7 @@ fn identity_raw(triple: &str, convention: Convention) -> RawInstance {
         files: vec!["src/lib.rs".to_owned()],
         target: TargetDescriptor {
             triple: triple.to_owned(),
-            cpu: "generic".to_owned(),
+            cpu: "x86-64".to_owned(),
             features: Vec::new(),
             pic: true,
         },
@@ -144,7 +144,7 @@ fn constant_call_raw(triple: &str, convention: Convention) -> RawInstance {
         files: vec!["src/lib.rs".to_owned()],
         target: TargetDescriptor {
             triple: triple.to_owned(),
-            cpu: "generic".to_owned(),
+            cpu: "x86-64".to_owned(),
             features: Vec::new(),
             pic: true,
         },
