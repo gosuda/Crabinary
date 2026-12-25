@@ -23,9 +23,11 @@ use super::run::{Attempts, CaseRun, Tools, unpack};
 use crate::failure::Failure;
 use crate::generate::comment::{Comment, comment};
 use crate::generate::execution::{CONTROL, PROXY};
-use crate::generate::process::{Scratch, outcome, run};
+use crate::generate::process::{Scratch, outcome, run, run_within};
 use crate::run::{Lane, Outcome, OutcomeKind};
 
+/// The limit of one unit process of a detection replay; the comparison path keeps the 60 s default.
+const DETECTION_LIMIT: Duration = Duration::from_secs(300);
 /// The limit of the one reference build of a crate case.
 pub(super) const REFERENCE_LIMIT: Duration = Duration::from_secs(600);
 /// Variables of the recorded environment that belong to Cargo's own run.
@@ -230,7 +232,7 @@ fn detected(
     let name = invocation.value("--crate-name").unwrap_or_default();
     let args = arguments(replay, &invocation.args, own);
     let mut command = role_command(replay, invocation, &args, "ReferenceCode");
-    let output = run(&mut command, Some(replay.forced.line))?;
+    let output = run_within(&mut command, Some(replay.forced.line), DETECTION_LIMIT)?;
     if output.status.success() {
         return Ok(None);
     }

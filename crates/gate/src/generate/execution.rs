@@ -36,6 +36,7 @@ pub(crate) const CONTROL: [&str; 6] = [
 ];
 /// Variables that only the children of a forced-lane execution lose.
 const EXECUTION: [&str; 3] = ["CRABINARY_ADAPTER_COPY", "CRABINARY_ROLE", PROXY];
+/// The 60 s limit of the comparison path; the detection replay uses its own 300 s limit.
 const CASE_LIMIT: Duration = Duration::from_secs(60);
 
 /// A toolchain that the environment names for a rustup proxy is not the pin,
