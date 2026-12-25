@@ -105,6 +105,9 @@ impl Lowerer<'_> {
         if !to.is_float() {
             return Err(unsupported());
         }
+        if self.type_of(value) == types::I128 {
+            return self.i128_to_float(value, to, signedness);
+        }
         let wide = self.resize_int(value, types::I64, signedness)?;
         Ok(match signedness {
             Signedness::Signed => self.builder.ins().fcvt_from_sint(to, wide),
@@ -112,10 +115,15 @@ impl Lowerer<'_> {
         })
     }
 
-    /// Saturating conversion; narrow targets have no lowering.
+    /// Saturating conversion; unsupported widths have no lowering.
     fn float_to_int(&mut self, value: Value, to: Type, signedness: Signedness) -> Lowered<Value> {
-        let wide_target = to == types::I32 || to == types::I64;
-        if !self.type_of(value).is_float() || !wide_target {
+        if !self.type_of(value).is_float() {
+            return Err(unsupported());
+        }
+        if to == types::I128 {
+            return self.float_to_i128(value, signedness);
+        }
+        if to != types::I32 && to != types::I64 {
             return Err(unsupported());
         }
         Ok(match signedness {

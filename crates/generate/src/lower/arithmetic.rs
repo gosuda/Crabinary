@@ -1,11 +1,12 @@
-//! Binary scalar arithmetic and comparisons.
+//! Binary scalar arithmetic, pointer offsets and comparisons.
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{InstBuilder, TrapCode, Value, types};
+use instance::layout::{Repr, Tail};
 use instance::mir::{BinaryOp, Operand};
 
 use super::value::Signedness;
-use super::{Lowered, Lowerer, unsupported};
+use super::{Lowered, Lowerer, place, unsupported};
 
 impl Lowerer<'_> {
     pub(super) fn binary(
@@ -14,6 +15,9 @@ impl Lowerer<'_> {
         left: &Operand,
         right: &Operand,
     ) -> Lowered<Value> {
+        if op == BinaryOp::Offset {
+            return self.pointer_offset(left, right);
+        }
         let signedness = self.operand_signedness(left)?;
         let lhs = self.operand(left)?;
         let rhs = self.operand(right)?;
@@ -27,6 +31,28 @@ impl Lowerer<'_> {
             return self.float_binary(op, lhs, rhs);
         }
         self.int_binary(op, lhs, rhs, signedness)
+    }
+
+    fn pointee_stride(&self, ptr_operand: &Operand) -> Lowered<u64> {
+        let left_id = self.operand_layout(ptr_operand)?;
+        let pointee_id = self.layout_of(left_id)?.pointee.ok_or_else(unsupported)?;
+        let pointee = self.layout_of(pointee_id)?;
+        match pointee.repr {
+            Repr::Memory(Tail::Slice | Tail::TraitObject) => Err(unsupported()),
+            Repr::Scalar(_)
+            | Repr::ScalarPair(_, _)
+            | Repr::Memory(Tail::Sized)
+            | Repr::Vector { .. } => Ok(pointee.size),
+        }
+    }
+
+    fn pointer_offset(&mut self, left: &Operand, right: &Operand) -> Lowered<Value> {
+        let stride = self.pointee_stride(left)?;
+        let base = self.typed_operand(left, types::I64)?;
+        let right_sign = self.operand_signedness(right)?;
+        let raw_count = self.operand(right)?;
+        let count = self.resize_int(raw_count, types::I64, right_sign)?;
+        place::add_scaled_offset(self, base, count, stride)
     }
 
     /// Cranelift masks the shift amount by the width of the shifted value.
@@ -79,11 +105,26 @@ impl Lowerer<'_> {
             BinaryOp::Sub | BinaryOp::SubUnchecked => self.builder.ins().isub(lhs, rhs),
             BinaryOp::Mul | BinaryOp::MulUnchecked => self.builder.ins().imul(lhs, rhs),
             BinaryOp::Div | BinaryOp::Rem => return self.divide(op, lhs, rhs, signedness),
-            BinaryOp::BitXor => self.builder.ins().bxor(lhs, rhs),
-            BinaryOp::BitAnd => self.builder.ins().band(lhs, rhs),
-            BinaryOp::BitOr => self.builder.ins().bor(lhs, rhs),
+            BinaryOp::BitXor | BinaryOp::BitAnd | BinaryOp::BitOr => self.bitwise(op, lhs, rhs),
+            BinaryOp::Cmp => self.three_way_cmp(lhs, rhs, signedness),
             _ => return Err(unsupported()),
         })
+    }
+
+    fn bitwise(&mut self, op: BinaryOp, lhs: Value, rhs: Value) -> Value {
+        match op {
+            BinaryOp::BitXor => self.builder.ins().bxor(lhs, rhs),
+            BinaryOp::BitAnd => self.builder.ins().band(lhs, rhs),
+            _ => self.builder.ins().bor(lhs, rhs),
+        }
+    }
+
+    fn three_way_cmp(&mut self, lhs: Value, rhs: Value, signedness: Signedness) -> Value {
+        let gt_cc = signedness.pick(IntCC::SignedGreaterThan, IntCC::UnsignedGreaterThan);
+        let lt_cc = signedness.pick(IntCC::SignedLessThan, IntCC::UnsignedLessThan);
+        let gt = self.builder.ins().icmp(gt_cc, lhs, rhs);
+        let lt = self.builder.ins().icmp(lt_cc, lhs, rhs);
+        self.builder.ins().isub(gt, lt)
     }
 
     fn divide(
@@ -137,6 +178,7 @@ impl Lowerer<'_> {
         })
     }
 }
+
 fn is_shift(op: BinaryOp) -> bool {
     matches!(
         op,

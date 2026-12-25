@@ -2,7 +2,9 @@ use instance::abi::{AbiId, AbiRecord, AbiRecords, ArgAbi, Convention, Extension,
 use instance::body::{Body, BodyKind, Code, Linkage, TargetDescriptor, Visibility};
 use instance::constant::{ConstId, ConstScalar, ConstValue, Constant};
 use instance::key::{OptLevel, Options};
-use instance::layout::{Fields, Layout, LayoutId, LayoutTable, Repr, Scalar, Variants};
+use instance::layout::{
+    Field, Fields, Layout, LayoutId, LayoutTable, Repr, Scalar, Tail, Variants,
+};
 use instance::mir::{
     BinaryOp, BlockId, LocalId, Operand, Place, Projection, ProjectionKind, Rvalue, Statement,
     StatementKind,
@@ -24,6 +26,8 @@ use crate::{CodeRecord, generate};
 const PTR_U32: LayoutId = LayoutId(1);
 const USIZE: LayoutId = LayoutId(2);
 const FN_PTR: LayoutId = LayoutId(3);
+const U128: LayoutId = LayoutId(4);
+const BOX_U128: LayoutId = LayoutId(5);
 
 fn checked_options() -> Options {
     Options {
@@ -48,16 +52,60 @@ fn scalar_layout(size: u64, repr: Scalar, pointee: Option<LayoutId>) -> Layout {
     }
 }
 
+fn assign(target: Place, value: Rvalue) -> Statement {
+    Statement {
+        loc: LOC,
+        kind: StatementKind::Assign {
+            place: target,
+            value,
+        },
+    }
+}
+
+fn direct_arg(id: LayoutId) -> ArgAbi {
+    ArgAbi {
+        layout: id,
+        mode: PassMode::Direct(Extension::None),
+    }
+}
+
 fn base_layouts() -> LayoutTable {
     let usize_int = Scalar::Int {
         bits: 64,
         signed: false,
+    };
+    let u128_int = Scalar::Int {
+        bits: 128,
+        signed: false,
+    };
+    let box_fields = vec![
+        Field {
+            offset: 0,
+            layout: U32,
+        },
+        Field {
+            offset: 16,
+            layout: U128,
+        },
+    ];
+    let box_u128 = Layout {
+        size: 32,
+        align: 16,
+        repr: Repr::Memory(Tail::Sized),
+        fields: Fields::Offsets(box_fields),
+        variants: Variants::Single {
+            index: 0,
+            discriminant: 0,
+        },
+        pointee: None,
     };
     LayoutTable(vec![
         layout(),
         scalar_layout(8, Scalar::Pointer, Some(U32)),
         scalar_layout(8, usize_int, None),
         scalar_layout(8, Scalar::Pointer, None),
+        scalar_layout(16, u128_int, None),
+        box_u128,
     ])
 }
 
@@ -106,26 +154,18 @@ fn text_section(record: &CodeRecord) -> Vec<u8> {
 }
 
 fn indirect_call_instance(can_unwind: bool) -> (Code, Vec<AbiRecord>) {
-    let u32_arg = ArgAbi {
-        layout: U32,
-        mode: PassMode::Direct(Extension::None),
-    };
-    let fn_arg = ArgAbi {
-        layout: FN_PTR,
-        mode: PassMode::Direct(Extension::None),
-    };
     let outer = AbiRecord {
         convention: Convention::C,
-        args: vec![fn_arg, u32_arg.clone()],
-        ret: u32_arg.clone(),
+        args: vec![direct_arg(FN_PTR), direct_arg(U32)],
+        ret: direct_arg(U32),
         variadic: false,
         fixed_count: 2,
         can_unwind: false,
     };
     let target_abi = AbiRecord {
         convention: Convention::C,
-        args: vec![u32_arg.clone()],
-        ret: u32_arg,
+        args: vec![direct_arg(U32)],
+        ret: direct_arg(U32),
         variadic: false,
         fixed_count: 1,
         can_unwind,
@@ -194,22 +234,10 @@ fn deref_u32(local: u32) -> Place {
 }
 
 fn deref_offset_and_copy_code() -> (Code, Vec<Constant>, Vec<AbiRecord>) {
-    let ptr_arg = ArgAbi {
-        layout: PTR_U32,
-        mode: PassMode::Direct(Extension::None),
-    };
-    let count_arg = ArgAbi {
-        layout: USIZE,
-        mode: PassMode::Direct(Extension::None),
-    };
-    let ret_arg = ArgAbi {
-        layout: U32,
-        mode: PassMode::Direct(Extension::None),
-    };
     let abi = AbiRecord {
         convention: Convention::Rust,
-        args: vec![ptr_arg.clone(), ptr_arg, count_arg],
-        ret: ret_arg,
+        args: vec![direct_arg(PTR_U32), direct_arg(PTR_U32), direct_arg(USIZE)],
+        ret: direct_arg(U32),
         variadic: false,
         fixed_count: 3,
         can_unwind: false,
@@ -224,49 +252,25 @@ fn deref_offset_and_copy_code() -> (Code, Vec<Constant>, Vec<AbiRecord>) {
                 count: Operand::Copy(place(3)),
             },
         },
-        Statement {
-            loc: LOC,
-            kind: StatementKind::Assign {
-                place: place(4),
-                value: Rvalue::Binary {
-                    op: BinaryOp::Offset,
-                    left: Operand::Copy(place(2)),
-                    right: Operand::Constant(ConstId(0)),
-                },
+        assign(
+            place(4),
+            Rvalue::Binary {
+                op: BinaryOp::Offset,
+                left: Operand::Copy(place(2)),
+                right: Operand::Constant(ConstId(0)),
             },
-        },
-        Statement {
-            loc: LOC,
-            kind: StatementKind::Assign {
-                place: place(5),
-                value: Rvalue::Use(Operand::Copy(deref_u32(4))),
+        ),
+        assign(place(5), Rvalue::Use(Operand::Copy(deref_u32(4)))),
+        assign(place(6), Rvalue::AddressOf(place(5))),
+        assign(
+            deref_u32(6),
+            Rvalue::Binary {
+                op: BinaryOp::Add,
+                left: Operand::Copy(deref_u32(6)),
+                right: Operand::Constant(ConstId(1)),
             },
-        },
-        Statement {
-            loc: LOC,
-            kind: StatementKind::Assign {
-                place: place(6),
-                value: Rvalue::AddressOf(place(5)),
-            },
-        },
-        Statement {
-            loc: LOC,
-            kind: StatementKind::Assign {
-                place: deref_u32(6),
-                value: Rvalue::Binary {
-                    op: BinaryOp::Add,
-                    left: Operand::Copy(deref_u32(6)),
-                    right: Operand::Constant(ConstId(1)),
-                },
-            },
-        },
-        Statement {
-            loc: LOC,
-            kind: StatementKind::Assign {
-                place: place(0),
-                value: Rvalue::Use(Operand::Copy(place(5))),
-            },
-        },
+        ),
+        assign(place(0), Rvalue::Use(Operand::Copy(place(5)))),
     ];
     let constants = vec![
         Constant {
@@ -296,6 +300,80 @@ fn check_deref_offset_address_of_and_copy_nonoverlapping_lower() {
     }
 }
 
+fn i128_aggregate_indirect_code() -> (Code, Vec<Constant>, Vec<AbiRecord>) {
+    let outer = AbiRecord {
+        convention: Convention::Rust,
+        args: vec![direct_arg(FN_PTR)],
+        ret: direct_arg(U128),
+        variadic: false,
+        fixed_count: 1,
+        can_unwind: false,
+    };
+    let callee = AbiRecord {
+        convention: Convention::Rust,
+        args: vec![direct_arg(U128)],
+        ret: direct_arg(U128),
+        variadic: false,
+        fixed_count: 1,
+        can_unwind: false,
+    };
+    let field_u128 = Place {
+        local: LocalId(2),
+        projection: vec![Projection {
+            kind: ProjectionKind::Field(1),
+            layout: U128,
+        }],
+    };
+    let mut b0 = block(TerminatorKind::Call {
+        callee: Callee::Indirect {
+            pointer: Operand::Copy(place(1)),
+            abi: AbiId(1),
+        },
+        args: vec![Operand::Copy(field_u128.clone())],
+        destination: field_u128.clone(),
+        target: Some(BlockId(1)),
+        unwind: UnwindAction::Unreachable,
+    });
+    b0.statements.push(assign(
+        place(2),
+        Rvalue::Aggregate {
+            variant: 0,
+            union_field: None,
+            fields: vec![Operand::Constant(ConstId(0)), Operand::Constant(ConstId(1))],
+        },
+    ));
+    let mut b1 = block(TerminatorKind::Return);
+    b1.statements
+        .push(assign(place(0), Rvalue::Use(Operand::Copy(field_u128))));
+    let constants = vec![
+        Constant {
+            layout: U32,
+            value: ConstValue::Scalar(ConstScalar::Int(7)),
+        },
+        Constant {
+            layout: U128,
+            value: ConstValue::Scalar(ConstScalar::Int(0x1234_5678_9abc_def0_fedc_ba98_7654_3210)),
+        },
+    ];
+    let code = Code {
+        abi: AbiId(0),
+        locals: vec![U128, FN_PTR, BOX_U128],
+        arg_count: 1,
+        blocks: vec![b0, b1],
+    };
+    (code, constants, vec![outer, callee])
+}
+
+fn check_i128_aggregate_projection_and_indirect_call_lower() {
+    for triple in [X86_64_LINUX, AARCH64_LINUX] {
+        let (code, constants, abis) = i128_aggregate_indirect_code();
+        let record = compile_checked(triple, code, constants, abis)
+            .expect("full-width i128 aggregate projection and indirect call lower");
+        assert_eq!(record.relocations(), []);
+        assert_ne!(text_section(&record).len(), 0);
+    }
+}
+
 #[test]
 fn indirect_call_emits_register_call_without_relocations() {
     check_indirect_call_emits_register_call_without_relocations();
@@ -309,4 +387,9 @@ fn unwinding_indirect_call_reports_unwind_capability() {
 #[test]
 fn deref_offset_address_of_and_copy_nonoverlapping_lower() {
     check_deref_offset_address_of_and_copy_nonoverlapping_lower();
+}
+
+#[test]
+fn i128_aggregate_projection_and_indirect_call_lower() {
+    check_i128_aggregate_projection_and_indirect_call_lower();
 }

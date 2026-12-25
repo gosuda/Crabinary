@@ -5,7 +5,7 @@ use cranelift_codegen::ir::{InstBuilder, Type, Value};
 use instance::layout::{Layout, LayoutId, Scalar, TagEncoding, Variant, Variants};
 use instance::mir::Place;
 
-use super::value::{Signedness, mask_bits, to_i64};
+use super::value::{Signedness, mask_bits};
 use super::{Lowered, Lowerer, place, scalar_value_type, unsupported};
 
 const NICHE_CASCADE_LIMIT: u32 = 64;
@@ -88,8 +88,7 @@ fn write_multiple_tag(
         return Ok(());
     };
     let tag_ty = tag_int_type(info.tag)?;
-    let imm = to_i64(mask_bits(raw_bits, tag_ty.bytes()))?;
-    let tag_val = lowerer.builder.ins().iconst(tag_ty, imm);
+    let tag_val = lowerer.int_constant(mask_bits(raw_bits, tag_ty.bytes()), tag_ty)?;
     let tag_addr = place::add_const_offset(lowerer, base_addr, info.tag_offset)?;
     lowerer.store_mem(tag_val, tag_addr, 0);
     Ok(())
@@ -148,10 +147,9 @@ pub(super) fn read_discriminant(
     let id = lowerer.place_layout(target)?;
     let variants = lowerer.layout_of(id)?.variants.clone();
     match variants {
-        Variants::Empty => Ok(lowerer.builder.ins().iconst(dest_ty, 0)),
+        Variants::Empty => lowerer.int_constant(0, dest_ty),
         Variants::Single { discriminant, .. } => {
-            let imm = to_i64(mask_bits(discriminant, dest_ty.bytes()))?;
-            Ok(lowerer.builder.ins().iconst(dest_ty, imm))
+            lowerer.int_constant(mask_bits(discriminant, dest_ty.bytes()), dest_ty)
         }
         Variants::Multiple {
             tag,
@@ -210,13 +208,12 @@ fn decode_niche_tag(
     let untagged_idx = usize::try_from(spec.untagged).map_err(|_| unsupported())?;
     let untagged_entry = variants.get(untagged_idx).ok_or_else(unsupported)?;
     let untagged_bits = mask_bits(untagged_entry.discriminant, spec.dest_ty.bytes());
-    let untagged_imm = to_i64(untagged_bits)?;
-    let untagged_val = lowerer.builder.ins().iconst(spec.dest_ty, untagged_imm);
+    let untagged_val = lowerer.int_constant(untagged_bits, spec.dest_ty)?;
     if spec.first > spec.last {
         return Ok(untagged_val);
     }
-    let start_imm = to_i64(mask_bits(spec.niche_start, spec.tag_ty.bytes()))?;
-    let start_val = lowerer.builder.ins().iconst(spec.tag_ty, start_imm);
+    let start_bits = mask_bits(spec.niche_start, spec.tag_ty.bytes());
+    let start_val = lowerer.int_constant(start_bits, spec.tag_ty)?;
     let relative = lowerer.builder.ins().isub(raw_tag, start_val);
     if niche_uses_index_discriminants(spec.untagged, spec.first, spec.last, variants)? {
         return select_contiguous_niche(lowerer, relative, spec, untagged_val);
@@ -250,14 +247,15 @@ fn select_contiguous_niche(
     fallback: Value,
 ) -> Lowered<Value> {
     let span = spec.last - spec.first;
-    let max_imm = to_i64(mask_bits(u128::from(span), spec.tag_ty.bytes()))?;
-    let max_val = lowerer.builder.ins().iconst(spec.tag_ty, max_imm);
+    let max_val = lowerer.int_constant(
+        mask_bits(u128::from(span), spec.tag_ty.bytes()),
+        spec.tag_ty,
+    )?;
     let cc = IntCC::UnsignedLessThanOrEqual;
     let in_niche = lowerer.builder.ins().icmp(cc, relative, max_val);
     let rel_dest = lowerer.resize_int(relative, spec.dest_ty, Signedness::Unsigned)?;
     let first_bits = mask_bits(u128::from(spec.first), spec.dest_ty.bytes());
-    let first_imm = to_i64(first_bits)?;
-    let first_val = lowerer.builder.ins().iconst(spec.dest_ty, first_imm);
+    let first_val = lowerer.int_constant(first_bits, spec.dest_ty)?;
     let tagged = lowerer.builder.ins().iadd(rel_dest, first_val);
     Ok(lowerer.builder.ins().select(in_niche, tagged, fallback))
 }
@@ -280,11 +278,10 @@ fn cascade_custom_niche(
         let pos = usize::try_from(index).map_err(|_| unsupported())?;
         let discr = variants.get(pos).ok_or_else(unsupported)?.discriminant;
         let rel_bits = mask_bits(u128::from(index - spec.first), spec.tag_ty.bytes());
-        let offset_imm = to_i64(rel_bits)?;
-        let expected = lowerer.builder.ins().iconst(spec.tag_ty, offset_imm);
+        let expected = lowerer.int_constant(rel_bits, spec.tag_ty)?;
         let hit = lowerer.builder.ins().icmp(eq, relative, expected);
-        let discr_imm = to_i64(mask_bits(discr, spec.dest_ty.bytes()))?;
-        let candidate = lowerer.builder.ins().iconst(spec.dest_ty, discr_imm);
+        let candidate =
+            lowerer.int_constant(mask_bits(discr, spec.dest_ty.bytes()), spec.dest_ty)?;
         acc = lowerer.builder.ins().select(hit, candidate, acc);
     }
     Ok(acc)

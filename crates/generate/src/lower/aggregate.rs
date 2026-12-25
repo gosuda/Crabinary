@@ -1,12 +1,12 @@
 //! Aggregate value construction across wide pointers, unions, structs, arrays and variants.
 
-use cranelift_codegen::ir::{InstBuilder, Value, types};
+use cranelift_codegen::ir::{Value, types};
 use instance::layout::{Field, Fields, Layout, LayoutId, Variants};
 use instance::mir::{Operand, Place};
 
 use super::locals::is_wide_pointer;
 use super::place::PlaceRef;
-use super::value::{mask_bits, to_i64};
+use super::value::mask_bits;
 use super::{
     Lowered, Lowerer, bulk, create_stack_slot, discriminant, memory, place, scalar_type,
     unsupported,
@@ -124,8 +124,7 @@ fn lower_scalar_unit_aggregate(
     let layout = lowerer.layout_of(dest_id)?;
     let discriminant = single_unit_discriminant(layout, spec, operands)?;
     let ty = lowerer.layout_type(dest_id)?;
-    let imm = to_i64(mask_bits(discriminant, ty.bytes()))?;
-    let val = lowerer.builder.ins().iconst(ty, imm);
+    let val = lowerer.int_constant(mask_bits(discriminant, ty.bytes()), ty)?;
     place::write_scalar_place(lowerer, dest, val)
 }
 
