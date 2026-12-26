@@ -27,8 +27,8 @@ mod forwarding;
 mod large_constants;
 mod x86;
 
-const U64: LayoutId = LayoutId(0);
-const BIG: LayoutId = LayoutId(1);
+pub(super) const U64: LayoutId = LayoutId(0);
+pub(super) const BIG: LayoutId = LayoutId(1);
 const U128: LayoutId = LayoutId(2);
 const BIG32: LayoutId = LayoutId(3);
 const BIG128: LayoutId = LayoutId(4);
@@ -113,7 +113,7 @@ fn big128_layout() -> Layout {
     }
 }
 
-fn layouts() -> LayoutTable {
+pub(super) fn layouts() -> LayoutTable {
     LayoutTable(vec![
         u64_layout(),
         big_layout(),
@@ -123,7 +123,7 @@ fn layouts() -> LayoutTable {
     ])
 }
 
-fn assign(target: Place, value: Rvalue) -> Statement {
+pub(super) fn assign(target: Place, value: Rvalue) -> Statement {
     Statement {
         loc: LOC,
         kind: StatementKind::Assign {
@@ -133,14 +133,14 @@ fn assign(target: Place, value: Rvalue) -> Statement {
     }
 }
 
-fn direct_u64() -> ArgAbi {
+pub(super) fn direct_u64() -> ArgAbi {
     ArgAbi {
         layout: U64,
         mode: PassMode::Direct(Extension::None),
     }
 }
 
-fn indirect(layout: LayoutId) -> ArgAbi {
+pub(super) fn indirect(layout: LayoutId) -> ArgAbi {
     ArgAbi {
         layout,
         mode: PassMode::Indirect {
@@ -150,7 +150,7 @@ fn indirect(layout: LayoutId) -> ArgAbi {
     }
 }
 
-fn compile(
+pub(super) fn compile(
     triple: &str,
     code: Code,
     constants: Vec<Constant>,
@@ -196,7 +196,7 @@ fn compile_with_allocations(
     generate(verified, abis, checked_options())
 }
 
-fn text_section(record: &CodeRecord) -> Vec<u8> {
+pub(super) fn text_section(record: &CodeRecord) -> Vec<u8> {
     let bytes = object_bytes(record);
     let parsed = object::File::parse(bytes.as_slice()).expect("the generated object parses");
     let section = parsed
@@ -206,7 +206,7 @@ fn text_section(record: &CodeRecord) -> Vec<u8> {
     section.data().expect("the text section has data").to_vec()
 }
 
-fn first_element(local: u32) -> Place {
+pub(super) fn first_element(local: u32) -> Place {
     Place {
         local: LocalId(local),
         projection: vec![Projection {

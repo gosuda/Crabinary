@@ -1,0 +1,116 @@
+//! Pointer-indirect sized-memory return lowering tests.
+
+use instance::abi::{AbiId, AbiRecord};
+use instance::body::{Symbol, SymbolId, SymbolKind};
+use instance::constant::{ConstId, ConstScalar, ConstValue, Constant};
+use instance::mir::{BlockId, Operand, Rvalue};
+use instance::terminator::{Callee, TerminatorKind, UnwindAction};
+
+use super::indirect_memory_arguments::{
+    BIG, U64, assign, compile, direct_u64, first_element, indirect, text_section,
+};
+use super::{AARCH64_LINUX, X86_64_LINUX, block, place};
+use instance::body::Code;
+
+mod abi;
+
+fn indirect_memory_return_callee_instance() -> (Code, Vec<Constant>, Vec<AbiRecord>) {
+    let abi = AbiRecord {
+        convention: instance::abi::Convention::Rust,
+        args: vec![direct_u64()],
+        ret: indirect(BIG),
+        variadic: false,
+        fixed_count: 1,
+        can_unwind: false,
+    };
+    let mut entry = block(TerminatorKind::Return);
+    entry.statements.push(assign(
+        first_element(0),
+        Rvalue::Use(Operand::Copy(place(1))),
+    ));
+    let code = Code {
+        abi: AbiId(0),
+        locals: vec![BIG, U64],
+        arg_count: 1,
+        blocks: vec![entry],
+    };
+    (code, Vec::new(), vec![abi])
+}
+
+fn indirect_memory_return_call_instance() -> (Code, Vec<Constant>, Vec<AbiRecord>, Vec<Symbol>) {
+    let outer = AbiRecord {
+        convention: instance::abi::Convention::Rust,
+        args: Vec::new(),
+        ret: direct_u64(),
+        variadic: false,
+        fixed_count: 0,
+        can_unwind: false,
+    };
+    let callee = AbiRecord {
+        convention: instance::abi::Convention::Rust,
+        args: vec![direct_u64()],
+        ret: indirect(BIG),
+        variadic: false,
+        fixed_count: 1,
+        can_unwind: false,
+    };
+    let call = block(TerminatorKind::Call {
+        callee: Callee::Direct {
+            symbol: SymbolId(0),
+            abi: AbiId(1),
+        },
+        args: vec![Operand::Constant(ConstId(0))],
+        destination: place(1),
+        target: Some(BlockId(1)),
+        unwind: UnwindAction::Unreachable,
+    });
+    let mut ret = block(TerminatorKind::Return);
+    ret.statements.push(assign(
+        place(0),
+        Rvalue::Use(Operand::Copy(first_element(1))),
+    ));
+    let constants = vec![Constant {
+        layout: U64,
+        value: ConstValue::Scalar(ConstScalar::Int(7)),
+    }];
+    let code = Code {
+        abi: AbiId(0),
+        locals: vec![U64, BIG],
+        arg_count: 0,
+        blocks: vec![call, ret],
+    };
+    let symbols = vec![Symbol {
+        name: "indirect_return_callee".to_owned(),
+        kind: SymbolKind::Function,
+        weak: false,
+    }];
+    (code, constants, vec![outer, callee], symbols)
+}
+
+fn check_indirect_memory_return_callee_lowers() {
+    for triple in [X86_64_LINUX, AARCH64_LINUX] {
+        let (code, constants, abis) = indirect_memory_return_callee_instance();
+        let record = compile(triple, code, constants, abis, Vec::new())
+            .expect("a pointer-indirect memory return callee lowers");
+        assert_ne!(text_section(&record).len(), 0);
+    }
+}
+
+fn check_indirect_memory_return_call_lowers() {
+    for triple in [X86_64_LINUX, AARCH64_LINUX] {
+        let (code, constants, abis, symbols) = indirect_memory_return_call_instance();
+        let record = compile(triple, code, constants, abis, symbols)
+            .expect("a pointer-indirect memory return call lowers");
+        assert_ne!(text_section(&record).len(), 0);
+    }
+}
+
+#[test]
+fn indirect_memory_return_callee_lowers() {
+    check_indirect_memory_return_callee_lowers();
+}
+
+#[test]
+fn indirect_memory_return_call_lowers() {
+    check_indirect_memory_return_call_lowers();
+}
