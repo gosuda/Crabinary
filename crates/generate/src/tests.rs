@@ -20,6 +20,7 @@ mod aggregates_and_enums;
 mod apple_deployment;
 mod calling_conventions;
 mod cmp_ordering;
+mod debug_lines;
 mod float_narrow;
 mod float_remainder;
 mod frame_pointers;

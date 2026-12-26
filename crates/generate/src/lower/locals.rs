@@ -1,12 +1,15 @@
-//! Pre-pass determining which MIR locals require explicit Cranelift stack slots.
+//! Pre-pass and Cranelift storage declaration for MIR locals.
 
 use cranelift_codegen::ir::types;
+use cranelift_frontend::FunctionBuilder;
 use instance::body::{Body, Code};
-use instance::layout::{Fields, Layout, Repr, Scalar, Tail, Variants};
+use instance::layout::{Fields, Layout, LayoutId, Repr, Scalar, Tail, Variants};
 use instance::mir::{Block, LocalId, Operand, Place, ProjectionKind, Rvalue, StatementKind};
 use instance::terminator::{Callee, TerminatorKind};
 
-use super::{Lowered, scalar_value_type, unsupported};
+use super::{
+    LocalStorage, Lowered, create_stack_slot, scalar_type, scalar_value_type, unsupported,
+};
 
 /// Whether `layout` is a 16-byte wide pointer `(data_ptr, metadata)`.
 pub(super) fn is_wide_pointer(layout: &Layout) -> Lowered<bool> {
@@ -17,6 +20,66 @@ pub(super) fn is_wide_pointer(layout: &Layout) -> Lowered<bool> {
         return Ok(false);
     };
     Ok(scalar_value_type(second)? == types::I64)
+}
+
+/// Declares Cranelift storage (SSA variable, stack slot, or zero-sized marker) for one local.
+pub(super) fn declare_argument_local(
+    builder: &mut FunctionBuilder<'_>,
+    body: &Body,
+    id: LayoutId,
+    force_stack: bool,
+    indirect: bool,
+) -> Lowered<LocalStorage> {
+    if indirect {
+        return Ok(LocalStorage::ZeroSized);
+    }
+    declare_one_local(builder, body, id, force_stack)
+}
+
+fn checked_local_layout(body: &Body, id: LayoutId) -> Lowered<&Layout> {
+    let layout = body.layouts.get(id).ok_or_else(unsupported)?;
+    match layout.repr {
+        Repr::Vector { .. } | Repr::Memory(Tail::Slice | Tail::TraitObject) => Err(unsupported()),
+        Repr::Scalar(_) | Repr::ScalarPair(_, _) | Repr::Memory(Tail::Sized) => Ok(layout),
+    }
+}
+
+fn declare_one_local(
+    builder: &mut FunctionBuilder<'_>,
+    body: &Body,
+    id: LayoutId,
+    force_stack: bool,
+) -> Lowered<LocalStorage> {
+    let layout = checked_local_layout(body, id)?;
+    let scalar = scalar_type(layout)?;
+    if !force_stack {
+        if layout.size == 0 {
+            return Ok(LocalStorage::ZeroSized);
+        }
+        if let Some(ty) = scalar {
+            return Ok(LocalStorage::Var(builder.declare_var(ty)));
+        }
+    }
+    declare_memory_local(builder, layout)
+}
+
+fn declare_memory_local(
+    builder: &mut FunctionBuilder<'_>,
+    layout: &Layout,
+) -> Lowered<LocalStorage> {
+    if layout.align <= 16 {
+        let slot = create_stack_slot(builder, layout.size, layout.align)?;
+        return Ok(LocalStorage::Slot(slot));
+    }
+    let padded_size = layout
+        .size
+        .checked_add(layout.align - 1)
+        .ok_or_else(unsupported)?;
+    let slot = create_stack_slot(builder, padded_size, 16)?;
+    Ok(LocalStorage::AlignedSlot {
+        slot,
+        align: layout.align,
+    })
 }
 
 /// Marks each local that requires an explicit Cranelift stack slot.

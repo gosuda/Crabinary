@@ -10,6 +10,7 @@ use instance::constant::{AllocId, RelocTarget as ConstantRelocTarget};
 use receipt::capability::capability_for_generate_construct;
 
 use super::compiler_rt::{COMPILER_RT_NAMESPACE, compiler_rt_symbol};
+use super::debug::{self, DebugLocs};
 use super::{ALLOCATION_NAMESPACE, Lowered, unsupported};
 use crate::record::{
     CodeRecord, ObjectFormat, RelocKind, RelocationRecord, SectionKind, SectionRecord, SymbolKind,
@@ -226,6 +227,7 @@ pub(super) fn function_record(
     func: &Function,
     compiled: &CompiledCode,
     format: ObjectFormat,
+    debug_locs: Option<&DebugLocs>,
 ) -> Lowered<CodeRecord> {
     let section = SectionRecord {
         name: section_name(body, ".text", format)?,
@@ -254,6 +256,17 @@ pub(super) fn function_record(
             kind: reloc_kind(reloc.kind)?,
             addend: reloc.addend,
         });
+    }
+    if let Some(locs) = debug_locs {
+        debug::append_function_debug(
+            body,
+            func,
+            compiled,
+            locs,
+            &mut sections,
+            &mut symbols,
+            &mut relocations,
+        )?;
     }
     Ok(CodeRecord::new(format, sections, symbols, relocations))
 }
