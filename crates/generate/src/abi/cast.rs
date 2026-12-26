@@ -142,7 +142,7 @@ fn flatten_prefix(
     let mut cursor = 0u64;
     for reg in &cast.prefix {
         if reg.kind == RegKind::Vector
-            || (reg.kind == RegKind::Integer && !reg.size.is_power_of_two())
+            || (reg.kind == RegKind::Integer && (!reg.size.is_power_of_two() || reg.size == 16))
         {
             return Err(unsupported());
         }
