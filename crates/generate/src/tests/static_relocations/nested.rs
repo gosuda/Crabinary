@@ -140,6 +140,66 @@ fn nested_allocation_back_reference_uses_root_symbol() {
     check_nested_allocation_back_reference_uses_root_symbol();
 }
 
+const IMPORT_SLOT_OWNER: &str = "_rust_extern_with_linkage_0000000000000000_extern_weak_import";
+
+fn imported_static_slot_owner_raw(triple: &str) -> RawInstance {
+    let mut raw = static_relocation_raw(triple);
+    raw.body.symbol = IMPORT_SLOT_OWNER.to_owned();
+    raw.body.allocations[0].mutable = true;
+    raw.body.allocations[0].relocations[0].addend = 0;
+    raw.body.symbols = vec![Symbol {
+        name: "extern_weak_import".to_owned(),
+        kind: SymbolKind::Data,
+        weak: true,
+    }];
+    raw
+}
+
+fn imported_static_slot_owner_record(triple: &str) -> Result<CodeRecord, Capability> {
+    let raw = imported_static_slot_owner_raw(triple);
+    let pin = raw.pin;
+    let (body, abis) = verify(raw, &pin).expect("the import slot owner verifies");
+    generate(body, abis, options())
+}
+
+fn check_imported_static_slot_owners_lower_through_data_sections() {
+    for triple in [
+        X86_64_LINUX,
+        AARCH64_LINUX,
+        X86_64_MACOS,
+        AARCH64_MACOS,
+        X86_64_WINDOWS,
+        AARCH64_WINDOWS,
+    ] {
+        let record = imported_static_slot_owner_record(triple)
+            .expect("an imported static slot owner lowers");
+        let owner = record
+            .symbols()
+            .iter()
+            .find(|symbol| symbol.name == IMPORT_SLOT_OWNER)
+            .expect("the import slot owner symbol exists");
+        assert_eq!(owner.linkage, crate::record::SymbolLinkage::Hidden);
+        let owner_section = owner.section.expect("the import slot owner is defined");
+        assert_eq!(record.sections()[owner_section].kind, SectionKind::Data);
+        let relocation = record
+            .relocations()
+            .iter()
+            .find(|relocation| relocation.section == owner_section)
+            .expect("the import slot owner relocation exists");
+        let target = &record.symbols()[relocation.symbol];
+        assert_eq!(target.name, "extern_weak_import");
+        assert_eq!(target.linkage, crate::record::SymbolLinkage::Weak);
+        assert_eq!(target.section, None);
+        let bytes = object_bytes(&record);
+        object::File::parse(&bytes[..]).expect("the import slot owner object parses");
+    }
+}
+
+#[test]
+fn imported_static_slot_owners_lower_through_data_sections() {
+    check_imported_static_slot_owners_lower_through_data_sections();
+}
+
 #[test]
 fn relocated_allocation_targets_lower_through_object_sections() {
     check_relocated_allocation_targets_lower_through_object_sections();

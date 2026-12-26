@@ -65,7 +65,7 @@ pub enum SymbolLinkage {
     Export,
     /// Defined in the record, visible outside it and not interposable.
     Protected,
-    /// Defined weakly in the record.
+    /// Defined weakly in the record or referenced weakly from outside it.
     Weak,
 }
 

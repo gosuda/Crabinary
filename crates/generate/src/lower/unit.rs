@@ -86,6 +86,14 @@ fn immutable_data_name(format: ObjectFormat) -> &'static str {
     }
 }
 
+fn imported_linkage(weak: bool) -> SymbolLinkage {
+    if weak {
+        SymbolLinkage::Weak
+    } else {
+        SymbolLinkage::Import
+    }
+}
+
 fn imported_symbol_index(
     body: &Body,
     symbols: &mut Vec<SymbolRecord>,
@@ -96,12 +104,13 @@ fn imported_symbol_index(
         BodySymbolKind::Data => SymbolKind::Data,
         BodySymbolKind::ThreadLocal => return Err(unsupported()),
     };
+    let linkage = imported_linkage(referenced.weak);
     if let Some(index) = symbols
         .iter()
         .position(|symbol| symbol.name == referenced.name)
     {
         let existing = &symbols[index];
-        if existing.linkage == SymbolLinkage::Import && existing.kind == kind {
+        if existing.linkage == linkage && existing.kind == kind {
             return Ok(index);
         }
         if index == 0 && referenced.name == body.symbol && existing.kind == kind {
@@ -112,7 +121,7 @@ fn imported_symbol_index(
     symbols.push(SymbolRecord {
         name: referenced.name.clone(),
         kind,
-        linkage: SymbolLinkage::Import,
+        linkage,
         section: None,
         offset: 0,
         size: 0,
