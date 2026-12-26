@@ -23,6 +23,7 @@ mod cast_abi;
 mod cast_abi_aarch64;
 mod cast_abi_padded;
 mod cast_abi_pressure;
+mod cast_abi_wide;
 mod cast_abi_x86;
 mod cmp_ordering;
 mod debug_lines;
