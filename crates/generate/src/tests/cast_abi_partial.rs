@@ -23,6 +23,13 @@ use super::{
 
 const PARTIAL: LayoutId = LayoutId(0);
 const U8: LayoutId = LayoutId(1);
+const X86_64_MACOS: &str = "x86_64-apple-darwin";
+const AARCH64_MACOS: &str = "aarch64-apple-darwin";
+const X86_64_WINDOWS: &str = "x86_64-pc-windows-msvc";
+const AARCH64_WINDOWS: &str = "aarch64-pc-windows-msvc";
+const AARCH64_ANDROID: &str = "aarch64-linux-android";
+const AARCH64_IOS: &str = "aarch64-apple-ios";
+const AARCH64_IOS_SIM: &str = "aarch64-apple-ios-sim";
 
 fn partial_layouts(size: u64) -> LayoutTable {
     LayoutTable(vec![
@@ -292,10 +299,17 @@ fn check_only_integer_rests_may_end_short() {
     }
 }
 
-fn check_partial_cast_objects_cover_linux_hosts() {
+fn check_partial_cast_objects_cover_the_object_matrix() {
     for (triple, format) in [
         (X86_64_LINUX, BinaryFormat::Elf),
         (AARCH64_LINUX, BinaryFormat::Elf),
+        (X86_64_MACOS, BinaryFormat::MachO),
+        (AARCH64_MACOS, BinaryFormat::MachO),
+        (X86_64_WINDOWS, BinaryFormat::Coff),
+        (AARCH64_WINDOWS, BinaryFormat::Coff),
+        (AARCH64_ANDROID, BinaryFormat::Elf),
+        (AARCH64_IOS, BinaryFormat::MachO),
+        (AARCH64_IOS_SIM, BinaryFormat::MachO),
     ] {
         for size in [3, 12] {
             let record = partial_record(triple, size).expect("partial cast generation succeeds");
@@ -327,6 +341,6 @@ fn only_integer_rests_may_end_short() {
 }
 
 #[test]
-fn partial_cast_objects_cover_linux_hosts() {
-    check_partial_cast_objects_cover_linux_hosts();
+fn partial_cast_objects_cover_the_object_matrix() {
+    check_partial_cast_objects_cover_the_object_matrix();
 }
