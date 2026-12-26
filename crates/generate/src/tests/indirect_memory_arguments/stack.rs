@@ -2,8 +2,8 @@
 
 use cranelift_codegen::ir::{ArgumentPurpose, types};
 use cranelift_codegen::isa::CallConv;
-use instance::abi::{AbiRecord, ArgAbi, Convention, PassMode};
-use instance::layout::LayoutId;
+use instance::abi::{AbiRecord, ArgAbi, CastTarget, Convention, Extension, PassMode, Reg, RegKind};
+use instance::layout::{Fields, LayoutId};
 
 use crate::{CodeRecord, RelocKind, SymbolLinkage};
 
@@ -98,6 +98,62 @@ fn check_x86_fixed_stack_forwarding_copies_through_stack_memory() {
     let text = text_section(&record);
     assert_ne!(text.len(), 0);
     check_caller_copies_the_exact_size_to_the_outgoing_stack(&record, &text);
+}
+
+fn two_word_cast_mode() -> PassMode {
+    PassMode::Cast {
+        pad_i32: false,
+        cast: CastTarget {
+            prefix: Vec::new(),
+            rest_offset: None,
+            rest: Reg {
+                kind: RegKind::Integer,
+                size: 8,
+            },
+            rest_size: 16,
+            rest_consecutive: false,
+        },
+    }
+}
+
+fn check_fixed_stack_arguments_do_not_consume_integer_registers() {
+    let mut pressure_layouts = layouts();
+    let big = usize::try_from(BIG.0).expect("the layout index fits");
+    pressure_layouts.0[big].size = 16;
+    pressure_layouts.0[big].fields = Fields::Array {
+        element: U64,
+        stride: 8,
+        count: 2,
+    };
+    let mut args = (0..4)
+        .map(|_| ArgAbi {
+            layout: U64,
+            mode: PassMode::Direct(Extension::None),
+        })
+        .collect::<Vec<_>>();
+    args.push(stack_arg(BIG));
+    args.push(ArgAbi {
+        layout: BIG,
+        mode: two_word_cast_mode(),
+    });
+    let abi = AbiRecord {
+        convention: Convention::Rust,
+        args,
+        ret: ArgAbi {
+            layout: U64,
+            mode: PassMode::Ignore,
+        },
+        variadic: false,
+        fixed_count: 6,
+        can_unwind: false,
+    };
+    crate::abi::lower(
+        &abi,
+        &pressure_layouts,
+        CallConv::SystemV,
+        &X86_64_LINUX.parse().expect("the x86-64 triple parses"),
+    )
+    .expect("the fixed-stack argument leaves both remaining integer registers available");
 }
 
 fn check_unverified_fixed_stack_indirect_boundaries_are_typed_refusals() {
@@ -205,6 +261,11 @@ fn x86_fixed_stack_indirect_objects_lower() {
 #[test]
 fn x86_fixed_stack_forwarding_copies_through_stack_memory() {
     check_x86_fixed_stack_forwarding_copies_through_stack_memory();
+}
+
+#[test]
+fn fixed_stack_arguments_do_not_consume_integer_registers() {
+    check_fixed_stack_arguments_do_not_consume_integer_registers();
 }
 
 #[test]
