@@ -225,3 +225,24 @@ pub(super) fn copies_128_bytes_in_a_loop(text: &[u8]) -> bool {
     };
     rcx < compare && compare < copy && copy < rdi && rdi < call
 }
+
+/// Whether the object copies four qwords from allocation memory to outgoing memory.
+pub(super) fn copies_32_bytes_from_allocation(text: &[u8]) -> bool {
+    let load_source = [0x4c, 0x8b, 0x1d, 0, 0, 0, 0];
+    let load_four = [
+        0x4d, 0x8b, 0x03, 0x4d, 0x8b, 0x4b, 0x08, 0x4d, 0x8b, 0x53, 0x10, 0x4d, 0x8b, 0x5b, 0x18,
+    ];
+    let store_four = [
+        0x4c, 0x89, 0x04, 0x24, 0x4c, 0x89, 0x4c, 0x24, 0x08, 0x4c, 0x89, 0x54, 0x24, 0x10, 0x4c,
+        0x89, 0x5c, 0x24, 0x18,
+    ];
+    let positions = [
+        position(text, &load_source),
+        position(text, &load_four),
+        position(text, &store_four),
+    ];
+    let [Some(source), Some(loads), Some(stores)] = positions else {
+        return false;
+    };
+    source < loads && loads < stores
+}
