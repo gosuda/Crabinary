@@ -75,8 +75,7 @@ pub(crate) fn lower(
         float_capacity,
         sysv_x86_64,
         aarch64: matches!(triple.architecture, Architecture::Aarch64(_)),
-        align_wide_integer: matches!(triple.architecture, Architecture::Aarch64(_))
-            && conv != CallConv::AppleAarch64,
+        align_wide_integer: aligns_wide_integer(triple, conv),
         spilled_wide_boundary: false,
     };
     let args = lower_arguments(record, layouts, &mut signature, &mut register_state)?;
@@ -85,6 +84,10 @@ pub(crate) fn lower(
         args,
         ret,
     })
+}
+
+fn aligns_wide_integer(triple: &Triple, conv: CallConv) -> bool {
+    matches!(triple.architecture, Architecture::Aarch64(_)) && conv != CallConv::AppleAarch64
 }
 
 fn argument_capacities(triple: &Triple) -> (u32, u32) {
