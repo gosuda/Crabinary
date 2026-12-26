@@ -4,6 +4,7 @@ use cranelift_codegen::ir::{AbiParam, ArgumentPurpose, Signature, Type, types};
 use cranelift_codegen::isa::CallConv;
 use instance::abi::{AbiRecord, ArgAbi, CastTarget, Convention, Extension, PassMode, Reg, RegKind};
 use instance::layout::{Layout, LayoutTable, Repr, Scalar};
+use receipt::capability::{Capability, capability_for_generate_construct};
 
 use crate::lower::{Lowered, ensure, pair_types, register_type, scalar_type, unsupported};
 
@@ -55,16 +56,17 @@ pub(crate) fn lower(record: &AbiRecord, layouts: &LayoutTable) -> Lowered<CallSi
         .enumerate()
         .map(|(index, arg)| {
             let variadic = index.checked_sub(fixed);
+            let variadic_extra = is_variadic_extra(record, variadic);
             match variadic.and_then(|index| record.promoted.get(index).copied().flatten()) {
                 Some(scalar) => promoted(&mut signature.params, arg, scalar, layouts),
-                None => value(&mut signature.params, arg, layouts),
+                None => value(&mut signature.params, arg, layouts, variadic_extra),
             }
         })
         .collect::<Lowered<Vec<_>>>()?;
     let ret = if indirect_return {
         Passing::Indirect
     } else {
-        value(&mut signature.returns, &record.ret, layouts)?
+        value(&mut signature.returns, &record.ret, layouts, false)?
     };
     let vector_registers = if record.variadic {
         crate::variadic::vector_registers(&signature.params)
@@ -85,22 +87,29 @@ fn call_conv(convention: Convention) -> Lowered<CallConv> {
         Convention::Rust | Convention::C | Convention::Cold | Convention::SysV64 => {
             Ok(CallConv::SystemV)
         }
-        Convention::PreserveNone | Convention::Win64 => Err(unsupported()),
+        Convention::PreserveNone | Convention::Win64 => {
+            Err(capability_for_generate_construct("call"))
+        }
     }
 }
 
 /// Appends the parameters of one record value.
-fn value(params: &mut Vec<AbiParam>, arg: &ArgAbi, layouts: &LayoutTable) -> Lowered<Passing> {
+fn value(
+    params: &mut Vec<AbiParam>,
+    arg: &ArgAbi,
+    layouts: &LayoutTable,
+    variadic_extra: bool,
+) -> Lowered<Passing> {
     let layout = layouts.get(arg.layout).ok_or_else(unsupported)?;
     match &arg.mode {
         PassMode::Ignore => Ok(Passing::Ignore),
         PassMode::Direct(extension) => direct(params, layout, *extension),
         PassMode::Pair(first, second) => pair(params, layout, [*first, *second]),
-        PassMode::Cast { pad_i32, cast } => cast_value(params, *pad_i32, cast),
+        PassMode::Cast { pad_i32, cast } => cast_value(params, *pad_i32, cast, variadic_extra),
         PassMode::Indirect {
             stack_align,
             unsized_meta,
-        } => indirect(params, layout, *stack_align, *unsized_meta),
+        } => indirect(params, layout, *stack_align, *unsized_meta, variadic_extra),
     }
 }
 
@@ -143,8 +152,27 @@ fn pair(params: &mut Vec<AbiParam>, layout: &Layout, ext: [Extension; 2]) -> Low
     Ok(Passing::Pair)
 }
 
-fn cast_value(params: &mut Vec<AbiParam>, pad: bool, cast: &CastTarget) -> Lowered<Passing> {
-    ensure(!pad)?;
+fn is_variadic_extra(record: &AbiRecord, variadic: Option<usize>) -> bool {
+    record.variadic && variadic.is_some()
+}
+
+fn refusal_capability(variadic_extra: bool) -> Capability {
+    if variadic_extra {
+        capability_for_generate_construct("c-variadic-call")
+    } else {
+        capability_for_generate_construct("call")
+    }
+}
+
+fn cast_value(
+    params: &mut Vec<AbiParam>,
+    pad: bool,
+    cast: &CastTarget,
+    variadic_extra: bool,
+) -> Lowered<Passing> {
+    if pad {
+        return Err(refusal_capability(variadic_extra));
+    }
     let plan = cast_plan(cast)?;
     params.extend(plan.regs.iter().map(|(_, _, ty)| AbiParam::new(*ty)));
     Ok(Passing::Cast(plan))
@@ -156,12 +184,17 @@ fn indirect(
     layout: &Layout,
     stack_align: Option<u64>,
     unsized_meta: bool,
+    variadic_extra: bool,
 ) -> Lowered<Passing> {
-    ensure(!unsized_meta)?;
+    if unsized_meta {
+        return Err(refusal_capability(variadic_extra));
+    }
     let param = match stack_align {
         None => AbiParam::new(types::I64),
         Some(align) => {
-            ensure(align <= 8)?;
+            if align > 8 {
+                return Err(refusal_capability(variadic_extra));
+            }
             let size = u32::try_from(layout.size.next_multiple_of(8)).map_err(|_| unsupported())?;
             AbiParam::special(types::I64, ArgumentPurpose::StructArgument(size))
         }
@@ -224,6 +257,6 @@ fn reg_type(reg: Reg) -> Lowered<Type> {
         (RegKind::Float, 4) => Ok(types::F32),
         (RegKind::Float, 8) => Ok(types::F64),
         (RegKind::Vector, 16) => Ok(types::I8X16),
-        _ => Err(unsupported()),
+        _ => Err(capability_for_generate_construct("call")),
     }
 }
