@@ -1,5 +1,7 @@
 use cranelift_codegen::ir::{InstBuilder, Type, Value, types};
-use instance::constant::{AllocId, Allocation, ConstId, ConstScalar, ConstValue, RelocTarget};
+use instance::constant::{
+    AllocId, Allocation, ConstId, ConstScalar, ConstValue, RelocTarget, Relocation,
+};
 use receipt::capability::capability_for_generate_construct;
 
 use super::super::value::to_i64;
@@ -82,12 +84,38 @@ pub(super) fn write_indirect_constant(
     size: u64,
 ) -> Lowered<()> {
     let memory = lowerer.body.allocation(alloc).ok_or_else(unsupported)?;
+    if copied_slice_has_relocation(memory, offset, size)? {
+        return copy_constant_allocation(lowerer, dest_addr, alloc, offset, size);
+    }
     let emittable = !memory.mutable && memory.relocations.is_empty();
     let slice = slice_allocation_bytes(memory, offset, size)?.to_vec();
     if size > INLINE_INDIRECT_CONST_LIMIT && emittable {
         return copy_constant_allocation(lowerer, dest_addr, alloc, offset, size);
     }
     store_constant_slice(lowerer, dest_addr, &slice)
+}
+
+fn copied_slice_has_relocation(memory: &Allocation, offset: u64, size: u64) -> Lowered<bool> {
+    let end = offset.checked_add(size).ok_or_else(unsupported)?;
+    let mut overlapping = memory.relocations.iter().filter(|relocation| {
+        relocation.offset < end && offset < relocation.offset.saturating_add(8)
+    });
+    let Some(first) = overlapping.next() else {
+        return Ok(false);
+    };
+    if memory.mutable {
+        return Err(capability_for_generate_construct("scalar-constant"));
+    }
+    let contained = |relocation: &Relocation| {
+        relocation
+            .offset
+            .checked_add(8)
+            .is_some_and(|relocation_end| offset <= relocation.offset && relocation_end <= end)
+    };
+    if !contained(first) || overlapping.any(|relocation| !contained(relocation)) {
+        return Err(capability_for_generate_construct("scalar-constant"));
+    }
+    Ok(true)
 }
 
 fn copy_constant_allocation(
