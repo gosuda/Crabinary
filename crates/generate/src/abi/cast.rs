@@ -84,7 +84,7 @@ fn valid_consecutive_float_cast(
         || !cast.prefix.is_empty()
         || cast.rest.size == 0
         || cast.rest_size == 0
-        || cast.rest_size % cast.rest.size != 0
+        || !cast.rest_size.is_multiple_of(cast.rest.size)
     {
         return false;
     }
