@@ -70,3 +70,79 @@ pub trait RoleCallbacks {
     /// Stores `bytes` inside the role until the next callback call and returns `(ptr, len)`.
     fn set_reply(&mut self, bytes: Vec<u8>) -> (*const u8, usize);
 }
+
+pub(super) extern "C" fn cb_verify<S: RoleCallbacks>(
+    state: *mut c_void,
+    req: *const u8,
+    len: usize,
+    reply: *mut Reply,
+) -> c_int {
+    super::loader::dispatch::<S>(state, req, len, reply, false, S::on_verify)
+}
+
+pub(super) extern "C" fn cb_generate<S: RoleCallbacks>(
+    state: *mut c_void,
+    req: *const u8,
+    len: usize,
+    reply: *mut Reply,
+) -> c_int {
+    super::loader::dispatch::<S>(state, req, len, reply, true, S::on_generate)
+}
+
+pub(super) extern "C" fn cb_read_instance<S: RoleCallbacks>(
+    state: *mut c_void,
+    req: *const u8,
+    len: usize,
+    reply: *mut Reply,
+) -> c_int {
+    super::loader::dispatch::<S>(state, req, len, reply, false, S::on_read_instance)
+}
+
+pub(super) extern "C" fn cb_publish_instance<S: RoleCallbacks>(
+    state: *mut c_void,
+    req: *const u8,
+    len: usize,
+    reply: *mut Reply,
+) -> c_int {
+    super::loader::dispatch::<S>(state, req, len, reply, false, S::on_publish_instance)
+}
+
+pub(super) extern "C" fn cb_report_miss<S: RoleCallbacks>(
+    state: *mut c_void,
+    req: *const u8,
+    len: usize,
+    reply: *mut Reply,
+) -> c_int {
+    super::loader::dispatch::<S>(state, req, len, reply, false, S::on_report_miss)
+}
+
+impl super::loader::Adapter {
+    /// Invokes the adapter with typed [`RoleCallbacks`], buffering `ProductCode` stderr diagnostics (D21).
+    pub fn invoke_role<S: RoleCallbacks>(
+        &self,
+        args: &[std::ffi::OsString],
+        lane: u8,
+        state: &mut S,
+        report_fd: c_int,
+    ) -> (c_int, Vec<u8>) {
+        let table = CallbackTable {
+            state: std::ptr::from_mut(state).cast(),
+            verify: cb_verify::<S>,
+            generate: cb_generate::<S>,
+            read_instance: cb_read_instance::<S>,
+            publish_instance: cb_publish_instance::<S>,
+            report_miss: cb_report_miss::<S>,
+        };
+        if lane != 0 {
+            return (self.invoke(args, lane, &table, report_fd), Vec::new());
+        }
+        #[cfg(unix)]
+        {
+            super::loader::invoke_capturing_stderr(self, args, lane, &table, report_fd)
+        }
+        #[cfg(windows)]
+        {
+            (self.invoke(args, lane, &table, report_fd), Vec::new())
+        }
+    }
+}

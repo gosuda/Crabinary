@@ -131,13 +131,16 @@ fn check_pin(report: &mut Report, pin: &Path) {
 }
 
 fn check_tools(report: &mut Report) {
-    for tool in ["cc", "readelf"] {
+    if let Some(inspector) = readiness::adapter_inspector(&host::pin_directory()) {
+        report.item("llvm-readobj", State::present(inspector.is_file()));
+    }
+    for &tool in readiness::PATH_TOOLS {
         report.item(
             tool,
             State::present(artifact::executable_on_path(tool).is_some()),
         );
     }
-    for tool in ["timeout", "readelf", "jq"] {
+    for &tool in readiness::VERSIONED_TOOLS {
         let line = readiness::tool_version_line(tool);
         let passed = line
             .as_deref()

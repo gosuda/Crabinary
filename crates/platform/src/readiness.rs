@@ -76,11 +76,42 @@ pub fn installed_components(pin: &Path) -> Vec<String> {
         .map_or_default(|text| text.lines().map(str::to_owned).collect())
 }
 
+/// Host tools required on PATH for the native bootstrap.
+pub const PATH_TOOLS: &[&str] = if cfg!(windows) {
+    &[]
+} else {
+    &["cc", "readelf"]
+};
+
+/// Host tools that must report a version.
+pub const VERSIONED_TOOLS: &[&str] = if cfg!(windows) {
+    &["jq"]
+} else {
+    &["timeout", "readelf", "jq"]
+};
+
+/// Object inspector used by the Windows adapter build.
+#[must_use]
+pub fn adapter_inspector(pin: &Path) -> Option<std::path::PathBuf> {
+    cfg!(windows).then(|| {
+        target_dir(pin, crate::host::HOST_TRIPLE)
+            .join("bin")
+            .join(executable_name("llvm-readobj"))
+    })
+}
+
 /// Whether the pinned compiler-driver dynamic library is present.
 #[must_use]
 pub fn pinned_driver_present(pin: &Path) -> bool {
-    has_file(
-        &pin.join("lib"),
+    pinned_driver(pin).is_some()
+}
+
+/// The compiler driver installed beside rustc on Windows or in lib on Unix.
+#[must_use]
+pub fn pinned_driver(pin: &Path) -> Option<std::path::PathBuf> {
+    let directory = if cfg!(windows) { "bin" } else { "lib" };
+    matching_file(
+        &pin.join(directory),
         &pinned_driver_prefix(),
         DYNAMIC_LIBRARY_EXTENSION,
     )
@@ -89,11 +120,12 @@ pub fn pinned_driver_present(pin: &Path) -> bool {
 /// Whether the target standard-library rlib of `compilation_target` is present.
 #[must_use]
 pub fn target_stdlib_present(pin: &Path, compilation_target: &str) -> bool {
-    has_file(
+    matching_file(
         &target_library_dir(pin, compilation_target),
         "libstd-",
         ".rlib",
     )
+    .is_some()
 }
 
 /// Whether the host `rust-lld` executable is present.
@@ -108,14 +140,13 @@ pub fn host_rust_lld_present(pin: &Path) -> bool {
         .is_file()
 }
 
-fn has_file(directory: &Path, prefix: &str, suffix: &str) -> bool {
-    let Ok(entries) = std::fs::read_dir(directory) else {
-        return false;
-    };
-    entries.flatten().any(|entry| {
+fn matching_file(directory: &Path, prefix: &str, suffix: &str) -> Option<std::path::PathBuf> {
+    let entries = std::fs::read_dir(directory).ok()?;
+    entries.flatten().find_map(|entry| {
         let name = entry.file_name();
         let name = name.to_string_lossy();
-        name.starts_with(prefix) && name.ends_with(suffix) && entry.path().is_file()
+        (name.starts_with(prefix) && name.ends_with(suffix) && entry.path().is_file())
+            .then(|| entry.path())
     })
 }
 
@@ -156,6 +187,9 @@ mod tests {
 
     fn check_driver_probe_matches_the_host_dynamic_library_name() {
         let root = probe_root("driver");
+        #[cfg(windows)]
+        let lib = root.join("bin");
+        #[cfg(unix)]
         let lib = root.join("lib");
         std::fs::create_dir_all(&lib).unwrap();
         assert!(!pinned_driver_present(&root));
@@ -171,6 +205,12 @@ mod tests {
             pinned_driver_prefix(),
             DYNAMIC_LIBRARY_EXTENSION
         );
+        #[cfg(windows)]
+        {
+            std::fs::create_dir_all(root.join("lib")).unwrap();
+            std::fs::write(root.join("lib").join(&driver), b"misplaced").unwrap();
+            assert!(!pinned_driver_present(&root));
+        }
         std::fs::write(lib.join(driver), b"driver").unwrap();
 
         let found = pinned_driver_present(&root);

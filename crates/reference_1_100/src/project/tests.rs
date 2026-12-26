@@ -248,10 +248,7 @@ fn inline_asm_reports_inline_asm_capability_error() {
 fn check_executable_entry_and_allocator_shims_verify() {
     let source = r"
         fn main() {
-            let v = Box::new(42u64);
-            if *v != 42 {
-                std::process::abort();
-            }
+            drop(Box::new(42u64));
         }
     ";
     let projected = compile_and_project(source, &["--crate-type=bin", "-Cpanic=abort"])

@@ -1,0 +1,16 @@
+#!/bin/sh
+set -eu
+cd "$(dirname "$0")/.."
+export CARGO_TARGET_DIR="$PWD/target"
+unset CARGO_BUILD_BUILD_DIR RUSTFLAGS
+export RUSTC_WRAPPER='' RUSTC_WORKSPACE_WRAPPER=''
+
+cargo fmt --all --check
+sh scripts/build_adapter
+export CRABINARY_ADAPTER_PATH="$PWD/target/adapter/reference_1_100.dll"
+cargo build -p gate -p crabinary --locked --offline
+target/debug/gate.exe scan floor
+cargo clippy -p platform -p crabinary -p receipt --all-targets --locked --offline -- -D warnings
+cargo test -p platform -p crabinary --locked --offline
+cargo test -p receipt --locked --offline revoke::
+target/debug/crab.exe doctor

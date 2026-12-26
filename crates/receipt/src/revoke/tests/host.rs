@@ -27,6 +27,17 @@ impl AuthorityHost for TestAuthorityHost {
     }
 
     fn sync_directory(&self, path: &Path) -> io::Result<()> {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt as _;
+            const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
+            OpenOptions::new()
+                .write(true)
+                .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+                .open(path)?
+                .sync_all()
+        }
+        #[cfg(not(windows))]
         File::open(path)?.sync_all()
     }
 }

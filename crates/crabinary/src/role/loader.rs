@@ -1,17 +1,26 @@
-#![expect(unsafe_code, reason = "adapter loader uses dlopen and dlsym under D24")]
+#![expect(
+    unsafe_code,
+    reason = "adapter loader loads the verified native library under D24"
+)]
 //! Loading the embedded compiler adapter into a role process and dispatching FFI callbacks (D24, D51).
 
 use std::ffi::{CString, OsString, c_char, c_int, c_void};
-use std::fs::{self, File};
+#[cfg(unix)]
+use std::fs;
+use std::fs::File;
+#[cfg(unix)]
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+#[cfg(unix)]
 use std::os::fd::AsRawFd as _;
 use std::path::Path;
+#[cfg(unix)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::abi::{CallbackOutcome, CallbackTable, Reply, RoleCallbacks};
-pub use super::adapter_io::{AdapterDamageKind, LoadError};
-use super::adapter_io::{digest_of, driver_library, open_adapter, read_file, write_replacement};
+pub use super::adapter_io::{AdapterDamageKind, LoadError, write_descriptor};
+use super::adapter_io::{digest_of, read_file, verified_adapter};
 
+#[cfg(unix)]
 static STDERR_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// The entry context of the adapter.
@@ -32,14 +41,21 @@ pub struct Adapter {
     entry: Entry,
 }
 
+#[cfg(unix)]
 fn cstring(path: &Path) -> Result<CString, LoadError> {
     CString::new(path.as_os_str().as_encoded_bytes())
         .map_err(|_| LoadError::StoreWriteFailed(path.to_path_buf()))
 }
 
 fn open_driver() -> Result<(), LoadError> {
-    let path = driver_library().ok_or(LoadError::AdapterDamaged(AdapterDamageKind::Load))?;
-    let name = cstring(&path)?;
+    let path = platform::readiness::pinned_driver(&platform::host::pin_directory())
+        .ok_or(LoadError::AdapterDamaged(AdapterDamageKind::Load))?;
+    load_driver(&path)
+}
+
+#[cfg(unix)]
+fn load_driver(path: &Path) -> Result<(), LoadError> {
+    let name = cstring(path)?;
     // SAFETY: the path is a nul-terminated absolute library path and dlopen has no Rust aliasing requirement.
     let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
     if handle.is_null() {
@@ -48,22 +64,7 @@ fn open_driver() -> Result<(), LoadError> {
     Ok(())
 }
 
-fn verify_and_load(path: &Path) -> Result<Entry, LoadError> {
-    let (file, bytes) = open_adapter(path)?;
-    if digest_of(&bytes) != crate::ADAPTER_DIGEST {
-        drop(file);
-        write_replacement(path, crate::ADAPTER_BYTES)?;
-        let (file, bytes) =
-            read_file(path).map_err(|_| LoadError::StoreWriteFailed(path.into()))?;
-        if digest_of(&bytes) != crate::ADAPTER_DIGEST {
-            drop(file);
-            return Err(LoadError::AdapterDamaged(AdapterDamageKind::Digest));
-        }
-        return load_from_file(&file);
-    }
-    load_from_file(&file)
-}
-
+#[cfg(unix)]
 fn load_from_file(file: &File) -> Result<Entry, LoadError> {
     let path = platform::process::descriptor_path(file)
         .map_err(|_| LoadError::AdapterDamaged(AdapterDamageKind::Load))?;
@@ -85,7 +86,7 @@ fn load_from_file(file: &File) -> Result<Entry, LoadError> {
 }
 
 impl Adapter {
-    /// Loads the adapter from `<store>/adapter/<digest>.so` or repairs it once.
+    /// Loads the digest-named adapter from the store or repairs it once.
     ///
     /// # Errors
     ///
@@ -98,7 +99,8 @@ impl Adapter {
             crate::ADAPTER_DIGEST,
             platform::artifact::DYNAMIC_LIBRARY_EXTENSION
         ));
-        let entry = verify_and_load(&path)?;
+        let file = verified_adapter(&path)?;
+        let entry = load_from_file(&file)?;
         Ok(Adapter { entry })
     }
 
@@ -153,47 +155,10 @@ impl Adapter {
         // SAFETY: pointers reference nul-terminated strings held in `values` and the context lives through the call.
         unsafe { (self.entry)(argument_count, pointers.as_ptr(), report_fd) }
     }
-
-    /// Invokes the adapter with typed [`RoleCallbacks`], buffering `ProductCode` stderr diagnostics (D21).
-    pub fn invoke_role<S: RoleCallbacks>(
-        &self,
-        args: &[OsString],
-        lane: u8,
-        state: &mut S,
-        report_fd: c_int,
-    ) -> (c_int, Vec<u8>) {
-        let table = CallbackTable {
-            state: std::ptr::from_mut(state).cast(),
-            verify: cb_verify::<S>,
-            generate: cb_generate::<S>,
-            read_instance: cb_read_instance::<S>,
-            publish_instance: cb_publish_instance::<S>,
-            report_miss: cb_report_miss::<S>,
-        };
-        if lane != 0 {
-            return (self.invoke(args, lane, &table, report_fd), Vec::new());
-        }
-        invoke_capturing_stderr(self, args, lane, &table, report_fd)
-    }
 }
 
-/// Writes `bytes` to an open file descriptor `fd` without taking ownership or closing `fd` (D24).
-///
-/// # Errors
-///
-/// Returns an I/O error if `fd` is negative or `libc::write` fails.
-pub fn write_descriptor(fd: c_int, bytes: &[u8]) -> std::io::Result<()> {
-    if fd < 0 {
-        return Err(std::io::Error::from_raw_os_error(libc::EBADF));
-    }
-    let mut written = 0;
-    while written < bytes.len() {
-        written += write_chunk(fd, &bytes[written..])?;
-    }
-    Ok(())
-}
-
-fn write_chunk(fd: c_int, rest: &[u8]) -> std::io::Result<usize> {
+#[cfg(unix)]
+pub(super) fn write_chunk(fd: c_int, rest: &[u8]) -> std::io::Result<usize> {
     // SAFETY: `rest` points to `rest.len()` initialized bytes for the duration of the syscall.
     let rc = unsafe { libc::write(fd, rest.as_ptr().cast(), rest.len()) };
     if rc < 0 {
@@ -213,7 +178,8 @@ fn write_chunk(fd: c_int, rest: &[u8]) -> std::io::Result<usize> {
     Ok(step)
 }
 
-fn invoke_capturing_stderr(
+#[cfg(unix)]
+pub(super) fn invoke_capturing_stderr(
     adapter: &Adapter,
     args: &[OsString],
     lane: u8,
@@ -233,6 +199,7 @@ fn invoke_capturing_stderr(
     (code, captured)
 }
 
+#[cfg(unix)]
 fn try_open_private_temp(path: &Path) -> Option<File> {
     let file = File::options()
         .read(true)
@@ -248,6 +215,7 @@ fn try_open_private_temp(path: &Path) -> Option<File> {
     Some(file)
 }
 
+#[cfg(unix)]
 fn create_private_temp_file(root: &Path) -> Option<File> {
     let pid = platform::process::current_process_id();
     for _ in 0..64 {
@@ -260,6 +228,7 @@ fn create_private_temp_file(root: &Path) -> Option<File> {
     None
 }
 
+#[cfg(unix)]
 fn redirect_stderr() -> Option<(File, c_int)> {
     let root = platform::fs::temporary_root().ok()?;
     let file = create_private_temp_file(&root)?;
@@ -280,6 +249,7 @@ fn redirect_stderr() -> Option<(File, c_int)> {
     Some((file, saved))
 }
 
+#[cfg(unix)]
 fn restore_stderr(saved_fd: c_int) {
     // SAFETY: `saved_fd` came from `libc::dup(STDERR_FILENO)` and is restored and closed once.
     unsafe {
@@ -288,52 +258,7 @@ fn restore_stderr(saved_fd: c_int) {
     }
 }
 
-extern "C" fn cb_verify<S: RoleCallbacks>(
-    state: *mut c_void,
-    req: *const u8,
-    len: usize,
-    reply: *mut Reply,
-) -> c_int {
-    dispatch::<S>(state, req, len, reply, false, S::on_verify)
-}
-
-extern "C" fn cb_generate<S: RoleCallbacks>(
-    state: *mut c_void,
-    req: *const u8,
-    len: usize,
-    reply: *mut Reply,
-) -> c_int {
-    dispatch::<S>(state, req, len, reply, true, S::on_generate)
-}
-
-extern "C" fn cb_read_instance<S: RoleCallbacks>(
-    state: *mut c_void,
-    req: *const u8,
-    len: usize,
-    reply: *mut Reply,
-) -> c_int {
-    dispatch::<S>(state, req, len, reply, false, S::on_read_instance)
-}
-
-extern "C" fn cb_publish_instance<S: RoleCallbacks>(
-    state: *mut c_void,
-    req: *const u8,
-    len: usize,
-    reply: *mut Reply,
-) -> c_int {
-    dispatch::<S>(state, req, len, reply, false, S::on_publish_instance)
-}
-
-extern "C" fn cb_report_miss<S: RoleCallbacks>(
-    state: *mut c_void,
-    req: *const u8,
-    len: usize,
-    reply: *mut Reply,
-) -> c_int {
-    dispatch::<S>(state, req, len, reply, false, S::on_report_miss)
-}
-
-fn dispatch<S: RoleCallbacks>(
+pub(super) fn dispatch<S: RoleCallbacks>(
     state: *mut c_void,
     request: *const u8,
     request_len: usize,
@@ -395,4 +320,54 @@ fn write_outcome<S: RoleCallbacks>(
         *reply = Reply { ptr, len };
     }
     status
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
+    fn GetFinalPathNameByHandleW(file: *mut c_void, path: *mut u16, size: u32, flags: u32) -> u32;
+}
+
+#[cfg(windows)]
+fn load_driver(path: &Path) -> Result<(), LoadError> {
+    const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x100;
+    let file = File::open(path).map_err(|_| LoadError::AdapterDamaged(AdapterDamageKind::Load))?;
+    load_library(&file, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR).map(|_| ())
+}
+
+#[cfg(windows)]
+fn load_library(file: &File, extra_flags: u32) -> Result<*mut c_void, LoadError> {
+    use std::os::windows::io::AsRawHandle as _;
+
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800;
+    const CAPACITY: u32 = 32768;
+    let mut path = vec![0_u16; CAPACITY as usize];
+    let handle = file.as_raw_handle();
+    // SAFETY: the handle stays open and the buffer holds CAPACITY wide units.
+    let len = unsafe { GetFinalPathNameByHandleW(handle, path.as_mut_ptr(), CAPACITY, 0) };
+    if len == 0 || len >= CAPACITY {
+        return Err(LoadError::AdapterDamaged(AdapterDamageKind::Load));
+    }
+    let flags = LOAD_LIBRARY_SEARCH_SYSTEM32 | extra_flags;
+    // SAFETY: the resolved path is NUL-terminated. The driver comes from the pin and the
+    // verified adapter handle denies writes and deletion until the image is mapped.
+    let module = unsafe { LoadLibraryExW(path.as_ptr(), std::ptr::null_mut(), flags) };
+    if module.is_null() {
+        return Err(LoadError::AdapterDamaged(AdapterDamageKind::Load));
+    }
+    Ok(module)
+}
+
+#[cfg(windows)]
+fn load_from_file(file: &File) -> Result<Entry, LoadError> {
+    let module = load_library(file, 0)?;
+    // SAFETY: the module remains loaded for the role lifetime and the export name is terminated.
+    let pointer = unsafe { GetProcAddress(module, c"crabinary_adapter_v1".as_ptr()) };
+    if pointer.is_null() {
+        return Err(LoadError::AdapterDamaged(AdapterDamageKind::Load));
+    }
+    // SAFETY: the digest-verified adapter exports this symbol with the D24 C entry signature.
+    Ok(unsafe { std::mem::transmute::<*mut c_void, Entry>(pointer) })
 }

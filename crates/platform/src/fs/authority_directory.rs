@@ -45,7 +45,7 @@ fn present(value: Option<&OsStr>) -> Option<&OsStr> {
     value.filter(|value| !value.is_empty())
 }
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 mod tests {
     use std::ffi::OsStr;
     use std::path::PathBuf;
@@ -53,12 +53,10 @@ mod tests {
     use super::authority_directory_from;
 
     #[test]
-    #[cfg(target_os = "linux")]
     fn xdg_state_selects_the_authority_directory() {
         check_xdg_state_selects_the_authority_directory();
     }
 
-    #[cfg(target_os = "linux")]
     fn check_xdg_state_selects_the_authority_directory() {
         let state = OsStr::new("/state");
         let home = OsStr::new("/home");
@@ -69,12 +67,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
     fn linux_state_fallbacks_follow_the_bootstrap_contract() {
         check_linux_state_fallbacks_follow_the_bootstrap_contract();
     }
 
-    #[cfg(target_os = "linux")]
     fn check_linux_state_fallbacks_follow_the_bootstrap_contract() {
         let empty = OsStr::new("");
         let state = OsStr::new("/state");

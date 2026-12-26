@@ -18,6 +18,23 @@ pub use private::{
 pub use store_directory::store_directory;
 pub use temporary::{set_child_temporary_root, temporary_root};
 
+/// Opens a library for verification, denying writes and deletion on Windows.
+///
+/// # Errors
+///
+/// Returns the host error when the library cannot be opened for reading.
+pub fn open_library(path: &Path) -> io::Result<std::fs::File> {
+    let mut options = std::fs::File::options();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_SHARE_READ: u32 = 1;
+        options.share_mode(FILE_SHARE_READ);
+    }
+    options.open(path)
+}
+
 /// Marks `path` executable on this host.
 ///
 /// Unix hosts add execute permission without changing read or write permission.
@@ -137,9 +154,9 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     #[cfg(unix)]
-    use super::{make_directory_private, mark_executable, symlink};
+    use super::{make_directory_private, mark_executable, set_child_temporary_root, symlink};
 
-    use super::{null_device, set_child_temporary_root, temporary_root};
+    use super::{null_device, temporary_root};
 
     #[test]
     fn the_public_temporary_root_is_absolute() {
