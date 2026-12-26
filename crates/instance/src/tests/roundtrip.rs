@@ -79,6 +79,8 @@ fn check_instance_key() {
     assert_eq!(key(&seed::raw(), "0.1.0", options()), base);
     let mut renamed = seed::raw();
     renamed.body.symbol.push('x');
+    let mut moved_dir = seed::raw();
+    moved_dir.body.comp_dir.push_str("/sub");
     let mut changed_abi = seed::raw();
     changed_abi.abis.0[0].can_unwind = false;
     let other_options = Options {
@@ -87,6 +89,7 @@ fn check_instance_key() {
     };
     let keys = [
         key(&renamed, "0.1.0", options()),
+        key(&moved_dir, "0.1.0", options()),
         key(&changed_abi, "0.1.0", options()),
         key(&raw, "0.1.1", options()),
         key(&raw, "0.1.0", other_options),

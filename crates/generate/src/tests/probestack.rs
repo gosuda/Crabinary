@@ -101,6 +101,7 @@ fn wide_record(triple: &str, cpu: &str) -> Result<CodeRecord, receipt::capabilit
         constants: wide_constants(),
         allocations: Vec::new(),
         symbols: Vec::new(),
+        comp_dir: ".".to_owned(),
         files: vec!["src/lib.rs".to_owned()],
         target: TargetDescriptor {
             triple: triple.to_owned(),

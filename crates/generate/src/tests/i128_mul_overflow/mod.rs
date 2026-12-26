@@ -176,6 +176,7 @@ fn compile_overflow(
         allocations: Vec::new(),
         symbols: Vec::new(),
         files: vec!["src/lib.rs".to_owned()],
+        comp_dir: ".".to_owned(),
         target: TargetDescriptor {
             triple: triple.to_owned(),
             cpu: cpu_for_triple(triple).to_owned(),
