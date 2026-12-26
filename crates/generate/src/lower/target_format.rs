@@ -20,11 +20,16 @@ impl CompilationTarget {
 }
 
 pub(super) fn compilation_target(body: &Body) -> Lowered<CompilationTarget> {
-    let triple = body
-        .target
-        .triple
-        .parse::<Triple>()
-        .map_err(|_| unsupported())?;
+    let (triple, format) = parse_triple_format(&body.target.triple)?;
+    Ok(CompilationTarget { triple, format })
+}
+
+pub(crate) fn format_for_triple(triple_text: &str) -> Lowered<ObjectFormat> {
+    parse_triple_format(triple_text).map(|(_, format)| format)
+}
+
+fn parse_triple_format(triple_text: &str) -> Lowered<(Triple, ObjectFormat)> {
+    let triple = triple_text.parse::<Triple>().map_err(|_| unsupported())?;
     if triple.pointer_width() != Ok(PointerWidth::U64) {
         return Err(unsupported());
     }
@@ -33,7 +38,7 @@ pub(super) fn compilation_target(body: &Body) -> Lowered<CompilationTarget> {
         Architecture::Aarch64(Aarch64Architecture::Aarch64)
     );
     let format = object_format(&triple, aarch64)?;
-    Ok(CompilationTarget { triple, format })
+    Ok((triple, format))
 }
 
 fn object_format(triple: &Triple, aarch64: bool) -> Lowered<ObjectFormat> {

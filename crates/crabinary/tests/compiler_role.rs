@@ -29,6 +29,22 @@ const VALID_PRODUCT_CANDIDATE: &str = concat!(
     "\"lane\":\"ProductCode\"}\n",
 );
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const INLINE_ASM_SOURCE: &str = concat!(
+    "pub fn answer() -> u32 {\n",
+    "    unsafe { core::arch::asm!(\"nop\", options(nomem, nostack)); }\n",
+    "    42\n",
+    "}\n",
+);
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+const INLINE_ASM_REFERENCE_CANDIDATE: &str = concat!(
+    "{\"capabilities\":[\"generate.inline-asm\"],",
+    "\"capability\":\"generate.inline-asm\",",
+    "\"front\":\"ReferenceFront\",",
+    "\"lane\":\"ReferenceCode\"}\n",
+);
+
 fn role_temp_dir(name: &str) -> io::Result<PathBuf> {
     let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
     if directory.exists() {
@@ -39,6 +55,10 @@ fn role_temp_dir(name: &str) -> io::Result<PathBuf> {
 }
 
 fn role_command(cwd: &Path, source_path: &Path, output: &Path) -> Command {
+    role_command_with_panic(cwd, source_path, output, "abort")
+}
+
+fn role_command_with_panic(cwd: &Path, source_path: &Path, output: &Path, panic: &str) -> Command {
     let mut command = Command::new(env!("CARGO_BIN_EXE_crab"));
     command
         .args([
@@ -48,8 +68,10 @@ fn role_command(cwd: &Path, source_path: &Path, output: &Path) -> Command {
             "rlib",
             "--edition",
             "2024",
-            "-o",
+            "-C",
         ])
+        .arg(format!("panic={panic}"))
+        .args(["-C", "embed-bitcode=no", "-o"])
         .arg(output)
         .arg(source_path)
         .current_dir(cwd)
@@ -220,6 +242,82 @@ fn resolved_rustup_home() -> io::Result<PathBuf> {
     Ok(home.join(".rustup"))
 }
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn check_forced_reference_projection_failure_permits_matching_grant() -> io::Result<()> {
+    let cwd = role_temp_dir("role-forced-reference-projection-abort")?;
+    let source_path = cwd.join("lib.rs");
+    let output_rlib = cwd.join("libsample.rlib");
+    fs::write(&source_path, INLINE_ASM_SOURCE)?;
+    let mut command = role_command(&cwd, &source_path, &output_rlib);
+    command
+        .env("CRABINARY_FORCE_LANE", "ReferenceCode")
+        .env("CRABINARY_CANDIDATE_FD", "0");
+    let output = run_with_stdin(
+        &mut command,
+        Some(INLINE_ASM_REFERENCE_CANDIDATE.as_bytes()),
+    )?;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    assert!(output_rlib.is_file());
+    Ok(())
+}
+
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn check_forced_reference_projection_failure_still_checks_session_grants() -> io::Result<()> {
+    let cwd = role_temp_dir("role-forced-reference-projection-grants")?;
+    let source_path = cwd.join("lib.rs");
+    let output_rlib = cwd.join("libsample.rlib");
+    fs::write(&source_path, INLINE_ASM_SOURCE)?;
+    let mut command = role_command_with_panic(&cwd, &source_path, &output_rlib, "unwind");
+    command
+        .env("CRABINARY_FORCE_LANE", "ReferenceCode")
+        .env("CRABINARY_CANDIDATE_FD", "0");
+    let output = run_with_stdin(
+        &mut command,
+        Some(INLINE_ASM_REFERENCE_CANDIDATE.as_bytes()),
+    )?;
+    assert_eq!(output.status.code(), Some(101), "{output:?}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("generate.unwind"), "{stderr}");
+    assert!(!output_rlib.exists());
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn check_forced_product_rejects_reference_only_emit() -> io::Result<()> {
+    let cwd = role_temp_dir("role-forced-product-llvm-ir")?;
+    let source_path = cwd.join("main.rs");
+    let ir_path = cwd.join("app.ll");
+    fs::write(&source_path, b"fn main() {}\n")?;
+    let mut command = Command::new(env!("CARGO_BIN_EXE_crab"));
+    command
+        .args([
+            "--crate-name",
+            "app",
+            "--crate-type",
+            "bin",
+            "--edition",
+            "2024",
+            "-C",
+            "panic=abort",
+            "--emit",
+        ])
+        .arg(format!("llvm-ir={}", ir_path.display()))
+        .arg(&source_path)
+        .current_dir(&cwd)
+        .env("CRABINARY_ROLE", "compiler")
+        .env("CRABINARY_FORCE_LANE", "ProductCode")
+        .env("CRABINARY_CANDIDATE_FD", "0");
+    for variable in CONTROL_VARIABLES {
+        if variable != "CRABINARY_FORCE_LANE" && variable != "CRABINARY_CANDIDATE_FD" {
+            command.env_remove(variable);
+        }
+    }
+    let output = run_with_stdin(&mut command, Some(VALID_PRODUCT_CANDIDATE.as_bytes()))?;
+    assert_eq!(output.status.code(), Some(101), "{output:?}");
+    assert!(!ir_path.exists());
+    Ok(())
+}
+
 #[cfg(target_os = "linux")]
 fn check_missing_store_reports_store_write_failed() -> io::Result<()> {
     let rustup = resolved_rustup_home()?;
@@ -260,4 +358,22 @@ fn forced_candidate_and_no_store_adapter_copy_execute_cleanly() -> io::Result<()
 #[cfg(target_os = "linux")]
 fn missing_store_without_adapter_copy_reports_store_write_failed() -> io::Result<()> {
     check_missing_store_reports_store_write_failed()
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn forced_reference_projection_failure_permits_matching_grant_without_core() -> io::Result<()> {
+    check_forced_reference_projection_failure_permits_matching_grant()
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn forced_reference_projection_failure_still_checks_session_grants() -> io::Result<()> {
+    check_forced_reference_projection_failure_still_checks_session_grants()
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn forced_product_rejects_reference_only_emit() -> io::Result<()> {
+    check_forced_product_rejects_reference_only_emit()
 }

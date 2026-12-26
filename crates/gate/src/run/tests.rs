@@ -4,6 +4,8 @@ use receipt::keys::Pin;
 
 use super::{Mode, Request, committed_binding, prepare};
 use crate::fixture::{Scratch, case, population};
+use crate::generate::execution::{Candidate, permitted_for_case};
+use crate::generate::generated;
 
 const OUTCOME: &str =
     r#"{"exit_status":0,"kind":"ok","lane":"ProductCode","panic":null,"stdout":""}"#;
@@ -160,4 +162,29 @@ fn check_a_changed_outcome_file_is_refused() {
         "{}",
         failure.message
     );
+}
+
+#[test]
+fn qualifying_and_withheld_permitted_sets_follow_declared_case_capabilities() {
+    check_qualifying_and_withheld_permitted_sets_follow_declared_case_capabilities();
+}
+
+fn check_qualifying_and_withheld_permitted_sets_follow_declared_case_capabilities() {
+    let gen_case = generated::case(0).unwrap();
+    let core: receipt::capability::Capability = "generate.core".parse().unwrap();
+    let unwind: receipt::capability::Capability = "generate.unwind".parse().unwrap();
+    let qualifying = permitted_for_case(&gen_case, &core, false);
+    assert!(qualifying.contains(&core));
+    assert!(qualifying.contains(&unwind));
+    let candidate = Candidate {
+        tested: &core,
+        permitted: &qualifying,
+    };
+    let line = candidate.line().unwrap();
+    let text = String::from_utf8(line).unwrap();
+    assert!(text.contains("\"generate.core\""));
+    assert!(text.contains("\"generate.unwind\""));
+    let withheld = permitted_for_case(&gen_case, &core, true);
+    assert!(!withheld.contains(&core));
+    assert!(withheld.contains(&unwind));
 }

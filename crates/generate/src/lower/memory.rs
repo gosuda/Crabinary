@@ -1,20 +1,19 @@
 //! Assignment statements, address-of lowering, transmutes and constant memory writes.
 
 use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Type, Value, types};
-use instance::constant::{AllocId, Allocation, ConstId, ConstScalar, ConstValue};
+use instance::constant::{ConstId, ConstScalar, ConstValue};
 use instance::layout::{LayoutId, Repr, Scalar, Tail};
 use instance::mir::{BinaryOp, CastKind, Operand, Place, Rvalue};
 use receipt::capability::capability_for_generate_construct;
 
 use super::aggregate::AggregateSpec;
 use super::locals::is_wide_pointer;
-use super::value::to_i64;
 use super::{
     Lowered, Lowerer, aggregate, bulk, create_stack_slot, discriminant, place, scalar_type,
     scalar_value_type, unsupported,
 };
 
-const INDIRECT_CONST_LIMIT: u64 = 64;
+mod constant;
 
 fn is_unsupported_dest(repr: &Repr) -> bool {
     matches!(
@@ -244,7 +243,7 @@ pub(super) fn read_pair_operand(
 ) -> Lowered<(Value, Value)> {
     match operand {
         Operand::Copy(place) | Operand::Move(place) => read_pair_place(lowerer, place, types),
-        Operand::Constant(id) => read_pair_constant(lowerer, *id, types),
+        Operand::Constant(id) => constant::read_pair_constant(lowerer, *id, types),
     }
 }
 
@@ -257,20 +256,6 @@ fn read_pair_place(
     let first = lowerer.load_mem(types.0, addr, 0);
     let second_offset = pair_offset_i32(types.0, types.1)?;
     let second = lowerer.load_mem(types.1, addr, second_offset);
-    Ok((first, second))
-}
-
-fn read_pair_constant(
-    lowerer: &mut Lowerer<'_>,
-    id: ConstId,
-    types: (Type, Type),
-) -> Lowered<(Value, Value)> {
-    let constant = lowerer.body.constant(id).ok_or_else(unsupported)?;
-    let ConstValue::Pair(first, second) = &constant.value else {
-        return Err(capability_for_generate_construct("scalar-constant"));
-    };
-    let first = lowerer.const_scalar_value(first, types.0)?;
-    let second = lowerer.const_scalar_value(second, types.1)?;
     Ok((first, second))
 }
 
@@ -308,7 +293,7 @@ fn write_constant_to_addr(
             write_pair_constant(lowerer, dest_addr, &repr, (&first, &second))
         }
         ConstValue::Indirect { alloc, offset } => {
-            write_indirect_constant(lowerer, dest_addr, alloc, offset, size)
+            constant::write_indirect_constant(lowerer, dest_addr, alloc, offset, size)
         }
         ConstValue::Scalar(_) | ConstValue::Unresolved { .. } => {
             Err(capability_for_generate_construct("scalar-constant"))
@@ -336,63 +321,4 @@ fn write_pair_constant(
 
 fn pair_types(first: Scalar, second: Scalar) -> Lowered<(Type, Type)> {
     Ok((scalar_value_type(first)?, scalar_value_type(second)?))
-}
-
-fn write_indirect_constant(
-    lowerer: &mut Lowerer<'_>,
-    dest_addr: Value,
-    alloc: AllocId,
-    offset: u64,
-    size: u64,
-) -> Lowered<()> {
-    if size > INDIRECT_CONST_LIMIT {
-        return Err(capability_for_generate_construct("scalar-constant"));
-    }
-    let memory = lowerer.body.allocation(alloc).ok_or_else(unsupported)?;
-    let slice = slice_allocation_bytes(memory, offset, size)?.to_vec();
-    store_constant_slice(lowerer, dest_addr, &slice)
-}
-
-fn slice_allocation_bytes(memory: &Allocation, offset: u64, size: u64) -> Lowered<&[u8]> {
-    let end = offset.checked_add(size).ok_or_else(unsupported)?;
-    let has_reloc = memory
-        .relocations
-        .iter()
-        .any(|rel| rel.offset < end && offset < rel.offset.saturating_add(8));
-    if has_reloc {
-        return Err(capability_for_generate_construct("scalar-constant"));
-    }
-    let start_idx = usize::try_from(offset).map_err(|_| unsupported())?;
-    let end_idx = usize::try_from(end).map_err(|_| unsupported())?;
-    memory
-        .bytes
-        .get(start_idx..end_idx)
-        .ok_or_else(|| capability_for_generate_construct("scalar-constant"))
-}
-
-fn store_constant_slice(lowerer: &mut Lowerer<'_>, dest_addr: Value, bytes: &[u8]) -> Lowered<()> {
-    let mut cursor = 0usize;
-    while cursor < bytes.len() {
-        let width = bulk::chunk_width(bytes.len() - cursor);
-        let (ty, bits) = chunk_value(&bytes[cursor..cursor + width])?;
-        let imm = to_i64(bits)?;
-        let val = lowerer.builder.ins().iconst(ty, imm);
-        let offset = i32::try_from(cursor).map_err(|_| unsupported())?;
-        lowerer.store_mem(val, dest_addr, offset);
-        cursor += width;
-    }
-    Ok(())
-}
-
-fn chunk_value(chunk: &[u8]) -> Lowered<(Type, u128)> {
-    Ok(match *chunk {
-        [b0] => (types::I8, u128::from(b0)),
-        [b0, b1] => (types::I16, u128::from(u16::from_le_bytes([b0, b1]))),
-        [b0, b1, b2, b3] => (types::I32, u128::from(u32::from_le_bytes([b0, b1, b2, b3]))),
-        [b0, b1, b2, b3, b4, b5, b6, b7] => {
-            let word = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
-            (types::I64, u128::from(word))
-        }
-        _ => return Err(unsupported()),
-    })
 }

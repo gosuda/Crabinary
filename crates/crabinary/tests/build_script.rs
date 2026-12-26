@@ -8,9 +8,9 @@ use std::process::{Command, Output};
 
 use receipt::digest::Digest;
 
-const TOOLCHAIN: &str = "toolchains/1.100.1-x86_64-unknown-linux-gnu";
-const FIRST_VERSION: &[u8] = b"rustc 1.100.1 (0000000000000000000000000000000000000001 2026-11-25)\nbinary: rustc\ncommit-hash: 0000000000000000000000000000000000000001\ncommit-date: 2026-11-25\nhost: x86_64-unknown-linux-gnu\nrelease: 1.100.1\nLLVM version: 23.1.5\n";
-const SECOND_VERSION: &[u8] = b"rustc 1.100.1 (0000000000000000000000000000000000000002 2026-11-25)\nbinary: rustc\ncommit-hash: 0000000000000000000000000000000000000002\ncommit-date: 2026-11-25\nhost: x86_64-unknown-linux-gnu\nrelease: 1.100.1\nLLVM version: 23.1.5\n";
+const TOOLCHAIN: &str = "toolchains/1.101.0-x86_64-unknown-linux-gnu";
+const FIRST_VERSION: &[u8] = b"rustc 1.101.0 (0000000000000000000000000000000000000001 2026-12-22)\nbinary: rustc\ncommit-hash: 0000000000000000000000000000000000000001\ncommit-date: 2026-12-22\nhost: x86_64-unknown-linux-gnu\nrelease: 1.101.0\nLLVM version: 23.1.8\n";
+const SECOND_VERSION: &[u8] = b"rustc 1.101.0 (0000000000000000000000000000000000000002 2026-12-22)\nbinary: rustc\ncommit-hash: 0000000000000000000000000000000000000002\ncommit-date: 2026-12-22\nhost: x86_64-unknown-linux-gnu\nrelease: 1.101.0\nLLVM version: 23.1.8\n";
 
 fn repository() -> io::Result<PathBuf> {
     Path::new(env!("CARGO_MANIFEST_DIR"))

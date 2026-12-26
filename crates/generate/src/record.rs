@@ -1,6 +1,8 @@
 //! The code record of one instance: relocatable machine code with its
 //! sections, symbols and relocations (D1).
 
+mod merge;
+
 use std::vec::Vec;
 
 use object::{Architecture, BinaryFormat, macho};
@@ -264,5 +266,11 @@ impl CodeRecord {
 
     pub(crate) fn object_format(&self) -> ObjectFormat {
         self.format
+    }
+
+    /// Merges a non-empty slice of records sharing one object format into one record.
+    #[must_use]
+    pub fn merge(records: &[CodeRecord]) -> Option<CodeRecord> {
+        merge::merge_records(records)
     }
 }
