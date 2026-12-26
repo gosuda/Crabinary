@@ -9,7 +9,7 @@ use instance::terminator::{Callee, TerminatorKind};
 
 mod exact;
 use super::memory::{Val, Wide, wide_types};
-use super::{Local, Lowered, Lowerer, ensure, pair_types, register_type, unsupported};
+use super::{Local, Lowered, Lowerer, construct, ensure, pair_types, register_type, unsupported};
 use crate::abi::{CastPlan, Passing};
 
 /// How a statement reaches a place.
@@ -279,7 +279,7 @@ impl Lowerer<'_> {
     }
 
     fn def_pair(&mut self, first: Variable, second: Variable, value: Val) -> Lowered<()> {
-        let (left, right) = value.pair()?;
+        let (left, right) = value.pair(construct("memory-access"))?;
         self.def_var(first, left)?;
         self.def_var(second, right)
     }
@@ -294,9 +294,9 @@ impl Lowerer<'_> {
 
     pub(super) fn assign_local(&mut self, index: usize, value: Val) -> Lowered<()> {
         match *self.locals.get(index).ok_or_else(unsupported)? {
-            Local::Scalar(var) => self.def_var(var, value.scalar()?),
+            Local::Scalar(var) => self.def_var(var, value.scalar(construct("memory-access"))?),
             Local::Pair(first, second) => self.def_pair(first, second, value),
-            Local::Wide(vars) => self.def_wide(vars, value.wide()?),
+            Local::Wide(vars) => self.def_wide(vars, value.wide(construct("memory-access"))?),
             Local::Memory(address) => {
                 let id = self.local_layout(index)?;
                 self.store(address, id, value)

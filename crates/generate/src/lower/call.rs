@@ -13,7 +13,7 @@ use instance::terminator::{Callee, UnwindAction};
 use receipt::capability::capability_for_generate_construct;
 
 use super::memory::Val;
-use super::{Lowered, Lowerer, ensure, unsupported};
+use super::{Lowered, Lowerer, construct, ensure, unsupported};
 use crate::abi::{CallSignature, Passing};
 use crate::variadic::{Thunk, ThunkCallee};
 
@@ -250,12 +250,14 @@ impl Lowerer<'_> {
     ) -> Lowered<Vec<Value>> {
         match passing {
             Passing::Ignore => Ok(Vec::new()),
-            Passing::Direct => value.scalar().map(|value| vec![value]),
+            Passing::Direct => value.scalar(construct("call")).map(|value| vec![value]),
             Passing::Promoted { to, signed } => {
-                let value = value.scalar()?;
+                let value = value.scalar(construct("c-variadic-call"))?;
                 Ok(vec![self.promote(value, *to, *signed)])
             }
-            Passing::Pair => value.pair().map(|(first, second)| vec![first, second]),
+            Passing::Pair => value
+                .pair(construct("call"))
+                .map(|(first, second)| vec![first, second]),
             Passing::Cast(plan) => self.gather(plan, value, id),
             Passing::Indirect => self.spill(value, id).map(|address| vec![address]),
         }

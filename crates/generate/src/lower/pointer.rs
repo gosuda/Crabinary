@@ -7,7 +7,7 @@ use instance::mir::Operand;
 
 use super::intrinsic::{Handler, Intrinsic};
 use super::memory::{Val, Wide, wide_types};
-use super::{Lowered, Lowerer, ensure, pair_types, register_type, unsupported};
+use super::{Lowered, Lowerer, construct, ensure, pair_types, register_type, unsupported};
 
 const VOLATILE: MemFlagsData = MemFlagsData::new().with_volatile(true);
 
@@ -218,7 +218,9 @@ impl Lowerer<'_> {
     fn volatile_vector_store(&mut self, pointer: Value, value: Val) -> Lowered<()> {
         let registers = match value {
             Val::Wide(registers) => registers,
-            value => Wide::new(&[value.scalar()?]).ok_or_else(unsupported)?,
+            value => {
+                Wide::new(&[value.scalar(construct("memory-access"))?]).ok_or_else(unsupported)?
+            }
         };
         registers.try_map(|offset, register| {
             let at = self.add_offset(pointer, offset);

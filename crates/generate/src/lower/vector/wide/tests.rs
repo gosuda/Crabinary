@@ -155,7 +155,7 @@ fn combined(lowerer: &mut Lowerer<'_>, op: Lanewise, inputs: [Registers; 2]) -> 
     let value = lowerer.per_register(inputs, |lowerer, [x, y]| {
         lowerer.lanewise_register(op, x, y)
     })?;
-    registers(value.scalar()?)
+    registers(value.scalar(crate::lower::construct("arithmetic"))?)
 }
 
 /// `bitselect(mask, x & y, x | y)` over `i8x8`, as the handlers lower it.
@@ -168,7 +168,7 @@ fn selected(lowerer: &mut Lowerer<'_>, arguments: &[Value]) -> Lowered<Value> {
     let value = lowerer.per_register(arguments, |lowerer, [mask, a, b]| {
         lowerer.select_register(mask, a, b)
     })?;
-    value.scalar()
+    value.scalar(crate::lower::construct("arithmetic"))
 }
 
 /// The low byte of the argument in every lane of an `i8x8`.

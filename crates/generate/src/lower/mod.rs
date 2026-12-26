@@ -62,6 +62,11 @@ pub(crate) fn unsupported() -> Capability {
     capability_for_generate_construct("unknown")
 }
 
+/// The capability of a construct named in the D45 table.
+pub(super) fn construct(name: &str) -> Capability {
+    capability_for_generate_construct(name)
+}
+
 /// `generate.unknown` unless the condition holds.
 #[track_caller]
 pub(crate) fn ensure(condition: bool) -> Lowered<()> {

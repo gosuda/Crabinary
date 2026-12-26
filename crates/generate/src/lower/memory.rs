@@ -5,6 +5,7 @@ use cranelift_codegen::ir::{
 };
 use cranelift_frontend::Variable;
 use instance::layout::{Layout, LayoutId, Repr};
+use receipt::capability::Capability;
 
 use super::types::wide_registers;
 use super::{Lowered, Lowerer, ensure, pair_types, register_type, unsupported};
@@ -85,24 +86,24 @@ pub(crate) enum Local {
 }
 
 impl Val {
-    pub(super) fn scalar(self) -> Lowered<Value> {
+    pub(super) fn scalar(self, capability: Capability) -> Lowered<Value> {
         match self {
             Val::Scalar(value) => Ok(value),
-            _ => Err(unsupported()),
+            _ => Err(capability),
         }
     }
 
-    pub(super) fn pair(self) -> Lowered<(Value, Value)> {
+    pub(super) fn pair(self, capability: Capability) -> Lowered<(Value, Value)> {
         match self {
             Val::Pair(first, second) => Ok((first, second)),
-            _ => Err(unsupported()),
+            _ => Err(capability),
         }
     }
 
-    pub(super) fn wide(self) -> Lowered<Wide<Value>> {
+    pub(super) fn wide(self, capability: Capability) -> Lowered<Wide<Value>> {
         match self {
             Val::Wide(registers) => Ok(registers),
-            _ => Err(unsupported()),
+            _ => Err(capability),
         }
     }
 }

@@ -104,7 +104,9 @@ fn shifted(
     [value, counts]: [Value; 2],
 ) -> Lowered<Value> {
     let operands = [registers(value)?, registers(counts)?];
-    lowerer.shift_each_lane(kind, sign, operands)?.scalar()
+    lowerer
+        .shift_each_lane(kind, sign, operands)?
+        .scalar(crate::lower::construct("arithmetic"))
 }
 
 /// Half `arguments[4]` of the `i16x8` made of `arguments[..2]`, each lane

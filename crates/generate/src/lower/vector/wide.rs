@@ -177,7 +177,9 @@ impl Lowerer<'_> {
             let register = self.vector_argument(call, index)?;
             return Wide::new(&[register]).ok_or_else(unsupported);
         };
-        let registers = self.argument_value(call, index)?.wide()?;
+        let registers = self
+            .argument_value(call, index)?
+            .wide(crate::lower::intrinsic::operand_capability(call.name))?;
         let values = registers.as_slice();
         ensure(
             values.len() == shape.count

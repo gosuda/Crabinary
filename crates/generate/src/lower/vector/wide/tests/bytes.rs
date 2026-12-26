@@ -220,7 +220,9 @@ fn quarter_of(lowerer: &mut Lowerer<'_>, value: Registers, quarter: Value) -> Lo
 /// `LANE_CONTROL`.
 fn constant_lanes(lowerer: &mut Lowerer<'_>, arguments: &[Value]) -> Lowered<Value> {
     let data = lanes_of(lowerer, arguments)?;
-    let bytes = lowerer.permute_lanes(data, &LANE_CONTROL)?.wide()?;
+    let bytes = lowerer
+        .permute_lanes(data, &LANE_CONTROL)?
+        .wide(crate::lower::construct("arithmetic"))?;
     quarter_of(lowerer, bytes, arguments[8])
 }
 
@@ -229,7 +231,9 @@ fn constant_lanes(lowerer: &mut Lowerer<'_>, arguments: &[Value]) -> Lowered<Val
 fn dynamic_lanes(lowerer: &mut Lowerer<'_>, arguments: &[Value]) -> Lowered<Value> {
     let data = lanes_of(lowerer, arguments)?;
     let control = lanes_of(lowerer, &arguments[4..])?;
-    let bytes = lowerer.shuffle_lanes_dynamic(data, control)?.wide()?;
+    let bytes = lowerer
+        .shuffle_lanes_dynamic(data, control)?
+        .wide(crate::lower::construct("arithmetic"))?;
     quarter_of(lowerer, bytes, arguments[8])
 }
 

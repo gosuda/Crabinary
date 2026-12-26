@@ -14,6 +14,7 @@ use super::{Lowered, Lowerer, atomic, float, pointer, unsupported, vector};
 
 /// One intrinsic call: its type arguments, operands and result layout.
 pub(super) struct Intrinsic<'t> {
+    pub(super) name: &'t str,
     pub(super) type_args: &'t [LayoutId],
     pub(super) args: &'t [Operand],
     pub(super) dest: LayoutId,
@@ -105,6 +106,15 @@ fn missing(name: &str) -> Capability {
     }
 }
 
+/// The capability of an intrinsic operand read.
+pub(super) fn operand_capability(name: &str) -> Capability {
+    if name.starts_with("atomic_") {
+        capability_for_generate_construct("atomic")
+    } else {
+        capability_for_generate_construct("arithmetic")
+    }
+}
+
 fn find<T: Copy>(table: &[(&str, T)], name: &str) -> Option<T> {
     table
         .iter()
@@ -144,6 +154,7 @@ impl<'a> Lowerer<'a> {
             .place_layout(term.destination)
             .ok_or_else(unsupported)?;
         let call = Intrinsic {
+            name,
             type_args,
             args: term.args,
             dest,
@@ -184,7 +195,8 @@ impl<'a> Lowerer<'a> {
 
     /// The scalar value of one intrinsic operand.
     pub(super) fn scalar_argument(&mut self, call: &Intrinsic<'_>, index: usize) -> Lowered<Value> {
-        self.argument_value(call, index)?.scalar()
+        self.argument_value(call, index)?
+            .scalar(operand_capability(call.name))
     }
 
     fn type_layout(&self, call: &Intrinsic<'_>) -> Lowered<&'a Layout> {

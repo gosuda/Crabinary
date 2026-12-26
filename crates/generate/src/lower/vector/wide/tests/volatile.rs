@@ -193,6 +193,7 @@ fn intrinsic(
         .map(|local| Operand::Copy(place(*local)))
         .collect();
     let call = Intrinsic {
+        name,
         type_args: &[],
         args: &args,
         dest,

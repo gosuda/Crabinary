@@ -11,7 +11,7 @@ use instance::mir::Operand;
 use receipt::capability::capability_for_generate_construct;
 
 use super::memory::{Val, Wide, wide_types};
-use super::{Lowered, Lowerer, ensure, pair_types, register_type, unsupported};
+use super::{Lowered, Lowerer, construct, ensure, pair_types, register_type, unsupported};
 
 impl Lowerer<'_> {
     /// The value of an operand and its layout.
@@ -32,7 +32,9 @@ impl Lowerer<'_> {
 
     /// A scalar operand.
     pub(super) fn value(&mut self, operand: &Operand) -> Lowered<Value> {
-        self.operand(operand)?.0.scalar()
+        self.operand(operand)?
+            .0
+            .scalar(construct("scalar-constant"))
     }
 
     fn constant(&mut self, id: ConstId) -> Lowered<Val> {

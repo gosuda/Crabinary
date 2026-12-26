@@ -8,7 +8,7 @@ use instance::mir::{BlockId, Operand};
 use instance::terminator::{SwitchCase, TerminatorKind};
 
 use super::call::CallTerm;
-use super::{Lowered, Lowerer, ensure, unsupported};
+use super::{Lowered, Lowerer, construct, ensure, unsupported};
 use crate::abi::Passing;
 
 impl Lowerer<'_> {
@@ -88,9 +88,9 @@ impl Lowerer<'_> {
         match &signature.ret {
             Passing::Ignore | Passing::Indirect => Ok(Vec::new()),
             Passing::Promoted { .. } => Err(unsupported()),
-            Passing::Direct => Ok(vec![self.read_local(0)?.scalar()?]),
+            Passing::Direct => Ok(vec![self.read_local(0)?.scalar(construct("return"))?]),
             Passing::Pair => {
-                let (first, second) = self.read_local(0)?.pair()?;
+                let (first, second) = self.read_local(0)?.pair(construct("return"))?;
                 Ok(vec![first, second])
             }
             Passing::Cast(plan) => {
