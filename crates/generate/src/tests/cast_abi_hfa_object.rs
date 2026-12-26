@@ -151,6 +151,9 @@ pub(super) fn check_aarch64_consecutive_float_objects_cover_the_matrix() {
         (AARCH64_LINUX, BinaryFormat::Elf),
         (AARCH64_MACOS, BinaryFormat::MachO),
         (AARCH64_WINDOWS, BinaryFormat::Coff),
+        ("aarch64-linux-android", BinaryFormat::Elf),
+        ("aarch64-apple-ios", BinaryFormat::MachO),
+        ("aarch64-apple-ios-sim", BinaryFormat::MachO),
     ] {
         let record = hfa_record(triple).expect("homogeneous float generation succeeds");
         let bytes = object_bytes(&record);

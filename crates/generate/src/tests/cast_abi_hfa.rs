@@ -11,6 +11,9 @@ const HFA5: LayoutId = LayoutId(2);
 pub(super) const AARCH64_LINUX: &str = "aarch64-unknown-linux-gnu";
 pub(super) const AARCH64_MACOS: &str = "aarch64-apple-darwin";
 pub(super) const AARCH64_WINDOWS: &str = "aarch64-pc-windows-msvc";
+const AARCH64_ANDROID: &str = "aarch64-linux-android";
+const AARCH64_IOS: &str = "aarch64-apple-ios";
+const AARCH64_IOS_SIM: &str = "aarch64-apple-ios-sim";
 const X86_64_LINUX: &str = "x86_64-unknown-linux-gnu";
 
 pub(super) fn hfa_layouts() -> LayoutTable {
@@ -176,6 +179,9 @@ pub(super) fn check_aarch64_consecutive_float_cast_signature() {
         (AARCH64_LINUX, CallConv::SystemV),
         (AARCH64_MACOS, CallConv::AppleAarch64),
         (AARCH64_WINDOWS, CallConv::WindowsFastcall),
+        (AARCH64_ANDROID, CallConv::SystemV),
+        (AARCH64_IOS, CallConv::AppleAarch64),
+        (AARCH64_IOS_SIM, CallConv::AppleAarch64),
     ] {
         let lowered = lower_hfa(triple, conv, &hfa_mode(16))
             .expect("an AArch64 homogeneous float pair lowers");
