@@ -1,4 +1,5 @@
-//! x86 intrinsics: `pause`, the SSSE3 byte shuffle and the SSE2 unsigned pack.
+//! x86 intrinsics: `pause`, the SSSE3 and AVX2 byte shuffles and the SSE2
+//! unsigned pack.
 
 use cranelift_codegen::ir::{InstBuilder, Value, types};
 use instance::layout::{Repr, Scalar};
@@ -7,13 +8,17 @@ use instance::mir::Operand;
 use super::super::intrinsic::{Handler, Intrinsic};
 use super::super::memory::Val;
 use super::shuffle::shuffle_mask;
-use super::wide::{permute_bytes, read_lane, write_lane};
+use super::wide::{Registers, Shape, permute_bytes, read_lane, write_lane};
 use super::{Lowered, Lowerer, ensure, register_type, unsupported};
 
 pub(crate) const HANDLERS: &[(&str, Handler)] = &[
     ("llvm.x86.sse2.pause", |_, _| Ok(Val::None)),
+    ("llvm.x86.avx.vzeroupper", |_, _| Ok(Val::None)),
     ("llvm.x86.ssse3.pshuf.b.128", |lowerer, call| {
         lowerer.pshufb(call)
+    }),
+    ("llvm.x86.avx2.pshuf.b", |lowerer, call| {
+        lowerer.pshufb_lanes(call)
     }),
     ("llvm.x86.sse2.packuswb.128", |lowerer, call| {
         lowerer.packuswb(call)
@@ -27,6 +32,47 @@ impl Lowerer<'_> {
         let dest = register_type(self.layout(call.dest)?)?;
         ensure(dest.bits() == 128)?;
         Ok(Val::Scalar(self.retype(shuffled, dest)))
+    }
+
+    fn pshufb_lanes(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
+        let shape = self.two_byte_lanes(call)?;
+        let data = self.registers(call, 0, Some(shape))?;
+        let operand = call.args.get(1).ok_or_else(unsupported)?;
+        if let Operand::Constant(_) = operand {
+            let control = self.pshuf_control_bytes(operand, 32)?;
+            return self.permute_lanes(data, &control);
+        }
+        let control = self.registers(call, 1, Some(shape))?;
+        self.shuffle_lanes_dynamic(data, control)
+    }
+
+    /// The shape of a destination of two `i8x16` lanes.
+    fn two_byte_lanes(&self, call: &Intrinsic<'_>) -> Lowered<Shape> {
+        let shape = self.dest_shape(call)?.ok_or_else(unsupported)?;
+        ensure(shape.ty == types::I8X16 && shape.count == 2)?;
+        Ok(shape)
+    }
+
+    /// `permute_control` of each 128-bit lane of `data` by the 16 bytes of
+    /// `control` at the same position.
+    pub(super) fn permute_lanes(&mut self, data: Registers, control: &[u8]) -> Lowered<Val> {
+        let mut lanes = control.as_chunks::<16>().0.iter();
+        self.per_register([data], |lowerer, [data]| {
+            let control = lanes.next().ok_or_else(unsupported)?;
+            lowerer.permute_control(data, control)
+        })
+    }
+
+    /// `shuffle_bytes_dynamic` of each 128-bit lane of `data` by the register
+    /// of `control` at the same position.
+    pub(super) fn shuffle_lanes_dynamic(
+        &mut self,
+        data: Registers,
+        control: Registers,
+    ) -> Lowered<Val> {
+        self.per_register([data, control], |lowerer, [data, control]| {
+            lowerer.shuffle_bytes_dynamic(data, control)
+        })
     }
 
     fn byte_argument(&mut self, call: &Intrinsic<'_>, index: usize) -> Lowered<Value> {
@@ -45,8 +91,13 @@ impl Lowerer<'_> {
     }
 
     fn permute_constant(&mut self, data: Value, operand: &Operand) -> Lowered<Value> {
-        let bytes = self.pshuf_control_bytes(operand)?;
-        let indices = pshuf_indices(&bytes);
+        let control = self.pshuf_control_bytes(operand, 16)?;
+        self.permute_control(data, &control)
+    }
+
+    /// `pshufb` of an `i8x16` with a control known at compile time.
+    fn permute_control(&mut self, data: Value, control: &[u8]) -> Lowered<Value> {
+        let indices = pshuf_indices(control);
         let mask = shuffle_mask(&indices, 1, 16);
         let zero = self.zero_bytes();
         permute_bytes(&mut self.builder, [data, zero], mask)
@@ -81,7 +132,7 @@ impl Lowerer<'_> {
         self.builder.ins().splat(types::I8X16, zero)
     }
 
-    fn pshuf_control_bytes(&self, operand: &Operand) -> Lowered<Vec<u8>> {
+    fn pshuf_control_bytes(&self, operand: &Operand, total: usize) -> Lowered<Vec<u8>> {
         let Operand::Constant(id) = operand else {
             return Err(unsupported());
         };
@@ -90,11 +141,11 @@ impl Lowerer<'_> {
         let Repr::Vector { element, count } = layout.repr else {
             return Err(unsupported());
         };
-        ensure(count == 16)?;
+        ensure(u64::try_from(total) == Ok(count))?;
         let Scalar::Int { bits: 8, .. } = element else {
             return Err(unsupported());
         };
-        self.shuffle_index_bytes(constant, 16)
+        self.shuffle_index_bytes(constant, total)
     }
 
     fn packuswb(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
