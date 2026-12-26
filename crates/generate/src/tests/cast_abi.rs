@@ -37,7 +37,7 @@ fn unsigned_int(bits: u16) -> Scalar {
     }
 }
 
-fn single(size: u64, align: u64, repr: Repr, fields: Fields) -> Layout {
+pub(super) fn single(size: u64, align: u64, repr: Repr, fields: Fields) -> Layout {
     Layout {
         size,
         align,
