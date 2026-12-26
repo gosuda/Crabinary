@@ -301,17 +301,25 @@ fn check_extern_static_linkage_uses_indirect_slots() {
         unsafe impl Sync for Indirect {}
 
         #[unsafe(no_mangle)]
-        pub static INDIRECT: Indirect = Indirect(unsafe { &extern_weak_import });
+        pub static FIRST: Indirect = Indirect(unsafe { &extern_weak_import });
+        #[unsafe(no_mangle)]
+        pub static SECOND: Indirect = Indirect(unsafe { &extern_weak_import });
     "#;
     let projected = compile_and_project(source, &["--crate-name", "reference_1_100"])
         .expect("extern-static slot projection succeeds");
     let (bodies, _) = verify_all(projected);
-    let body = bodies
+    let mut owners = bodies
         .iter()
         .map(InstanceBody::body)
-        .find(|body| matches!(&body.kind, BodyKind::Static(_)))
-        .expect("the static body is projected");
-    let weak_index = body
+        .filter(|body| body.symbol.starts_with("_rust_extern_with_linkage_"));
+    let owner = owners
+        .next()
+        .expect("the imported static slot owner is projected");
+    assert!(
+        owners.next().is_none(),
+        "one imported static has one slot owner"
+    );
+    let weak_index = owner
         .symbols
         .iter()
         .position(|symbol| symbol.name == "extern_weak_import")
@@ -319,27 +327,14 @@ fn check_extern_static_linkage_uses_indirect_slots() {
     let weak_id = SymbolId(
         u32::try_from(weak_index).expect("the extern static symbol index fits the schema"),
     );
-    assert_eq!(body.symbols[weak_index].kind, SymbolKind::Data);
-    assert!(body.symbols[weak_index].weak);
-    let static_alloc = match &body.kind {
-        BodyKind::Static(data) => body
+    assert_eq!(owner.symbols[weak_index].kind, SymbolKind::Data);
+    assert!(owner.symbols[weak_index].weak);
+    let slot = match &owner.kind {
+        BodyKind::Static(data) => owner
             .allocation(data.alloc)
-            .expect("the static allocation index resolves"),
-        _ => unreachable!("the selected body is a static"),
+            .expect("the slot allocation index resolves"),
+        _ => panic!("the slot owner is a static"),
     };
-    let slot_id = static_alloc
-        .relocations
-        .iter()
-        .find_map(|relocation| match relocation.target {
-            RelocTarget::Alloc(alloc) if relocation.offset == 0 && relocation.addend == 0 => {
-                Some(alloc)
-            }
-            _ => None,
-        })
-        .expect("the static initializer targets the imported static slot");
-    let slot = body
-        .allocation(slot_id)
-        .expect("the imported static slot allocation index resolves");
     assert_eq!(slot.bytes.len(), 8);
     assert_eq!(slot.align, 8);
     assert!(slot.mutable);
@@ -351,6 +346,33 @@ fn check_extern_static_linkage_uses_indirect_slots() {
         }),
         "the imported static slot relocates to the extern static symbol"
     );
+    for name in ["FIRST", "SECOND"] {
+        let body = bodies
+            .iter()
+            .map(InstanceBody::body)
+            .find(|body| body.symbol == name)
+            .unwrap_or_else(|| panic!("the {name} static body is projected"));
+        let static_alloc = match &body.kind {
+            BodyKind::Static(data) => body
+                .allocation(data.alloc)
+                .expect("the static allocation index resolves"),
+            _ => unreachable!("the selected body is a static"),
+        };
+        assert!(
+            static_alloc.relocations.iter().any(|relocation| {
+                relocation.offset == 0
+                    && relocation.addend == 0
+                    && matches!(
+                        relocation.target,
+                        RelocTarget::Symbol(symbol)
+                            if body
+                                .symbol_ref(symbol)
+                                .is_some_and(|referenced| referenced.name == owner.symbol)
+                    )
+            }),
+            "the {name} initializer targets the shared imported static slot"
+        );
+    }
 }
 
 #[test]
