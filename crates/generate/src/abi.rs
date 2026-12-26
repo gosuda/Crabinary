@@ -49,7 +49,8 @@ pub(crate) fn lower(record: &AbiRecord, layouts: &LayoutTable) -> Lowered<CallSi
         let param = AbiParam::special(types::I64, ArgumentPurpose::StructReturn);
         signature.params.push(param);
     }
-    let fixed = usize::try_from(record.fixed_count).map_err(|_| unsupported())?;
+    let fixed =
+        usize::try_from(record.fixed_count).map_err(|_| refusal_capability(record.variadic))?;
     let args = record
         .args
         .iter()
@@ -135,7 +136,7 @@ fn promoted(
     layouts: &LayoutTable,
 ) -> Lowered<Passing> {
     let PassMode::Direct(extension) = arg.mode else {
-        return Err(unsupported());
+        return Err(capability_for_generate_construct("c-variadic-call"));
     };
     let layout = layouts.get(arg.layout).ok_or_else(unsupported)?;
     let to = scalar_type(scalar)?;
@@ -195,7 +196,8 @@ fn indirect(
             if align > 8 {
                 return Err(refusal_capability(variadic_extra));
             }
-            let size = u32::try_from(layout.size.next_multiple_of(8)).map_err(|_| unsupported())?;
+            let size = u32::try_from(layout.size.next_multiple_of(8))
+                .map_err(|_| refusal_capability(variadic_extra))?;
             AbiParam::special(types::I64, ArgumentPurpose::StructArgument(size))
         }
     };

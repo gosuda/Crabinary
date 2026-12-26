@@ -8,7 +8,7 @@ use instance::layout::{Layout, LayoutId, Repr};
 use receipt::capability::Capability;
 
 use super::types::wide_registers;
-use super::{Lowered, Lowerer, ensure, pair_types, register_type, unsupported};
+use super::{Lowered, Lowerer, construct, ensure, pair_types, register_type, unsupported};
 
 /// The size of one register of a wide vector.
 const REGISTER_BYTES: usize = 16;
@@ -228,8 +228,9 @@ impl<'a> Lowerer<'a> {
     pub(super) fn slot(&mut self, size: u64, align: u64) -> Lowered<Value> {
         let align = align.max(1);
         let extra = if align > 16 { align } else { 0 };
-        let size = u32::try_from(size.max(1) + extra).map_err(|_| unsupported())?;
-        let shift = u8::try_from(align.min(16).trailing_zeros()).map_err(|_| unsupported())?;
+        let size = u32::try_from(size.max(1) + extra).map_err(|_| construct("memory-access"))?;
+        let shift =
+            u8::try_from(align.min(16).trailing_zeros()).map_err(|_| construct("memory-access"))?;
         let data = StackSlotData::new(StackSlotKind::ExplicitSlot, size, shift);
         let slot = self.builder.create_sized_stack_slot(data);
         let address = self.builder.ins().stack_addr(types::I64, slot, 0);
