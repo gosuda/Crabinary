@@ -111,40 +111,35 @@ fn floating_event(word: u32) -> Option<u8> {
     })
 }
 
+fn aarch64_event(word: u32) -> Option<u8> {
+    floating_event(word).or_else(|| {
+        if word == 0xd63f_0000 {
+            Some(4)
+        } else if word == 0xd65f_03c0 {
+            Some(5)
+        } else {
+            None
+        }
+    })
+}
+
 fn aarch64_float_pair_dataflow_is_ordered(text: &[u8]) -> bool {
-    let mut stage = 0u8;
+    let sequence = [0, 1, 2, 3, 4, 0, 1, 2, 3, 5];
+    let mut position = 0usize;
     for word in text
         .chunks_exact(4)
         .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
     {
-        if word == 0xd63f_0000 {
-            if stage != 4 {
-                return false;
-            }
-            stage = 5;
-            continue;
-        }
-        if word == 0xd65f_03c0 {
-            return stage == 9;
-        }
-        let Some(event) = floating_event(word) else {
+        let Some(event) = aarch64_event(word) else {
             continue;
         };
-        let expected = match stage {
-            0 => 0,
-            1 => 1,
-            2 => 2,
-            3 => 3,
-            5 => 0,
-            6 => 1,
-            7 => 2,
-            8 => 3,
-            _ => return false,
-        };
-        if event != expected {
+        if event != sequence[position] {
             return false;
         }
-        stage += 1;
+        position += 1;
+        if position == sequence.len() {
+            return true;
+        }
     }
     false
 }
