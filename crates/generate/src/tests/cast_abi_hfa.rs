@@ -71,7 +71,7 @@ pub(super) fn hfa_mode(rest_size: u64) -> PassMode {
     }
 }
 
-fn hfa_abi_for(layout: LayoutId, mode: PassMode) -> AbiRecord {
+fn hfa_abi_for(layout: LayoutId, mode: &PassMode) -> AbiRecord {
     let arg = ArgAbi {
         layout,
         mode: mode.clone(),
@@ -86,7 +86,7 @@ fn hfa_abi_for(layout: LayoutId, mode: PassMode) -> AbiRecord {
     }
 }
 
-pub(super) fn hfa_abi(mode: PassMode) -> AbiRecord {
+pub(super) fn hfa_abi(mode: &PassMode) -> AbiRecord {
     hfa_abi_for(HFA2, mode)
 }
 
@@ -94,7 +94,7 @@ fn lower_hfa_at(
     layout: LayoutId,
     triple: &str,
     conv: CallConv,
-    mode: PassMode,
+    mode: &PassMode,
 ) -> Result<crate::abi::CallSignature, receipt::capability::Capability> {
     crate::abi::lower(
         &hfa_abi_for(layout, mode),
@@ -107,7 +107,7 @@ fn lower_hfa_at(
 fn lower_hfa(
     triple: &str,
     conv: CallConv,
-    mode: PassMode,
+    mode: &PassMode,
 ) -> Result<crate::abi::CallSignature, receipt::capability::Capability> {
     lower_hfa_at(HFA2, triple, conv, mode)
 }
@@ -177,7 +177,7 @@ pub(super) fn check_aarch64_consecutive_float_cast_signature() {
         (AARCH64_MACOS, CallConv::AppleAarch64),
         (AARCH64_WINDOWS, CallConv::WindowsFastcall),
     ] {
-        let lowered = lower_hfa(triple, conv, hfa_mode(16))
+        let lowered = lower_hfa(triple, conv, &hfa_mode(16))
             .expect("an AArch64 homogeneous float pair lowers");
         assert_eq!(
             shape(&lowered),
@@ -203,7 +203,7 @@ pub(super) fn check_aarch64_consecutive_float_cast_signature() {
 
 pub(super) fn check_consecutive_float_cast_is_target_bounded() {
     assert!(
-        lower_hfa(X86_64_LINUX, CallConv::SystemV, hfa_mode(16)).is_err(),
+        lower_hfa(X86_64_LINUX, CallConv::SystemV, &hfa_mode(16)).is_err(),
         "a consecutive homogeneous float pair lowers outside AArch64"
     );
 }
@@ -231,7 +231,7 @@ pub(super) fn check_consecutive_cast_boundaries_are_typed_refusals() {
                 layout,
                 AARCH64_LINUX,
                 CallConv::SystemV,
-                PassMode::Cast {
+                &PassMode::Cast {
                     pad_i32: false,
                     cast,
                 },

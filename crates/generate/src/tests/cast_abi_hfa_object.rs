@@ -71,7 +71,7 @@ fn hfa_raw(triple: &str) -> RawInstance {
     RawInstance {
         pin: Pin::new(Digest::of(b"crab generate hfa cast test")),
         body,
-        abis: AbiRecords(vec![hfa_abi(hfa_mode(16)), hfa_abi(hfa_mode(16))]),
+        abis: AbiRecords(vec![hfa_abi(&hfa_mode(16)), hfa_abi(&hfa_mode(16))]),
     }
 }
 
@@ -91,28 +91,28 @@ fn text_bytes(bytes: &[u8]) -> Vec<u8> {
         .expect("the object has a text section")
 }
 
-fn floating_memory(word: u32, opcode: u32, register: u32) -> bool {
-    word & 0xffe0_0000 == opcode && word & 0x1f == register
+fn floating_memory(word: u32, mask: u32, opcode: u32, register: u32) -> bool {
+    word & mask == opcode && word & 0x1f == register
 }
 
 fn floating_event(word: u32) -> Option<u8> {
     let events = [
-        (0xfc00_0000, 0, 0),
-        (0xfd00_0000, 0, 0),
-        (0xfc00_0000, 1, 1),
-        (0xfd00_0000, 1, 1),
-        (0xfc40_0000, 0, 2),
-        (0xfd40_0000, 0, 2),
-        (0xfc40_0000, 1, 3),
-        (0xfd40_0000, 1, 3),
+        (0xffe0_0000, 0xfc00_0000, 0, 0),
+        (0xffc0_0000, 0xfd00_0000, 0, 0),
+        (0xffe0_0000, 0xfc00_0000, 1, 1),
+        (0xffc0_0000, 0xfd00_0000, 1, 1),
+        (0xffe0_0000, 0xfc40_0000, 0, 2),
+        (0xffc0_0000, 0xfd40_0000, 0, 2),
+        (0xffe0_0000, 0xfc40_0000, 1, 3),
+        (0xffc0_0000, 0xfd40_0000, 1, 3),
     ];
-    events.iter().find_map(|(opcode, register, event)| {
-        floating_memory(word, *opcode, *register).then_some(*event)
+    events.iter().find_map(|(mask, opcode, register, event)| {
+        floating_memory(word, *mask, *opcode, *register).then_some(*event)
     })
 }
 
 fn aarch64_event(word: u32) -> Option<u8> {
-    floating_event(word).or_else(|| {
+    floating_event(word).or({
         if word == 0xd63f_0000 {
             Some(4)
         } else if word == 0xd65f_03c0 {
@@ -127,8 +127,10 @@ fn aarch64_float_pair_dataflow_is_ordered(text: &[u8]) -> bool {
     let sequence = [0, 1, 2, 3, 4, 0, 1, 2, 3, 5];
     let mut position = 0usize;
     for word in text
-        .chunks_exact(4)
-        .map(|chunk| u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| u32::from_le_bytes(*chunk))
     {
         let Some(event) = aarch64_event(word) else {
             continue;
