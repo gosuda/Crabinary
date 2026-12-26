@@ -86,7 +86,7 @@ fn check_unverified_vector_shapes_are_typed_refusals() {
 }
 
 fn check_vector_prefixes_and_explicit_offsets_are_typed_refusals() {
-    let mut prefixed = vector_cast(16);
+    let mut prefixed = vector_cast(16, 16);
     prefixed.prefix.push(Reg {
         kind: RegKind::Vector,
         size: 16,
@@ -97,7 +97,7 @@ fn check_vector_prefixes_and_explicit_offsets_are_typed_refusals() {
         "a vector-only prefix lowers"
     );
 
-    let mut mixed = vector_cast(16);
+    let mut mixed = vector_cast(16, 16);
     mixed.prefix.push(Reg {
         kind: RegKind::Integer,
         size: 8,
@@ -107,7 +107,7 @@ fn check_vector_prefixes_and_explicit_offsets_are_typed_refusals() {
         "an integer-prefixed vector rest lowers"
     );
 
-    let mut explicit = vector_cast(16);
+    let mut explicit = vector_cast(16, 16);
     explicit.rest_offset = Some(0);
     assert!(
         lower_partial(16, cast_mode(explicit)).is_err(),
