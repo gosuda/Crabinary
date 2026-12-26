@@ -1,0 +1,146 @@
+//! Bounded scalar interpretations of `PassMode::Cast` memory values.
+
+use cranelift_codegen::ir::{AbiParam, Type, types};
+use instance::abi::{ArgAbi, CastTarget, Reg, RegKind};
+use instance::layout::{LayoutId, LayoutTable, Repr, Tail};
+
+use super::{Passing, unsupported};
+use crate::lower::Lowered;
+
+const CAST_PIECE_LIMIT: usize = 8;
+
+/// One typed machine-word piece of a cast ABI value.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CastPiece {
+    /// The parameter or return type.
+    pub ty: Type,
+    /// The byte offset in the value memory representation.
+    pub offset: u64,
+}
+
+/// A bounded scalar interpretation of `PassMode::Cast`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CastPlan {
+    /// The memory layout behind the cast value.
+    pub layout: LayoutId,
+    /// Ordered ABI pieces; entries after the last piece are `None`.
+    pieces: [Option<CastPiece>; CAST_PIECE_LIMIT],
+}
+
+impl CastPlan {
+    /// Iterates over the ordered ABI pieces.
+    pub(crate) fn pieces(&self) -> impl Iterator<Item = CastPiece> + '_ {
+        self.pieces.into_iter().flatten()
+    }
+
+    /// The number of machine values in the cast.
+    pub(crate) fn piece_count(&self) -> usize {
+        self.pieces().count()
+    }
+}
+
+pub(super) fn cast_register(
+    arg: &ArgAbi,
+    layouts: &LayoutTable,
+    pad_i32: bool,
+    cast: &CastTarget,
+) -> Lowered<(Passing, Vec<AbiParam>)> {
+    if pad_i32 || cast.rest_consecutive {
+        return Err(unsupported());
+    }
+    let layout = layouts.get(arg.layout).ok_or_else(unsupported)?;
+    if !matches!(layout.repr, Repr::Memory(Tail::Sized)) || layout.size == 0 {
+        return Err(unsupported());
+    }
+    let plan = flatten_cast(arg.layout, cast, layout.size)?;
+    let params = plan.pieces().map(|piece| AbiParam::new(piece.ty)).collect();
+    Ok((Passing::Cast(plan), params))
+}
+
+fn flatten_cast(layout: LayoutId, cast: &CastTarget, layout_size: u64) -> Lowered<CastPlan> {
+    let mut pieces = [None; CAST_PIECE_LIMIT];
+    let mut count = 0usize;
+    let prefix_end = flatten_prefix(cast, &mut pieces, &mut count)?;
+    let cursor = flatten_rest(cast, prefix_end, &mut pieces, &mut count)?;
+    if count == 0 || cursor != layout_size {
+        return Err(unsupported());
+    }
+    Ok(CastPlan { layout, pieces })
+}
+
+fn flatten_prefix(
+    cast: &CastTarget,
+    pieces: &mut [Option<CastPiece>; CAST_PIECE_LIMIT],
+    count: &mut usize,
+) -> Lowered<u64> {
+    let mut cursor = 0u64;
+    for reg in &cast.prefix {
+        cursor = aligned_cast_offset(cursor, reg)?;
+        push_cast_piece(pieces, count, *reg, reg.size, cursor)?;
+        cursor = cursor.checked_add(reg.size).ok_or_else(unsupported)?;
+    }
+    Ok(cursor)
+}
+
+fn flatten_rest(
+    cast: &CastTarget,
+    prefix_end: u64,
+    pieces: &mut [Option<CastPiece>; CAST_PIECE_LIMIT],
+    count: &mut usize,
+) -> Lowered<u64> {
+    if cast.rest_size > 0 && cast.rest.size == 0 {
+        return Err(unsupported());
+    }
+    let rest_start = match cast.rest_offset {
+        Some(offset) => offset,
+        None => aligned_cast_offset(prefix_end, &cast.rest)?,
+    };
+    if rest_start < prefix_end {
+        return Err(unsupported());
+    }
+    let mut cursor = rest_start;
+    let mut remaining = cast.rest_size;
+    while remaining > 0 {
+        push_cast_piece(pieces, count, cast.rest, cast.rest.size, cursor)?;
+        cursor = cursor.checked_add(cast.rest.size).ok_or_else(unsupported)?;
+        remaining = remaining.saturating_sub(cast.rest.size);
+    }
+    Ok(cursor)
+}
+
+fn aligned_cast_offset(offset: u64, reg: &Reg) -> Lowered<u64> {
+    if !reg.size.is_power_of_two() {
+        return Err(unsupported());
+    }
+    let mask = reg.size - 1;
+    offset
+        .checked_add(mask)
+        .map(|value| value & !mask)
+        .ok_or_else(unsupported)
+}
+
+fn push_cast_piece(
+    pieces: &mut [Option<CastPiece>; CAST_PIECE_LIMIT],
+    count: &mut usize,
+    reg: Reg,
+    size: u64,
+    offset: u64,
+) -> Lowered<()> {
+    let ty = cast_piece_type(reg.kind, size)?;
+    let slot = pieces.get_mut(*count).ok_or_else(unsupported)?;
+    *slot = Some(CastPiece { ty, offset });
+    *count += 1;
+    Ok(())
+}
+
+fn cast_piece_type(kind: RegKind, size: u64) -> Lowered<Type> {
+    match (kind, size) {
+        (RegKind::Integer, 1) => Ok(types::I8),
+        (RegKind::Integer, 2) => Ok(types::I16),
+        (RegKind::Integer, 4) => Ok(types::I32),
+        (RegKind::Integer, 8) => Ok(types::I64),
+        (RegKind::Float, 4) => Ok(types::F32),
+        (RegKind::Float, 8) => Ok(types::F64),
+        (RegKind::Integer | RegKind::Float | RegKind::Vector, _) => Err(unsupported()),
+    }
+}

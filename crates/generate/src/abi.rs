@@ -13,8 +13,11 @@ use target_lexicon::{Architecture, Triple};
 
 use crate::lower::{Lowered, scalar_type, scalar_value_type, unsupported};
 
-const SYSV_X64_INTEGER_ARGUMENT_REGISTERS: u32 = 6;
+mod cast;
 
+pub(crate) use cast::CastPlan;
+
+const SYSV_X64_INTEGER_ARGUMENT_REGISTERS: u32 = 6;
 /// How one ABI value is passed in machine registers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Passing {
@@ -24,6 +27,8 @@ pub(crate) enum Passing {
     One(Type),
     /// The value occupies two scalar registers in order.
     Pair(Type, Type),
+    /// The value memory is reinterpreted as scalar machine pieces.
+    Cast(CastPlan),
     /// The value is passed behind one pointer to caller-owned temporary memory.
     Indirect {
         /// The memory layout behind the pointer.
@@ -112,29 +117,35 @@ fn wide_integer_boundary(
     sysv_x86_64: bool,
     spilled_wide_boundary: &mut bool,
 ) -> bool {
+    let narrow_spilled = sysv_x86_64 && *spilled_wide_boundary;
     match passing {
         Passing::Ignore => false,
         Passing::One(types::I128) => {
             account_wide_integer(slots, capacity, sysv_x86_64, spilled_wide_boundary);
             false
         }
-        Passing::One(ty) => {
-            account_narrow_integer(ty, slots, capacity, sysv_x86_64 && *spilled_wide_boundary)
+        Passing::One(ty) => account_narrow_integer(ty, slots, capacity, narrow_spilled),
+        Passing::Pair(first, second) => {
+            pair_integer_boundary(first, second, slots, capacity, narrow_spilled)
         }
-        Passing::Pair(first, second) => pair_integer_boundary(
-            first,
-            second,
-            slots,
-            capacity,
-            sysv_x86_64 && *spilled_wide_boundary,
-        ),
-        Passing::Indirect { .. } => account_narrow_integer(
-            types::I64,
-            slots,
-            capacity,
-            sysv_x86_64 && *spilled_wide_boundary,
-        ),
+        Passing::Cast(plan) => cast_integer_boundary(plan, slots, capacity, narrow_spilled),
+        Passing::Indirect { .. } => {
+            account_narrow_integer(types::I64, slots, capacity, narrow_spilled)
+        }
     }
+}
+
+fn cast_integer_boundary(
+    plan: CastPlan,
+    slots: &mut u32,
+    capacity: u32,
+    spilled_wide_boundary: bool,
+) -> bool {
+    let mut boundary = false;
+    for piece in plan.pieces() {
+        boundary |= account_narrow_integer(piece.ty, slots, capacity, spilled_wide_boundary);
+    }
+    boundary
 }
 
 fn account_wide_integer(
@@ -217,7 +228,8 @@ fn register(
         } if role == RegisterRole::Return => {
             indirect_return_register(arg, layouts, stack_align, unsized_meta)
         }
-        PassMode::Cast { .. } | PassMode::Indirect { .. } => Err(unsupported()),
+        PassMode::Cast { pad_i32, ref cast } => cast::cast_register(arg, layouts, pad_i32, cast),
+        PassMode::Indirect { .. } => Err(unsupported()),
     }
 }
 
