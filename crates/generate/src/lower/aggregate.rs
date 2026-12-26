@@ -8,7 +8,7 @@ use super::locals::is_wide_pointer;
 use super::place::PlaceRef;
 use super::value::mask_bits;
 use super::{
-    Lowered, Lowerer, bulk, create_stack_slot, discriminant, memory, place, scalar_type,
+    Lowered, Lowerer, bulk, discriminant, memory, place, scalar_type, temporary_memory_address,
     unsupported,
 };
 
@@ -197,8 +197,7 @@ fn stage_operand(
         let value = lowerer.typed_operand(operand, ty)?;
         return Ok(StagedField::Scalar(value));
     }
-    let slot = create_stack_slot(&mut lowerer.builder, size, align)?;
-    let addr = lowerer.stack_slot_addr(slot);
+    let addr = temporary_memory_address(lowerer, size, align)?;
     memory::copy_operand_to_addr(lowerer, addr, operand, layout_id)?;
     Ok(StagedField::Memory(addr, size))
 }

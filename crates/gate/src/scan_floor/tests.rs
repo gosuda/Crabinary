@@ -184,6 +184,16 @@ fn a_lowered_version_fails() {
 }
 
 #[test]
+fn semver_prerelease_order_follows_semver_2() {
+    repository::prerelease_order();
+}
+
+#[test]
+fn invalid_semver_versions_are_tool_errors() {
+    repository::invalid_versions();
+}
+
+#[test]
 fn measurement_entries_are_complete_and_stay() {
     repository::measurements();
 }
