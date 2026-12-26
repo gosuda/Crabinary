@@ -274,6 +274,19 @@ fn executable_entry_and_allocator_shims_verify() {
     check_executable_entry_and_allocator_shims_verify();
 }
 
+fn intrinsic_shape(block: &instance::mir::Block) -> Option<(&str, &[u128])> {
+    let TerminatorKind::Call {
+        callee: Callee::Intrinsic {
+            name, const_args, ..
+        },
+        ..
+    } = &block.terminator.kind
+    else {
+        return None;
+    };
+    Some((name.as_str(), const_args.as_slice()))
+}
+
 fn check_atomic_seqcst_intrinsic_projection() {
     let source = r"
         use std::sync::atomic::{AtomicU64, Ordering};
@@ -290,24 +303,15 @@ fn check_atomic_seqcst_intrinsic_projection() {
     ";
     let projected =
         compile_and_project(source, &["-Copt-level=3"]).expect("atomic projection succeeds");
-    let mut found = Vec::new();
-    for item in &projected {
-        let BodyKind::Function(code) = &item.body.kind else {
-            continue;
-        };
-        for block in &code.blocks {
-            if let TerminatorKind::Call {
-                callee:
-                    Callee::Intrinsic {
-                        name, const_args, ..
-                    },
-                ..
-            } = &block.terminator.kind
-            {
-                found.push((name.as_str(), const_args.as_slice()));
-            }
-        }
-    }
+    let found: Vec<_> = projected
+        .iter()
+        .filter_map(|item| match &item.body.kind {
+            BodyKind::Function(code) => Some(code),
+            _ => None,
+        })
+        .flat_map(|code| &code.blocks)
+        .filter_map(intrinsic_shape)
+        .collect();
     assert!(
         found
             .iter()
