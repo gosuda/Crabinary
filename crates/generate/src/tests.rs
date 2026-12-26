@@ -2,6 +2,7 @@ mod exec;
 mod fixture;
 mod line_sections;
 mod programs;
+mod variadic;
 
 use std::io;
 use std::process::Command;
@@ -52,6 +53,7 @@ fn fixture() -> (RawInstance, Pin) {
         },
         variadic: false,
         fixed_count: 0,
+        promoted: Vec::new(),
         can_unwind: false,
     };
     let code = Code {

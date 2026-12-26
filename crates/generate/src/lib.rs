@@ -17,6 +17,7 @@ mod record;
 #[cfg(test)]
 mod tests;
 mod unwind;
+mod variadic;
 
 use instance::abi::AbiRecords;
 use instance::key::Options;

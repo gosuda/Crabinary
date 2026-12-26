@@ -191,6 +191,7 @@ fn lowered(
         args: Vec::new(),
         ret: Passing::Ignore,
         can_unwind: false,
+        vector_registers: 0,
     };
     let exception = builder.declare_var(types::I64);
     let mut lowerer = Lowerer {
@@ -204,6 +205,7 @@ fn lowered(
         blocks: Vec::new(),
         exception,
         runtime: Vec::new(),
+        thunks: Vec::new(),
         srclocs: &[],
     };
     let value = lower(&mut lowerer, &arguments)?;

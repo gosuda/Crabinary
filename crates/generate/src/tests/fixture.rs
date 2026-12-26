@@ -32,6 +32,7 @@ pub(super) const POINTER: LayoutId = LayoutId(7);
 pub(super) const U32: LayoutId = LayoutId(8);
 pub(super) const TRIPLE: LayoutId = LayoutId(9);
 pub(super) const PAIR: LayoutId = LayoutId(10);
+pub(super) const F32: LayoutId = LayoutId(11);
 
 pub(super) const LOC: SourceLoc = SourceLoc {
     file: 0,
@@ -112,6 +113,7 @@ pub(super) fn layouts() -> LayoutTable {
         int(32),
         triple,
         pair,
+        leaf(4, Repr::Scalar(Scalar::Float { bits: 32 })),
     ])
 }
 
@@ -136,6 +138,7 @@ pub(super) fn abi(args: &[LayoutId], ret: LayoutId, can_unwind: bool) -> AbiReco
         ret: arg(ret),
         variadic: false,
         fixed_count: u32::try_from(args.len()).unwrap_or(u32::MAX),
+        promoted: Vec::new(),
         can_unwind,
     }
 }

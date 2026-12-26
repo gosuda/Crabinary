@@ -7,7 +7,7 @@ use rustc_target::callconv::{
 };
 
 use instance::abi::{
-    AbiId, AbiRecord, ArgAbi, CastTarget, Convention, Extension, PassMode, Reg, RegKind,
+    AbiId, AbiRecord, ArgAbi, CastTarget, Convention, Extension, PassMode, Reg, RegKind, promotions,
 };
 use instance::layout::Layout;
 
@@ -114,12 +114,14 @@ impl<'tcx> Projection<'tcx> {
         } else {
             u32::try_from(args.len()).unwrap_or(u32::MAX)
         };
+        let promoted = promotions(layouts, &args, fixed_count);
         let record = AbiRecord {
             convention: convention(abi.conv),
             args,
             ret,
             variadic: abi.c_variadic,
             fixed_count,
+            promoted,
             can_unwind: abi.can_unwind,
         };
         if let Some(index) = abis.iter().position(|existing| *existing == record) {

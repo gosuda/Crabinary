@@ -197,6 +197,7 @@ impl Lowerer<'_> {
     ) -> Lowered<()> {
         match passing {
             Passing::Ignore => Ok(()),
+            Passing::Promoted { .. } => Err(unsupported()),
             Passing::Direct => self.assign_local(index, Val::Scalar(next(params)?)),
             Passing::Pair => self.define_pair(index, params),
             Passing::Cast(plan) => self.define_cast(index, plan, params),

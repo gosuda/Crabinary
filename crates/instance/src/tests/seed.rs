@@ -185,6 +185,7 @@ fn abi() -> AbiRecord {
         ret: value,
         variadic: false,
         fixed_count: 1,
+        promoted: Vec::new(),
         can_unwind: true,
     }
 }

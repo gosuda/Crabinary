@@ -18,6 +18,7 @@ use crate::object::ObjectBuilder;
 use crate::record::{
     CodeRecord, RelocKind, RelocationRecord, SectionKind, SymbolKind, SymbolLinkage, SymbolRecord,
 };
+use crate::variadic::ThunkCallee;
 
 const TEXT_ALIGN: u64 = 16;
 
@@ -26,7 +27,7 @@ pub(super) struct Function<'a> {
     pub(super) body: &'a Body,
     pub(super) func: &'a IrFunction,
     pub(super) compiled: &'a CompiledCode,
-    pub(super) runtime: &'a [&'static str],
+    pub(super) imports: &'a super::Imports,
     pub(super) lines: Option<&'a [SourceLoc]>,
 }
 
@@ -66,6 +67,8 @@ fn define(object: &mut ObjectBuilder, body: &Body, kind: SymbolKind, section: us
 struct Data<'a> {
     body: &'a Body,
     symbols: Vec<usize>,
+    /// The symbol index of each variadic thunk of the function.
+    thunks: Vec<usize>,
 }
 
 /// Adds every allocation as a local object; `own` is the allocation that the
@@ -78,6 +81,7 @@ fn allocations<'a>(
     let mut data = Data {
         body,
         symbols: Vec::with_capacity(body.allocations.len()),
+        thunks: Vec::new(),
     };
     let mut sections = Vec::with_capacity(body.allocations.len());
     for (index, allocation) in (0..).zip(&body.allocations) {
@@ -237,8 +241,8 @@ pub(super) fn functions_record(
         } else {
             format!(".Lcrabinary_func_{index}")
         };
-        let label = object.label(label_name, text);
-        let data = allocations(&mut object, body, None)?;
+        let label = object.label(label_name.clone(), text);
+        let data = function_data(&mut object, function, &label_name)?;
         relocate_all(&mut object, function, &data, text)?;
         crate::unwind::append(&mut object, isa, compiled, label)?;
         if let Some(srclocs) = function.lines {
@@ -252,6 +256,57 @@ pub(super) fn functions_record(
     }
     crate::lines::append(&mut object, &line_sections)?;
     Ok(object.finish())
+}
+
+/// The allocations and variadic thunks of one function.
+fn function_data<'a>(
+    object: &mut ObjectBuilder,
+    function: &Function<'a>,
+    prefix: &str,
+) -> Lowered<Data<'a>> {
+    let mut data = allocations(object, function.body, None)?;
+    data.thunks = thunks(object, function, &data, prefix)?;
+    Ok(data)
+}
+
+/// Adds each variadic thunk as local code. A direct thunk jumps to its
+/// callee through the procedure linkage table.
+fn thunks(
+    object: &mut ObjectBuilder,
+    function: &Function<'_>,
+    data: &Data<'_>,
+    prefix: &str,
+) -> Lowered<Vec<usize>> {
+    let mut symbols = Vec::with_capacity(function.imports.thunks.len());
+    for (index, thunk) in function.imports.thunks.iter().enumerate() {
+        let code = thunk.code();
+        let size = code.len() as u64;
+        let section = object.section(
+            ".text.variadic".to_owned(),
+            SectionKind::Text,
+            TEXT_ALIGN,
+            code,
+        );
+        if let ThunkCallee::Symbol(callee) = thunk.callee {
+            let symbol = data.symbol(object, SymbolId(callee))?;
+            object.relocate(RelocationRecord {
+                section,
+                offset: size - 4,
+                symbol,
+                kind: RelocKind::CallPltPcRel4,
+                addend: -4,
+            });
+        }
+        symbols.push(object.symbol(SymbolRecord {
+            name: format!("{prefix}.variadic_{index}"),
+            kind: SymbolKind::Function,
+            linkage: SymbolLinkage::Local,
+            section: Some(section),
+            offset: 0,
+            size,
+        }));
+    }
+    Ok(symbols)
 }
 
 fn relocate_all(
@@ -314,10 +369,15 @@ fn named(
         2 => {
             let name = usize::try_from(index)
                 .ok()
-                .and_then(|index| function.runtime.get(index))
+                .and_then(|index| function.imports.runtime.get(index))
                 .ok_or_else(unsupported)?;
             Ok(object.import(name, SymbolKind::Function, SymbolLinkage::Import))
         }
+        4 => usize::try_from(index)
+            .ok()
+            .and_then(|index| data.thunks.get(index))
+            .copied()
+            .ok_or_else(unsupported),
         _ => Err(capability_for_generate_construct("unknown")),
     }
 }

@@ -3,10 +3,9 @@
 use cranelift_codegen::ir::{AbiParam, ArgumentPurpose, Signature, Type, types};
 use cranelift_codegen::isa::CallConv;
 use instance::abi::{AbiRecord, ArgAbi, CastTarget, Convention, Extension, PassMode, Reg, RegKind};
-use instance::layout::{Layout, LayoutTable, Repr};
-use receipt::capability::capability_for_generate_construct;
+use instance::layout::{Layout, LayoutTable, Repr, Scalar};
 
-use crate::lower::{Lowered, ensure, pair_types, register_type, unsupported};
+use crate::lower::{Lowered, ensure, pair_types, register_type, scalar_type, unsupported};
 
 /// The registers of a cast value with their byte offsets in the value.
 #[derive(Clone, PartialEq, Eq)]
@@ -20,6 +19,11 @@ pub(crate) struct CastPlan {
 pub(crate) enum Passing {
     Ignore,
     Direct,
+    /// A variadic scalar, widened to the type the callee reads.
+    Promoted {
+        to: Type,
+        signed: bool,
+    },
     Pair,
     Cast(CastPlan),
     Indirect,
@@ -32,6 +36,8 @@ pub(crate) struct CallSignature {
     pub(crate) args: Vec<Passing>,
     pub(crate) ret: Passing,
     pub(crate) can_unwind: bool,
+    /// The `AL` value of a variadic call: the vector registers that hold arguments.
+    pub(crate) vector_registers: u8,
 }
 
 /// Lowers one ABI record. An indirect return is the first parameter.
@@ -42,41 +48,36 @@ pub(crate) fn lower(record: &AbiRecord, layouts: &LayoutTable) -> Lowered<CallSi
         let param = AbiParam::special(types::I64, ArgumentPurpose::StructReturn);
         signature.params.push(param);
     }
+    let fixed = usize::try_from(record.fixed_count).map_err(|_| unsupported())?;
     let args = record
         .args
         .iter()
-        .map(|arg| value(&mut signature.params, arg, layouts))
+        .enumerate()
+        .map(|(index, arg)| {
+            let variadic = index.checked_sub(fixed);
+            match variadic.and_then(|index| record.promoted.get(index).copied().flatten()) {
+                Some(scalar) => promoted(&mut signature.params, arg, scalar, layouts),
+                None => value(&mut signature.params, arg, layouts),
+            }
+        })
         .collect::<Lowered<Vec<_>>>()?;
     let ret = if indirect_return {
         Passing::Indirect
     } else {
         value(&mut signature.returns, &record.ret, layouts)?
     };
-    check_variadic(record, layouts)?;
+    let vector_registers = if record.variadic {
+        crate::variadic::vector_registers(&signature.params)
+    } else {
+        0
+    };
     Ok(CallSignature {
         signature,
         args,
         ret,
         can_unwind: record.can_unwind,
+        vector_registers,
     })
-}
-
-/// Cranelift sets no vector register count for a variadic callee, so only
-/// integer variadic arguments have a lowering.
-fn check_variadic(record: &AbiRecord, layouts: &LayoutTable) -> Lowered<()> {
-    if !record.variadic {
-        return Ok(());
-    }
-    let fixed = usize::try_from(record.fixed_count).map_err(|_| unsupported())?;
-    let mut params = Vec::new();
-    for arg in record.args.iter().skip(fixed) {
-        value(&mut params, arg, layouts)?;
-    }
-    if params.iter().all(|param| param.value_type.is_int()) {
-        Ok(())
-    } else {
-        Err(capability_for_generate_construct("c-variadic-call"))
-    }
 }
 
 fn call_conv(convention: Convention) -> Lowered<CallConv> {
@@ -115,6 +116,23 @@ fn extended(ty: Type, extension: Extension) -> AbiParam {
 fn direct(params: &mut Vec<AbiParam>, layout: &Layout, extension: Extension) -> Lowered<Passing> {
     params.push(extended(register_type(layout)?, extension));
     Ok(Passing::Direct)
+}
+
+/// A variadic scalar in the register type of its promoted C type.
+fn promoted(
+    params: &mut Vec<AbiParam>,
+    arg: &ArgAbi,
+    scalar: Scalar,
+    layouts: &LayoutTable,
+) -> Lowered<Passing> {
+    let PassMode::Direct(extension) = arg.mode else {
+        return Err(unsupported());
+    };
+    let layout = layouts.get(arg.layout).ok_or_else(unsupported)?;
+    let to = scalar_type(scalar)?;
+    params.push(extended(to, extension));
+    let signed = matches!(layout.repr, Repr::Scalar(Scalar::Int { signed: true, .. }));
+    Ok(Passing::Promoted { to, signed })
 }
 
 fn pair(params: &mut Vec<AbiParam>, layout: &Layout, ext: [Extension; 2]) -> Lowered<Passing> {

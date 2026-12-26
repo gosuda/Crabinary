@@ -5,6 +5,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use super::fixture::Fixture;
 use super::programs;
 use instance::key::{OptLevel, Options};
 use receipt::capability::capability_for_generate_construct;
@@ -108,14 +109,7 @@ fn readable(object: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn objects(directory: &Path) -> io::Result<Vec<PathBuf>> {
-    let fixtures = [
-        programs::unwinds(),
-        programs::catches(),
-        programs::arithmetic(),
-        programs::swaps(),
-        programs::triples(),
-    ];
+fn objects(directory: &Path, fixtures: Vec<Fixture>) -> io::Result<Vec<PathBuf>> {
     fixtures
         .into_iter()
         .enumerate()
@@ -128,11 +122,11 @@ fn objects(directory: &Path) -> io::Result<Vec<PathBuf>> {
         .collect()
 }
 
-fn link_and_run(directory: &Path) -> io::Result<()> {
-    let objects = objects(directory)?;
+fn build_and_run(directory: &Path, fixtures: Vec<Fixture>, host: &str) -> io::Result<()> {
+    let objects = objects(directory, fixtures)?;
     let source = directory.join("host.rs");
     let binary = directory.join("host");
-    std::fs::write(&source, HOST)?;
+    std::fs::write(&source, host)?;
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     let mut compile = Command::new(rustc);
     compile.args(["--edition", "2024", "-C", "panic=unwind", "-o"]);
@@ -147,12 +141,24 @@ fn link_and_run(directory: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn check_generated_code() -> io::Result<()> {
-    let directory = std::env::temp_dir().join(format!("generate-exec-{}", std::process::id()));
+/// Links the objects of `fixtures` into `host`, which must print `ok`.
+pub(super) fn link_and_run(name: &str, fixtures: Vec<Fixture>, host: &str) -> io::Result<()> {
+    let directory = std::env::temp_dir().join(format!("generate-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&directory)?;
-    let result = link_and_run(&directory);
+    let result = build_and_run(&directory, fixtures, host);
     std::fs::remove_dir_all(&directory)?;
     result
+}
+
+fn check_generated_code() -> io::Result<()> {
+    let fixtures = vec![
+        programs::unwinds(),
+        programs::catches(),
+        programs::arithmetic(),
+        programs::swaps(),
+        programs::triples(),
+    ];
+    link_and_run("exec", fixtures, HOST)
 }
 
 #[test]

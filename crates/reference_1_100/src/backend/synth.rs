@@ -163,13 +163,16 @@ impl<'tcx> Synth<'tcx> {
             .iter()
             .map(|arg| self.arg(arg))
             .collect::<Option<Vec<_>>>()?;
+        let fixed_count = if abi.c_variadic {
+            abi.fixed_count
+        } else {
+            index(args.len())?
+        };
+        let promoted = instance::abi::promotions(&self.layouts, &args, fixed_count);
         let record = AbiRecord {
             convention,
-            fixed_count: if abi.c_variadic {
-                abi.fixed_count
-            } else {
-                index(args.len())?
-            },
+            fixed_count,
+            promoted,
             args,
             ret: self.arg(&abi.ret)?,
             variadic: abi.c_variadic,

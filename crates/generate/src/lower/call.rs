@@ -1,8 +1,8 @@
 //! Direct, indirect and runtime calls with the pass modes of their records.
 
 use cranelift_codegen::ir::{
-    AbiParam, ExtFuncData, ExternalName, FuncRef, InstBuilder, SigRef, Signature, UserExternalName,
-    Value,
+    AbiParam, ExtFuncData, ExternalName, FuncRef, InstBuilder, SigRef, Signature, Type,
+    UserExternalName, Value, types,
 };
 use cranelift_codegen::isa::CallConv;
 use instance::abi::AbiId;
@@ -15,6 +15,7 @@ use receipt::capability::capability_for_generate_construct;
 use super::memory::Val;
 use super::{Lowered, Lowerer, ensure, unsupported};
 use crate::abi::{CallSignature, Passing};
+use crate::variadic::{Thunk, ThunkCallee};
 
 /// The parts of one call terminator that do not name the callee.
 #[derive(Clone, Copy)]
@@ -37,14 +38,13 @@ impl Lowerer<'_> {
         match callee {
             Callee::Direct { symbol, abi } => {
                 let signature = self.call_signature(*abi)?;
-                let function = self.import_symbol(*symbol, signature.signature.clone())?;
-                self.call_record(Target::Direct(function), &signature, term)
+                let target = self.direct_target(*symbol, &signature)?;
+                self.call_record(target, None, &signature, term)
             }
             Callee::Indirect { pointer, abi } => {
                 let signature = self.call_signature(*abi)?;
                 let pointer = self.value(pointer)?;
-                let sigref = self.builder.import_signature(signature.signature.clone());
-                self.call_record(Target::Indirect(sigref, pointer), &signature, term)
+                self.indirect_call(pointer, &signature, term)
             }
             Callee::Intrinsic {
                 name, type_args, ..
@@ -57,17 +57,67 @@ impl Lowerer<'_> {
         crate::abi::lower(record, &self.body.layouts)
     }
 
-    /// Declares a body symbol. A thread-local or LLVM intrinsic callee has no
-    /// lowering.
+    fn direct_target(&mut self, symbol: SymbolId, signature: &CallSignature) -> Lowered<Target> {
+        let params = signature.signature.clone();
+        if signature.vector_registers == 0 {
+            return self.import_symbol(symbol, params).map(Target::Direct);
+        }
+        self.function_symbol(symbol)?;
+        let thunk = Thunk {
+            vector_registers: signature.vector_registers,
+            callee: ThunkCallee::Symbol(symbol.0),
+        };
+        self.import_thunk(thunk, params).map(Target::Direct)
+    }
+
+    /// A variadic call that needs `AL` calls a thunk and passes it the
+    /// function pointer as one more argument, which the callee never reads.
+    fn indirect_call(
+        &mut self,
+        pointer: Value,
+        signature: &CallSignature,
+        term: &CallTerm<'_>,
+    ) -> Lowered<()> {
+        let mut params = signature.signature.clone();
+        if signature.vector_registers == 0 {
+            let sigref = self.builder.import_signature(params);
+            return self.call_record(Target::Indirect(sigref, pointer), None, signature, term);
+        }
+        let thunk = Thunk {
+            vector_registers: signature.vector_registers,
+            callee: crate::variadic::appended_pointer(&params.params),
+        };
+        params.params.push(AbiParam::new(types::I64));
+        let target = Target::Direct(self.import_thunk(thunk, params)?);
+        self.call_record(target, Some(pointer), signature, term)
+    }
+
+    fn import_thunk(&mut self, thunk: Thunk, signature: Signature) -> Lowered<FuncRef> {
+        let position = self.thunks.iter().position(|known| *known == thunk);
+        let index = position.unwrap_or_else(|| {
+            self.thunks.push(thunk);
+            self.thunks.len() - 1
+        });
+        let index = u32::try_from(index).map_err(|_| unsupported())?;
+        Ok(self.import(4, index, signature))
+    }
+
+    /// Declares a body symbol.
     pub(super) fn import_symbol(
         &mut self,
         symbol: SymbolId,
         signature: Signature,
     ) -> Lowered<FuncRef> {
+        self.function_symbol(symbol)?;
+        Ok(self.import(0, symbol.0, signature))
+    }
+
+    /// A thread-local or LLVM intrinsic callee has no lowering.
+    fn function_symbol(&self, symbol: SymbolId) -> Lowered<()> {
         let referenced = self.body.symbol_ref(symbol).ok_or_else(unsupported)?;
         ensure(!referenced.name.starts_with("llvm."))?;
         match referenced.kind {
-            SymbolKind::Function => Ok(self.import(0, symbol.0, signature)),
+            SymbolKind::Function => Ok(()),
             SymbolKind::ThreadLocal => Err(capability_for_generate_construct("thread-local")),
             SymbolKind::Data => Err(unsupported()),
         }
@@ -113,11 +163,13 @@ impl Lowerer<'_> {
     fn call_record(
         &mut self,
         target: Target,
+        appended: Option<Value>,
         signature: &CallSignature,
         term: &CallTerm<'_>,
     ) -> Lowered<()> {
         let slot = self.return_slot(&signature.ret, term.destination)?;
-        let values = self.arguments(signature, term, slot)?;
+        let mut values = self.arguments(signature, term, slot)?;
+        values.extend(appended);
         let results = if signature.can_unwind && term.unwind != UnwindAction::Unreachable {
             self.invoke(target, &values, term.unwind)?
         } else {
@@ -199,9 +251,25 @@ impl Lowerer<'_> {
         match passing {
             Passing::Ignore => Ok(Vec::new()),
             Passing::Direct => value.scalar().map(|value| vec![value]),
+            Passing::Promoted { to, signed } => {
+                let value = value.scalar()?;
+                Ok(vec![self.promote(value, *to, *signed)])
+            }
             Passing::Pair => value.pair().map(|(first, second)| vec![first, second]),
             Passing::Cast(plan) => self.gather(plan, value, id),
             Passing::Indirect => self.spill(value, id).map(|address| vec![address]),
+        }
+    }
+
+    fn promote(&mut self, value: Value, to: Type, signed: bool) -> Value {
+        if self.type_of(value) == to {
+            value
+        } else if to.is_float() {
+            self.builder.ins().fpromote(to, value)
+        } else if signed {
+            self.builder.ins().sextend(to, value)
+        } else {
+            self.builder.ins().uextend(to, value)
         }
     }
 
@@ -230,6 +298,7 @@ impl Lowerer<'_> {
     ) -> Lowered<Val> {
         match ret {
             Passing::Ignore => Ok(Val::None),
+            Passing::Promoted { .. } => Err(unsupported()),
             Passing::Direct => results
                 .first()
                 .copied()

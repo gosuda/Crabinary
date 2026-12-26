@@ -87,6 +87,7 @@ impl Lowerer<'_> {
         let signature = self.signature;
         match &signature.ret {
             Passing::Ignore | Passing::Indirect => Ok(Vec::new()),
+            Passing::Promoted { .. } => Err(unsupported()),
             Passing::Direct => Ok(vec![self.read_local(0)?.scalar()?]),
             Passing::Pair => {
                 let (first, second) = self.read_local(0)?.pair()?;

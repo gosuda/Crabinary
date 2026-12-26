@@ -50,6 +50,12 @@ pub(crate) use types::{pair_types, register_type, scalar_type};
 /// The result of a lowering step: the capability that owns the construct.
 pub(crate) type Lowered<T> = Result<T, Capability>;
 
+/// The callees of one function that no body symbol names.
+pub(super) struct Imports {
+    pub(super) runtime: Vec<&'static str>,
+    pub(super) thunks: Vec<crate::variadic::Thunk>,
+}
+
 /// The capability of a construct with no lowering in this crate.
 #[track_caller]
 pub(crate) fn unsupported() -> Capability {
@@ -80,6 +86,8 @@ pub(crate) struct Lowerer<'a> {
     pub(super) exception: Variable,
     /// Runtime functions, named by the index in namespace 2.
     pub(super) runtime: Vec<&'static str>,
+    /// Variadic thunks, named by the index in namespace 4.
+    pub(super) thunks: Vec<crate::variadic::Thunk>,
     srclocs: &'a [SourceLoc],
 }
 
@@ -121,7 +129,7 @@ fn compile_to_context(
     code: &Code,
     abis: AbiRecords,
     isa: &dyn TargetIsa,
-) -> Lowered<(Context, Vec<&'static str>, Vec<SourceLoc>)> {
+) -> Lowered<(Context, Imports, Vec<SourceLoc>)> {
     let signature = crate::abi::lower(abis.get(code.abi).ok_or_else(unsupported)?, &body.layouts)?;
     let srclocs = collect_srclocs(code);
     let mut func =
@@ -140,14 +148,15 @@ fn compile_to_context(
         blocks: Vec::new(),
         exception,
         runtime: Vec::new(),
+        thunks: Vec::new(),
         srclocs: &srclocs,
     };
-    let runtime = lowerer.run()?;
+    let imports = lowerer.run()?;
     let mut context = Context::for_function(func);
     context
         .compile(isa, &mut ControlPlane::default())
         .map_err(|_| unsupported())?;
-    Ok((context, runtime, srclocs))
+    Ok((context, imports, srclocs))
 }
 
 fn compile(
@@ -157,7 +166,7 @@ fn compile(
     isa: &dyn TargetIsa,
     debug_lines: bool,
 ) -> Lowered<CodeRecord> {
-    let (context, runtime, srclocs) = compile_to_context(body, code, abis, isa)?;
+    let (context, imports, srclocs) = compile_to_context(body, code, abis, isa)?;
     let compiled = context.compiled_code().ok_or_else(unsupported)?;
     let lines = debug_lines.then_some(srclocs.as_slice());
     unit::function_record(
@@ -165,7 +174,7 @@ fn compile(
             body,
             func: &context.func,
             compiled,
-            runtime: &runtime,
+            imports: &imports,
             lines,
         },
         isa,
@@ -177,7 +186,7 @@ fn compile_one(
     body: &Body,
     abi: AbiRecords,
     isa: &dyn TargetIsa,
-) -> Lowered<(Context, Vec<&'static str>, Vec<SourceLoc>)> {
+) -> Lowered<(Context, Imports, Vec<SourceLoc>)> {
     match &body.kind {
         BodyKind::Function(code) | BodyKind::Shim(code) => compile_to_context(body, code, abi, isa),
         BodyKind::Static(_) => Err(unsupported()),
@@ -205,14 +214,14 @@ pub(crate) fn generate_many(
         compiled_items.push(compile_one(body, abi, &*isa)?);
     }
     let mut functions = Vec::with_capacity(compiled_items.len());
-    for (body, (context, runtime, srclocs)) in bodies.iter().zip(&compiled_items) {
+    for (body, (context, imports, srclocs)) in bodies.iter().zip(&compiled_items) {
         let compiled = context.compiled_code().ok_or_else(unsupported)?;
         let lines = options.debug_lines.then_some(srclocs.as_slice());
         functions.push(unit::Function {
             body,
             func: &context.func,
             compiled,
-            runtime,
+            imports,
             lines,
         });
     }
@@ -220,19 +229,20 @@ pub(crate) fn generate_many(
 }
 
 impl Lowerer<'_> {
-    /// Lowers the whole function and returns the runtime symbols it calls.
-    fn run(mut self) -> Lowered<Vec<&'static str>> {
+    /// Lowers the whole function and returns the imports it calls.
+    fn run(mut self) -> Lowered<Imports> {
         self.entry()?;
         self.blocks()?;
         let Lowerer {
             mut builder,
             config,
             runtime,
+            thunks,
             ..
         } = self;
         builder.seal_all_blocks();
         builder.finalize(config);
-        Ok(runtime)
+        Ok(Imports { runtime, thunks })
     }
 
     fn entry(&mut self) -> Lowered<()> {
