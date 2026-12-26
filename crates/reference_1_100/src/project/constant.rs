@@ -131,6 +131,53 @@ fn project_interp_scalar(
     }
 }
 
+fn intern_imported_static_slot(
+    tables: &mut BodyTables<'_>,
+    def_id: DefId,
+) -> Result<Option<AllocId>, ProjectionError> {
+    let attrs = tables.tcx.codegen_fn_attrs(def_id);
+    if attrs.import_linkage.is_none() {
+        return Ok(None);
+    }
+    if let Some(existing) = tables.import_static_slots.get(&def_id) {
+        return Ok(Some(*existing));
+    }
+    let ptr_bytes = usize::try_from(tables.tcx.data_layout().pointer_size().bytes())
+        .map_err(|_| ProjectionError::unknown("invalid target pointer width"))?;
+    if ptr_bytes != WORD_BYTES {
+        return Err(ProjectionError::unknown(
+            "imported static slots require 64-bit pointer relocations",
+        ));
+    }
+    let symbol = tables.intern_static_symbol(def_id)?;
+    let raw_id = u32::try_from(tables.allocations.len())
+        .map_err(|_| ProjectionError::unknown("allocation table overflow"))?;
+    let id = AllocId(raw_id);
+    tables.allocations.push(Allocation {
+        bytes: vec![0; ptr_bytes],
+        align: ptr_bytes as u64,
+        mutable: true,
+        relocations: vec![Relocation {
+            offset: 0,
+            target: RelocTarget::Symbol(symbol),
+            addend: 0,
+        }],
+    });
+    tables.import_static_slots.insert(def_id, id);
+    Ok(Some(id))
+}
+
+fn intern_static_target(
+    tables: &mut BodyTables<'_>,
+    def_id: DefId,
+) -> Result<RelocTarget, ProjectionError> {
+    if let Some(slot) = intern_imported_static_slot(tables, def_id)? {
+        return Ok(RelocTarget::Alloc(slot));
+    }
+    let symbol = tables.intern_static_symbol(def_id)?;
+    Ok(RelocTarget::Symbol(symbol))
+}
+
 fn resolve_provenance_target(
     tables: &mut BodyTables<'_>,
     alloc_id: RustcAllocId,
@@ -144,10 +191,7 @@ fn resolve_provenance_target(
             let sym = tables.intern_function_symbol(instance)?;
             Ok(Some(RelocTarget::Symbol(sym)))
         }
-        GlobalAlloc::Static(def_id) => {
-            let sym = tables.intern_static_symbol(def_id)?;
-            Ok(Some(RelocTarget::Symbol(sym)))
-        }
+        GlobalAlloc::Static(def_id) => intern_static_target(tables, def_id).map(Some),
         GlobalAlloc::VTable(ty, dyn_ty) => {
             let principal = dyn_ty
                 .principal()
