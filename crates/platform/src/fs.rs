@@ -18,6 +18,25 @@ pub use private::{
 pub use store_directory::store_directory;
 pub use temporary::{set_child_temporary_root, temporary_root};
 
+/// Creates an exclusive capture file that Windows removes on close.
+///
+/// # Errors
+///
+/// Returns the host error if the path exists or creation fails.
+#[cfg(windows)]
+pub fn temporary_capture(path: &Path) -> io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+    std::fs::File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .share_mode(0)
+        .custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+        .open(path)
+}
+
 /// Opens a library for verification, denying writes and deletion on Windows.
 ///
 /// # Errors

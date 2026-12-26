@@ -8,19 +8,16 @@ use std::ffi::{CString, OsString, c_char, c_int, c_void};
 #[cfg(unix)]
 use std::fs;
 use std::fs::File;
-#[cfg(unix)]
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 #[cfg(unix)]
 use std::os::fd::AsRawFd as _;
 use std::path::Path;
-#[cfg(unix)]
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::abi::{CallbackOutcome, CallbackTable, Reply, RoleCallbacks};
 pub use super::adapter_io::{AdapterDamageKind, LoadError, write_descriptor};
 use super::adapter_io::{digest_of, read_file, verified_adapter};
 
-#[cfg(unix)]
 static STDERR_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// The entry context of the adapter.
@@ -178,7 +175,6 @@ pub(super) fn write_chunk(fd: c_int, rest: &[u8]) -> std::io::Result<usize> {
     Ok(step)
 }
 
-#[cfg(unix)]
 pub(super) fn invoke_capturing_stderr(
     adapter: &Adapter,
     args: &[OsString],
@@ -215,7 +211,6 @@ fn try_open_private_temp(path: &Path) -> Option<File> {
     Some(file)
 }
 
-#[cfg(unix)]
 fn create_private_temp_file(root: &Path) -> Option<File> {
     let pid = platform::process::current_process_id();
     for _ in 0..64 {
@@ -325,6 +320,8 @@ fn write_outcome<S: RoleCallbacks>(
 #[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
+    fn GetStdHandle(kind: u32) -> *mut c_void;
+    fn SetStdHandle(kind: u32, handle: *mut c_void) -> i32;
     fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
     fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
     fn GetFinalPathNameByHandleW(file: *mut c_void, path: *mut u16, size: u32, flags: u32) -> u32;
@@ -370,4 +367,33 @@ fn load_from_file(file: &File) -> Result<Entry, LoadError> {
     }
     // SAFETY: the digest-verified adapter exports this symbol with the D24 C entry signature.
     Ok(unsafe { std::mem::transmute::<*mut c_void, Entry>(pointer) })
+}
+
+#[cfg(windows)]
+const STD_ERROR_HANDLE: u32 = (-12_i32).cast_unsigned();
+
+#[cfg(windows)]
+fn try_open_private_temp(path: &Path) -> Option<File> {
+    platform::fs::temporary_capture(path).ok()
+}
+
+#[cfg(windows)]
+fn redirect_stderr() -> Option<(File, *mut c_void)> {
+    use std::os::windows::io::AsRawHandle as _;
+
+    let file = create_private_temp_file(&platform::fs::temporary_root().ok()?)?;
+    // SAFETY: the compiler role owns process stderr until the adapter returns.
+    let saved = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+    if saved.is_null() || saved.addr() == usize::MAX {
+        return None;
+    }
+    // SAFETY: the capture file stays alive until the saved handle is restored.
+    let ok = unsafe { SetStdHandle(STD_ERROR_HANDLE, file.as_raw_handle()) };
+    (ok != 0).then_some((file, saved))
+}
+
+#[cfg(windows)]
+fn restore_stderr(saved: *mut c_void) {
+    // SAFETY: redirect_stderr retained the original process handle without closing it.
+    unsafe { SetStdHandle(STD_ERROR_HANDLE, saved) };
 }

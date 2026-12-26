@@ -136,13 +136,6 @@ impl super::loader::Adapter {
         if lane != 0 {
             return (self.invoke(args, lane, &table, report_fd), Vec::new());
         }
-        #[cfg(unix)]
-        {
-            super::loader::invoke_capturing_stderr(self, args, lane, &table, report_fd)
-        }
-        #[cfg(windows)]
-        {
-            (self.invoke(args, lane, &table, report_fd), Vec::new())
-        }
+        super::loader::invoke_capturing_stderr(self, args, lane, &table, report_fd)
     }
 }

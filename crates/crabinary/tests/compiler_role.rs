@@ -370,7 +370,10 @@ fn check_windows_adapter() -> io::Result<()> {
     let cwd = role_temp_dir("role DLL 測試")?;
     let source = cwd.join("lib.rs");
     let store = cwd.join("crabinary/store");
-    fs::write(&source, b"pub fn answer() -> u32 { 42 }")?;
+    fs::write(
+        &source,
+        b"pub fn answer() -> u32 { let unused_example = 1; 42 }",
+    )?;
     for name in ["first", "repaired"] {
         let output = cwd.join(format!("lib{name}.rlib"));
         let run = role_command(&cwd, &source, &output)
@@ -379,11 +382,14 @@ fn check_windows_adapter() -> io::Result<()> {
             .output()?;
         assert!(run.status.success(), "{run:?}");
         assert!(output.is_file());
-        let library = first_file(&store.join("adapter"))?;
+        let diagnostics = String::from_utf8_lossy(&run.stderr);
         assert_eq!(
-            library.extension().and_then(|ext| ext.to_str()),
-            Some("dll")
+            diagnostics.matches("warning: unused variable").count(),
+            1,
+            "{diagnostics}"
         );
+        let library = first_file(&store.join("adapter"))?;
+        assert_eq!(library.extension(), Some(std::ffi::OsStr::new("dll")));
         if name == "first" {
             fs::write(library, b"damaged")?;
         }
