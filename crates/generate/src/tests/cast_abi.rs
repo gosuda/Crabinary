@@ -350,10 +350,12 @@ fn check_unsupported_cast_boundaries_are_typed_refusals() {
         assert!(result.is_err(), "cast boundary {size}/{align} lowers");
     }
     let mut abi = cast_abi(16);
-    abi.args[0].mode = PassMode::Cast {
+    let mode = PassMode::Cast {
         pad_i32: false,
         cast: uniform_cast(RegKind::Float, 8, 72),
     };
+    abi.args[0].mode = mode.clone();
+    abi.ret.mode = mode;
     let result = crate::abi::lower(
         &abi,
         &boundary_layouts(72, 8),
