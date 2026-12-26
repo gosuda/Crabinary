@@ -87,7 +87,11 @@ fn write_child_stdin(child: &mut Child, input: Option<&[u8]>) -> io::Result<()> 
         return Ok(());
     };
     if let Some(mut pipe) = child.stdin.take() {
-        pipe.write_all(bytes)?;
+        match pipe.write_all(bytes) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {}
+            Err(error) => return Err(error),
+        }
     }
     Ok(())
 }
