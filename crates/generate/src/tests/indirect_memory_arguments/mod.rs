@@ -25,6 +25,8 @@ use crate::{CodeRecord, generate};
 mod abi;
 mod forwarding;
 mod large_constants;
+mod stack;
+mod stack_padding;
 mod x86;
 
 pub(super) const U64: LayoutId = LayoutId(0);

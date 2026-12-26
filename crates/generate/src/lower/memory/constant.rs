@@ -55,12 +55,15 @@ fn read_allocation_scalar(
 ) -> Lowered<Value> {
     let width = u64::from(ty.bytes());
     let end = offset.checked_add(width).ok_or_else(unsupported)?;
-    let relocation =
-        memory.relocations.iter().copied().find(|relocation| {
-            relocation.offset < end && offset < relocation.offset.saturating_add(8)
-        });
-    if relocation.is_some() {
-        return Err(capability_for_generate_construct("scalar-constant"));
+    if let Some(relocation) = exact_relocation_scalar(memory, offset, end, width)? {
+        if ty != types::I64 {
+            return Err(capability_for_generate_construct("scalar-constant"));
+        }
+        let pointer = ConstScalar::Pointer {
+            target: relocation.target,
+            addend: relocation.addend,
+        };
+        return lowerer.const_scalar_value(&pointer, ty);
     }
     let start = usize::try_from(offset).map_err(|_| unsupported())?;
     let finish = usize::try_from(end).map_err(|_| unsupported())?;
@@ -74,6 +77,24 @@ fn read_allocation_scalar(
         bits |= u128::from(*byte) << (index * 8);
     }
     lowerer.const_scalar_value(&ConstScalar::Int(bits), ty)
+}
+
+fn exact_relocation_scalar(
+    memory: &Allocation,
+    offset: u64,
+    end: u64,
+    width: u64,
+) -> Lowered<Option<Relocation>> {
+    let mut overlapping = memory.relocations.iter().copied().filter(|relocation| {
+        relocation.offset < end && offset < relocation.offset.saturating_add(8)
+    });
+    let Some(first) = overlapping.next() else {
+        return Ok(None);
+    };
+    if width == 8 && first.offset == offset && overlapping.next().is_none() {
+        return Ok(Some(first));
+    }
+    Err(capability_for_generate_construct("scalar-constant"))
 }
 
 pub(super) fn write_indirect_constant(
