@@ -65,9 +65,7 @@ pub(crate) fn lower(
     }
     let conv = call_conv(record.convention, default_call_conv)?;
     let mut signature = Signature::new(conv);
-    let sysv_x86_64 = triple.architecture == Architecture::X86_64
-        && conv == CallConv::SystemV
-        && triple.default_calling_convention() == Ok(CallingConvention::SystemV);
+    let sysv_x86_64 = fixed_stack_argument_target(triple, conv);
     let consecutive_float_casts = matches!(triple.architecture, Architecture::Aarch64(_));
     let (ret, returns) = register(
         &record.ret,
@@ -106,6 +104,12 @@ pub(crate) fn lower(
         args,
         ret,
     })
+}
+
+fn fixed_stack_argument_target(triple: &Triple, conv: CallConv) -> bool {
+    triple.architecture == Architecture::X86_64
+        && conv == CallConv::SystemV
+        && triple.default_calling_convention() == Ok(CallingConvention::SystemV)
 }
 
 fn integer_register_abi(triple: &Triple, conv: CallConv) -> registers::IntegerRegisterAbi {
