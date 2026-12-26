@@ -87,6 +87,7 @@ pub(super) enum LocalStorage {
     ZeroSized,
     Var(Variable),
     Slot(StackSlot),
+    External(Value),
 }
 
 /// The state of lowering one function.
@@ -148,7 +149,7 @@ fn compile(
         target_triple: target.triple.clone(),
         windows_x86_64_compiler_rt: target.is_windows_x86_64(),
     };
-    lowerer.declare_locals()?;
+    lowerer.declare_locals(&signature)?;
     lowerer.entry(&signature)?;
     lowerer.blocks()?;
     lowerer.builder.seal_all_blocks();
@@ -203,6 +204,19 @@ fn declare_one_local(
     Ok(LocalStorage::Slot(slot))
 }
 
+fn declare_argument_local(
+    builder: &mut FunctionBuilder<'_>,
+    body: &Body,
+    id: LayoutId,
+    force_stack: bool,
+    indirect: bool,
+) -> Lowered<LocalStorage> {
+    if indirect {
+        return Ok(LocalStorage::ZeroSized);
+    }
+    declare_one_local(builder, body, id, force_stack)
+}
+
 impl Lowerer<'_> {
     pub(super) fn place_layout(&self, place: &Place) -> Lowered<LayoutId> {
         self.code.place_layout(place).ok_or_else(unsupported)
@@ -227,11 +241,13 @@ impl Lowerer<'_> {
         self.builder.ins().stack_addr(types::I64, slot, 0)
     }
 
-    fn declare_locals(&mut self) -> Lowered<()> {
+    fn declare_locals(&mut self, signature: &CallSignature) -> Lowered<()> {
         let on_stack = locals::stack_locals(self.body, self.code)?;
         for (index, id) in self.code.locals.iter().copied().enumerate() {
             let force = on_stack.get(index).copied().unwrap_or(false);
-            let storage = declare_one_local(&mut self.builder, self.body, id, force)?;
+            let indirect = indirect_argument_local(signature, index);
+            let storage =
+                declare_argument_local(&mut self.builder, self.body, id, force, indirect)?;
             self.locals.push(storage);
         }
         Ok(())
@@ -272,7 +288,7 @@ impl Lowerer<'_> {
                 self.store_mem(value, addr, 0);
                 Ok(())
             }
-            LocalStorage::ZeroSized => Err(unsupported()),
+            LocalStorage::ZeroSized | LocalStorage::External(_) => Err(unsupported()),
         }
     }
 
@@ -337,7 +353,34 @@ fn define_param(
             };
             memory::write_pair_place(lowerer, &target, (first, second), (first_ty, second_ty))
         }
+        Passing::Indirect { .. } => define_indirect_param(lowerer, params, index),
     }
+}
+
+fn define_indirect_param(
+    lowerer: &mut Lowerer<'_>,
+    params: &mut std::vec::IntoIter<Value>,
+    index: usize,
+) -> Lowered<()> {
+    let source = params.next().ok_or_else(unsupported)?;
+    let local = u32::try_from(index + 1).map_err(|_| unsupported())?;
+    let index = usize::try_from(local).map_err(|_| unsupported())?;
+    let storage = lowerer.locals.get_mut(index).ok_or_else(unsupported)?;
+    if !matches!(storage, LocalStorage::ZeroSized) {
+        return Err(unsupported());
+    }
+    *storage = LocalStorage::External(source);
+    Ok(())
+}
+
+fn indirect_argument_local(signature: &CallSignature, local_index: usize) -> bool {
+    if local_index == 0 {
+        return false;
+    }
+    signature
+        .args
+        .get(local_index - 1)
+        .is_some_and(|passing| matches!(passing, Passing::Indirect { .. }))
 }
 
 fn lower_statements(lowerer: &mut Lowerer<'_>, statements: &[Statement]) -> Lowered<()> {

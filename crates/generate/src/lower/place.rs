@@ -62,6 +62,7 @@ fn resolve_local_place(lowerer: &mut Lowerer<'_>, local: LocalId) -> Lowered<Pla
         LocalStorage::ZeroSized => Ok(PlaceRef::ZeroSized),
         LocalStorage::Var(var) => Ok(PlaceRef::Var(var)),
         LocalStorage::Slot(slot) => Ok(PlaceRef::Memory(lowerer.stack_slot_addr(slot))),
+        LocalStorage::External(addr) => Ok(PlaceRef::Memory(addr)),
     }
 }
 
@@ -121,10 +122,11 @@ pub(super) fn place_addr_state(lowerer: &mut Lowerer<'_>, place: &Place) -> Lowe
         let initial = deref_local(lowerer, place.local, local_id, first.layout)?;
         return fold_projections(lowerer, initial, rest);
     }
-    let LocalStorage::Slot(slot) = local_storage(lowerer, place.local)? else {
-        return Err(unsupported());
+    let initial = match local_storage(lowerer, place.local)? {
+        LocalStorage::Slot(slot) => AddrState::at(lowerer.stack_slot_addr(slot), local_id),
+        LocalStorage::External(addr) => AddrState::at(addr, local_id),
+        LocalStorage::ZeroSized | LocalStorage::Var(_) => return Err(unsupported()),
     };
-    let initial = AddrState::at(lowerer.stack_slot_addr(slot), local_id);
     fold_projections(lowerer, initial, &place.projection)
 }
 
@@ -144,7 +146,7 @@ pub(super) fn read_local_scalar(
             let addr = lowerer.stack_slot_addr(slot);
             lowerer.load_mem(expected, addr, 0)
         }
-        LocalStorage::ZeroSized => return Err(unsupported()),
+        LocalStorage::ZeroSized | LocalStorage::External(_) => return Err(unsupported()),
     };
     if lowerer.type_of(value) != expected {
         return Err(unsupported());
