@@ -227,6 +227,34 @@ fn check_aarch64_nonuniform_integer_cast_pressure_is_fail_closed() {
     );
 }
 
+fn check_aarch64_consecutive_narrow_cast_pressure_is_fail_closed() {
+    let scalar = ArgAbi {
+        layout: U64,
+        mode: PassMode::Direct(Extension::None),
+    };
+    let narrow = ArgAbi {
+        layout: LayoutId(0),
+        mode: cast_mode(RegKind::Integer, 4, 16, Vec::new()),
+    };
+    let mut abi = cast_abi(16);
+    abi.ret = scalar.clone();
+    abi.args = (0..7)
+        .map(|_| scalar.clone())
+        .chain([cast_arg(16), narrow])
+        .collect();
+    abi.fixed_count = 9;
+    let result = crate::abi::lower(
+        &abi,
+        &cast_layouts(),
+        CallConv::SystemV,
+        &AARCH64_LINUX.parse().expect("the AArch64 triple parses"),
+    );
+    assert!(
+        result.is_err(),
+        "narrow pieces lower after an AArch64 whole-stack cast"
+    );
+}
+
 fn check_aarch64_float_cast_pressure_is_fail_closed() {
     let scalar = ArgAbi {
         layout: LayoutId(2),
@@ -324,6 +352,11 @@ fn cast_float_register_pressure_is_fail_closed() {
 #[test]
 fn aarch64_nonuniform_integer_cast_pressure_is_fail_closed() {
     check_aarch64_nonuniform_integer_cast_pressure_is_fail_closed();
+}
+
+#[test]
+fn aarch64_consecutive_narrow_cast_pressure_is_fail_closed() {
+    check_aarch64_consecutive_narrow_cast_pressure_is_fail_closed();
 }
 
 #[test]
