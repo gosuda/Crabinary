@@ -102,9 +102,7 @@ impl<'tcx> BodyTables<'tcx> {
         instance: Instance<'tcx>,
     ) -> Result<SymbolId, ProjectionError> {
         let name = self.tcx.symbol_name(instance).name.to_owned();
-        let attrs = self.tcx.codegen_instance_attrs(instance.def);
-        let weak = matches!(attrs.import_linkage, Some(HirLinkage::ExternalWeak));
-        self.intern_symbol(name, SymbolKind::Function, weak)
+        self.intern_symbol(name, SymbolKind::Function, false)
     }
 
     pub(super) fn intern_static_symbol(
