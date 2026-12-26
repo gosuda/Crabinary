@@ -1,12 +1,15 @@
 //! Raw memory intrinsics.
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlagsData, Value, types};
+use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlagsData, Type, Value, types};
+use instance::layout::{Layout, Repr};
 use instance::mir::Operand;
 
 use super::intrinsic::{Handler, Intrinsic};
-use super::memory::Val;
-use super::{Lowered, Lowerer, ensure, register_type, unsupported};
+use super::memory::{Val, Wide, wide_types};
+use super::{Lowered, Lowerer, ensure, pair_types, register_type, unsupported};
+
+const VOLATILE: MemFlagsData = MemFlagsData::new().with_volatile(true);
 
 pub(super) const HANDLERS: &[(&str, Handler)] = &[
     ("copy_nonoverlapping", |lowerer, call| {
@@ -96,28 +99,133 @@ impl Lowerer<'_> {
         Ok(())
     }
 
-    /// Cranelift has no volatile flag; atomic accesses are never elided and
-    /// are plain moves on x86-64.
+    /// Cranelift never elides an atomic access, and on x86-64 one of at most 64
+    /// bits is a plain move. A wider atomic needs `cmpxchg16b`, which writes even
+    /// to load, so every other value moves by plain accesses flagged volatile.
     fn volatile_load(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
         let pointer = self.scalar_argument(call, 0)?;
-        let ty = register_type(self.layout(call.dest)?)?;
-        ensure(ty.is_int() && ty.bits() <= 64)?;
-        let value = self
-            .builder
-            .ins()
-            .atomic_load(ty, MemFlagsData::new(), pointer);
-        Ok(Val::Scalar(value))
+        let layout = self.layout(call.dest)?;
+        match layout.repr {
+            Repr::Vector { .. } => self.volatile_vector_load(pointer, layout),
+            Repr::ScalarPair(..) => self.volatile_pair_load(pointer, layout),
+            Repr::Memory(_) => self.volatile_memory_load(pointer, layout),
+            Repr::Scalar(_) => register_type(layout)
+                .and_then(|ty| self.volatile_integer_load(ty, pointer))
+                .map(Val::Scalar),
+        }
     }
 
     fn volatile_store(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
         let pointer = self.scalar_argument(call, 0)?;
-        let value = self.scalar_argument(call, 1)?;
-        let ty = self.type_of(value);
-        ensure(ty.is_int() && ty.bits() <= 64)?;
-        self.builder
-            .ins()
-            .atomic_store(MemFlagsData::new(), value, pointer);
+        let operand = call.args.get(1).ok_or_else(unsupported)?;
+        let layout = self.layout(self.operand_layout(operand)?)?;
+        let value = self.argument_value(call, 1)?;
+        self.volatile_write(pointer, value, layout)?;
         Ok(Val::None)
+    }
+
+    fn volatile_write(&mut self, pointer: Value, value: Val, layout: &Layout) -> Lowered<()> {
+        match value {
+            Val::None => Ok(()),
+            Val::Memory(source) => {
+                self.volatile_memory_copy(pointer, source, layout);
+                Ok(())
+            }
+            Val::Pair(first, second) => self.volatile_pair_store(pointer, [first, second], layout),
+            Val::Scalar(scalar) if !matches!(layout.repr, Repr::Vector { .. }) => {
+                self.volatile_integer_store(pointer, scalar)
+            }
+            value => self.volatile_vector_store(pointer, value),
+        }
+    }
+
+    fn volatile_integer_load(&mut self, ty: Type, pointer: Value) -> Lowered<Value> {
+        ensure(ty.is_int())?;
+        if ty.bits() > 64 {
+            return Ok(self.volatile_register_load(ty, pointer, 0));
+        }
+        let flags = MemFlagsData::new();
+        Ok(self.builder.ins().atomic_load(ty, flags, pointer))
+    }
+
+    fn volatile_integer_store(&mut self, pointer: Value, value: Value) -> Lowered<()> {
+        let ty = self.type_of(value);
+        ensure(ty.is_int())?;
+        if ty.bits() > 64 {
+            self.builder.ins().store(VOLATILE, value, pointer, 0);
+        } else {
+            let flags = MemFlagsData::new();
+            self.builder.ins().atomic_store(flags, value, pointer);
+        }
+        Ok(())
+    }
+
+    fn volatile_vector_load(&mut self, pointer: Value, layout: &Layout) -> Lowered<Val> {
+        let Some(types) = wide_types(layout) else {
+            let ty = register_type(layout)?;
+            return Ok(Val::Scalar(self.volatile_register_load(ty, pointer, 0)));
+        };
+        types
+            .try_map(|offset, ty| Ok(self.volatile_register_load(ty, pointer, offset)))
+            .map(Val::Wide)
+    }
+
+    fn volatile_pair_load(&mut self, pointer: Value, layout: &Layout) -> Lowered<Val> {
+        let parts = pair_types(layout)?;
+        let first = self.volatile_register_load(parts.first, pointer, 0);
+        let second = self.volatile_register_load(parts.second, pointer, parts.offset);
+        Ok(Val::Pair(first, second))
+    }
+
+    fn volatile_pair_store(
+        &mut self,
+        pointer: Value,
+        [first, second]: [Value; 2],
+        layout: &Layout,
+    ) -> Lowered<()> {
+        let parts = pair_types(layout)?;
+        self.builder.ins().store(VOLATILE, first, pointer, 0);
+        let at = self.add_offset(pointer, parts.offset);
+        self.builder.ins().store(VOLATILE, second, at, 0);
+        Ok(())
+    }
+
+    fn volatile_memory_load(&mut self, pointer: Value, layout: &Layout) -> Lowered<Val> {
+        let slot = self.slot(layout.size, layout.align)?;
+        self.volatile_memory_copy(slot, pointer, layout);
+        Ok(Val::Memory(slot))
+    }
+
+    fn volatile_memory_copy(&mut self, destination: Value, source: Value, layout: &Layout) {
+        let align = u8::try_from(layout.align.clamp(1, 8)).unwrap_or(1);
+        self.builder.emit_small_memory_copy(
+            self.config,
+            destination,
+            source,
+            layout.size,
+            align,
+            align,
+            false,
+            VOLATILE,
+        );
+    }
+
+    fn volatile_register_load(&mut self, ty: Type, pointer: Value, offset: u64) -> Value {
+        let at = self.add_offset(pointer, offset);
+        self.builder.ins().load(ty, VOLATILE, at, 0)
+    }
+
+    fn volatile_vector_store(&mut self, pointer: Value, value: Val) -> Lowered<()> {
+        let registers = match value {
+            Val::Wide(registers) => registers,
+            value => Wide::new(&[value.scalar()?]).ok_or_else(unsupported)?,
+        };
+        registers.try_map(|offset, register| {
+            let at = self.add_offset(pointer, offset);
+            self.builder.ins().store(VOLATILE, register, at, 0);
+            Ok(())
+        })?;
+        Ok(())
     }
 
     fn offset_bytes(&mut self, call: &Intrinsic<'_>) -> Lowered<(Value, Value)> {

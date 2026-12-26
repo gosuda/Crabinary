@@ -21,6 +21,7 @@ use crate::abi::{CallSignature, Passing};
 
 mod bytes;
 mod shifts;
+mod volatile;
 
 const SYMBOL: &str = "gen_narrow";
 
