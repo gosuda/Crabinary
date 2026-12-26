@@ -8,6 +8,7 @@ use instance::mir::{
 use instance::record::RawInstance;
 use instance::terminator::{Terminator, TerminatorKind};
 use receipt::keys::Pin;
+use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{self, traversal};
 use rustc_middle::ty::{self, Instance, Ty, TyCtxt};
 
@@ -110,7 +111,7 @@ pub(super) fn project_instance<'tcx>(
     instance: Instance<'tcx>,
     meta: ItemMeta,
     pin: &Pin,
-) -> Result<RawInstance, ProjectionError> {
+) -> Result<(RawInstance, Vec<DefId>), ProjectionError> {
     let mut tables = BodyTables::new(tcx);
     let mir = tcx.instance_mir(instance.def);
     let abi_id = intern_instance_abi(&mut tables, instance, ty::List::empty())?;
@@ -138,7 +139,8 @@ pub(super) fn project_instance<'tcx>(
     } else {
         BodyKind::Shim(code)
     };
-    Ok(tables.into_raw_instance(pin, kind, meta))
+    let imported_statics = tables.imported_statics.clone();
+    Ok((tables.into_raw_instance(pin, kind, meta), imported_statics))
 }
 
 fn build_lowerer<'a, 'tcx>(

@@ -35,9 +35,7 @@ pub(crate) fn fake_cargo(cwd: &Path, variable: &str) -> io::Result<PathBuf> {
 }
 
 pub(crate) fn write_target_stdlib(rustup: &Path, target: &str) -> io::Result<()> {
-    let library = rustup.join(format!(
-        "toolchains/1.101.0-x86_64-unknown-linux-gnu/lib/rustlib/{target}/lib"
-    ));
+    let library = platform::artifact::target_library_dir(&platform::host::pin_in(rustup), target);
     fs::create_dir_all(&library)?;
     fs::write(library.join("libstd-readiness.rlib"), b"std")
 }

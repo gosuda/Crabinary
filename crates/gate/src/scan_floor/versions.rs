@@ -112,7 +112,7 @@ fn base_version(root: &Path, owner: &str, manifest: &str) -> Result<Option<Semve
 }
 
 struct Semver {
-    core: [u64; 3],
+    core: [String; 3],
     pre: Vec<String>,
 }
 
@@ -128,37 +128,95 @@ fn version(text: &str, path: &str, copy: &str) -> Result<Semver, Failure> {
 }
 
 fn semver(text: &str) -> Option<Semver> {
-    let text = text.split('+').next()?;
-    let (core, pre) = text.split_once('-').unwrap_or((text, ""));
-    let mut parts = core.split('.').map(|part| part.parse::<u64>().ok());
-    let core = [parts.next()??, parts.next()??, parts.next()??];
-    let pre = pre
+    let version = strip_build(text)?;
+    let (core, pre) = match version.split_once('-') {
+        Some((core, pre)) => (core, parse_prerelease(pre)?),
+        None => (version, Vec::new()),
+    };
+    Some(Semver {
+        core: parse_core(core)?,
+        pre,
+    })
+}
+
+fn strip_build(text: &str) -> Option<&str> {
+    match text.split_once('+') {
+        Some((version, build)) => build.split('.').all(is_identifier).then_some(version),
+        None => Some(text),
+    }
+}
+
+fn parse_core(text: &str) -> Option<[String; 3]> {
+    let parts = text
         .split('.')
-        .filter(|p| !p.is_empty())
-        .map(str::to_string)
-        .collect();
-    parts.next().is_none().then_some(Semver { core, pre })
+        .map(numeric_part)
+        .collect::<Option<Vec<_>>>()?;
+    parts.try_into().ok()
+}
+
+fn numeric_part(text: &str) -> Option<String> {
+    is_numeric(text).then(|| text.to_owned())
+}
+
+fn parse_prerelease(text: &str) -> Option<Vec<String>> {
+    text.split('.')
+        .map(|id| {
+            let valid = is_identifier(id) && (!is_digits(id) || is_numeric(id));
+            valid.then(|| id.to_owned())
+        })
+        .collect()
+}
+
+fn is_identifier(text: &str) -> bool {
+    !text.is_empty()
+        && text
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+}
+
+fn is_digits(text: &str) -> bool {
+    !text.is_empty() && text.bytes().all(|byte| byte.is_ascii_digit())
+}
+
+fn is_numeric(text: &str) -> bool {
+    is_digits(text) && (text == "0" || !text.starts_with('0'))
 }
 
 /// `SemVer` 2.0 precedence.
 fn compare(left: &Semver, right: &Semver) -> Ordering {
-    left.core
-        .cmp(&right.core)
-        .then_with(|| match (left.pre.is_empty(), right.pre.is_empty()) {
-            (false, false) => identifiers(&left.pre, &right.pre),
+    compare_core(&left.core, &right.core).then_with(|| {
+        match (left.pre.is_empty(), right.pre.is_empty()) {
+            (false, false) => compare_identifiers(&left.pre, &right.pre),
             (plain, other) => plain.cmp(&other),
-        })
+        }
+    })
 }
 
-fn identifiers(left: &[String], right: &[String]) -> Ordering {
+fn compare_core(left: &[String; 3], right: &[String; 3]) -> Ordering {
     left.iter()
-        .map(|id| key(id))
-        .cmp(right.iter().map(|id| key(id)))
+        .zip(right)
+        .map(|(a, b)| compare_numeric(a, b))
+        .find(|ordering| *ordering != Ordering::Equal)
+        .unwrap_or(Ordering::Equal)
 }
 
-fn key(id: &str) -> (u8, u64, &str) {
-    match id.parse::<u64>() {
-        Ok(number) => (0, number, ""),
-        Err(_) => (1, 0, id),
+fn compare_numeric(left: &str, right: &str) -> Ordering {
+    left.len().cmp(&right.len()).then_with(|| left.cmp(right))
+}
+
+fn compare_identifiers(left: &[String], right: &[String]) -> Ordering {
+    left.iter()
+        .zip(right)
+        .map(|(a, b)| compare_identifier(a, b))
+        .find(|ordering| *ordering != Ordering::Equal)
+        .unwrap_or_else(|| left.len().cmp(&right.len()))
+}
+
+fn compare_identifier(left: &str, right: &str) -> Ordering {
+    match (is_digits(left), is_digits(right)) {
+        (true, true) => compare_numeric(left, right),
+        (true, false) => Ordering::Less,
+        (false, true) => Ordering::Greater,
+        (false, false) => left.cmp(right),
     }
 }

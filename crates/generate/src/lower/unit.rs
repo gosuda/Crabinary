@@ -6,12 +6,14 @@ use cranelift_codegen::{CompiledCode, MachReloc, RelocTarget};
 use instance::body::{
     Body, Linkage, StaticData, Symbol, SymbolId, SymbolKind as BodySymbolKind, Visibility,
 };
-use instance::constant::{AllocId, RelocTarget as ConstantRelocTarget};
+use instance::constant::AllocId;
 use receipt::capability::capability_for_generate_construct;
 
 use super::compiler_rt::{COMPILER_RT_NAMESPACE, compiler_rt_symbol};
 use super::debug::{self, DebugLocs};
 use super::{ALLOCATION_NAMESPACE, Lowered, unsupported};
+mod allocations;
+
 use crate::record::{
     CodeRecord, ObjectFormat, RelocKind, RelocationRecord, SectionKind, SectionRecord, SymbolKind,
     SymbolLinkage, SymbolRecord,
@@ -36,7 +38,7 @@ fn linkage_of(body: &Body) -> SymbolLinkage {
 
 /// The code record of a static body from its allocation.
 ///
-/// Relocations into relocated allocations and thread-local statics have no lowering yet.
+/// Thread-local statics have no lowering yet.
 pub(super) fn static_record(
     body: &Body,
     data: StaticData,
@@ -66,8 +68,8 @@ pub(super) fn static_record(
     };
     let mut sections = vec![section];
     let mut symbols = vec![defined_symbol(body, SymbolKind::Data, &sections[0])?];
-    let mut allocation_symbols = Vec::new();
-    let relocations = static_relocations(
+    let mut allocation_symbols = vec![(data.alloc, 0)];
+    let relocations = allocations::static_relocations(
         body,
         memory,
         &mut sections,
@@ -85,106 +87,12 @@ fn immutable_data_name(format: ObjectFormat) -> &'static str {
     }
 }
 
-fn static_relocations(
-    body: &Body,
-    memory: &instance::constant::Allocation,
-    sections: &mut Vec<SectionRecord>,
-    symbols: &mut Vec<SymbolRecord>,
-    allocation_symbols: &mut Vec<(AllocId, usize)>,
-    format: ObjectFormat,
-) -> Lowered<Vec<RelocationRecord>> {
-    memory
-        .relocations
-        .iter()
-        .map(|relocation| {
-            static_relocation(
-                body,
-                relocation,
-                sections,
-                symbols,
-                allocation_symbols,
-                format,
-            )
-        })
-        .collect()
-}
-
-fn static_relocation(
-    body: &Body,
-    relocation: &instance::constant::Relocation,
-    sections: &mut Vec<SectionRecord>,
-    symbols: &mut Vec<SymbolRecord>,
-    allocation_symbols: &mut Vec<(AllocId, usize)>,
-    format: ObjectFormat,
-) -> Lowered<RelocationRecord> {
-    let symbol = match relocation.target {
-        ConstantRelocTarget::Symbol(id) => {
-            let referenced = body.symbol_ref(id).ok_or_else(unsupported)?;
-            imported_symbol_index(body, symbols, referenced)?
-        }
-        ConstantRelocTarget::Alloc(id) => {
-            allocation_symbol_index(body, id, sections, symbols, allocation_symbols, format)?
-        }
-    };
-    Ok(RelocationRecord {
-        section: 0,
-        offset: relocation.offset,
-        symbol,
-        kind: RelocKind::Abs8,
-        addend: relocation.addend,
-    })
-}
-
-fn allocation_symbol_index(
-    body: &Body,
-    id: AllocId,
-    sections: &mut Vec<SectionRecord>,
-    symbols: &mut Vec<SymbolRecord>,
-    allocation_symbols: &mut Vec<(AllocId, usize)>,
-    format: ObjectFormat,
-) -> Lowered<usize> {
-    if let Some((_, index)) = allocation_symbols
-        .iter()
-        .find(|(allocation, _)| *allocation == id)
-    {
-        return Ok(*index);
-    }
-    let memory = body.allocation(id).ok_or_else(unsupported)?;
-    if !memory.relocations.is_empty() {
-        return Err(unsupported());
-    }
-    let kind = if memory.mutable {
-        SectionKind::Data
+fn imported_linkage(weak: bool) -> SymbolLinkage {
+    if weak {
+        SymbolLinkage::Weak
     } else {
-        SectionKind::ReadOnlyData
-    };
-    let name = if memory.mutable {
-        ".data"
-    } else {
-        immutable_data_name(format)
-    };
-    sections.push(SectionRecord {
-        name: name.to_owned(),
-        kind,
-        align: memory.align.max(1),
-        bytes: memory.bytes.clone(),
-    });
-    let section = sections.len() - 1;
-    let symbol_name = format!("crab.alloc.{}", id.0);
-    if symbols.iter().any(|symbol| symbol.name == symbol_name) {
-        return Err(unsupported());
+        SymbolLinkage::Import
     }
-    symbols.push(SymbolRecord {
-        name: symbol_name,
-        kind: SymbolKind::Data,
-        linkage: SymbolLinkage::Local,
-        section: Some(section),
-        offset: 0,
-        size: u64::try_from(memory.bytes.len()).map_err(|_| unsupported())?,
-    });
-    let index = symbols.len() - 1;
-    allocation_symbols.push((id, index));
-    Ok(index)
 }
 
 fn imported_symbol_index(
@@ -197,12 +105,13 @@ fn imported_symbol_index(
         BodySymbolKind::Data => SymbolKind::Data,
         BodySymbolKind::ThreadLocal => return Err(unsupported()),
     };
+    let linkage = imported_linkage(referenced.weak);
     if let Some(index) = symbols
         .iter()
         .position(|symbol| symbol.name == referenced.name)
     {
         let existing = &symbols[index];
-        if existing.linkage == SymbolLinkage::Import && existing.kind == kind {
+        if existing.linkage == linkage && existing.kind == kind {
             return Ok(index);
         }
         if index == 0 && referenced.name == body.symbol && existing.kind == kind {
@@ -213,7 +122,7 @@ fn imported_symbol_index(
     symbols.push(SymbolRecord {
         name: referenced.name.clone(),
         kind,
-        linkage: SymbolLinkage::Import,
+        linkage,
         section: None,
         offset: 0,
         size: 0,
@@ -240,7 +149,7 @@ pub(super) fn function_record(
     let mut allocation_symbols = Vec::new();
     let mut relocations = Vec::new();
     for reloc in compiled.buffer.relocs() {
-        let symbol = referenced_symbol_index(
+        let (symbol, mut allocation_relocations) = referenced_symbol_index(
             body,
             func,
             reloc,
@@ -249,6 +158,7 @@ pub(super) fn function_record(
             &mut allocation_symbols,
             format,
         )?;
+        relocations.append(&mut allocation_relocations);
         relocations.push(RelocationRecord {
             section: 0,
             offset: u64::from(reloc.offset),
@@ -301,7 +211,7 @@ fn referenced_symbol_index(
     symbols: &mut Vec<SymbolRecord>,
     allocation_symbols: &mut Vec<(AllocId, usize)>,
     format: ObjectFormat,
-) -> Lowered<usize> {
+) -> Lowered<(usize, Vec<RelocationRecord>)> {
     let RelocTarget::ExternalName(ExternalName::User(reference)) = &reloc.target else {
         return Err(unsupported());
     };
@@ -312,10 +222,10 @@ fn referenced_symbol_index(
         .ok_or_else(unsupported)?;
     if name.namespace == COMPILER_RT_NAMESPACE {
         let compiler = compiler_rt_symbol(name.index).ok_or_else(unsupported)?;
-        return symbol_index(symbols, compiler);
+        return symbol_index(symbols, compiler).map(|index| (index, Vec::new()));
     }
     if name.namespace == ALLOCATION_NAMESPACE {
-        return allocation_symbol_index(
+        return allocations::allocation_symbol_index(
             body,
             AllocId(name.index),
             sections,
@@ -330,7 +240,7 @@ fn referenced_symbol_index(
     let symbol = body
         .symbol_ref(SymbolId(name.index))
         .ok_or_else(unsupported)?;
-    imported_symbol_index(body, symbols, symbol)
+    imported_symbol_index(body, symbols, symbol).map(|index| (index, Vec::new()))
 }
 
 /// The index of the symbol with this name, adding an import when it is new.
