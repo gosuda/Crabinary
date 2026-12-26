@@ -106,12 +106,12 @@ fn check_single_piece_cast_register_pressure_is_fail_closed() {
     }
 }
 
-fn check_aarch64_cast_register_pressure_is_fail_closed() {
+fn check_aarch64_uniform_word_cast_stack_pressure_lowers() {
     let scalar = ArgAbi {
         layout: U64,
         mode: PassMode::Direct(Extension::None),
     };
-    for (scalar_count, expect_error) in [(6, false), (7, true)] {
+    for scalar_count in [6, 7, 8] {
         let mut abi = cast_abi(16);
         abi.args = (0..scalar_count)
             .map(|_| scalar.clone())
@@ -124,10 +124,9 @@ fn check_aarch64_cast_register_pressure_is_fail_closed() {
             CallConv::SystemV,
             &AARCH64_LINUX.parse().expect("the AArch64 triple parses"),
         );
-        assert_eq!(
-            result.is_err(),
-            expect_error,
-            "AArch64 register-pressure shape {scalar_count} has the wrong outcome"
+        assert!(
+            result.is_ok(),
+            "AArch64 uniform-word pressure shape {scalar_count} is rejected"
         );
     }
 }
@@ -171,8 +170,8 @@ fn cast_register_pressure_is_fail_closed() {
 }
 
 #[test]
-fn aarch64_cast_register_pressure_is_fail_closed() {
-    check_aarch64_cast_register_pressure_is_fail_closed();
+fn aarch64_uniform_word_cast_stack_pressure_lowers() {
+    check_aarch64_uniform_word_cast_stack_pressure_lowers();
 }
 
 #[test]
