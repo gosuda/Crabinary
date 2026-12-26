@@ -3,7 +3,7 @@
 use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Type, types};
 use instance::layout::{LayoutId, Repr, Scalar};
 use instance::mir::{BlockId, Operand, Place};
-use instance::terminator::{Callee, UnwindAction};
+use instance::terminator::{ATOMIC_ORDERING_SEQ_CST, Callee, UnwindAction};
 use receipt::capability::{Capability, capability_for_generate_construct};
 
 use super::terminator::CallSite;
@@ -48,7 +48,7 @@ pub(super) fn call(
 }
 
 fn exact_seqcst(const_args: &[u128]) -> bool {
-    const_args == [4, 0]
+    const_args == [ATOMIC_ORDERING_SEQ_CST, 0]
 }
 
 fn atomic_type(lowerer: &Lowerer<'_>, type_args: &[LayoutId]) -> Lowered<(Type, LayoutId)> {

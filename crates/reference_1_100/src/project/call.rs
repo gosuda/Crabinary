@@ -124,7 +124,7 @@ fn lower_intrinsic_call<'tcx>(
     out: &mut Vec<Statement>,
 ) -> Result<TerminatorKind, ProjectionError> {
     let name = intrinsic_callee_name(cx, inst);
-    let (type_args, const_args) = intrinsic::generic_args(cx, inst)?;
+    let (type_args, const_args) = intrinsic::generic_args(cx, inst, &name)?;
     let abi = cx.operand_ty(input.func).fn_sig(cx.tables.tcx).abi();
     let call_args = prepare_call_arguments(cx, input, abi, Some(inst), out)?;
     let callee = Callee::Intrinsic {
