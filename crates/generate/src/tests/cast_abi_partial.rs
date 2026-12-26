@@ -11,7 +11,8 @@ use instance::mir::{BlockId, Operand, Rvalue, Statement, StatementKind};
 use instance::record::RawInstance;
 use instance::terminator::{Callee, TerminatorKind, UnwindAction};
 use instance::verify::verify;
-use object::BinaryFormat;
+use object::read::ObjectSection;
+use object::{BinaryFormat, Object, SectionKind};
 use receipt::digest::Digest;
 use receipt::keys::Pin;
 
@@ -163,6 +164,91 @@ fn partial_record(
     crate::generate(body, abis, options())
 }
 
+fn text_bytes(bytes: &[u8]) -> Vec<u8> {
+    object::File::parse(bytes)
+        .expect("the object parses")
+        .sections()
+        .find(|section| section.kind() == SectionKind::Text)
+        .and_then(|section| section.data().ok().map(<[u8]>::to_vec))
+        .expect("the object has a text section")
+}
+
+#[derive(Clone, Copy)]
+struct MemoryEvent {
+    width: u64,
+    load: bool,
+    base: u8,
+    offset: i64,
+}
+
+fn unscaled_memory_event(word: u32) -> Option<MemoryEvent> {
+    if word & 0x3b20_0000 != 0x3800_0000 {
+        return None;
+    }
+    let mut offset = i64::from((word >> 12) & 0x1ff);
+    if offset & 0x100 != 0 {
+        offset -= 0x200;
+    }
+    Some(MemoryEvent {
+        width: 1u64 << (word >> 30),
+        load: (word >> 22) & 1 == 1,
+        base: ((word >> 5) & 0x1f) as u8,
+        offset,
+    })
+}
+
+fn exact_three_byte_copy(events: &[MemoryEvent]) -> bool {
+    let [first16, first8, second16, second8] = events else {
+        return false;
+    };
+    first16.load
+        && first8.load
+        && !second16.load
+        && !second8.load
+        && first16.width == 2
+        && first8.width == 1
+        && second16.width == 2
+        && second8.width == 1
+        && first16.base == first8.base
+        && second16.base == second8.base
+        && first8.offset == first16.offset + 2
+        && second8.offset == second16.offset + 2
+        && (first16.base, first16.offset) != (second16.base, second16.offset)
+}
+
+fn aarch64_exact_copy_count_after_call(text: &[u8]) -> usize {
+    let mut after_call = false;
+    let mut events = Vec::new();
+    for word in text
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| u32::from_le_bytes(*chunk))
+    {
+        if word == 0xd65f_03c0 {
+            break;
+        }
+        if word & 0xffff_fc1f == 0xd63f_0000 {
+            after_call = true;
+            continue;
+        }
+        if after_call && let Some(event) = unscaled_memory_event(word) {
+            events.push(event);
+        }
+    }
+    let mut count = 0usize;
+    let mut index = 0usize;
+    while index + 4 <= events.len() {
+        if exact_three_byte_copy(&events[index..index + 4]) {
+            count += 1;
+            index += 4;
+        } else {
+            index += 1;
+        }
+    }
+    count
+}
+
 fn check_short_final_integer_piece_uses_full_physical_words() {
     for size in [1, 2, 3, 5, 6, 7, 8, 9, 12, 20] {
         let signature = lower_partial(size, cast_mode(word_cast(size))).unwrap_or_else(|_| {
@@ -220,6 +306,12 @@ fn check_partial_cast_objects_cover_linux_hosts() {
                 format,
                 "wrong object format for {triple} size {size}"
             );
+            if triple == AARCH64_LINUX && size == 3 {
+                assert!(
+                    aarch64_exact_copy_count_after_call(&text_bytes(&bytes)) >= 3,
+                    "the 3-byte result is not copied through bounded scratch memory"
+                );
+            }
         }
     }
 }
