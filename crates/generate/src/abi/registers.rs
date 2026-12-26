@@ -91,7 +91,23 @@ pub(super) fn force_uniform_word_cast_stack(
     true
 }
 
+fn consumes_integer_before_forced_cast(passing: Passing, state: &ArgumentRegisterState) -> bool {
+    if state.windows_wide_spill_padding == 0 {
+        return false;
+    }
+    match passing {
+        Passing::Ignore => false,
+        Passing::One(ty) => ty != types::I128 && ty.is_int(),
+        Passing::Pair(first, second) => first.is_int() || second.is_int(),
+        Passing::Cast(plan) => plan.pieces().any(|piece| piece.ty.is_int()),
+        Passing::Indirect { .. } => true,
+    }
+}
+
 pub(super) fn wide_integer_boundary(passing: Passing, state: &mut ArgumentRegisterState) -> bool {
+    if consumes_integer_before_forced_cast(passing, state) {
+        return true;
+    }
     let sysv_x86_64 = state.integer_abi.sysv_x86_64();
     let narrow_spilled = sysv_x86_64 && state.spilled_wide_boundary;
     let slots = &mut state.integer_slots;
