@@ -2,8 +2,8 @@ use cranelift_codegen::isa::CallConv;
 use instance::abi::{ArgAbi, CastTarget, Extension, PassMode, Reg, RegKind};
 use instance::layout::{Fields, LayoutId, Repr, Scalar};
 
-use super::X86_64_LINUX;
 use super::cast_abi::{U64, cast_abi, cast_arg, cast_layouts, single};
+use super::{AARCH64_LINUX, X86_64_LINUX};
 
 fn check_cast_register_pressure_is_fail_closed() {
     let scalar = ArgAbi {
@@ -106,9 +106,40 @@ fn check_single_piece_cast_register_pressure_is_fail_closed() {
     }
 }
 
+fn check_aarch64_cast_register_pressure_is_fail_closed() {
+    let scalar = ArgAbi {
+        layout: U64,
+        mode: PassMode::Direct(Extension::None),
+    };
+    for (scalar_count, expect_error) in [(6, false), (7, true)] {
+        let mut abi = cast_abi(16);
+        abi.args = (0..scalar_count)
+            .map(|_| scalar.clone())
+            .chain([cast_arg(16), scalar.clone()])
+            .collect();
+        abi.fixed_count = scalar_count + 2;
+        let result = crate::abi::lower(
+            &abi,
+            &cast_layouts(),
+            CallConv::SystemV,
+            &AARCH64_LINUX.parse().expect("the AArch64 triple parses"),
+        );
+        assert_eq!(
+            result.is_err(),
+            expect_error,
+            "AArch64 register-pressure shape {scalar_count} has the wrong outcome"
+        );
+    }
+}
+
 #[test]
 fn cast_register_pressure_is_fail_closed() {
     check_cast_register_pressure_is_fail_closed();
+}
+
+#[test]
+fn aarch64_cast_register_pressure_is_fail_closed() {
+    check_aarch64_cast_register_pressure_is_fail_closed();
 }
 
 #[test]
