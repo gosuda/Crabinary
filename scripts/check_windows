@@ -12,8 +12,15 @@ trap 'finish "$?"' EXIT
 
 cd "$(dirname "$0")/.."
 export CARGO_TARGET_DIR="$PWD/target"
-unset CARGO_BUILD_TARGET CARGO_BUILD_BUILD_DIR RUSTFLAGS
+unset RUSTUP_TOOLCHAIN CARGO_BUILD_TARGET CARGO_BUILD_BUILD_DIR RUSTFLAGS
 export RUSTC_WRAPPER='' RUSTC_WORKSPACE_WRAPPER=''
+
+cargo fmt --version >/dev/null || exit 2
+cargo clippy --version >/dev/null || exit 2
+jq --version >/dev/null || exit 2
+sysroot=$(rustc --print sysroot) || exit 2
+host=$(rustc --print host-tuple) || exit 2
+"$sysroot/lib/rustlib/$host/bin/llvm-readobj.exe" --version >/dev/null || exit 2
 
 cargo fmt --all --check
 sh scripts/build_adapter
