@@ -31,6 +31,13 @@ fn scalar_arg() -> ArgAbi {
     }
 }
 
+fn wide_arg() -> ArgAbi {
+    ArgAbi {
+        layout: U128,
+        mode: PassMode::Direct(Extension::None),
+    }
+}
+
 fn wide_layouts() -> instance::layout::LayoutTable {
     let mut layouts = cast_layouts();
     layouts.0.push(single(
@@ -58,10 +65,7 @@ fn wide_pressure_caller_abi() -> AbiRecord {
 
 fn wide_pressure_abi(before_wide: usize, after_wide: usize) -> AbiRecord {
     let scalar = scalar_arg();
-    let wide = ArgAbi {
-        layout: U128,
-        mode: PassMode::Direct(Extension::None),
-    };
+    let wide = wide_arg();
     AbiRecord {
         convention: Convention::Rust,
         args: (0..before_wide)
@@ -232,10 +236,7 @@ fn check_windows_spilled_wide_pressure_object_shape() {
 
 fn spilled_wide_abi() -> AbiRecord {
     let scalar = scalar_arg();
-    let wide = ArgAbi {
-        layout: U128,
-        mode: PassMode::Direct(Extension::None),
-    };
+    let wide = wide_arg();
     let mut abi = cast_abi(16);
     abi.ret = scalar.clone();
     abi.args = (0..7)
@@ -269,14 +270,8 @@ fn check_aarch64_spilled_wide_integer_exhausts_registers() {
 }
 
 fn check_aarch64_apple_wide_integer_pressure_uses_x7_padding() {
-    let scalar = ArgAbi {
-        layout: U64,
-        mode: PassMode::Direct(Extension::None),
-    };
-    let wide = ArgAbi {
-        layout: U128,
-        mode: PassMode::Direct(Extension::None),
-    };
+    let scalar = scalar_arg();
+    let wide = wide_arg();
     let mut abi = cast_abi(16);
     abi.ret = scalar.clone();
     abi.args = [scalar.clone(), wide]
@@ -302,14 +297,8 @@ fn check_aarch64_apple_wide_integer_pressure_uses_x7_padding() {
 }
 
 fn check_aarch64_wide_integer_odd_skip_pressures_cast() {
-    let scalar = ArgAbi {
-        layout: U64,
-        mode: PassMode::Direct(Extension::None),
-    };
-    let wide = ArgAbi {
-        layout: LayoutId(2),
-        mode: PassMode::Direct(Extension::None),
-    };
+    let scalar = scalar_arg();
+    let wide = wide_arg();
     let mut layouts = cast_layouts();
     layouts.0.push(single(
         16,
@@ -361,6 +350,20 @@ fn check_aarch64_windows_spilled_wide_integer_uses_x7_padding() {
     };
     assert_eq!(plan.register_padding(), 1);
     assert_eq!(lowered.signature.params.len(), 12);
+    let mut intervening = spilled_wide_abi();
+    intervening.args.insert(8, scalar_arg());
+    intervening.fixed_count = 11;
+    assert!(
+        crate::abi::lower(
+            &intervening,
+            &wide_layouts(),
+            CallConv::WindowsFastcall,
+            &"aarch64-pc-windows-msvc"
+                .parse()
+                .expect("the AArch64 Windows triple parses"),
+        )
+        .is_err()
+    );
 }
 
 #[test]
