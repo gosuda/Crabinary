@@ -119,6 +119,7 @@ fn compile_overaligned(
         constants,
         allocations,
         symbols: Vec::new(),
+        comp_dir: ".".to_owned(),
         files: vec!["src/lib.rs".to_owned()],
         target: TargetDescriptor {
             triple: triple.to_owned(),

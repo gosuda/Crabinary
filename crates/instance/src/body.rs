@@ -31,6 +31,8 @@ pub struct Body {
     pub allocations: Vec<Allocation>,
     /// The symbols that the instance references.
     pub symbols: Vec<Symbol>,
+    /// The compilation directory that relative `files` entries resolve against.
+    pub comp_dir: String,
     /// The source file names that [`crate::mir::SourceLoc`] names.
     pub files: Vec<String>,
     /// The target the instance was built for.
@@ -209,6 +211,7 @@ wire_struct!(Body {
     constants,
     allocations,
     symbols,
+    comp_dir,
     files,
     target
 });

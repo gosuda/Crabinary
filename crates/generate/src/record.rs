@@ -65,7 +65,7 @@ pub enum SymbolLinkage {
     Export,
     /// Defined in the record, visible outside it and not interposable.
     Protected,
-    /// Defined weakly in the record.
+    /// Defined weakly in the record or referenced weakly from outside it.
     Weak,
 }
 
@@ -99,6 +99,8 @@ pub enum RelocKind {
     Abs4,
     /// A 64-bit absolute address.
     Abs8,
+    /// A 32-bit section-relative offset.
+    SecRel4,
     /// A 32-bit PC-relative address.
     PcRel4,
     /// A 32-bit PC-relative call.

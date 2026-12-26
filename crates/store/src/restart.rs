@@ -104,27 +104,35 @@ pub fn sources_match(
         .all(|(path, digest)| digest_of(path) == Some(*digest))
 }
 
-/// Sorts entries by capability, then by the source list, and drops
-/// duplicates. The source-list order follows canonical JSON bytes
-/// with `digest` before `path`, matching `{"digest":...,"path":...}`.
+/// Sorts entries by unit key, capability and encoded source list, and drops
+/// duplicates. Each source compares digest bytes before encoded path bytes;
+/// shorter prefixes sort first.
 pub fn sort_entries(entries: &mut Vec<CapabilityMiss>, path_codec: &dyn PathCodec) {
     entries.sort_by(|left, right| {
-        left.capability.cmp(&right.capability).then_with(|| {
-            source_key(&left.sources, path_codec).cmp(&source_key(&right.sources, path_codec))
-        })
+        left.unit_key
+            .cmp(&right.unit_key)
+            .then_with(|| left.capability.cmp(&right.capability))
+            .then_with(|| compare_sources(&left.sources, &right.sources, path_codec))
     });
     entries.dedup();
 }
 
-fn source_key(sources: &[(PathBuf, Digest)], path_codec: &dyn PathCodec) -> Vec<u8> {
-    let mut key = Vec::new();
-    for (path, digest) in sources {
-        key.extend_from_slice(digest.to_hex().as_bytes());
-        key.push(0);
-        key.extend_from_slice(&path_codec.encode_path(path));
-        key.push(0);
-    }
-    key
+fn compare_sources(
+    left: &[(PathBuf, Digest)],
+    right: &[(PathBuf, Digest)],
+    path_codec: &dyn PathCodec,
+) -> std::cmp::Ordering {
+    left.iter()
+        .zip(right)
+        .map(|((l_path, l_digest), (r_path, r_digest))| {
+            l_digest.cmp(r_digest).then_with(|| {
+                path_codec
+                    .encode_path(l_path)
+                    .cmp(&path_codec.encode_path(r_path))
+            })
+        })
+        .find(|ordering| *ordering != std::cmp::Ordering::Equal)
+        .unwrap_or_else(|| left.len().cmp(&right.len()))
 }
 
 pub(crate) fn encode(entries: &[CapabilityMiss], path_codec: &dyn PathCodec) -> Vec<u8> {
@@ -348,5 +356,23 @@ mod tests {
         sort_entries(&mut entries, &TEST_PATH_CODEC);
         assert_eq!(entries[0], zero_entry);
         assert_eq!(entries[0].sources()[0].0, PathBuf::from("z.rs"));
+    }
+
+    #[test]
+    fn sort_entries_orders_by_unit_key() {
+        check_sort_entries_orders_by_unit_key();
+    }
+
+    fn check_sort_entries_orders_by_unit_key() {
+        let cap: receipt::capability::Capability =
+            "generate.core".parse().expect("capability parses");
+        let d = Digest::of(b"src");
+        let u1 = UnitKey::new(Digest::from_hex(&"00".repeat(32)).expect("digest parses"));
+        let u2 = UnitKey::new(Digest::from_hex(&"ff".repeat(32)).expect("digest parses"));
+        let m1 = CapabilityMiss::new(u1, cap.clone(), vec![(PathBuf::from("a.rs"), d)]);
+        let m2 = CapabilityMiss::new(u2, cap, vec![(PathBuf::from("a.rs"), d)]);
+        let mut entries = vec![m2.clone(), m1.clone(), m2.clone()];
+        sort_entries(&mut entries, &TEST_PATH_CODEC);
+        assert_eq!(entries, vec![m1, m2]);
     }
 }

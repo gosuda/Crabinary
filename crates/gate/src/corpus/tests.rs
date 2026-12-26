@@ -121,7 +121,9 @@ fn assert_the_library_path_drops_native_directories_outside_the_target() {
     let build = Build::parse(MESSAGES).unwrap();
     let path = library_path(&build, Path::new("/t"), Path::new("/pin/lib"), None).unwrap();
     let expected = ["/t/debug/build/a/out", "/t/debug", "/pin/lib"];
-    assert_eq!(path, expected.map(PathBuf::from));
+    let mut paths = expected.map(PathBuf::from).to_vec();
+    paths.extend(platform::artifact::dynamic_library_fallback_dirs());
+    assert_eq!(path, paths);
 }
 
 #[test]

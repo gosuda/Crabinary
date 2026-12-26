@@ -204,6 +204,7 @@ pub fn raw() -> RawInstance {
             kind: SymbolKind::Function,
             weak: false,
         }],
+        comp_dir: "/workspace".to_owned(),
         files: vec!["src/lib.rs".to_owned()],
         target: TargetDescriptor {
             triple: "x86_64-unknown-linux-gnu".to_owned(),

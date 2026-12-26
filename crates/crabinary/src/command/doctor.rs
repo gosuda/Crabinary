@@ -131,13 +131,13 @@ fn check_pin(report: &mut Report, pin: &Path) {
 }
 
 fn check_tools(report: &mut Report) {
-    for tool in ["cc", "readelf"] {
+    for tool in ["cc", artifact::OBJECT_INSPECTOR] {
         report.item(
             tool,
             State::present(artifact::executable_on_path(tool).is_some()),
         );
     }
-    for tool in ["timeout", "readelf", "jq"] {
+    for tool in ["timeout", artifact::OBJECT_INSPECTOR, "jq"] {
         let line = readiness::tool_version_line(tool);
         let passed = line
             .as_deref()

@@ -223,6 +223,7 @@ fn raw_copy(
         }],
         allocations: Vec::new(),
         symbols: Vec::new(),
+        comp_dir: "/workspace".to_owned(),
         files: vec!["src/lib.rs".to_owned()],
         target: TargetDescriptor {
             triple: "x86_64-unknown-linux-gnu".to_owned(),
