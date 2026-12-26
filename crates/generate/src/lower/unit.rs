@@ -67,7 +67,7 @@ pub(super) fn static_record(
     };
     let mut sections = vec![section];
     let mut symbols = vec![defined_symbol(body, SymbolKind::Data, &sections[0])?];
-    let mut allocation_symbols = Vec::new();
+    let mut allocation_symbols = vec![(data.alloc, 0)];
     let relocations = allocations::static_relocations(
         body,
         memory,
