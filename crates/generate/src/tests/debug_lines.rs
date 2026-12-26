@@ -301,7 +301,11 @@ fn check_debug_lines_emit_valid_dwarf_across_all_supported_formats() {
 }
 
 fn check_merged_records_preserve_distinct_unit_line_tables() {
-    for triple in [X86_64_LINUX, "aarch64-apple-darwin", "x86_64-pc-windows-msvc"] {
+    for triple in [
+        X86_64_LINUX,
+        "aarch64-apple-darwin",
+        "x86_64-pc-windows-msvc",
+    ] {
         let first = lower_multiline(triple, "first_fn", 10, true);
         let second = lower_multiline(triple, "second_fn", 50, true);
         let merged = CodeRecord::merge(&[first, second]).expect("records merge");
