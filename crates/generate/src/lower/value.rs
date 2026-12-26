@@ -134,10 +134,7 @@ impl Lowerer<'_> {
         id: instance::constant::AllocId,
         addend: i64,
     ) -> Lowered<Value> {
-        let memory = self.body.allocation(id).ok_or_else(unsupported)?;
-        if !memory.relocations.is_empty() {
-            return Err(capability_for_generate_construct("scalar-constant"));
-        }
+        self.body.allocation(id).ok_or_else(unsupported)?;
         Ok(self.pointer_global_value(UserExternalName::new(ALLOCATION_NAMESPACE, id.0), addend))
     }
 

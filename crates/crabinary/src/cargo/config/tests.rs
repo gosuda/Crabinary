@@ -11,14 +11,8 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Fixture {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "crabinary-cargo-config-{}-{nanos}",
-            std::process::id()
-        ));
+        let root = crate::cargo::tests::fixture_root();
+
         let home = root.join("home");
         let project = root.join("work/team/app");
         std::fs::create_dir_all(&home).unwrap();

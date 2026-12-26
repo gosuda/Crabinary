@@ -185,6 +185,7 @@ fn compile_copy(triple: &str, source: LayoutId, dest: LayoutId) -> Result<CodeRe
         constants: Vec::new(),
         allocations: Vec::new(),
         symbols: Vec::new(),
+        comp_dir: "/workspace".to_owned(),
         files: vec!["src/lib.rs".to_owned()],
         target: TargetDescriptor {
             triple: triple.to_owned(),
@@ -199,7 +200,9 @@ fn compile_copy(triple: &str, source: LayoutId, dest: LayoutId) -> Result<CodeRe
         abis: AbiRecords(vec![abi]),
     };
     let pin = raw.pin;
-    let (verified, abis) = verify(raw, &pin).expect("the copy_nonoverlapping instance verifies");
+    let Ok((verified, abis)) = verify(raw, &pin) else {
+        return Err(crate::lower::unsupported());
+    };
     let options = Options {
         debug_lines: false,
         enable_verifier: true,

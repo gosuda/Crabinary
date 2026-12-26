@@ -19,8 +19,15 @@ mod abort_terminators;
 mod aggregates_and_enums;
 mod apple_deployment;
 mod calling_conventions;
+mod cast_abi;
+mod cast_abi_aarch64;
+mod cast_abi_padded;
+mod cast_abi_pressure;
+mod cast_abi_wide;
+mod cast_abi_x86;
 mod cmp_ordering;
 mod copy_nonoverlapping;
+mod debug_lines;
 mod float_narrow;
 mod float_remainder;
 mod frame_pointers;
@@ -156,6 +163,7 @@ fn raw(triple: &str, pic: bool) -> RawInstance {
             kind: SymbolKind::Function,
             weak: false,
         }],
+        comp_dir: ".".to_owned(),
         files: vec!["src/lib.rs".to_owned()],
         target: TargetDescriptor {
             triple: triple.to_owned(),
@@ -190,6 +198,7 @@ fn static_raw(triple: &str) -> RawInstance {
             relocations: Vec::new(),
         }],
         symbols: Vec::new(),
+        comp_dir: ".".to_owned(),
         files: Vec::new(),
         target: TargetDescriptor {
             triple: triple.to_owned(),
