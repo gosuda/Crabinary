@@ -1,6 +1,7 @@
 //! Unit receipts and output index entries written by the compiler role (D51).
 
 mod outputs;
+mod profile;
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -15,9 +16,10 @@ use receipt::snapshot::Saved;
 
 use outputs::{
     arg_bytes, crate_name, lane_parts, linker_of, manifest_dir, output_files_with_digest,
-    package_identity, profile_facts, should_record, source_snapshot, stdlib_rlibs, target_dir,
-    write_atomic, write_index,
+    package_identity, should_record, source_snapshot, stdlib_rlibs, target_dir, write_atomic,
+    write_index,
 };
+use profile::profile_facts;
 
 /// A receipt or index write that failed at a named path.
 pub struct RecordError {

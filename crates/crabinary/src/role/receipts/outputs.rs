@@ -12,7 +12,7 @@ use receipt::canonical;
 use receipt::capability::Capability;
 use receipt::digest::Digest;
 use receipt::lane::{FrontLane, GenerationLane, LaneReason};
-use receipt::receipt::{OutputFile, ProfileFacts};
+use receipt::receipt::OutputFile;
 use receipt::snapshot::{Saved, Snapshot};
 use serde::Serialize;
 
@@ -59,41 +59,6 @@ pub(super) fn should_record(args: &[OsString]) -> bool {
                 .is_some_and(|text| text.starts_with("--print="))
     });
     !skipped && crate_name(args).is_some_and(|name| name != "___")
-}
-
-fn profile_name() -> String {
-    std::env::var("CRABINARY_PROFILE").unwrap_or_else(|_| "dev".to_owned())
-}
-
-fn codegen_attached<'a>(text: &'a str, joined: &str) -> Option<&'a str> {
-    for prefix in ["-C", "--codegen"] {
-        if let Some(value) = text.strip_prefix(prefix)
-            && let Some(value) = value.strip_prefix(joined)
-        {
-            return Some(value);
-        }
-    }
-    None
-}
-
-fn codegen_value(args: &[OsString], key: &str, default: &str) -> String {
-    let joined = format!("{key}=");
-    let mut result = default.to_owned();
-    let mut rest = args.iter();
-    while let Some(arg) = rest.next() {
-        let Some(text) = arg.to_str() else {
-            continue;
-        };
-        if let Some(value) = codegen_attached(text, &joined) {
-            value.clone_into(&mut result);
-        } else if matches!(text, "-C" | "--codegen")
-            && let Some(value) = rest.next().and_then(|value| value.to_str())
-            && let Some(value) = value.strip_prefix(&joined)
-        {
-            value.clone_into(&mut result);
-        }
-    }
-    result
 }
 
 fn absolute(path: &Path, cwd: &Path) -> PathBuf {
@@ -211,13 +176,6 @@ pub(super) fn output_files_with_digest(
         ));
     }
     Ok(outputs)
-}
-
-pub(super) fn profile_facts(args: &[OsString]) -> ProfileFacts {
-    let opt_level = codegen_value(args, "opt-level", "0");
-    let debuginfo = codegen_value(args, "debuginfo", "0");
-    let test = args.iter().any(|arg| arg == "--test");
-    ProfileFacts::new(profile_name(), opt_level, debuginfo, test)
 }
 
 pub(super) fn package_identity(receipts: &Path) -> Result<String, RecordError> {
