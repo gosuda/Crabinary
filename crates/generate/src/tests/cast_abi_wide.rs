@@ -56,7 +56,7 @@ fn wide_pressure_caller_abi() -> AbiRecord {
     }
 }
 
-fn wide_pressure_abi(scalar_count: usize) -> AbiRecord {
+fn wide_pressure_abi(before_wide: usize, after_wide: usize) -> AbiRecord {
     let scalar = scalar_arg();
     let wide = ArgAbi {
         layout: U128,
@@ -64,27 +64,30 @@ fn wide_pressure_abi(scalar_count: usize) -> AbiRecord {
     };
     AbiRecord {
         convention: Convention::Rust,
-        args: [scalar.clone(), wide]
-            .into_iter()
-            .chain((0..scalar_count).map(|_| scalar.clone()))
+        args: (0..before_wide)
+            .map(|_| scalar.clone())
+            .chain([wide])
+            .chain((0..after_wide).map(|_| scalar.clone()))
             .chain([cast_arg(16), scalar.clone()])
             .collect(),
         ret: scalar_arg(),
         variadic: false,
-        fixed_count: u32::try_from(scalar_count + 4).expect("the count fits u32"),
+        fixed_count: u32::try_from(before_wide + after_wide + 3).expect("the count fits u32"),
         can_unwind: false,
     }
 }
 
-fn wide_pressure_caller_code(scalar_count: usize) -> Code {
-    let trailing = u32::try_from(scalar_count + 2).expect("the trailing constant fits u32");
-    let args = [Operand::Constant(ConstId(0)), Operand::Constant(ConstId(1))]
-        .into_iter()
-        .chain((0..scalar_count).map(|index| {
-            Operand::Constant(ConstId(
-                u32::try_from(index + 2).expect("the scalar constant fits u32"),
-            ))
-        }))
+fn wide_pressure_caller_code(before_wide: usize, after_wide: usize) -> Code {
+    let wide = u32::try_from(before_wide).expect("the wide constant fits u32");
+    let trailing =
+        u32::try_from(before_wide + after_wide + 1).expect("the trailing constant fits u32");
+    let after =
+        |index| u32::try_from(before_wide + index + 1).expect("the scalar constant fits u32");
+    let before = |index| u32::try_from(index).expect("the leading constant fits u32");
+    let args = (0..before_wide)
+        .map(|index| Operand::Constant(ConstId(before(index))))
+        .chain([Operand::Constant(ConstId(wide))])
+        .chain((0..after_wide).map(|index| Operand::Constant(ConstId(after(index)))))
         .chain([
             Operand::Copy(place(1)),
             Operand::Constant(ConstId(trailing)),
@@ -112,32 +115,28 @@ fn wide_pressure_caller_code(scalar_count: usize) -> Code {
     }
 }
 
-fn wide_pressure_constants(scalar_count: usize) -> Vec<Constant> {
+fn wide_pressure_constants(before_wide: usize, after_wide: usize) -> Vec<Constant> {
     let scalar = |layout, value| Constant {
         layout,
         value: ConstValue::Scalar(ConstScalar::Int(value)),
     };
-    [scalar(U64, 1), scalar(U128, 2)]
-        .into_iter()
-        .chain((0..scalar_count).map(|index| {
-            scalar(
-                U64,
-                u128::try_from(index + 3).expect("the scalar constant fits u128"),
-            )
-        }))
-        .chain([scalar(U64, 10)])
+    (0..before_wide)
+        .map(|_| scalar(U64, 1))
+        .chain([scalar(U128, 2)])
+        .chain((0..after_wide).map(|_| scalar(U64, 3)))
+        .chain([scalar(U64, 4)])
         .collect()
 }
 
-fn wide_pressure_raw(scalar_count: usize) -> RawInstance {
+fn wide_pressure_raw(before_wide: usize, after_wide: usize, triple: &str) -> RawInstance {
     let body = Body {
-        kind: BodyKind::Function(wide_pressure_caller_code(scalar_count)),
+        kind: BodyKind::Function(wide_pressure_caller_code(before_wide, after_wide)),
         symbol: "widepressurecaller".to_owned(),
         linkage: Linkage::External,
         visibility: Visibility::Hidden,
         section: None,
         layouts: wide_layouts(),
-        constants: wide_pressure_constants(scalar_count),
+        constants: wide_pressure_constants(before_wide, after_wide),
         allocations: Vec::new(),
         symbols: vec![Symbol {
             name: "widepressurecallee".to_owned(),
@@ -147,8 +146,8 @@ fn wide_pressure_raw(scalar_count: usize) -> RawInstance {
         files: vec!["src/lib.rs".to_owned()],
         comp_dir: String::new(),
         target: TargetDescriptor {
-            triple: AARCH64_LINUX.to_owned(),
-            cpu: cpu_for_triple(AARCH64_LINUX).to_owned(),
+            triple: triple.to_owned(),
+            cpu: cpu_for_triple(triple).to_owned(),
             features: Vec::new(),
             pic: true,
         },
@@ -158,13 +157,12 @@ fn wide_pressure_raw(scalar_count: usize) -> RawInstance {
         body,
         abis: AbiRecords(vec![
             wide_pressure_caller_abi(),
-            wide_pressure_abi(scalar_count),
+            wide_pressure_abi(before_wide, after_wide),
         ]),
     }
 }
 
-fn wide_pressure_text() -> Vec<u8> {
-    let raw = wide_pressure_raw(WIDE_PRESSURE_SCALARS);
+fn object_text(raw: RawInstance) -> Vec<u8> {
     let pin = raw.pin;
     let (body, abis) = verify(raw, &pin).expect("the wide pressure instance verifies");
     let record = generate(body, abis, options()).expect("wide pressure generation succeeds");
@@ -175,6 +173,14 @@ fn wide_pressure_text() -> Vec<u8> {
         .find(|section| section.kind() == object::SectionKind::Text)
         .expect("the wide pressure object has a text section");
     section.data().expect("the text section has bytes").to_vec()
+}
+
+fn wide_pressure_text() -> Vec<u8> {
+    object_text(wide_pressure_raw(1, WIDE_PRESSURE_SCALARS, AARCH64_LINUX))
+}
+
+fn windows_spilled_wide_pressure_text() -> Vec<u8> {
+    object_text(wide_pressure_raw(7, 0, "aarch64-pc-windows-msvc"))
 }
 
 fn a64_words(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
@@ -198,26 +204,34 @@ fn is_call(word: u32) -> bool {
     word & 0xffff_fc1f == 0xd63f_0000 || word & 0xfc00_0000 == 0x9400_0000
 }
 
-fn check_wide_pressure_object_shape() {
+fn outgoing_offsets(text: &[u8], include_slot32: bool) -> Vec<i32> {
     let mut outgoing = Vec::new();
-    for word in a64_words(&wide_pressure_text()) {
+    for word in a64_words(text) {
         if is_call(word) {
             break;
         }
         if let Some(offset) = sp_store64(word)
-            && matches!(offset, 0 | 8 | 16 | 24)
+            && (matches!(offset, 0 | 8 | 16 | 24) || include_slot32 && offset == 32)
         {
             outgoing.push(offset);
         }
     }
-    assert_eq!(outgoing, [0, 8, 16]);
+    outgoing
 }
 
-fn check_aarch64_spilled_wide_integer_exhausts_registers() {
-    let scalar = ArgAbi {
-        layout: U64,
-        mode: PassMode::Direct(Extension::None),
-    };
+fn check_wide_pressure_object_shape() {
+    assert_eq!(outgoing_offsets(&wide_pressure_text(), false), [0, 8, 16]);
+}
+
+fn check_windows_spilled_wide_pressure_object_shape() {
+    assert_eq!(
+        outgoing_offsets(&windows_spilled_wide_pressure_text(), true),
+        [0, 8, 16, 24, 32]
+    );
+}
+
+fn spilled_wide_abi() -> AbiRecord {
+    let scalar = scalar_arg();
     let wide = ArgAbi {
         layout: U128,
         mode: PassMode::Direct(Extension::None),
@@ -229,13 +243,24 @@ fn check_aarch64_spilled_wide_integer_exhausts_registers() {
         .chain([wide, cast_arg(16), scalar.clone()])
         .collect();
     abi.fixed_count = 10;
-    let lowered = crate::abi::lower(
-        &abi,
+    abi
+}
+
+fn lower_spilled_wide(
+    conv: CallConv,
+    triple: &str,
+) -> crate::lower::Lowered<crate::abi::CallSignature> {
+    crate::abi::lower(
+        &spilled_wide_abi(),
         &wide_layouts(),
-        CallConv::SystemV,
-        &AARCH64_LINUX.parse().expect("the AArch64 triple parses"),
+        conv,
+        &triple.parse().expect("the AArch64 triple parses"),
     )
-    .expect("the spilled wide-integer pressure ABI lowers");
+}
+
+fn check_aarch64_spilled_wide_integer_exhausts_registers() {
+    let lowered = lower_spilled_wide(CallConv::SystemV, AARCH64_LINUX)
+        .expect("the spilled wide-integer pressure ABI lowers");
     let Passing::Cast(plan) = lowered.args[8] else {
         panic!("the pressure argument is not a cast")
     };
@@ -329,27 +354,8 @@ fn check_aarch64_wide_integer_odd_skip_pressures_cast() {
 }
 
 fn check_aarch64_windows_spilled_wide_integer_uses_x7_padding() {
-    let scalar = scalar_arg();
-    let wide = ArgAbi {
-        layout: U128,
-        mode: PassMode::Direct(Extension::None),
-    };
-    let mut abi = cast_abi(16);
-    abi.ret = scalar.clone();
-    abi.args = (0..7)
-        .map(|_| scalar.clone())
-        .chain([wide, cast_arg(16), scalar.clone()])
-        .collect();
-    abi.fixed_count = 10;
-    let lowered = crate::abi::lower(
-        &abi,
-        &wide_layouts(),
-        CallConv::WindowsFastcall,
-        &"aarch64-pc-windows-msvc"
-            .parse()
-            .expect("the AArch64 Windows triple parses"),
-    )
-    .expect("the Windows spilled wide-integer pressure ABI lowers");
+    let lowered = lower_spilled_wide(CallConv::WindowsFastcall, "aarch64-pc-windows-msvc")
+        .expect("the Windows spilled wide-integer pressure ABI lowers");
     let Passing::Cast(plan) = lowered.args[8] else {
         panic!("the pressure argument is not a cast")
     };
@@ -375,6 +381,11 @@ fn aarch64_spilled_wide_integer_exhausts_registers() {
 #[test]
 fn aarch64_apple_wide_integer_pressure_uses_x7_padding() {
     check_aarch64_apple_wide_integer_pressure_uses_x7_padding();
+}
+
+#[test]
+fn aarch64_windows_spilled_wide_pressure_object_shape() {
+    check_windows_spilled_wide_pressure_object_shape();
 }
 
 #[test]
