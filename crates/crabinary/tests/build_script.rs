@@ -110,19 +110,33 @@ fn write_cargo_config(repository: &Path, fixture: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn clear_fixture(fixture: &Path) -> io::Result<()> {
-    fs::remove_dir_all(fixture)
+fn clear_pin_output(fixture: &Path) -> io::Result<()> {
+    let build = fixture.join("target/debug/build");
+    let Ok(units) = fs::read_dir(&build) else {
+        return Ok(());
+    };
+    for unit in units {
+        let path = unit?.path();
+        let named = path
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .starts_with("crabinary-");
+        if named {
+            fs::remove_dir_all(&path)?;
+        }
+    }
+    Ok(())
 }
 
 fn write_fixture(root: &Path) -> io::Result<PathBuf> {
     let repository = repository()?;
     let fixture = root.join("home-cache");
-    if fixture.exists() {
-        clear_fixture(&fixture)?;
-    }
+    fs::create_dir_all(&fixture)?;
     write_package(&repository, &fixture.join("crates/crabinary"))?;
     write_cargo_config(&repository, &fixture)?;
     copy_corpus(&repository, &fixture)?;
+    clear_pin_output(&fixture)?;
     Ok(fixture)
 }
 
