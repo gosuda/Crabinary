@@ -196,6 +196,11 @@ lane_units.p4.meta1.fault2'
     scheduled=''
     completed=''
     group_limit=300
+    # Darwin cancellation targets the row's process group. Keep Java in it.
+    set -- timeout
+    if [ "$(uname -s)" = Darwin ]; then
+        set -- timeout --foreground
+    fi
     for id in $expected; do
         echo "models: scheduled $id"
         scheduled="$scheduled $id"
@@ -204,7 +209,7 @@ lane_units.p4.meta1.fault2'
         cfg="models/$id.cfg"
         mkdir -p "$CHECK_WORK/tlc/$id" || die 2 infrastructure
         out="$CHECK_WORK/tlc-$id.out"
-        timeout "$group_limit" java -XX:+UseParallelGC -cp "$jar" tlc2.TLC \
+        "$@" "$group_limit" java -XX:+UseParallelGC -cp "$jar" tlc2.TLC \
             -workers 1 -noGenerateSpecTE -metadir "$CHECK_WORK/tlc/$id" \
             -config "$cfg" "$tla" >"$out" 2>&1
         status=$?
