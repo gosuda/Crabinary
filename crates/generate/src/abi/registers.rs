@@ -25,7 +25,13 @@ pub(super) fn force_uniform_word_cast_stack(
         return false;
     };
     let pieces = u32::try_from(plan.piece_count()).unwrap_or(u32::MAX);
-    if pieces < 2 || !plan.pieces().all(|piece| piece.ty == types::I64) {
+    let contiguous = plan.pieces().enumerate().all(|(index, piece)| {
+        u64::try_from(index)
+            .ok()
+            .and_then(|index| index.checked_mul(8))
+            == Some(piece.offset)
+    });
+    if pieces < 2 || !contiguous || !plan.pieces().all(|piece| piece.ty == types::I64) {
         return false;
     }
     let remaining = capacity.saturating_sub(*slots);
