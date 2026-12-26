@@ -56,13 +56,22 @@ pub(super) fn wide_integer_boundary(
     capacity: u32,
     float_capacity: u32,
     sysv_x86_64: bool,
+    aarch64: bool,
+    align_wide_integer: bool,
     spilled_wide_boundary: &mut bool,
 ) -> bool {
     let narrow_spilled = sysv_x86_64 && *spilled_wide_boundary;
     match passing {
         Passing::Ignore => false,
         Passing::One(types::I128) => {
-            account_wide_integer(slots, capacity, sysv_x86_64, spilled_wide_boundary);
+            account_wide_integer(
+                slots,
+                capacity,
+                sysv_x86_64,
+                aarch64,
+                align_wide_integer,
+                spilled_wide_boundary,
+            );
             false
         }
         Passing::One(ty) => account_scalar_boundary(
@@ -178,11 +187,26 @@ fn account_wide_integer(
     slots: &mut u32,
     capacity: u32,
     sysv_x86_64: bool,
+    aarch64: bool,
+    align_wide_integer: bool,
     spilled_wide_boundary: &mut bool,
 ) {
     let available = capacity.saturating_sub(*slots);
     if sysv_x86_64 && available == 1 {
         *spilled_wide_boundary = true;
+    } else if aarch64 {
+        if available < 2 {
+            *slots = capacity;
+            return;
+        }
+        if align_wide_integer && *slots % 2 != 0 {
+            *slots += 1;
+        }
+        if capacity.saturating_sub(*slots) < 2 {
+            *slots = capacity;
+        } else {
+            *slots += 2;
+        }
     } else if available >= 2 {
         *slots += 2;
     }

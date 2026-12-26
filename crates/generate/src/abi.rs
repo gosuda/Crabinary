@@ -75,6 +75,8 @@ pub(crate) fn lower(
         float_capacity,
         sysv_x86_64,
         aarch64: matches!(triple.architecture, Architecture::Aarch64(_)),
+        align_wide_integer: matches!(triple.architecture, Architecture::Aarch64(_))
+            && conv != CallConv::AppleAarch64,
         spilled_wide_boundary: false,
     };
     let args = lower_arguments(record, layouts, &mut signature, &mut register_state)?;
@@ -105,6 +107,7 @@ struct ArgumentRegisterState {
     float_capacity: u32,
     sysv_x86_64: bool,
     aarch64: bool,
+    align_wide_integer: bool,
     spilled_wide_boundary: bool,
 }
 
@@ -132,6 +135,8 @@ fn lower_arguments(
                 state.integer_capacity,
                 state.float_capacity,
                 state.sysv_x86_64,
+                state.aarch64,
+                state.align_wide_integer,
                 &mut state.spilled_wide_boundary,
             )
         {
