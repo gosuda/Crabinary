@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 /// `split_paths` "[p]arses input according to platform conventions for the
 /// `PATH` environment variable" and `join_paths` "[j]oins a collection of
 /// Paths appropriately for the `PATH` environment variable":
-/// <https://doc.rust-lang.org/1.100.1/std/env/fn.split_paths.html>
-/// <https://doc.rust-lang.org/1.100.1/std/env/fn.join_paths.html>
+/// <https://doc.rust-lang.org/1.101.0/std/env/fn.split_paths.html>
+/// <https://doc.rust-lang.org/1.101.0/std/env/fn.join_paths.html>
 ///
 /// # Errors
 ///

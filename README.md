@@ -8,7 +8,7 @@ Windows, macOS, Linux, Android and iOS on x86 and ARM, plus Wasm. Its
 host contract covers Windows, macOS and Linux on x86-64 and AArch64.
 Linux x86-64 is the bootstrap host and first compilation target; the
 present delivery stage implements only that host. The pinned rustc
-1.100.1 is the test oracle and the fail-closed fallback, and the product
+1.101.0 is the test oracle and the fail-closed fallback, and the product
 generator is one library generator behind one seam (D1, D60, D61).
 [J.R.R. Tolkien]
 
@@ -70,7 +70,7 @@ stated. [Richard Feynman]
 ## 5. Installation
 
 The present bootstrap host is Linux x86-64. Prerequisites, with versions
-first: rustup with the pinned toolchain 1.100.1 (see
+first: rustup with the pinned toolchain 1.101.0 (see
 `rust-toolchain.toml`), a `cc` driver, `readelf`, `timeout`, and `jq`
 1.8.2 or later on `PATH`. The cross-platform rows are the target contract
 of [SPEC.md](SPEC.md) decision D61, not a claim that the present S0 tree
