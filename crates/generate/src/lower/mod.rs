@@ -41,6 +41,7 @@ use instance::record::InstanceBody;
 use receipt::capability::{Capability, capability_for_generate_construct};
 
 use self::target_format::CompilationTarget;
+pub(crate) use self::target_format::format_for_triple;
 use crate::abi::{CallSignature, Passing};
 use crate::record::CodeRecord;
 

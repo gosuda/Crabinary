@@ -1,8 +1,7 @@
 //! In-memory `rustc_driver` round-trip, verifier and detector tests for B5 projection.
 
 use instance::abi::AbiRecords;
-use instance::body::{BodyKind, SymbolId, SymbolKind};
-use instance::constant::RelocTarget;
+use instance::body::BodyKind;
 use instance::record::{InstanceBody, RawInstance, decode, encode};
 use receipt::capability::Owner;
 use receipt::digest::Digest;
@@ -13,8 +12,10 @@ use rustc_middle::ty::TyCtxt;
 use rustc_session::config::Input;
 use rustc_span::FileName;
 
-use super::{ProjectionError, project_unit};
+use super::{ProjectionError, project_unit, synthesize_allocator_shims, synthesize_entry_shim};
 use crate::detect::{SessionOptions, required_capabilities};
+
+mod weak_linkage;
 
 const VIRTUAL_PATH: &str = "virtual_b5_input.rs";
 
@@ -33,9 +34,18 @@ impl Callbacks for ProjectionProbe {
     }
 
     fn after_analysis(&mut self, _compiler: &Compiler, tcx: TyCtxt<'_>) -> Compilation {
-        self.result = Some(project_unit(tcx, &self.pin));
+        self.result = Some(project_all_items(tcx, &self.pin));
         Compilation::Stop
     }
+}
+
+fn project_all_items(tcx: TyCtxt<'_>, pin: &Pin) -> Result<Vec<RawInstance>, ProjectionError> {
+    let mut items = project_unit(tcx, pin)?;
+    if let Some(entry) = synthesize_entry_shim(tcx, pin)? {
+        items.push(entry);
+    }
+    items.extend(synthesize_allocator_shims(tcx, pin)?);
+    Ok(items)
 }
 
 fn test_pin() -> Pin {
@@ -47,14 +57,19 @@ fn compile_and_project(
     extra_flags: &[&str],
 ) -> Result<Vec<RawInstance>, ProjectionError> {
     let sysroot = platform::host::pin_directory();
+    let explicit_crate_type = extra_flags
+        .iter()
+        .any(|flag| flag.starts_with("--crate-type"));
     let mut args = vec![
         "rustc".to_owned(),
         VIRTUAL_PATH.to_owned(),
-        "--crate-type=lib".to_owned(),
         "--edition=2024".to_owned(),
         "--sysroot".to_owned(),
         sysroot.to_string_lossy().into_owned(),
     ];
+    if !explicit_crate_type {
+        args.push("--crate-type=lib".to_owned());
+    }
     for flag in extra_flags {
         args.push((*flag).to_owned());
     }
@@ -63,7 +78,7 @@ fn compile_and_project(
         source: source.to_owned(),
         result: None,
     };
-    rustc_driver::run_compiler(&args, &mut probe);
+    rustc_driver::compiler_entrypoint(&args, &mut probe);
     probe.result.expect("compiler completed analysis")
 }
 
@@ -232,158 +247,28 @@ fn inline_asm_reports_inline_asm_capability_error() {
     check_inline_asm_reports_inline_asm_capability_error();
 }
 
-fn check_extern_weak_imports_are_the_only_weak_references() {
-    let source = r#"
-        #![feature(linkage)]
-        unsafe extern "C" {
-            #[linkage = "extern_weak"]
-            static extern_weak_import: *const u32;
-            #[linkage = "weak_odr"]
-            static weak_odr_import: *const u32;
-            #[linkage = "weak"]
-            static weak_any_import: *const u32;
-            #[linkage = "extern_weak"]
-            fn extern_weak_import_fn() -> u32;
-        }
-
-        #[unsafe(no_mangle)]
-        pub unsafe fn use_weak() -> usize {
-            unsafe {
-                (extern_weak_import as usize)
-                    .wrapping_add(weak_odr_import as usize)
-                    .wrapping_add(weak_any_import as usize)
-                    .wrapping_add(extern_weak_import_fn() as usize)
+fn check_executable_entry_and_allocator_shims_verify() {
+    let source = r"
+        fn main() {
+            let v = Box::new(42u64);
+            if *v != 42 {
+                std::process::abort();
             }
         }
-    "#;
-    let projected = compile_and_project(source, &["--crate-name", "reference_1_100"])
-        .expect("weak-linkage projection succeeds");
-    let (bodies, _) = verify_all(projected);
-    for (name, weak) in [
-        ("extern_weak_import", true),
-        ("weak_odr_import", false),
-        ("weak_any_import", false),
-    ] {
-        let symbol = bodies
-            .iter()
-            .flat_map(|body| body.body().symbols.iter())
-            .find(|symbol| symbol.name == name)
-            .unwrap_or_else(|| panic!("the {name} symbol is projected"));
-        assert_eq!(symbol.kind, SymbolKind::Data);
-        assert_eq!(symbol.weak, weak, "unexpected weakness for {name}");
-    }
-    let function_symbol = bodies
-        .iter()
-        .flat_map(|body| body.body().symbols.iter())
-        .find(|symbol| symbol.name == "extern_weak_import_fn")
-        .expect("the extern weak function symbol is projected");
-    assert_eq!(function_symbol.kind, SymbolKind::Function);
+    ";
+    let projected = compile_and_project(source, &["--crate-type=bin", "-Cpanic=abort"])
+        .expect("binary projection succeeds");
+    assert!(projected.iter().any(|item| item.body.symbol == "main"));
     assert!(
-        !function_symbol.weak,
-        "direct foreign function references stay strong"
+        projected
+            .iter()
+            .any(|item| item.body.symbol.contains("__rust_alloc"))
     );
+    let (bodies, abis) = verify_all(projected);
+    assert_eq!(bodies.len(), abis.len());
 }
 
 #[test]
-fn extern_weak_imports_are_the_only_weak_references() {
-    check_extern_weak_imports_are_the_only_weak_references();
-}
-
-fn static_allocation(body: &instance::body::Body) -> &instance::constant::Allocation {
-    match &body.kind {
-        BodyKind::Static(data) => body
-            .allocation(data.alloc)
-            .expect("the static allocation index resolves"),
-        _ => unreachable!("the selected body is a static"),
-    }
-}
-
-fn check_extern_static_linkage_uses_indirect_slots() {
-    let source = r#"
-        #![feature(linkage)]
-        unsafe extern "C" {
-            #[linkage = "extern_weak"]
-            static extern_weak_import: *const u32;
-        }
-
-        pub struct Indirect(pub &'static *const u32);
-        unsafe impl Sync for Indirect {}
-
-        #[unsafe(no_mangle)]
-        pub static FIRST: Indirect = Indirect(unsafe { &extern_weak_import });
-        #[unsafe(no_mangle)]
-        pub static SECOND: Indirect = Indirect(unsafe { &extern_weak_import });
-    "#;
-    let projected = compile_and_project(source, &["--crate-name", "reference_1_100"])
-        .expect("extern-static slot projection succeeds");
-    let (bodies, _) = verify_all(projected);
-    let mut owners = bodies
-        .iter()
-        .map(InstanceBody::body)
-        .filter(|body| body.symbol.starts_with("_rust_extern_with_linkage_"));
-    let owner = owners
-        .next()
-        .expect("the imported static slot owner is projected");
-    assert!(
-        owners.next().is_none(),
-        "one imported static has one slot owner"
-    );
-    assert_eq!(owner.linkage, instance::body::Linkage::External);
-    assert_eq!(owner.visibility, instance::body::Visibility::Hidden);
-    let weak_index = owner
-        .symbols
-        .iter()
-        .position(|symbol| symbol.name == "extern_weak_import")
-        .expect("the extern static symbol is projected");
-    let weak_id = SymbolId(
-        u32::try_from(weak_index).expect("the extern static symbol index fits the schema"),
-    );
-    assert_eq!(owner.symbols[weak_index].kind, SymbolKind::Data);
-    assert!(owner.symbols[weak_index].weak);
-    let slot = static_allocation(owner);
-    assert_eq!(slot.bytes.len(), 8);
-    assert_eq!(slot.align, 8);
-    assert!(slot.mutable);
-    assert!(
-        slot.relocations.iter().any(|relocation| {
-            relocation.offset == 0
-                && relocation.addend == 0
-                && matches!(relocation.target, RelocTarget::Symbol(symbol) if symbol == weak_id)
-        }),
-        "the imported static slot relocates to the extern static symbol"
-    );
-    for name in ["FIRST", "SECOND"] {
-        let body = bodies
-            .iter()
-            .map(InstanceBody::body)
-            .find(|body| body.symbol == name)
-            .unwrap_or_else(|| panic!("the {name} static body is projected"));
-        let static_alloc = static_allocation(body);
-        let slot_symbol = body
-            .symbols
-            .iter()
-            .find(|symbol| symbol.name == owner.symbol)
-            .expect("the static body references the slot owner symbol");
-        assert_eq!(slot_symbol.kind, SymbolKind::Data);
-        assert!(!slot_symbol.weak);
-        assert!(
-            static_alloc.relocations.iter().any(|relocation| {
-                relocation.offset == 0
-                    && relocation.addend == 0
-                    && matches!(
-                        relocation.target,
-                        RelocTarget::Symbol(symbol)
-                            if body
-                                .symbol_ref(symbol)
-                                .is_some_and(|referenced| referenced.name == owner.symbol)
-                    )
-            }),
-            "the {name} initializer targets the shared imported static slot"
-        );
-    }
-}
-
-#[test]
-fn extern_static_linkage_uses_indirect_slots() {
-    check_extern_static_linkage_uses_indirect_slots();
+fn executable_entry_and_allocator_shims_verify() {
+    check_executable_entry_and_allocator_shims_verify();
 }

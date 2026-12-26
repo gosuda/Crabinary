@@ -4,6 +4,7 @@
 //! values without leaking any `rustc_*` type across the boundary.
 
 mod abi;
+mod allocator;
 mod call;
 mod coercion;
 mod constant;
@@ -12,6 +13,7 @@ mod function;
 mod layout;
 mod mir;
 mod rvalue;
+mod shim;
 mod tables;
 mod terminator;
 #[cfg(test)]
@@ -24,7 +26,7 @@ use instance::body::{Linkage, TargetDescriptor, Visibility};
 use instance::record::RawInstance;
 use receipt::capability::{Capability, capability_for_generate_construct};
 use receipt::keys::Pin;
-use rustc_hir::attrs::Linkage as HirLinkage;
+use rustc_attr_ir::Linkage as HirLinkage;
 use rustc_hir::def_id::DefId;
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::mono::{MonoItem, MonoItemData, Visibility as MonoVisibility};
@@ -33,6 +35,8 @@ use rustc_session::Session;
 use rustc_span::Symbol as SpanSymbol;
 use rustc_target::spec::RelocModel;
 
+pub use self::allocator::synthesize_allocator_shims;
+pub use self::shim::synthesize_entry_shim;
 use self::tables::ItemMeta;
 
 /// Why one monomorphic item could not be projected to a B5 [`RawInstance`].
@@ -227,10 +231,11 @@ pub fn project_mono_item<'tcx>(
                     "naked function requires assembly lowering",
                 ));
             }
+            let (linkage, visibility) = item_linkage_and_visibility(attrs.linkage, data)?;
             let meta = ItemMeta {
                 symbol: tcx.symbol_name(instance).name.to_owned(),
-                linkage: map_linkage(data.linkage)?,
-                visibility: map_visibility(data.visibility),
+                linkage,
+                visibility,
                 section: attrs.link_section.map(|sym| sym.as_str().to_owned()),
             };
             function::project_instance(tcx, instance, meta, pin)
@@ -253,16 +258,24 @@ fn static_meta(
 ) -> Result<ItemMeta, ProjectionError> {
     let instance = rustc_middle::ty::Instance::mono(tcx, def_id);
     let attrs = tcx.codegen_fn_attrs(def_id);
-    let linkage = match attrs.linkage {
-        Some(explicit) => map_linkage(explicit)?,
-        None => map_linkage(data.linkage)?,
-    };
+    let (linkage, visibility) = item_linkage_and_visibility(attrs.linkage, data)?;
     Ok(ItemMeta {
         symbol: tcx.symbol_name(instance).name.to_owned(),
         linkage,
-        visibility: map_visibility(data.visibility),
+        visibility,
         section: attrs.link_section.map(|sym| sym.as_str().to_owned()),
     })
+}
+
+fn item_linkage_and_visibility(
+    explicit: Option<HirLinkage>,
+    data: MonoItemData,
+) -> Result<(Linkage, Visibility), ProjectionError> {
+    match explicit {
+        Some(hir) => Ok((map_linkage(hir)?, map_visibility(data.visibility))),
+        None if data.linkage == HirLinkage::Internal => Ok((Linkage::External, Visibility::Hidden)),
+        None => Ok((map_linkage(data.linkage)?, map_visibility(data.visibility))),
+    }
 }
 
 pub(super) fn map_linkage(linkage: HirLinkage) -> Result<Linkage, ProjectionError> {
@@ -273,7 +286,7 @@ pub(super) fn map_linkage(linkage: HirLinkage) -> Result<Linkage, ProjectionErro
         HirLinkage::WeakODR => Ok(Linkage::WeakOdr),
         HirLinkage::LinkOnceAny => Ok(Linkage::LinkOnceAny),
         HirLinkage::WeakAny | HirLinkage::ExternalWeak => Ok(Linkage::WeakAny),
-        other => Err(ProjectionError::unknown(format!(
+        other @ HirLinkage::AvailableExternally => Err(ProjectionError::unknown(format!(
             "unsupported linkage {other:?}"
         ))),
     }

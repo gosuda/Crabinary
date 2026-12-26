@@ -9,7 +9,7 @@ use instance::layout::{Layout, LayoutId, LayoutTable};
 use instance::mir::SourceLoc;
 use instance::record::RawInstance;
 use receipt::keys::Pin;
-use rustc_hir::attrs::Linkage as HirLinkage;
+use rustc_attr_ir::Linkage as HirLinkage;
 use rustc_hir::def_id::DefId;
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::mir::interpret::AllocId as RustcAllocId;

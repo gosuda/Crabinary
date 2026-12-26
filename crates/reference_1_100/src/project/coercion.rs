@@ -10,7 +10,6 @@ use rustc_abi::BackendRepr;
 use rustc_hir::def_id::DefId;
 use rustc_middle::mir::{self, CastKind as MirCastKind};
 use rustc_middle::ty::adjustment::PointerCoercion;
-use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::{self, Instance, Ty};
 
 use super::ProjectionError;
