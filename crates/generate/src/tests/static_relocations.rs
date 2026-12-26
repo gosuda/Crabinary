@@ -287,6 +287,46 @@ fn leaf_allocation_relocations_stay_in_target_sections() {
     check_leaf_allocation_relocations_stay_in_target_sections();
 }
 
+fn weak_symbol_relocation_record(triple: &str) -> Result<CodeRecord, Capability> {
+    let mut raw = static_relocation_raw(triple);
+    raw.body.symbols[0].weak = true;
+    let pin = raw.pin;
+    let (body, abis) = verify(raw, &pin).expect("the weak-relocated static verifies");
+    generate(body, abis, options())
+}
+
+fn check_relocation_target_weak(bytes: &[u8], section_name: &str) {
+    let object = object::File::parse(bytes).expect("the emitted bytes parse as an object");
+    let relocation = first_relocation(bytes, section_name);
+    let RelocationTarget::Symbol(index) = relocation.target() else {
+        panic!("the weak relocation targets a symbol");
+    };
+    let symbol = object
+        .symbol_by_index(index)
+        .expect("the weak relocation target symbol parses");
+    assert!(symbol.is_undefined());
+    assert!(symbol.is_weak());
+}
+
+fn check_weak_relocation_targets_stay_weak() {
+    for (triple, section) in [
+        (X86_64_LINUX, ".data.rel.ro"),
+        (AARCH64_LINUX, ".data.rel.ro"),
+        (X86_64_MACOS, "__const"),
+        (AARCH64_MACOS, "__const"),
+        (X86_64_WINDOWS, ".rdata"),
+        (AARCH64_WINDOWS, ".rdata"),
+    ] {
+        let record = weak_symbol_relocation_record(triple).expect("a weak-relocated static lowers");
+        check_relocation_target_weak(&object_bytes(&record), section);
+    }
+}
+
+#[test]
+fn weak_relocation_targets_stay_weak() {
+    check_weak_relocation_targets_stay_weak();
+}
+
 fn check_static_self_relocations_resolve_to_the_defined_symbol() {
     for triple in [
         X86_64_LINUX,
