@@ -47,6 +47,36 @@ fn main() {
 }
 "#;
 
+const SHUFFLE_HOST: &str = r#"
+unsafe extern "C" {
+    safe fn gen_narrow(data_low: u64, data_high: u64, low: u64, high: u64, half: u64) -> u64;
+}
+
+fn shuffled(control: [u8; 16]) -> Vec<u8> {
+    let (data_low, data_high) = (0xa7a6_a5a4_a3a2_a1a0, 0xafae_adac_abaa_a9a8);
+    let word = u128::from_le_bytes(control);
+    let low = u64::try_from(word & u128::from(u64::MAX)).expect("low half");
+    let high = u64::try_from(word >> 64).expect("high half");
+    [0, 1]
+        .map(|half| gen_narrow(data_low, data_high, low, high, half).to_le_bytes())
+        .concat()
+}
+
+fn main() {
+    let mixed = [
+        0x00, 0x0f, 0x05, 0x05, 0x80, 0xff, 0x13, 0x7e, 0x8a, 0x01, 0x01, 0x0e, 0x40, 0x0a, 0x90,
+        0x03,
+    ];
+    let expected = [
+        0xa0, 0xaf, 0xa5, 0xa5, 0, 0, 0xa3, 0xae, 0, 0xa1, 0xa1, 0xae, 0xa0, 0xaa, 0, 0xa3,
+    ];
+    assert_eq!(shuffled(mixed), expected);
+    let reversed = std::array::from_fn(|lane| 15 - u8::try_from(lane).expect("lane"));
+    let expected: [u8; 16] = std::array::from_fn(|lane| 0xaf - u8::try_from(lane).expect("lane"));
+    assert_eq!(shuffled(reversed), expected);
+}
+"#;
+
 /// Bytes of both inputs out of order, with repeats and both ends of each.
 const PERMUTATION: [u8; 16] = [31, 0, 15, 16, 14, 1, 30, 17, 8, 8, 24, 24, 7, 2, 19, 12];
 
@@ -64,15 +94,22 @@ const PACK: Case = Case {
     host: PACK_HOST,
 };
 
+const SHUFFLE: Case = Case {
+    name: "byte-shuffle",
+    params: 5,
+    build: shuffle_half,
+    host: SHUFFLE_HOST,
+};
+
 /// The vector of type `ty` whose low and high halves are `halves[..2]`.
-fn vector_of(lowerer: &mut Lowerer<'_>, halves: &[Value], ty: Type) -> Value {
+pub(super) fn vector_of(lowerer: &mut Lowerer<'_>, halves: &[Value], ty: Type) -> Value {
     let vector = lowerer.builder.ins().splat(types::I64X2, halves[0]);
     let vector = lowerer.builder.ins().insertlane(vector, halves[1], 1);
     lowerer.retype(vector, ty)
 }
 
 /// The high half of `vector` when `high` is not zero, else the low half.
-fn half_of(lowerer: &mut Lowerer<'_>, vector: Value, high: Value) -> Value {
+pub(super) fn half_of(lowerer: &mut Lowerer<'_>, vector: Value, high: Value) -> Value {
     let halves = lowerer.retype(vector, types::I64X2);
     let [low, top] = [0, 1].map(|half| lowerer.builder.ins().extractlane(halves, half));
     lowerer.builder.ins().select(high, top, low)
@@ -96,12 +133,24 @@ fn packed(lowerer: &mut Lowerer<'_>, arguments: &[Value]) -> Lowered<Value> {
     Ok(half_of(lowerer, bytes, arguments[4]))
 }
 
+/// Half `arguments[4]` of the bytes of `arguments[..2]` shuffled by the control
+/// bytes of `arguments[2..4]`.
+fn shuffled(lowerer: &mut Lowerer<'_>, arguments: &[Value]) -> Lowered<Value> {
+    let [data, control] = [0, 2].map(|at| vector_of(lowerer, &arguments[at..], types::I8X16));
+    let bytes = lowerer.shuffle_bytes_dynamic(data, control)?;
+    Ok(half_of(lowerer, bytes, arguments[4]))
+}
+
 fn permute_half(builder: FunctionBuilder<'_>, config: TargetFrontendConfig) -> Lowered<()> {
     lowered(builder, config, permuted)
 }
 
 fn pack_half(builder: FunctionBuilder<'_>, config: TargetFrontendConfig) -> Lowered<()> {
     lowered(builder, config, packed)
+}
+
+fn shuffle_half(builder: FunctionBuilder<'_>, config: TargetFrontendConfig) -> Lowered<()> {
+    lowered(builder, config, shuffled)
 }
 
 #[test]
@@ -112,4 +161,9 @@ fn byte_permutation_runs_on_the_baseline_target() -> io::Result<()> {
 #[test]
 fn signed_words_pack_to_saturated_unsigned_bytes() -> io::Result<()> {
     check(&PACK)
+}
+
+#[test]
+fn run_time_control_shuffles_bytes_like_pshufb() -> io::Result<()> {
+    check(&SHUFFLE)
 }

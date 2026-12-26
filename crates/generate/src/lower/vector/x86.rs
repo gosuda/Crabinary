@@ -22,19 +22,63 @@ pub(crate) const HANDLERS: &[(&str, Handler)] = &[
 
 impl Lowerer<'_> {
     fn pshufb(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
-        let data = self.vector_argument(call, 0)?;
-        ensure(self.type_of(data).bits() == 128)?;
-        let operand = call.args.get(1).ok_or_else(unsupported)?;
-        let bytes = self.pshuf_control_bytes(operand)?;
-        let indices = pshuf_indices(&bytes);
-        let mask = shuffle_mask(&indices, 1, 16);
-        let zero_lane = self.iconst(types::I8, 0);
-        let zero = self.builder.ins().splat(types::I8X16, zero_lane);
-        let data = self.retype(data, types::I8X16);
-        let shuffled = permute_bytes(&mut self.builder, [data, zero], mask)?;
+        let data = self.byte_argument(call, 0)?;
+        let shuffled = self.shuffle_bytes(call, data)?;
         let dest = register_type(self.layout(call.dest)?)?;
         ensure(dest.bits() == 128)?;
         Ok(Val::Scalar(self.retype(shuffled, dest)))
+    }
+
+    fn byte_argument(&mut self, call: &Intrinsic<'_>, index: usize) -> Lowered<Value> {
+        let value = self.vector_argument(call, index)?;
+        ensure(self.type_of(value).bits() == 128)?;
+        Ok(self.retype(value, types::I8X16))
+    }
+
+    fn shuffle_bytes(&mut self, call: &Intrinsic<'_>, data: Value) -> Lowered<Value> {
+        let operand = call.args.get(1).ok_or_else(unsupported)?;
+        if let Operand::Constant(_) = operand {
+            return self.permute_constant(data, operand);
+        }
+        let control = self.byte_argument(call, 1)?;
+        self.shuffle_bytes_dynamic(data, control)
+    }
+
+    fn permute_constant(&mut self, data: Value, operand: &Operand) -> Lowered<Value> {
+        let bytes = self.pshuf_control_bytes(operand)?;
+        let indices = pshuf_indices(&bytes);
+        let mask = shuffle_mask(&indices, 1, 16);
+        let zero = self.zero_bytes();
+        permute_bytes(&mut self.builder, [data, zero], mask)
+    }
+
+    /// `pshufb` of two `i8x16` values with a control known only at run time:
+    /// byte `i` of the result is byte `control[i] & 0x0f` of `data`, or zero
+    /// when bit 7 of `control[i]` is set. Both go through 16-byte stack slots:
+    /// without SSSE3, Cranelift lowers `swizzle` to a libcall that no object
+    /// here provides.
+    pub(super) fn shuffle_bytes_dynamic(&mut self, data: Value, control: Value) -> Lowered<Value> {
+        let table = self.slot(16, 16)?;
+        self.store_at(table, data);
+        let selectors = self.slot(16, 16)?;
+        self.store_at(selectors, control);
+        let zero = self.zero_bytes();
+        (0u8..16).try_fold(zero, |shuffled, to| {
+            let at = self.add_offset(selectors, u64::from(to));
+            let selector = self.load_as(types::I8, at);
+            let index = self.builder.ins().band_imm_u(selector, 0x0f);
+            let index = self.builder.ins().uextend(types::I64, index);
+            let at = self.builder.ins().iadd(table, index);
+            let byte = self.load_as(types::I8, at);
+            let cleared = self.builder.ins().sshr_imm_u(selector, 7);
+            let byte = self.builder.ins().band_not(byte, cleared);
+            write_lane(&mut self.builder, shuffled, byte, to)
+        })
+    }
+
+    fn zero_bytes(&mut self) -> Value {
+        let zero = self.iconst(types::I8, 0);
+        self.builder.ins().splat(types::I8X16, zero)
     }
 
     fn pshuf_control_bytes(&self, operand: &Operand) -> Lowered<Vec<u8>> {
@@ -71,8 +115,7 @@ impl Lowerer<'_> {
     /// The lanes of two `i16x8` values, the first value's first, each as a byte
     /// saturated to `0..=255`.
     pub(super) fn pack_unsigned(&mut self, words: [Value; 2]) -> Lowered<Value> {
-        let zero_lane = self.iconst(types::I8, 0);
-        let zero = self.builder.ins().splat(types::I8X16, zero_lane);
+        let zero = self.zero_bytes();
         let lowest = self.iconst(types::I16, 0);
         let highest = self.iconst(types::I16, 255);
         (0u8..16).try_fold(zero, |packed, to| {
