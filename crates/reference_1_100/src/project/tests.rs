@@ -289,6 +289,15 @@ fn extern_weak_imports_are_the_only_weak_references() {
     check_extern_weak_imports_are_the_only_weak_references();
 }
 
+fn static_allocation(body: &instance::body::Body) -> &instance::constant::Allocation {
+    match &body.kind {
+        BodyKind::Static(data) => body
+            .allocation(data.alloc)
+            .expect("the static allocation index resolves"),
+        _ => unreachable!("the selected body is a static"),
+    }
+}
+
 fn check_extern_static_linkage_uses_indirect_slots() {
     let source = r#"
         #![feature(linkage)]
@@ -319,6 +328,8 @@ fn check_extern_static_linkage_uses_indirect_slots() {
         owners.next().is_none(),
         "one imported static has one slot owner"
     );
+    assert_eq!(owner.linkage, instance::body::Linkage::External);
+    assert_eq!(owner.visibility, instance::body::Visibility::Hidden);
     let weak_index = owner
         .symbols
         .iter()
@@ -329,12 +340,7 @@ fn check_extern_static_linkage_uses_indirect_slots() {
     );
     assert_eq!(owner.symbols[weak_index].kind, SymbolKind::Data);
     assert!(owner.symbols[weak_index].weak);
-    let slot = match &owner.kind {
-        BodyKind::Static(data) => owner
-            .allocation(data.alloc)
-            .expect("the slot allocation index resolves"),
-        _ => panic!("the slot owner is a static"),
-    };
+    let slot = static_allocation(owner);
     assert_eq!(slot.bytes.len(), 8);
     assert_eq!(slot.align, 8);
     assert!(slot.mutable);
@@ -352,12 +358,14 @@ fn check_extern_static_linkage_uses_indirect_slots() {
             .map(InstanceBody::body)
             .find(|body| body.symbol == name)
             .unwrap_or_else(|| panic!("the {name} static body is projected"));
-        let static_alloc = match &body.kind {
-            BodyKind::Static(data) => body
-                .allocation(data.alloc)
-                .expect("the static allocation index resolves"),
-            _ => unreachable!("the selected body is a static"),
-        };
+        let static_alloc = static_allocation(body);
+        let slot_symbol = body
+            .symbols
+            .iter()
+            .find(|symbol| symbol.name == owner.symbol)
+            .expect("the static body references the slot owner symbol");
+        assert_eq!(slot_symbol.kind, SymbolKind::Data);
+        assert!(!slot_symbol.weak);
         assert!(
             static_alloc.relocations.iter().any(|relocation| {
                 relocation.offset == 0

@@ -140,19 +140,13 @@ fn nested_allocation_back_reference_uses_root_symbol() {
     check_nested_allocation_back_reference_uses_root_symbol();
 }
 
-fn mutable_import_slot_raw(triple: &str) -> RawInstance {
-    let mut raw = static_allocation_relocation_raw(triple);
+const IMPORT_SLOT_OWNER: &str = "_rust_extern_with_linkage_0000000000000000_extern_weak_import";
+
+fn imported_static_slot_owner_raw(triple: &str) -> RawInstance {
+    let mut raw = static_relocation_raw(triple);
+    raw.body.symbol = IMPORT_SLOT_OWNER.to_owned();
+    raw.body.allocations[0].mutable = true;
     raw.body.allocations[0].relocations[0].addend = 0;
-    raw.body.allocations[1] = Allocation {
-        bytes: vec![0; 8],
-        align: 8,
-        mutable: true,
-        relocations: vec![Relocation {
-            offset: 0,
-            target: RelocTarget::Symbol(SymbolId(0)),
-            addend: 0,
-        }],
-    };
     raw.body.symbols = vec![Symbol {
         name: "extern_weak_import".to_owned(),
         kind: SymbolKind::Data,
@@ -161,14 +155,14 @@ fn mutable_import_slot_raw(triple: &str) -> RawInstance {
     raw
 }
 
-fn mutable_import_slot_record(triple: &str) -> Result<CodeRecord, Capability> {
-    let raw = mutable_import_slot_raw(triple);
+fn imported_static_slot_owner_record(triple: &str) -> Result<CodeRecord, Capability> {
+    let raw = imported_static_slot_owner_raw(triple);
     let pin = raw.pin;
-    let (body, abis) = verify(raw, &pin).expect("the mutable import slot verifies");
+    let (body, abis) = verify(raw, &pin).expect("the import slot owner verifies");
     generate(body, abis, options())
 }
 
-fn check_mutable_import_slots_lower_through_data_sections() {
+fn check_imported_static_slot_owners_lower_through_data_sections() {
     for triple in [
         X86_64_LINUX,
         AARCH64_LINUX,
@@ -177,39 +171,33 @@ fn check_mutable_import_slots_lower_through_data_sections() {
         X86_64_WINDOWS,
         AARCH64_WINDOWS,
     ] {
-        let record = mutable_import_slot_record(triple).expect("a mutable import slot lowers");
-        let slot_symbol = record
+        let record = imported_static_slot_owner_record(triple)
+            .expect("an imported static slot owner lowers");
+        let owner = record
             .symbols()
             .iter()
-            .find(|symbol| symbol.name == "crab.alloc.1")
-            .expect("the import slot symbol exists");
-        let slot_section = slot_symbol
-            .section
-            .expect("the import slot symbol is defined");
-        assert_eq!(record.sections()[slot_section].kind, SectionKind::Data);
-        let root = record
+            .find(|symbol| symbol.name == IMPORT_SLOT_OWNER)
+            .expect("the import slot owner symbol exists");
+        assert_eq!(owner.linkage, crate::record::SymbolLinkage::Hidden);
+        let owner_section = owner.section.expect("the import slot owner is defined");
+        assert_eq!(record.sections()[owner_section].kind, SectionKind::Data);
+        let relocation = record
             .relocations()
             .iter()
-            .find(|relocation| relocation.section == 0)
-            .expect("the root static relocation exists");
-        assert_eq!(record.symbols()[root.symbol].name, "crab.alloc.1");
-        let slot = record
-            .relocations()
-            .iter()
-            .find(|relocation| relocation.section == slot_section)
-            .expect("the import slot relocation exists");
-        let target = &record.symbols()[slot.symbol];
+            .find(|relocation| relocation.section == owner_section)
+            .expect("the import slot owner relocation exists");
+        let target = &record.symbols()[relocation.symbol];
         assert_eq!(target.name, "extern_weak_import");
         assert_eq!(target.linkage, crate::record::SymbolLinkage::Weak);
         assert_eq!(target.section, None);
         let bytes = object_bytes(&record);
-        object::File::parse(&bytes[..]).expect("the mutable import slot object parses");
+        object::File::parse(&bytes[..]).expect("the import slot owner object parses");
     }
 }
 
 #[test]
-fn mutable_import_slots_lower_through_data_sections() {
-    check_mutable_import_slots_lower_through_data_sections();
+fn imported_static_slot_owners_lower_through_data_sections() {
+    check_imported_static_slot_owners_lower_through_data_sections();
 }
 
 #[test]
