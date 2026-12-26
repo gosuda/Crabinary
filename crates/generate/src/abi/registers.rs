@@ -295,7 +295,7 @@ fn account_scalar_boundary(
     float_capacity: u32,
     spilled_wide_boundary: bool,
 ) -> bool {
-    if ty.is_float() && *float_slots < float_capacity {
+    if (ty.is_float() || ty.is_vector()) && *float_slots < float_capacity {
         *float_slots += 1;
     }
     account_narrow_integer(ty, slots, capacity, spilled_wide_boundary)
