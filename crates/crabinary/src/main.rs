@@ -61,7 +61,6 @@ fn run(args: &[OsString]) -> io::Result<u8> {
     }
 }
 
-/// Runs a Cargo command after validating every requested compilation target.
 fn cargo_invocation(pin: Pin, args: &[OsString]) -> io::Result<u8> {
     let environment_target = cargo::cargo_build_target();
     let requested = cargo::requested_compilation_targets(args, environment_target.as_deref())?;
@@ -82,7 +81,6 @@ fn cargo_invocation(pin: Pin, args: &[OsString]) -> io::Result<u8> {
     cargo::run(args, policy.as_deref())
 }
 
-/// The pre-effect refusal of a compilation target outside the D61 matrix.
 fn foreign_target(pin: Pin, args: &[OsString], target: &str) -> io::Result<u8> {
     let command = args[0].to_string_lossy();
     receipt_line(&command, &args[1..], pin).map(|line| {
@@ -94,7 +92,6 @@ fn foreign_target(pin: Pin, args: &[OsString], target: &str) -> io::Result<u8> {
     })
 }
 
-/// The pre-effect typed error of a matrix target without standard-library evidence.
 fn target_standard_library_missing(pin: Pin, args: &[OsString], target: &str) -> io::Result<u8> {
     let command = args[0].to_string_lossy();
     receipt_line(&command, &args[1..], pin).map(|line| {
@@ -107,7 +104,6 @@ fn target_standard_library_missing(pin: Pin, args: &[OsString], target: &str) ->
     })
 }
 
-/// The expected bindings from the rows that `build.rs` generated.
 fn expected_bindings(
     rows: &[(&str, &str, &str, bool)],
     targets: &[impl AsRef<str>],
@@ -129,7 +125,23 @@ fn expected_bindings(
     Ok(ExpectedBindings::new(explicit).with_prospective(prospective))
 }
 
-/// The policy snapshot computed from the live grants, if they parse.
+pub(crate) fn live_grants_for_target(pin: Pin, target: &str) -> Vec<Grant> {
+    let targets = [target];
+    let Ok(expected) = expected_bindings(EXPECTED, &targets) else {
+        return Vec::new();
+    };
+    let Ok(grants) = Grant::parse(GRANTS, &pin, &expected) else {
+        return Vec::new();
+    };
+    let authority = platform::fs::authority_directory();
+    receipt::revoke::lookup_in(
+        authority.as_deref(),
+        &grants,
+        &authority_host::PLATFORM_AUTHORITY_HOST,
+    )
+    .effective
+}
+
 fn policy_snapshot(pin: Pin, targets: &[String]) -> Option<String> {
     let expected = expected_bindings(EXPECTED, targets).ok()?;
     let grants = Grant::parse(GRANTS, &pin, &expected).ok()?;
@@ -137,7 +149,6 @@ fn policy_snapshot(pin: Pin, targets: &[String]) -> Option<String> {
     policy::compute(authority.as_deref(), &grants).ok()
 }
 
-/// Runs `doctor`: 0 without a finding, 1 with one (D50).
 fn doctor(pin: Pin) -> io::Result<u8> {
     let bootstrap_target = [BOOTSTRAP_TARGET];
     let expected = expected_bindings(EXPECTED, &bootstrap_target)?;
@@ -161,8 +172,6 @@ fn doctor(pin: Pin) -> io::Result<u8> {
     Ok(status)
 }
 
-/// The receipt line of a command that ran no unit and wrote no receipt file.
-/// It discovers no project: the invocation directory stands for the workspace.
 fn receipt_line(command: &str, args: &[OsString], pin: Pin) -> io::Result<String> {
     let cwd = platform::process::working_directory()?;
     let request_digest = RequestDigest::of(&CommandRequest {
@@ -203,7 +212,6 @@ mod tests {
 
     const CAPABILITY: &str = "generate.core";
 
-    /// A corpus tree with one population of `generate.core`, removed on drop.
     struct Corpus(PathBuf);
 
     impl Corpus {
@@ -222,12 +230,10 @@ mod tests {
             std::fs::write(self.0.join(name), text).unwrap();
         }
 
-        /// The grants that a table of one row gets from this tree on the bootstrap target.
         fn grants(&self, binding: &Binding) -> usize {
             self.grants_on(binding, BOOTSTRAP_TARGET)
         }
 
-        /// The grants that a table of one row gets from this tree on `target`.
         fn grants_on(&self, binding: &Binding, target: &str) -> usize {
             let inputs = binding_inputs::read(&self.0).unwrap();
             let generated = binding_inputs::bootstrap_rows(&inputs.rows, pin()).unwrap();
@@ -260,7 +266,6 @@ mod tests {
         canonical::digest_json(json.as_bytes()).unwrap()
     }
 
-    /// The binding that the fresh tree of `Corpus::new` expects.
     fn binding(corpus: &str, population: &str, version: &str, epoch: u64) -> Binding {
         let (corpus, population) = (digest(corpus), digest(population));
         Binding::new(

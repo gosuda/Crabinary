@@ -2,7 +2,7 @@
 
 use instance::mir::{Block, BlockId, CastKind, Operand, Place, Rvalue, SourceLoc, Statement};
 use instance::terminator::{Callee, SwitchCase, Terminator, TerminatorKind};
-use rustc_hir::attrs::lang_items::LangItem;
+use rustc_attr_ir::lang_items::LangItem;
 use rustc_middle::mir::{self, AssertKind};
 use rustc_middle::ty::{self, Instance, Ty};
 

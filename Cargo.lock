@@ -149,9 +149,13 @@ dependencies = [
 name = "crabinary"
 version = "0.1.0"
 dependencies = [
+ "generate",
+ "instance",
  "libc",
  "platform",
  "receipt",
+ "serde",
+ "store",
 ]
 
 [[package]]
@@ -390,7 +394,7 @@ dependencies = [
 
 [[package]]
 name = "generate"
-version = "0.1.18"
+version = "0.1.22"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",

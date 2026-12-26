@@ -7,8 +7,8 @@ use std::process::Command;
 /// Unix uses `TMPDIR`: "On Unix, returns the value of the `TMPDIR` environment
 /// variable if it is set." Windows is unsupported because `GetTempPath2`
 /// returns `C:\Windows\SystemTemp` for a SYSTEM process "regardless of
-/// environment variables" in pinned Rust 1.100.1:
-/// <https://doc.rust-lang.org/1.100.1/std/env/fn.temp_dir.html#platform-specific-behavior>
+/// environment variables" in pinned Rust 1.101.0:
+/// <https://doc.rust-lang.org/1.101.0/std/env/fn.temp_dir.html#platform-specific-behavior>
 ///
 /// # Errors
 ///

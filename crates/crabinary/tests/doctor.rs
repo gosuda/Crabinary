@@ -6,7 +6,7 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-const TOOLCHAIN: &str = "toolchains/1.100.1-x86_64-unknown-linux-gnu";
+const TOOLCHAIN: &str = "toolchains/1.101.0-x86_64-unknown-linux-gnu";
 const MANIFEST: &str = "lib/rustlib/multirust-channel-manifest.toml";
 const COMPONENTS: &str = "lib/rustlib/components";
 const TARGET: &str = "lib/rustlib/x86_64-unknown-linux-gnu";
@@ -195,7 +195,7 @@ fn check_a_manifest_of_another_version_differs() -> io::Result<()> {
     let fixture = Fixture::new("version")?;
     fixture.rewrite(
         MANIFEST,
-        "1.100.1 (20ddd0171 2026-11-25)",
+        "1.101.0 (4fe83d837 2026-12-22)",
         "1.99.0 (000000000 2026-01-01)",
     )?;
     assert_finding(&fixture.doctor()?, &["version: differs"]);
