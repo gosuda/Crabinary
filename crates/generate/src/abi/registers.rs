@@ -190,7 +190,7 @@ fn count_pieces(plan: CastPlan, integer: bool) -> u32 {
             + u32::from(if integer {
                 piece.ty.is_int()
             } else {
-                piece.ty.is_float()
+                piece.ty.is_float() || piece.ty.is_vector()
             })
     })
 }
