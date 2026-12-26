@@ -317,11 +317,11 @@ fn check_inexact_i128_cast_shapes_are_refused() {
                     kind: RegKind::Integer,
                     size: 8,
                 }],
-                rest_size: 8,
+                rest_size: 16,
                 ..i128_cast()
             },
-            24,
-            8,
+            32,
+            16,
         ),
     ] {
         let mut layouts = wide16_layouts();
