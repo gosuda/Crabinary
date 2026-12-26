@@ -88,7 +88,6 @@ impl Lowerer<'_> {
             projection: Vec::new(),
         };
         match self.ret {
-            Passing::Ignore => {}
             Passing::One(ty) => {
                 values.push(self.typed_operand(&Operand::Copy(ret_place.clone()), ty)?);
             }
@@ -101,7 +100,7 @@ impl Lowerer<'_> {
                 values.push(pair.0);
                 values.push(pair.1);
             }
-            Passing::Indirect { .. } => {}
+            Passing::Ignore | Passing::Indirect { .. } => {}
         }
         self.builder.ins().return_(&values);
         Ok(())
@@ -237,7 +236,6 @@ impl Lowerer<'_> {
             return self.trap();
         };
         match signature.ret {
-            Passing::Ignore => {}
             Passing::One(_) => {
                 let result = self.builder.inst_results(inst).first().copied();
                 let result = result.ok_or_else(unsupported)?;
@@ -254,7 +252,7 @@ impl Lowerer<'_> {
                     (first_ty, second_ty),
                 )?;
             }
-            Passing::Indirect { .. } => {}
+            Passing::Ignore | Passing::Indirect { .. } => {}
         }
         self.goto(target)
     }

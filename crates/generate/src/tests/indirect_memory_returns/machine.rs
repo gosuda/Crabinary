@@ -80,13 +80,13 @@ pub(super) fn x86_call_passes_destination_and_reads_memory(text: &[u8], windows:
     )
 }
 
-/// Whether an AArch64 indirect-return callee writes `x0` through the `x8` result pointer.
+/// Whether an `AArch64` indirect-return callee writes `x0` through the `x8` result pointer.
 pub(super) fn aarch64_callee_uses_hidden_return_memory(text: &[u8]) -> bool {
     text.windows(4)
         .any(|window| window == [0x00, 0x01, 0x00, 0xf9])
 }
 
-/// Whether an AArch64 caller passes `sp` in `x8` and reads the returned memory after the call.
+/// Whether an `AArch64` caller passes `sp` in `x8` and reads the returned memory after the call.
 pub(super) fn aarch64_call_passes_destination_and_reads_memory(text: &[u8]) -> bool {
     let destination = &[0xe8, 0x03, 0x00, 0x91];
     let seed = &[0xe0, 0x00, 0x80, 0xd2];
