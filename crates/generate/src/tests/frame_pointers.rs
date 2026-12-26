@@ -65,6 +65,7 @@ fn identity_record(triple: &str, cpu: &str) -> Result<CodeRecord, receipt::capab
         constants: Vec::new(),
         allocations: Vec::new(),
         symbols: Vec::new(),
+        comp_dir: ".".to_owned(),
         files: vec!["src/lib.rs".to_owned()],
         target: TargetDescriptor {
             triple: triple.to_owned(),
