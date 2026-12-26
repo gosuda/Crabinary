@@ -14,6 +14,25 @@ fn ordered(text: &[u8], needles: &[&[u8]]) -> bool {
     true
 }
 
+fn position_concat(text: &[u8], first: &[u8], second: &[u8]) -> Option<usize> {
+    text.windows(first.len() + second.len())
+        .position(|window| window.starts_with(first) && window.ends_with(second))
+}
+
+fn ordered_after(text: &[u8], start: usize, needles: &[&[u8]]) -> bool {
+    let mut start = start;
+    for needle in needles {
+        let Some(relative) = text.get(start..).and_then(|tail| {
+            tail.windows(needle.len())
+                .position(|window| window == *needle)
+        }) else {
+            return false;
+        };
+        start += relative + needle.len();
+    }
+    true
+}
+
 /// Whether an x86-64 indirect-return callee writes its seed argument through the hidden pointer.
 pub(super) fn x86_callee_uses_hidden_return_memory(text: &[u8], windows: bool) -> bool {
     let store_seed: &[u8] = if windows {
@@ -51,7 +70,14 @@ pub(super) fn x86_call_passes_destination_and_reads_memory(text: &[u8], windows:
     } else {
         &[0x48, 0x8b, 0x04, 0x24]
     };
-    ordered(text, &[destination, seed, call, read_result])
+    let Some(start) = position_concat(text, destination, seed) else {
+        return false;
+    };
+    ordered_after(
+        text,
+        start + destination.len() + seed.len(),
+        &[call, read_result],
+    )
 }
 
 /// Whether an AArch64 indirect-return callee writes `x0` through the `x8` result pointer.
@@ -62,13 +88,14 @@ pub(super) fn aarch64_callee_uses_hidden_return_memory(text: &[u8]) -> bool {
 
 /// Whether an AArch64 caller passes `sp` in `x8` and reads the returned memory after the call.
 pub(super) fn aarch64_call_passes_destination_and_reads_memory(text: &[u8]) -> bool {
-    ordered(
+    let destination = &[0xe8, 0x03, 0x00, 0x91];
+    let seed = &[0xe0, 0x00, 0x80, 0xd2];
+    let Some(start) = position_concat(text, destination, seed) else {
+        return false;
+    };
+    ordered_after(
         text,
-        &[
-            &[0xe8, 0x03, 0x00, 0x91],
-            &[0xe0, 0x00, 0x80, 0xd2],
-            &[0x80, 0x00, 0x3f, 0xd6],
-            &[0xe0, 0x03, 0x40, 0xf8],
-        ],
+        start + destination.len() + seed.len(),
+        &[&[0x80, 0x00, 0x3f, 0xd6], &[0xe0, 0x03, 0x40, 0xf8]],
     )
 }
