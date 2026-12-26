@@ -1,3 +1,4 @@
+mod compile_fail;
 mod exec;
 mod fixture;
 mod line_sections;
