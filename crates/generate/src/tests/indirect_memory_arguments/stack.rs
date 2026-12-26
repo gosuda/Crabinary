@@ -172,6 +172,21 @@ fn check_unverified_fixed_stack_indirect_boundaries_are_typed_refusals() {
         "a fixed-stack indirect argument lowers through the Windows x64 ABI"
     );
 
+    let mut windows_sysv = stack_abi(BIG);
+    windows_sysv.convention = Convention::SysV64;
+    assert!(
+        crate::abi::lower(
+            &windows_sysv,
+            &layouts(),
+            CallConv::WindowsFastcall,
+            &X86_64_WINDOWS
+                .parse()
+                .expect("the Windows x86-64 triple parses"),
+        )
+        .is_err(),
+        "a fixed-stack indirect argument lowers through SysV on Windows"
+    );
+
     let mut win64 = stack_abi(BIG);
     win64.convention = Convention::Win64;
     assert!(
