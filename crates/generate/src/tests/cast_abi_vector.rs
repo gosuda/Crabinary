@@ -1,8 +1,11 @@
 use cranelift_codegen::ir::types;
-use instance::abi::{CastTarget, PassMode, Reg, RegKind};
+use cranelift_codegen::isa::CallConv;
+use instance::abi::{ArgAbi, CastTarget, Extension, PassMode, Reg, RegKind};
+use instance::layout::{Fields, LayoutId, Repr, Scalar};
 use object::BinaryFormat;
 
-use super::cast_abi_partial::{cast_mode, lower_partial, partial_record};
+use super::cast_abi::single;
+use super::cast_abi_partial::{cast_mode, lower_partial, partial_abi, partial_layouts, partial_record};
 use super::{AARCH64_LINUX, object_bytes};
 
 const X86_64_MACOS: &str = "x86_64-apple-darwin";
@@ -112,6 +115,43 @@ fn check_vector_prefixes_and_explicit_offsets_are_typed_refusals() {
     );
 }
 
+fn check_vector_piece_register_pressure_is_fail_closed() {
+    let scalar = ArgAbi {
+        layout: LayoutId(2),
+        mode: PassMode::Direct(Extension::None),
+    };
+    let cast = ArgAbi {
+        layout: LayoutId(0),
+        mode: vector_mode(16),
+    };
+    let mut layouts = partial_layouts(16);
+    layouts.0.push(single(
+        8,
+        8,
+        Repr::Scalar(Scalar::Float { bits: 64 }),
+        Fields::Primitive,
+    ));
+    for (float_count, expect_error) in [(7, false), (8, true)] {
+        let mut abi = partial_abi(vector_mode(16));
+        abi.args = (0..float_count)
+            .map(|_| scalar.clone())
+            .chain([cast.clone()])
+            .collect();
+        abi.fixed_count = float_count + 1;
+        let result = crate::abi::lower(
+            &abi,
+            &layouts,
+            CallConv::SystemV,
+            &X86_64_LINUX.parse().expect("the x86-64 triple parses"),
+        );
+        assert_eq!(
+            result.is_err(),
+            expect_error,
+            "vector pressure shape {float_count} has the wrong outcome"
+        );
+    }
+}
+
 #[test]
 fn exact_vector_piece_uses_a_128_bit_vector() {
     check_exact_vector_piece_uses_a_128_bit_vector();
@@ -130,4 +170,9 @@ fn unverified_vector_shapes_are_typed_refusals() {
 #[test]
 fn vector_prefixes_and_explicit_offsets_are_typed_refusals() {
     check_vector_prefixes_and_explicit_offsets_are_typed_refusals();
+}
+
+#[test]
+fn vector_piece_register_pressure_is_fail_closed() {
+    check_vector_piece_register_pressure_is_fail_closed();
 }
