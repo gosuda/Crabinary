@@ -14,7 +14,7 @@ use receipt::digest::Digest;
 use receipt::keys::Pin;
 
 use super::indirect_memory_arguments::{BIG32, U64, assign, direct_u64, layouts, text_section};
-use super::{X86_64_LINUX, block, cpu_for_triple, place};
+use super::{AARCH64_LINUX, X86_64_LINUX, block, cpu_for_triple, place};
 use crate::{CodeRecord, generate};
 
 mod machine;
@@ -22,6 +22,16 @@ mod machine;
 const OVER_BIG32: LayoutId = LayoutId(5);
 const BIG32X2: LayoutId = LayoutId(6);
 const STRUCT_BIG32: LayoutId = LayoutId(7);
+const X86_64_WINDOWS: &str = "x86_64-pc-windows-msvc";
+const AARCH64_MACOS: &str = "aarch64-apple-darwin";
+const AARCH64_WINDOWS: &str = "aarch64-pc-windows-msvc";
+const OBJECT_TRIPLES: [&str; 5] = [
+    X86_64_LINUX,
+    X86_64_WINDOWS,
+    AARCH64_LINUX,
+    AARCH64_MACOS,
+    AARCH64_WINDOWS,
+];
 
 fn single_memory_layout(size: u64, align: u64, fields: Fields) -> Layout {
     Layout {
@@ -94,6 +104,7 @@ fn overaligned_layouts() -> LayoutTable {
 }
 
 fn compile_overaligned(
+    triple: &str,
     code: Code,
     constants: Vec<Constant>,
     allocations: Vec<Allocation>,
@@ -110,8 +121,8 @@ fn compile_overaligned(
         symbols: Vec::new(),
         files: vec!["src/lib.rs".to_owned()],
         target: TargetDescriptor {
-            triple: X86_64_LINUX.to_owned(),
-            cpu: cpu_for_triple(X86_64_LINUX).to_owned(),
+            triple: triple.to_owned(),
+            cpu: cpu_for_triple(triple).to_owned(),
             features: Vec::new(),
             pic: true,
         },
@@ -277,24 +288,46 @@ fn aggregate_instance() -> (Code, Vec<Constant>, Vec<Allocation>) {
     (code, constants, allocations)
 }
 
-fn compile_instance(instance: (Code, Vec<Constant>, Vec<Allocation>)) -> crate::CodeRecord {
+fn compile_instance(
+    triple: &str,
+    instance: (Code, Vec<Constant>, Vec<Allocation>),
+) -> crate::CodeRecord {
     let (code, constants, allocations) = instance;
-    compile_overaligned(code, constants, allocations).expect("over-aligned temporary memory lowers")
+    compile_overaligned(triple, code, constants, allocations)
+        .expect("over-aligned temporary memory lowers")
 }
 
 fn check_over_aligned_transmute_lowers() {
-    let record = compile_instance(transmute_instance());
-    assert!(machine::x86_copying_temp_is_aligned(&text_section(&record)));
+    for triple in OBJECT_TRIPLES {
+        let record = compile_instance(triple, transmute_instance());
+        let text = text_section(&record);
+        assert_ne!(text.len(), 0);
+        if triple == X86_64_LINUX {
+            assert!(machine::x86_copying_temp_is_aligned(&text));
+        }
+    }
 }
 
 fn check_over_aligned_repeat_lowers() {
-    let record = compile_instance(repeat_instance());
-    assert!(machine::x86_repeat_temp_is_aligned(&text_section(&record)));
+    for triple in OBJECT_TRIPLES {
+        let record = compile_instance(triple, repeat_instance());
+        let text = text_section(&record);
+        assert_ne!(text.len(), 0);
+        if triple == X86_64_LINUX {
+            assert!(machine::x86_repeat_temp_is_aligned(&text));
+        }
+    }
 }
 
 fn check_over_aligned_aggregate_lowers() {
-    let record = compile_instance(aggregate_instance());
-    assert!(machine::x86_copying_temp_is_aligned(&text_section(&record)));
+    for triple in OBJECT_TRIPLES {
+        let record = compile_instance(triple, aggregate_instance());
+        let text = text_section(&record);
+        assert_ne!(text.len(), 0);
+        if triple == X86_64_LINUX {
+            assert!(machine::x86_copying_temp_is_aligned(&text));
+        }
+    }
 }
 
 #[test]
