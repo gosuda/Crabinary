@@ -381,6 +381,8 @@ fn check_pointer_constant_capability_boundaries() {
         .find(|relocation| relocation.section == 1)
         .expect("the allocation relocation exists");
     assert_eq!(record.symbols()[nested.symbol].section, Some(2));
+    let bytes = object_bytes(&record);
+    object::File::parse(bytes.as_slice()).expect("the emitted function object parses");
 
     for external_first in [false, true] {
         let collision = colliding_allocation_record(external_first)
