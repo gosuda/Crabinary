@@ -298,11 +298,15 @@ fn compile_relocated_boundary(
 }
 
 fn check_relocated_constant_capability_boundaries() {
-    for (constant_offset, relocation_offset, mutable) in [(0, 0, true), (4, 0, false)] {
+    for (constant_offset, relocation_offset, mutable) in
+        [(0, 0, true), (4, 0, false), (56, 56, false)]
+    {
         let Err(capability) =
             compile_relocated_boundary(super::BIG, constant_offset, relocation_offset, mutable)
         else {
-            panic!("mutable or partially overlapping relocated constants stay refused");
+            panic!(
+                "mutable, partially overlapping, or out-of-range relocated constants stay refused"
+            );
         };
         assert_eq!(capability.name(), "core");
     }

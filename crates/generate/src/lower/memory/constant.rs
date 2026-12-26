@@ -115,7 +115,17 @@ fn copied_slice_has_relocation(memory: &Allocation, offset: u64, size: u64) -> L
     if !contained(first) || overlapping.any(|relocation| !contained(relocation)) {
         return Err(capability_for_generate_construct("scalar-constant"));
     }
+    allocation_slice(memory, offset, end)?;
     Ok(true)
+}
+
+fn allocation_slice(memory: &Allocation, offset: u64, end: u64) -> Lowered<&[u8]> {
+    let start_idx = usize::try_from(offset).map_err(|_| unsupported())?;
+    let end_idx = usize::try_from(end).map_err(|_| unsupported())?;
+    memory
+        .bytes
+        .get(start_idx..end_idx)
+        .ok_or_else(|| capability_for_generate_construct("scalar-constant"))
 }
 
 fn copy_constant_allocation(
@@ -143,12 +153,7 @@ fn slice_allocation_bytes(memory: &Allocation, offset: u64, size: u64) -> Lowere
     if has_reloc {
         return Err(capability_for_generate_construct("scalar-constant"));
     }
-    let start_idx = usize::try_from(offset).map_err(|_| unsupported())?;
-    let end_idx = usize::try_from(end).map_err(|_| unsupported())?;
-    memory
-        .bytes
-        .get(start_idx..end_idx)
-        .ok_or_else(|| capability_for_generate_construct("scalar-constant"))
+    allocation_slice(memory, offset, end)
 }
 
 fn store_constant_slice(lowerer: &mut Lowerer<'_>, dest_addr: Value, bytes: &[u8]) -> Lowered<()> {
