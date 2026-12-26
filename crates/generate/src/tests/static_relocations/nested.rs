@@ -119,6 +119,28 @@ fn check_relocated_allocation_targets_lower_through_object_sections() {
     }
 }
 
+
+fn check_nested_allocation_back_reference_uses_root_symbol() {
+    let mut raw = nested_allocation_relocation_raw(X86_64_LINUX);
+    raw.body.allocations[1].relocations[0].target = RelocTarget::Alloc(AllocId(0));
+    let pin = raw.pin;
+    let (body, abis) = verify(raw, &pin).expect("the cyclic allocation graph verifies");
+    let record = generate(body, abis, options())
+        .expect("a nested allocation can reference the root allocation");
+    assert_eq!(record.sections().len(), 2);
+    let nested = record
+        .relocations()
+        .iter()
+        .find(|relocation| relocation.section == 1)
+        .expect("the nested allocation relocation exists");
+    assert_eq!(nested.symbol, 0);
+}
+
+#[test]
+fn nested_allocation_back_reference_uses_root_symbol() {
+    check_nested_allocation_back_reference_uses_root_symbol();
+}
+
 #[test]
 fn relocated_allocation_targets_lower_through_object_sections() {
     check_relocated_allocation_targets_lower_through_object_sections();
