@@ -14,6 +14,7 @@ use super::memory::Val;
 use super::{Lowered, Lowerer, ensure, register_type, unsupported};
 
 mod reduction;
+mod shift;
 mod shuffle;
 mod x86;
 
@@ -66,6 +67,8 @@ pub(super) const HANDLERS: &[(&str, Handler)] = &[
     ("simd_xor", |lowerer, call| {
         lowerer.lanewise(call, Lanewise::Xor)
     }),
+    ("simd_shl", |lowerer, call| lowerer.shift_left(call)),
+    ("simd_shr", |lowerer, call| lowerer.shift_right(call)),
     ("simd_extract", |lowerer, call| lowerer.extract(call)),
     ("simd_insert", |lowerer, call| lowerer.insert(call)),
     ("simd_splat", |lowerer, call| lowerer.splat(call)),

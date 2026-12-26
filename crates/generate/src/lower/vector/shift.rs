@@ -1,0 +1,191 @@
+//! Vector shifts by a uniform constant count.
+
+use cranelift_codegen::ir::{InstBuilder, Type, Value};
+use instance::layout::{Repr, Scalar};
+use instance::mir::Operand;
+
+use super::super::intrinsic::Intrinsic;
+use super::super::memory::Val;
+use super::{LaneSign, Lowered, Lowerer, ensure, lane_integer_type, register_type, unsupported};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShiftKind {
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ShiftInstr {
+    Ishl,
+    Sshr,
+    Ushr,
+}
+
+fn shift_instruction(kind: ShiftKind, sign: LaneSign) -> ShiftInstr {
+    match (kind, sign) {
+        (ShiftKind::Left, _) => ShiftInstr::Ishl,
+        (ShiftKind::Right, LaneSign::Signed) => ShiftInstr::Sshr,
+        (ShiftKind::Right, LaneSign::Unsigned) => ShiftInstr::Ushr,
+    }
+}
+
+fn uniform_lane_value(bytes: &[u8], lane_bytes: usize) -> Option<u64> {
+    if lane_bytes == 0 || lane_bytes > 8 || bytes.is_empty() {
+        return None;
+    }
+    if !bytes.len().is_multiple_of(lane_bytes) {
+        return None;
+    }
+    let mut lanes = bytes.chunks_exact(lane_bytes);
+    let first = decode_lane(lanes.next()?);
+    lanes
+        .all(|lane| decode_lane(lane) == first)
+        .then_some(first)
+}
+
+fn decode_lane(bytes: &[u8]) -> u64 {
+    bytes
+        .iter()
+        .enumerate()
+        .fold(0u64, |value, (offset, byte)| {
+            value | u64::from(*byte) << (offset * 8)
+        })
+}
+
+impl Lowerer<'_> {
+    pub(super) fn shift_left(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
+        self.shift_lanes(call, ShiftKind::Left)
+    }
+
+    pub(super) fn shift_right(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
+        self.shift_lanes(call, ShiftKind::Right)
+    }
+
+    fn shift_lanes(&mut self, call: &Intrinsic<'_>, kind: ShiftKind) -> Lowered<Val> {
+        let value = self.vector_argument(call, 0)?;
+        let ty = self.shift_type(call, value)?;
+        let lane_ty = lane_integer_type(ty.lane_type().bits())?;
+        let sign = self.value_sign(call)?;
+        let count = self.uniform_shift_count(call, ty.lane_count())?;
+        let amount = self.iconst(lane_ty, count);
+        Ok(Val::Scalar(self.shifted(kind, sign, value, amount)))
+    }
+
+    fn shift_type(&self, call: &Intrinsic<'_>, value: Value) -> Lowered<Type> {
+        let ty = self.type_of(value);
+        ensure(ty.is_vector() && ty.bits() <= 128 && ty.lane_type().is_int())?;
+        ensure(register_type(self.layout(call.dest)?)? == ty)?;
+        Ok(ty)
+    }
+
+    fn value_sign(&self, call: &Intrinsic<'_>) -> Lowered<LaneSign> {
+        let operand = call.args.first().ok_or_else(unsupported)?;
+        let id = self.operand_layout(operand)?;
+        match &self.layout(id)?.repr {
+            Repr::Vector {
+                element: Scalar::Int { signed, .. },
+                ..
+            } => Ok(if *signed {
+                LaneSign::Signed
+            } else {
+                LaneSign::Unsigned
+            }),
+            _ => Err(unsupported()),
+        }
+    }
+
+    fn shifted(&mut self, kind: ShiftKind, sign: LaneSign, value: Value, amount: Value) -> Value {
+        match shift_instruction(kind, sign) {
+            ShiftInstr::Ishl => self.builder.ins().ishl(value, amount),
+            ShiftInstr::Sshr => self.builder.ins().sshr(value, amount),
+            ShiftInstr::Ushr => self.builder.ins().ushr(value, amount),
+        }
+    }
+
+    fn uniform_shift_count(&self, call: &Intrinsic<'_>, lanes: u32) -> Lowered<u64> {
+        let operand = call.args.get(1).ok_or_else(unsupported)?;
+        let Operand::Constant(id) = operand else {
+            return Err(unsupported());
+        };
+        let constant = self.body.constant(*id).ok_or_else(unsupported)?;
+        let layout = self.layout(constant.layout)?;
+        let Repr::Vector { element, count } = layout.repr else {
+            return Err(unsupported());
+        };
+        ensure(count == u64::from(lanes))?;
+        let Scalar::Int { bits, .. } = element else {
+            return Err(unsupported());
+        };
+        ensure(matches!(bits, 8 | 16 | 32 | 64))?;
+        let lane_bytes = (bits / 8) as usize;
+        let bytes = self.shuffle_index_bytes(constant, lanes as usize * lane_bytes)?;
+        uniform_lane_value(&bytes, lane_bytes).ok_or_else(unsupported)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{LaneSign, ShiftInstr, ShiftKind, shift_instruction, uniform_lane_value};
+
+    fn check_uniform(bytes: &[u8], lane_bytes: usize, expected: Option<u64>) {
+        assert_eq!(uniform_lane_value(bytes, lane_bytes), expected);
+    }
+
+    fn check_instruction(kind: ShiftKind, sign: LaneSign, expected: ShiftInstr) {
+        assert_eq!(shift_instruction(kind, sign), expected);
+    }
+
+    #[test]
+    fn uniform_i32_lanes() {
+        check_uniform(
+            &[3, 0, 0, 0, 3, 0, 0, 0, 3, 0, 0, 0, 3, 0, 0, 0],
+            4,
+            Some(3),
+        );
+    }
+
+    #[test]
+    fn uniform_i8_lanes() {
+        check_uniform(&[7, 7, 7, 7], 1, Some(7));
+    }
+
+    #[test]
+    fn uniform_i16_lanes() {
+        check_uniform(&[0x34, 0x12, 0x34, 0x12], 2, Some(0x1234));
+    }
+
+    #[test]
+    fn nonuniform_lanes() {
+        check_uniform(&[3, 0, 0, 0, 4, 0, 0, 0], 4, None);
+    }
+
+    #[test]
+    fn empty_bytes() {
+        check_uniform(&[], 4, None);
+    }
+
+    #[test]
+    fn truncated_lane() {
+        check_uniform(&[3, 0, 0], 4, None);
+    }
+
+    #[test]
+    fn shl_signed() {
+        check_instruction(ShiftKind::Left, LaneSign::Signed, ShiftInstr::Ishl);
+    }
+
+    #[test]
+    fn shl_unsigned() {
+        check_instruction(ShiftKind::Left, LaneSign::Unsigned, ShiftInstr::Ishl);
+    }
+
+    #[test]
+    fn shr_signed() {
+        check_instruction(ShiftKind::Right, LaneSign::Signed, ShiftInstr::Sshr);
+    }
+
+    #[test]
+    fn shr_unsigned() {
+        check_instruction(ShiftKind::Right, LaneSign::Unsigned, ShiftInstr::Ushr);
+    }
+}
