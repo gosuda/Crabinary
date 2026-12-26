@@ -6,6 +6,8 @@ pub(super) const FIRST_INPUT: u8 = 1;
 pub(super) const SECOND_INPUT: u8 = 2;
 pub(super) const FIRST_RETURN: u8 = 3;
 pub(super) const SECOND_RETURN: u8 = 4;
+pub(super) const FIRST_CONSTANT: u8 = 5;
+pub(super) const SECOND_CONSTANT: u8 = 6;
 
 #[derive(Clone, Copy)]
 pub(super) enum MovOperand {
@@ -75,15 +77,26 @@ fn apply_x64_mov(
     }
 }
 
+fn x64_stack_adjust_len(part: &[u8]) -> Option<usize> {
+    if part.len() >= 4 && part[0] == 0x48 && part[1] == 0x83 && matches!(part[2], 0xc4 | 0xec) {
+        return Some(4);
+    }
+    None
+}
+
+fn x64_rip_load_len(part: &[u8]) -> Option<usize> {
+    if part.len() >= 7 && part[0] == 0x4c && part[1] == 0x8b && part[2] == 0x0d {
+        return Some(7);
+    }
+    None
+}
+
 fn x64_neutral_len(bytes: &[u8], index: usize) -> Option<usize> {
     if matches!(bytes.get(index), Some(0x55 | 0x5d)) {
         return Some(1);
     }
     let part = bytes.get(index..)?;
-    if part.len() >= 4 && part[0] == 0x48 && part[1] == 0x83 && matches!(part[2], 0xc4 | 0xec) {
-        return Some(4);
-    }
-    None
+    x64_stack_adjust_len(part).or_else(|| x64_rip_load_len(part))
 }
 
 fn adjacent_words(memory: &std::collections::BTreeMap<u64, u8>, first: u8, second: u8) -> bool {
@@ -120,8 +133,45 @@ fn x64_call_step(
     ordered
 }
 
+fn x64_mov_imm(bytes: &[u8], index: usize) -> Option<(u8, u64, usize)> {
+    let part = bytes.get(index..)?;
+    if part.len() >= 6 && (0xb8..=0xbf).contains(&part[0]) {
+        let register = part[0] - 0xb8;
+        let imm = u32::from_le_bytes([part[1], part[2], part[3], part[4]]);
+        return Some((register, u64::from(imm), 5));
+    }
+    if part.len() < 7 || part[0] != 0x48 || part[1] != 0xc7 || part[2] & 0xf8 != 0xc0 {
+        return None;
+    }
+    let register = part[2] & 7;
+    let imm = u32::from_le_bytes([part[3], part[4], part[5], part[6]]);
+    Some((register, u64::from(imm), 7))
+}
+
+fn x64_indirect_call_len(bytes: &[u8], index: usize) -> Option<usize> {
+    let part = bytes.get(index..)?;
+    if part.len() >= 2 && part[0] == 0xff && part[1] & 0xf8 == 0xd0 {
+        return Some(2);
+    }
+    if part.len() >= 3 && part[0] == 0x41 && part[1] == 0xff && part[2] & 0xf8 == 0xd0 {
+        return Some(3);
+    }
+    None
+}
+
+fn x64_apply_imm(registers: &mut [u8; 16], register: u8, imm: u64) {
+    registers[usize::from(register)] = match imm {
+        7 => FIRST_CONSTANT,
+        9 => SECOND_CONSTANT,
+        _ => UNKNOWN,
+    };
+}
+
 fn x64_instruction_len(bytes: &[u8], index: usize) -> Option<usize> {
     if let Some((_, _, _, len)) = x64_mov(bytes, index) {
+        return Some(len);
+    }
+    if let Some((_, _, len)) = x64_mov_imm(bytes, index) {
         return Some(len);
     }
     x64_neutral_len(bytes, index)
@@ -150,6 +200,32 @@ pub(super) fn x64_pair_dataflow_is_ordered(
             continue;
         }
         if let Some((opcode, register, operand, _)) = x64_mov(bytes, index) {
+            apply_x64_mov(&mut registers, &mut memory, opcode, register, operand);
+        }
+        let Some(len) = x64_instruction_len(bytes, index) else {
+            return false;
+        };
+        index += len;
+    }
+    false
+}
+
+pub(super) fn x64_pair_constants_are_ordered(
+    bytes: &[u8],
+    first_input: u8,
+    second_input: u8,
+) -> bool {
+    let mut registers = [UNKNOWN; 16];
+    let mut memory = std::collections::BTreeMap::new();
+    let mut index = 0;
+    while index < bytes.len() {
+        if x64_indirect_call_len(bytes, index).is_some() {
+            return registers[usize::from(first_input)] == FIRST_CONSTANT
+                && registers[usize::from(second_input)] == SECOND_CONSTANT;
+        }
+        if let Some((register, imm, _)) = x64_mov_imm(bytes, index) {
+            x64_apply_imm(&mut registers, register, imm);
+        } else if let Some((opcode, register, operand, _)) = x64_mov(bytes, index) {
             apply_x64_mov(&mut registers, &mut memory, opcode, register, operand);
         }
         let Some(len) = x64_instruction_len(bytes, index) else {

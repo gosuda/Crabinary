@@ -13,6 +13,8 @@ use object::read::ObjectSection;
 use object::{Architecture, BinaryFormat, Object};
 use receipt::digest::Digest;
 
+mod boundary;
+mod constant;
 mod dataflow;
 
 use dataflow::{aarch64_pair_dataflow_is_ordered, x64_pair_dataflow_is_ordered};
@@ -26,6 +28,7 @@ use crate::{CodeRecord, generate};
 const WIDE: LayoutId = LayoutId(0);
 const SLICE_U8: LayoutId = LayoutId(1);
 const U8: LayoutId = LayoutId(2);
+const PAIR64: LayoutId = LayoutId(3);
 const X86_64_MACOS: &str = "x86_64-apple-darwin";
 const AARCH64_MACOS: &str = "aarch64-apple-darwin";
 const X86_64_WINDOWS: &str = "x86_64-pc-windows-msvc";
@@ -34,6 +37,10 @@ const RCX: u8 = 1;
 const RDX: u8 = 2;
 const RSI: u8 = 6;
 const RDI: u8 = 7;
+
+fn x86_64_triple() -> target_lexicon::Triple {
+    X86_64_LINUX.parse().expect("the x86-64 triple parses")
+}
 
 fn unsigned_int(bits: u16) -> Scalar {
     Scalar::Int {
@@ -76,7 +83,14 @@ fn pair_layouts() -> LayoutTable {
         None,
     );
     let byte = single(1, 1, Repr::Scalar(unsigned_int(8)), Fields::Primitive, None);
-    LayoutTable(vec![wide, slice, byte])
+    let pair64 = single(
+        16,
+        8,
+        Repr::ScalarPair(unsigned_int(64), unsigned_int(64)),
+        Fields::Primitive,
+        None,
+    );
+    LayoutTable(vec![wide, slice, byte, pair64])
 }
 
 fn pair_arg() -> ArgAbi {
@@ -171,9 +185,63 @@ fn text_bytes(bytes: &[u8]) -> Vec<u8> {
     section.data().expect("the text section has bytes").to_vec()
 }
 
+fn wide_pair_layouts(wide_second: bool) -> LayoutTable {
+    let wide = Scalar::Int {
+        bits: 128,
+        signed: false,
+    };
+    let narrow = unsigned_int(64);
+    let (first, second) = if wide_second {
+        (narrow, wide)
+    } else {
+        (wide, narrow)
+    };
+    let wide = single(
+        24,
+        8,
+        Repr::ScalarPair(first, second),
+        Fields::Primitive,
+        None,
+    );
+    LayoutTable(vec![wide])
+}
+
+fn check_wide_pair_components_are_typed_refusals() {
+    for wide_second in [false, true] {
+        let abi = AbiRecord {
+            convention: Convention::Rust,
+            args: vec![ArgAbi {
+                layout: LayoutId(0),
+                mode: PassMode::Pair(Extension::None, Extension::None),
+            }],
+            ret: ArgAbi {
+                layout: LayoutId(0),
+                mode: PassMode::Ignore,
+            },
+            variadic: false,
+            fixed_count: 1,
+            can_unwind: false,
+        };
+        let Err(capability) = crate::abi::lower(
+            &abi,
+            &wide_pair_layouts(wide_second),
+            CallConv::SystemV,
+            &x86_64_triple(),
+        ) else {
+            panic!("a wide scalar-pair boundary case is refused");
+        };
+        assert_eq!(capability.name(), "unknown");
+    }
+}
+
 fn check_pair_signature_uses_two_machine_words_in_order() {
-    let lowered = crate::abi::lower(&pair_abi(), &pair_layouts(), CallConv::SystemV)
-        .expect("the scalar-pair ABI lowers");
+    let lowered = crate::abi::lower(
+        &pair_abi(),
+        &pair_layouts(),
+        CallConv::SystemV,
+        &x86_64_triple(),
+    )
+    .expect("the scalar-pair ABI lowers");
     let params = lowered
         .signature
         .params
@@ -238,6 +306,36 @@ fn check_windows_x64_pair_call_uses_oracle_argument_and_return_registers() {
         x64_pair_dataflow_is_ordered(&text, RCX, RDX),
         "pair words are not forwarded in oracle order: {text:02x?}"
     );
+}
+
+#[test]
+fn wide_pair_components_are_typed_refusals() {
+    check_wide_pair_components_are_typed_refusals();
+}
+
+#[test]
+fn wide_integer_boundary_without_later_integer_is_accepted() {
+    boundary::check_wide_integer_boundary_without_later_integer_is_accepted();
+}
+
+#[test]
+fn pair_after_wide_integer_boundary_is_a_typed_refusal() {
+    boundary::check_pair_after_wide_integer_boundary_is_a_typed_refusal();
+}
+
+#[test]
+fn indirect_pair_constant_reaches_call_arguments_in_order() {
+    constant::check_indirect_pair_constant_reaches_call_arguments_in_order();
+}
+
+#[test]
+fn relocated_indirect_pair_constant_is_a_typed_refusal() {
+    constant::check_relocated_indirect_pair_constant_is_a_typed_refusal();
+}
+
+#[test]
+fn truncated_indirect_pair_constant_is_a_typed_refusal() {
+    constant::check_truncated_indirect_pair_constant_is_a_typed_refusal();
 }
 
 #[test]

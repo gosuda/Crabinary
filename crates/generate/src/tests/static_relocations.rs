@@ -91,6 +91,18 @@ fn static_relocation_record(triple: &str) -> Result<CodeRecord, Capability> {
     generate(body, abis, options())
 }
 
+fn static_self_relocation_record(triple: &str) -> Result<CodeRecord, Capability> {
+    let mut raw = static_relocation_raw(triple);
+    raw.body.symbols[0] = Symbol {
+        name: "static".to_owned(),
+        kind: SymbolKind::Data,
+        weak: false,
+    };
+    let pin = raw.pin;
+    let (body, abis) = verify(raw, &pin).expect("the self-relocated static verifies");
+    generate(body, abis, options())
+}
+
 fn first_relocation(bytes: &[u8], section_name: &str) -> object::read::Relocation {
     let object = object::File::parse(bytes).expect("the emitted bytes parse as an object");
     let section = object
@@ -289,6 +301,29 @@ fn target_in_candidates(
 #[test]
 fn leaf_allocation_relocations_stay_in_target_sections() {
     check_leaf_allocation_relocations_stay_in_target_sections();
+}
+
+fn check_static_self_relocations_resolve_to_the_defined_symbol() {
+    for triple in [
+        X86_64_LINUX,
+        AARCH64_LINUX,
+        X86_64_MACOS,
+        AARCH64_MACOS,
+        X86_64_WINDOWS,
+        AARCH64_WINDOWS,
+    ] {
+        let record = static_self_relocation_record(triple).expect("a self-relocated static lowers");
+        object::File::parse(object_bytes(&record).as_slice()).expect("the static object parses");
+        assert_eq!(record.relocations().len(), 1);
+        let symbol = &record.symbols()[record.relocations()[0].symbol];
+        assert_eq!(symbol.name, "static");
+        assert_eq!(symbol.section, Some(0));
+    }
+}
+
+#[test]
+fn static_self_relocations_resolve_to_the_defined_symbol() {
+    check_static_self_relocations_resolve_to_the_defined_symbol();
 }
 
 fn check_relocated_allocation_targets_have_no_product_lowering() {
