@@ -26,6 +26,7 @@ mod frame_pointers;
 mod i128_abi;
 mod i128_cast;
 mod i128_div;
+mod i128_mul_overflow;
 mod i128_switch;
 mod indirect_and_memory;
 mod object_formats;
