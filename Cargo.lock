@@ -390,7 +390,7 @@ dependencies = [
 
 [[package]]
 name = "generate"
-version = "0.1.22"
+version = "0.1.23"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
