@@ -323,6 +323,18 @@ fn check_inexact_i128_cast_shapes_are_refused() {
             32,
             16,
         ),
+        (
+            CastTarget {
+                prefix: vec![Reg {
+                    kind: RegKind::Integer,
+                    size: 16,
+                }],
+                rest_size: 0,
+                ..i128_cast()
+            },
+            16,
+            16,
+        ),
     ] {
         let mut layouts = wide16_layouts();
         layouts.0[0].size = size;
