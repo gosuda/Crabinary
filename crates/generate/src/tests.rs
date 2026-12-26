@@ -23,6 +23,7 @@ mod cast_abi;
 mod cast_abi_aarch64;
 mod cast_abi_hfa;
 mod cast_abi_hfa_object;
+mod cast_abi_nonpower;
 mod cast_abi_padded;
 mod cast_abi_partial;
 mod cast_abi_pressure;
