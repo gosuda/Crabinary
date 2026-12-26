@@ -16,6 +16,7 @@ mod discriminant;
 mod index;
 mod locals;
 mod memory;
+mod params;
 mod place;
 mod target_format;
 mod target_isa;
@@ -35,7 +36,7 @@ use instance::abi::AbiRecords;
 use instance::body::{Body, BodyKind, Code};
 use instance::key::Options;
 use instance::layout::{Layout, LayoutId, Repr, Scalar, Tail};
-use instance::mir::{LocalId, Operand, Place, Statement, StatementKind};
+use instance::mir::{Operand, Place, Statement, StatementKind};
 use instance::record::InstanceBody;
 use receipt::capability::{Capability, capability_for_generate_construct};
 
@@ -50,6 +51,9 @@ pub(crate) type Lowered<T> = Result<T, Capability>;
 pub(crate) fn unsupported() -> Capability {
     capability_for_generate_construct("unknown")
 }
+
+/// The Cranelift user-name namespace for references to leaf allocations.
+pub(super) const ALLOCATION_NAMESPACE: u32 = 2;
 
 /// The Cranelift register type of one primitive scalar.
 pub(super) fn scalar_value_type(scalar: Scalar) -> Lowered<Type> {
@@ -84,6 +88,8 @@ pub(super) enum LocalStorage {
     ZeroSized,
     Var(Variable),
     Slot(StackSlot),
+    AlignedSlot { slot: StackSlot, align: u64 },
+    External(Value),
 }
 
 /// The state of lowering one function.
@@ -96,6 +102,7 @@ struct Lowerer<'a> {
     blocks: Vec<Block>,
     ret: Passing,
     default_call_conv: CallConv,
+    target_triple: target_lexicon::Triple,
     windows_x86_64_compiler_rt: bool,
 }
 
@@ -128,7 +135,7 @@ fn compile(
 ) -> Lowered<CodeRecord> {
     let record = abis.get(code.abi).ok_or_else(unsupported)?;
     let default_call_conv = isa.default_call_conv();
-    let signature = crate::abi::lower(record, &body.layouts, default_call_conv)?;
+    let signature = crate::abi::lower(record, &body.layouts, default_call_conv, &target.triple)?;
     let func_name = UserFuncName::user(1, 0);
     let mut func = Function::with_name_signature(func_name, signature.signature.clone());
     let mut frontend = FunctionBuilderContext::new();
@@ -141,9 +148,10 @@ fn compile(
         blocks: Vec::new(),
         ret: signature.ret,
         default_call_conv,
+        target_triple: target.triple.clone(),
         windows_x86_64_compiler_rt: target.is_windows_x86_64(),
     };
-    lowerer.declare_locals()?;
+    lowerer.declare_locals(&signature)?;
     lowerer.entry(&signature)?;
     lowerer.blocks()?;
     lowerer.builder.seal_all_blocks();
@@ -194,8 +202,39 @@ fn declare_one_local(
             return Ok(LocalStorage::Var(builder.declare_var(ty)));
         }
     }
-    let slot = create_stack_slot(builder, layout.size, layout.align)?;
-    Ok(LocalStorage::Slot(slot))
+    declare_memory_local(builder, layout)
+}
+
+fn declare_memory_local(
+    builder: &mut FunctionBuilder<'_>,
+    layout: &instance::layout::Layout,
+) -> Lowered<LocalStorage> {
+    if layout.align <= 16 {
+        let slot = create_stack_slot(builder, layout.size, layout.align)?;
+        return Ok(LocalStorage::Slot(slot));
+    }
+    let padded_size = layout
+        .size
+        .checked_add(layout.align - 1)
+        .ok_or_else(unsupported)?;
+    let slot = create_stack_slot(builder, padded_size, 16)?;
+    Ok(LocalStorage::AlignedSlot {
+        slot,
+        align: layout.align,
+    })
+}
+
+fn declare_argument_local(
+    builder: &mut FunctionBuilder<'_>,
+    body: &Body,
+    id: LayoutId,
+    force_stack: bool,
+    indirect: bool,
+) -> Lowered<LocalStorage> {
+    if indirect {
+        return Ok(LocalStorage::ZeroSized);
+    }
+    declare_one_local(builder, body, id, force_stack)
 }
 
 impl Lowerer<'_> {
@@ -222,11 +261,18 @@ impl Lowerer<'_> {
         self.builder.ins().stack_addr(types::I64, slot, 0)
     }
 
-    fn declare_locals(&mut self) -> Lowered<()> {
+    pub(super) fn aligned_slot_addr(&mut self, slot: StackSlot, align: u64) -> Lowered<Value> {
+        let raw = self.stack_slot_addr(slot);
+        align_runtime_address(self, raw, align)
+    }
+
+    fn declare_locals(&mut self, signature: &CallSignature) -> Lowered<()> {
         let on_stack = locals::stack_locals(self.body, self.code)?;
         for (index, id) in self.code.locals.iter().copied().enumerate() {
             let force = on_stack.get(index).copied().unwrap_or(false);
-            let storage = declare_one_local(&mut self.builder, self.body, id, force)?;
+            let indirect = params::indirect_memory_local(signature, index);
+            let storage =
+                declare_argument_local(&mut self.builder, self.body, id, force, indirect)?;
             self.locals.push(storage);
         }
         Ok(())
@@ -240,7 +286,7 @@ impl Lowerer<'_> {
         let entry = self.builder.create_block();
         self.builder.append_block_params_for_function_params(entry);
         self.builder.switch_to_block(entry);
-        define_params(self, signature, entry)?;
+        params::define_params(self, signature, entry)?;
         self.blocks = self
             .code
             .blocks
@@ -267,7 +313,12 @@ impl Lowerer<'_> {
                 self.store_mem(value, addr, 0);
                 Ok(())
             }
-            LocalStorage::ZeroSized => Err(unsupported()),
+            LocalStorage::AlignedSlot { slot, align } => {
+                let addr = self.aligned_slot_addr(slot, align)?;
+                self.store_mem(value, addr, 0);
+                Ok(())
+            }
+            LocalStorage::ZeroSized | LocalStorage::External(_) => Err(unsupported()),
         }
     }
 
@@ -298,41 +349,14 @@ impl Lowerer<'_> {
     }
 }
 
-fn define_params(
-    lowerer: &mut Lowerer<'_>,
-    signature: &CallSignature,
-    entry: Block,
-) -> Lowered<()> {
-    let mut params = lowerer.builder.block_params(entry).to_vec().into_iter();
-    for (index, passing) in signature.args.iter().copied().enumerate() {
-        define_param(lowerer, &mut params, index, passing)?;
+fn align_runtime_address(lowerer: &mut Lowerer<'_>, raw: Value, align: u64) -> Lowered<Value> {
+    if !align.is_power_of_two() {
+        return Err(unsupported());
     }
-    Ok(())
-}
-
-fn define_param(
-    lowerer: &mut Lowerer<'_>,
-    params: &mut std::vec::IntoIter<Value>,
-    index: usize,
-    passing: Passing,
-) -> Lowered<()> {
-    match passing {
-        Passing::Ignore => Ok(()),
-        Passing::One(ty) => {
-            let value = params.next().ok_or_else(unsupported)?;
-            lowerer.define_local(index + 1, value, ty)
-        }
-        Passing::Pair(first_ty, second_ty) => {
-            let first = params.next().ok_or_else(unsupported)?;
-            let second = params.next().ok_or_else(unsupported)?;
-            let local = u32::try_from(index + 1).map_err(|_| unsupported())?;
-            let target = Place {
-                local: LocalId(local),
-                projection: Vec::new(),
-            };
-            memory::write_pair_place(lowerer, &target, (first, second), (first_ty, second_ty))
-        }
-    }
+    let padding = place::iconst_u64(lowerer, align - 1)?;
+    let padded = lowerer.builder.ins().iadd(raw, padding);
+    let mask = place::iconst_u64(lowerer, !(align - 1))?;
+    Ok(lowerer.builder.ins().band(padded, mask))
 }
 
 fn lower_statements(lowerer: &mut Lowerer<'_>, statements: &[Statement]) -> Lowered<()> {

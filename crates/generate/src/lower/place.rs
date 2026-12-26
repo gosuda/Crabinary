@@ -62,6 +62,10 @@ fn resolve_local_place(lowerer: &mut Lowerer<'_>, local: LocalId) -> Lowered<Pla
         LocalStorage::ZeroSized => Ok(PlaceRef::ZeroSized),
         LocalStorage::Var(var) => Ok(PlaceRef::Var(var)),
         LocalStorage::Slot(slot) => Ok(PlaceRef::Memory(lowerer.stack_slot_addr(slot))),
+        LocalStorage::AlignedSlot { slot, align } => {
+            Ok(PlaceRef::Memory(lowerer.aligned_slot_addr(slot, align)?))
+        }
+        LocalStorage::External(addr) => Ok(PlaceRef::Memory(addr)),
     }
 }
 
@@ -121,11 +125,24 @@ pub(super) fn place_addr_state(lowerer: &mut Lowerer<'_>, place: &Place) -> Lowe
         let initial = deref_local(lowerer, place.local, local_id, first.layout)?;
         return fold_projections(lowerer, initial, rest);
     }
-    let LocalStorage::Slot(slot) = local_storage(lowerer, place.local)? else {
-        return Err(unsupported());
-    };
-    let initial = AddrState::at(lowerer.stack_slot_addr(slot), local_id);
+    let initial = local_addr_state(lowerer, place.local, local_id)?;
     fold_projections(lowerer, initial, &place.projection)
+}
+
+fn local_addr_state(
+    lowerer: &mut Lowerer<'_>,
+    local: LocalId,
+    local_id: LayoutId,
+) -> Lowered<AddrState> {
+    match local_storage(lowerer, local)? {
+        LocalStorage::Slot(slot) => Ok(AddrState::at(lowerer.stack_slot_addr(slot), local_id)),
+        LocalStorage::AlignedSlot { slot, align } => {
+            let addr = lowerer.aligned_slot_addr(slot, align)?;
+            Ok(AddrState::at(addr, local_id))
+        }
+        LocalStorage::External(addr) => Ok(AddrState::at(addr, local_id)),
+        LocalStorage::ZeroSized | LocalStorage::Var(_) => Err(unsupported()),
+    }
 }
 
 fn local_storage(lowerer: &Lowerer<'_>, local: LocalId) -> Lowered<LocalStorage> {
@@ -144,7 +161,11 @@ pub(super) fn read_local_scalar(
             let addr = lowerer.stack_slot_addr(slot);
             lowerer.load_mem(expected, addr, 0)
         }
-        LocalStorage::ZeroSized => return Err(unsupported()),
+        LocalStorage::AlignedSlot { slot, align } => {
+            let addr = lowerer.aligned_slot_addr(slot, align)?;
+            lowerer.load_mem(expected, addr, 0)
+        }
+        LocalStorage::ZeroSized | LocalStorage::External(_) => return Err(unsupported()),
     };
     if lowerer.type_of(value) != expected {
         return Err(unsupported());
@@ -174,10 +195,13 @@ fn deref_wide_local(
     local: LocalId,
     target_id: LayoutId,
 ) -> Lowered<AddrState> {
-    let LocalStorage::Slot(slot) = local_storage(lowerer, local)? else {
-        return Err(unsupported());
+    let slot_addr = match local_storage(lowerer, local)? {
+        LocalStorage::Slot(slot) => lowerer.stack_slot_addr(slot),
+        LocalStorage::AlignedSlot { slot, align } => lowerer.aligned_slot_addr(slot, align)?,
+        LocalStorage::ZeroSized | LocalStorage::Var(_) | LocalStorage::External(_) => {
+            return Err(unsupported());
+        }
     };
-    let slot_addr = lowerer.stack_slot_addr(slot);
     let addr = lowerer.load_mem(types::I64, slot_addr, 0);
     let meta = lowerer.load_mem(types::I64, slot_addr, 8);
     Ok(AddrState::with_meta(addr, Some(meta), target_id))
