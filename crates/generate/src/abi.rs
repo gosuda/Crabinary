@@ -75,6 +75,7 @@ pub(crate) fn lower(
         float_capacity,
         integer_abi: integer_register_abi(triple, conv),
         spilled_wide_boundary: false,
+        windows_wide_spill_padding: 0,
     };
     let args = lower_arguments(record, layouts, &mut signature, &mut register_state)?;
     Ok(CallSignature {
@@ -93,6 +94,8 @@ fn integer_register_abi(triple: &Triple, conv: CallConv) -> registers::IntegerRe
     }
     if conv == CallConv::AppleAarch64 {
         registers::IntegerRegisterAbi::Aarch64Unaligned
+    } else if conv == CallConv::WindowsFastcall {
+        registers::IntegerRegisterAbi::Aarch64Windows
     } else {
         registers::IntegerRegisterAbi::Aarch64Aligned
     }
