@@ -46,6 +46,22 @@ impl CastPlan {
         self.register_padding
     }
 
+    /// The end of the physical ABI representation in value memory.
+    pub(crate) fn physical_size(&self) -> u64 {
+        self.pieces()
+            .map(|piece| piece.offset + u64::from(piece.ty.bytes()))
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// The widest naturally aligned piece representation.
+    pub(crate) fn piece_align(&self) -> u64 {
+        self.pieces()
+            .map(|piece| u64::from(piece.ty.bytes()))
+            .max()
+            .unwrap_or(1)
+    }
+
     /// Returns this plan with synthetic integer parameters before the pieces.
     pub(crate) fn with_register_padding(mut self, count: u32) -> Self {
         self.register_padding = count;
@@ -104,8 +120,11 @@ fn flatten_cast(layout: LayoutId, cast: &CastTarget, layout_size: u64) -> Lowere
     let mut pieces = [None; CAST_PIECE_LIMIT];
     let mut count = 0usize;
     let prefix_end = flatten_prefix(cast, &mut pieces, &mut count)?;
-    let cursor = flatten_rest(cast, prefix_end, &mut pieces, &mut count)?;
-    if count == 0 || cursor != layout_size {
+    let (logical_end, physical_end) = flatten_rest(cast, prefix_end, &mut pieces, &mut count)?;
+    if count == 0
+        || logical_end > layout_size
+        || (logical_end != layout_size && physical_end != layout_size)
+    {
         return Err(unsupported());
     }
     Ok(CastPlan {
@@ -123,7 +142,7 @@ fn flatten_prefix(
     let mut cursor = 0u64;
     for reg in &cast.prefix {
         cursor = aligned_cast_offset(cursor, reg)?;
-        push_cast_piece(pieces, count, *reg, reg.size, cursor)?;
+        push_cast_piece(pieces, count, *reg, cursor)?;
         cursor = cursor.checked_add(reg.size).ok_or_else(unsupported)?;
     }
     Ok(cursor)
@@ -134,13 +153,30 @@ fn flatten_rest(
     prefix_end: u64,
     pieces: &mut [Option<CastPiece>; CAST_PIECE_LIMIT],
     count: &mut usize,
-) -> Lowered<u64> {
+) -> Lowered<(u64, u64)> {
     if cast.rest_size == 0 {
-        return Ok(prefix_end);
+        return Ok((prefix_end, prefix_end));
     }
     if cast.rest.size == 0 {
         return Err(unsupported());
     }
+    let rest_start = cast_rest_start(cast, prefix_end)?;
+    let mut cursor = rest_start;
+    let mut remaining = cast.rest_size;
+    while remaining > 0 {
+        let piece_bytes = remaining.min(cast.rest.size);
+        if !splittable_piece(cast.rest.kind, piece_bytes, cast.rest.size) {
+            return Err(unsupported());
+        }
+        push_cast_piece(pieces, count, cast.rest, cursor)?;
+        cursor = cursor.checked_add(cast.rest.size).ok_or_else(unsupported)?;
+        remaining = remaining.saturating_sub(cast.rest.size);
+    }
+    let logical_end = checked_end(rest_start, cast.rest_size)?;
+    Ok((logical_end, cursor))
+}
+
+fn cast_rest_start(cast: &CastTarget, prefix_end: u64) -> Lowered<u64> {
     let rest_start = match cast.rest_offset {
         Some(offset) => offset,
         None => aligned_cast_offset(prefix_end, &cast.rest)?,
@@ -148,14 +184,15 @@ fn flatten_rest(
     if rest_start < prefix_end {
         return Err(unsupported());
     }
-    let mut cursor = rest_start;
-    let mut remaining = cast.rest_size;
-    while remaining > 0 {
-        push_cast_piece(pieces, count, cast.rest, cast.rest.size, cursor)?;
-        cursor = cursor.checked_add(cast.rest.size).ok_or_else(unsupported)?;
-        remaining = remaining.saturating_sub(cast.rest.size);
-    }
-    Ok(cursor)
+    Ok(rest_start)
+}
+
+fn splittable_piece(kind: RegKind, piece_bytes: u64, unit_size: u64) -> bool {
+    piece_bytes == unit_size || kind == RegKind::Integer
+}
+
+fn checked_end(start: u64, size: u64) -> Lowered<u64> {
+    start.checked_add(size).ok_or_else(unsupported)
 }
 
 fn aligned_cast_offset(offset: u64, reg: &Reg) -> Lowered<u64> {
@@ -173,10 +210,9 @@ fn push_cast_piece(
     pieces: &mut [Option<CastPiece>; CAST_PIECE_LIMIT],
     count: &mut usize,
     reg: Reg,
-    size: u64,
     offset: u64,
 ) -> Lowered<()> {
-    let ty = cast_piece_type(reg.kind, size)?;
+    let ty = cast_piece_type(reg.kind, reg.size)?;
     let slot = pieces.get_mut(*count).ok_or_else(unsupported)?;
     *slot = Some(CastPiece { ty, offset });
     *count += 1;
