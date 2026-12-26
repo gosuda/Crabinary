@@ -21,6 +21,8 @@ use crate::{CodeRecord, generate};
 
 const TWO_WORDS: instance::layout::LayoutId = instance::layout::LayoutId(0);
 const CALLER_SCALARS: usize = 7;
+const AARCH64_MACOS: &str = "aarch64-apple-darwin";
+const AARCH64_WINDOWS: &str = "aarch64-pc-windows-msvc";
 
 fn scalar_arg() -> ArgAbi {
     ArgAbi {
@@ -50,17 +52,23 @@ fn callee_abi() -> AbiRecord {
             .collect(),
         ret: scalar_arg(),
         variadic: false,
-        fixed_count: (CALLER_SCALARS + 2) as u32,
+        fixed_count: u32::try_from(CALLER_SCALARS + 2).expect("the count fits u32"),
         can_unwind: false,
     }
 }
 
 fn pressure_caller_code() -> Code {
     let constants = (0..CALLER_SCALARS)
-        .map(|index| Operand::Constant(ConstId(index as u32)))
+        .map(|index| {
+            Operand::Constant(ConstId(
+                u32::try_from(index).expect("the scalar index fits u32"),
+            ))
+        })
         .chain([
             Operand::Copy(place(1)),
-            Operand::Constant(ConstId(CALLER_SCALARS as u32)),
+            Operand::Constant(ConstId(
+                u32::try_from(CALLER_SCALARS).expect("the scalar count fits u32"),
+            )),
         ])
         .collect();
     let call_block = block(TerminatorKind::Call {
@@ -183,8 +191,11 @@ fn text_bytes(bytes: &[u8]) -> Vec<u8> {
 
 fn a64_words(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
     bytes
-        .chunks_exact(4)
-        .map(|word| u32::from_le_bytes(word.try_into().expect("A64 words are four bytes")))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .copied()
+        .map(u32::from_le_bytes)
 }
 
 fn movz64(word: u32) -> Option<(usize, u64)> {
@@ -200,7 +211,7 @@ fn sp_store64(word: u32) -> Option<(i32, usize)> {
     if word & 0xffe0_0000 != 0xf800_0000 || (word >> 5) & 31 != 31 {
         return None;
     }
-    let raw = ((word >> 12) & 0x1ff) as i32;
+    let raw = i32::try_from((word >> 12) & 0x1ff).expect("the immediate fits i32");
     let offset = if raw & 0x100 != 0 { raw - 0x200 } else { raw };
     Some((offset, (word & 31) as usize))
 }
@@ -209,7 +220,7 @@ fn sp_load64(word: u32) -> Option<i32> {
     if word & 0xffe0_0000 != 0xf840_0000 || (word >> 5) & 31 != 31 {
         return None;
     }
-    let raw = ((word >> 12) & 0x1ff) as i32;
+    let raw = i32::try_from((word >> 12) & 0x1ff).expect("the immediate fits i32");
     Some(if raw & 0x100 != 0 { raw - 0x200 } else { raw })
 }
 
@@ -243,9 +254,9 @@ fn caller_shape_matches(text: &[u8]) -> bool {
         }
         note_possible_register_write(&mut immediates, word);
         if let Some((offset, source)) = sp_store64(word)
-            && let index @ 0..=2 = (offset / 8) as usize
-            && offset % 8 == 0
+            && matches!(offset, 0 | 8 | 16)
         {
+            let index = usize::try_from(offset / 8).expect("the slot index is positive");
             outgoing[index] = Some(source);
         }
     }
@@ -259,24 +270,27 @@ fn callee_shape_matches(text: &[u8]) -> bool {
             && (32..=48).contains(&offset)
             && offset % 8 == 0
         {
-            incoming[((offset - 32) / 8) as usize] = true;
+            let index = usize::try_from((offset - 32) / 8).expect("the slot index is positive");
+            incoming[index] = true;
         }
     }
     incoming.into_iter().all(|seen| seen)
 }
 
 fn check_aarch64_pressure_object_shape() {
-    for (callee, matches) in [
-        (false, caller_shape_matches as fn(&[u8]) -> bool),
-        (true, callee_shape_matches as fn(&[u8]) -> bool),
-    ] {
-        let record =
-            pressure_record(AARCH64_LINUX, callee).expect("AArch64 pressure generation succeeds");
-        let text = text_bytes(&object_bytes(&record));
-        assert!(
-            matches(&text),
-            "the AArch64 pressure object has the wrong caller/callee stack shape"
-        );
+    for triple in [AARCH64_LINUX, AARCH64_MACOS, AARCH64_WINDOWS] {
+        for (callee, matches) in [
+            (false, caller_shape_matches as fn(&[u8]) -> bool),
+            (true, callee_shape_matches as fn(&[u8]) -> bool),
+        ] {
+            let record =
+                pressure_record(triple, callee).expect("AArch64 pressure generation succeeds");
+            let text = text_bytes(&object_bytes(&record));
+            assert!(
+                matches(&text),
+                "the {triple} pressure object has the wrong caller/callee stack shape"
+            );
+        }
     }
 }
 

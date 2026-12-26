@@ -138,6 +138,13 @@ fn check_aarch64_uniform_word_cast_stack_pressure_lowers() {
             expected_padding,
             "AArch64 pressure shape {scalar_count} has wrong register padding"
         );
+        let expected_params = usize::try_from(scalar_count + expected_padding + 3)
+            .expect("the parameter count fits usize");
+        assert_eq!(
+            lowered.signature.params.len(),
+            expected_params,
+            "AArch64 pressure shape {scalar_count} has wrong machine parameters"
+        );
     }
 }
 

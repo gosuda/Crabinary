@@ -9,7 +9,7 @@ pub(super) const SYSV_X64_FLOAT_ARGUMENT_REGISTERS: u32 = 8;
 pub(super) const AARCH64_INTEGER_ARGUMENT_REGISTERS: u32 = 8;
 pub(super) const AARCH64_FLOAT_ARGUMENT_REGISTERS: u32 = 8;
 
-/// Forces a multi-piece uniform-word cast wholly to the stack on AArch64 by
+/// Forces a multi-piece uniform-word cast wholly to the stack on `AArch64` by
 /// consuming the remaining integer argument registers explicitly.
 pub(super) fn force_uniform_word_cast_stack(
     passing: &mut Passing,
