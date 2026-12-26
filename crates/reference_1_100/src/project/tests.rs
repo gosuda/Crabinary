@@ -242,6 +242,8 @@ fn check_extern_weak_imports_are_the_only_weak_references() {
             static weak_odr_import: *const u32;
             #[linkage = "weak"]
             static weak_any_import: *const u32;
+            #[linkage = "extern_weak"]
+            fn extern_weak_import_fn() -> u32;
         }
 
         #[unsafe(no_mangle)]
@@ -250,6 +252,7 @@ fn check_extern_weak_imports_are_the_only_weak_references() {
                 (extern_weak_import as usize)
                     .wrapping_add(weak_odr_import as usize)
                     .wrapping_add(weak_any_import as usize)
+                    .wrapping_add(extern_weak_import_fn() as usize)
             }
         }
     "#;
@@ -269,6 +272,16 @@ fn check_extern_weak_imports_are_the_only_weak_references() {
         assert_eq!(symbol.kind, SymbolKind::Data);
         assert_eq!(symbol.weak, weak, "unexpected weakness for {name}");
     }
+    let function_symbol = bodies
+        .iter()
+        .flat_map(|body| body.body().symbols.iter())
+        .find(|symbol| symbol.name == "extern_weak_import_fn")
+        .expect("the extern weak function symbol is projected");
+    assert_eq!(function_symbol.kind, SymbolKind::Function);
+    assert!(
+        !function_symbol.weak,
+        "direct foreign function references stay strong"
+    );
 }
 
 #[test]
