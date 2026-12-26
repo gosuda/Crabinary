@@ -247,16 +247,24 @@ fn spilled_wide_abi() -> AbiRecord {
     abi
 }
 
-fn lower_spilled_wide(
+fn lower_wide_abi(
+    abi: &AbiRecord,
     conv: CallConv,
     triple: &str,
 ) -> crate::lower::Lowered<crate::abi::CallSignature> {
     crate::abi::lower(
-        &spilled_wide_abi(),
+        abi,
         &wide_layouts(),
         conv,
         &triple.parse().expect("the AArch64 triple parses"),
     )
+}
+
+fn lower_spilled_wide(
+    conv: CallConv,
+    triple: &str,
+) -> crate::lower::Lowered<crate::abi::CallSignature> {
+    lower_wide_abi(&spilled_wide_abi(), conv, triple)
 }
 
 fn check_aarch64_spilled_wide_integer_exhausts_registers() {
@@ -270,25 +278,9 @@ fn check_aarch64_spilled_wide_integer_exhausts_registers() {
 }
 
 fn check_aarch64_apple_wide_integer_pressure_uses_x7_padding() {
-    let scalar = scalar_arg();
-    let wide = wide_arg();
-    let mut abi = cast_abi(16);
-    abi.ret = scalar.clone();
-    abi.args = [scalar.clone(), wide]
-        .into_iter()
-        .chain((0..4).map(|_| scalar.clone()))
-        .chain([cast_arg(16), scalar.clone()])
-        .collect();
-    abi.fixed_count = 8;
-    let lowered = crate::abi::lower(
-        &abi,
-        &wide_layouts(),
-        CallConv::AppleAarch64,
-        &"aarch64-apple-darwin"
-            .parse()
-            .expect("the AArch64 Apple triple parses"),
-    )
-    .expect("the Apple wide-integer pressure ABI lowers");
+    let abi = wide_pressure_abi(1, 4);
+    let lowered = lower_wide_abi(&abi, CallConv::AppleAarch64, "aarch64-apple-darwin")
+        .expect("the Apple wide-integer pressure ABI lowers");
     let Passing::Cast(plan) = lowered.args[6] else {
         panic!("the pressure argument is not a cast")
     };
@@ -297,34 +289,10 @@ fn check_aarch64_apple_wide_integer_pressure_uses_x7_padding() {
 }
 
 fn check_aarch64_wide_integer_odd_skip_pressures_cast() {
-    let scalar = scalar_arg();
-    let wide = wide_arg();
-    let mut layouts = cast_layouts();
-    layouts.0.push(single(
-        16,
-        16,
-        Repr::Scalar(Scalar::Int {
-            bits: 128,
-            signed: false,
-        }),
-        Fields::Primitive,
-    ));
     for scalar_count in [3usize, 4] {
-        let mut abi = cast_abi(16);
-        abi.ret = scalar.clone();
-        abi.args = [scalar.clone(), wide.clone()]
-            .into_iter()
-            .chain((0..scalar_count).map(|_| scalar.clone()))
-            .chain([cast_arg(16), scalar.clone()])
-            .collect();
-        abi.fixed_count = u32::try_from(scalar_count + 4).expect("the count fits u32");
-        let lowered = crate::abi::lower(
-            &abi,
-            &layouts,
-            CallConv::SystemV,
-            &AARCH64_LINUX.parse().expect("the AArch64 triple parses"),
-        )
-        .expect("the wide-integer pressure ABI lowers");
+        let abi = wide_pressure_abi(1, scalar_count);
+        let lowered = lower_wide_abi(&abi, CallConv::SystemV, AARCH64_LINUX)
+            .expect("the wide-integer pressure ABI lowers");
         let Passing::Cast(plan) = lowered.args[scalar_count + 2] else {
             panic!("the pressure argument is not a cast")
         };
@@ -354,16 +322,27 @@ fn check_aarch64_windows_spilled_wide_integer_uses_x7_padding() {
     intervening.args.insert(8, scalar_arg());
     intervening.fixed_count = 11;
     assert!(
-        crate::abi::lower(
+        lower_wide_abi(
             &intervening,
-            &wide_layouts(),
             CallConv::WindowsFastcall,
-            &"aarch64-pc-windows-msvc"
-                .parse()
-                .expect("the AArch64 Windows triple parses"),
+            "aarch64-pc-windows-msvc",
         )
         .is_err()
     );
+    let mut repeated = spilled_wide_abi();
+    repeated.args.insert(8, wide_arg());
+    repeated.fixed_count = 11;
+    let lowered = lower_wide_abi(
+        &repeated,
+        CallConv::WindowsFastcall,
+        "aarch64-pc-windows-msvc",
+    )
+    .expect("the repeated spilled wide-integer pressure ABI lowers");
+    let Passing::Cast(plan) = lowered.args[9] else {
+        panic!("the pressure argument is not a cast")
+    };
+    assert_eq!(plan.register_padding(), 1);
+    assert_eq!(lowered.signature.params.len(), 13);
 }
 
 #[test]
