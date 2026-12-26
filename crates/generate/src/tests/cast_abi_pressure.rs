@@ -255,6 +255,24 @@ fn check_aarch64_consecutive_narrow_cast_pressure_is_fail_closed() {
     );
 }
 
+fn check_aarch64_gapped_uniform_word_cast_pressure_is_fail_closed() {
+    let word = Reg {
+        kind: RegKind::Integer,
+        size: 8,
+    };
+    let mut mode = cast_mode(RegKind::Integer, 8, 8, vec![word]);
+    let PassMode::Cast { cast, .. } = &mut mode else {
+        panic!("the mode is a cast")
+    };
+    cast.rest_offset = Some(16);
+    let mut layouts = cast_layouts();
+    layouts.0[0].size = 24;
+    assert!(
+        aarch64_integer_pressure_result(&layouts, mode),
+        "gapped uniform words lower under AArch64 integer pressure"
+    );
+}
+
 fn check_aarch64_float_cast_pressure_is_fail_closed() {
     let scalar = ArgAbi {
         layout: LayoutId(2),
@@ -357,6 +375,11 @@ fn aarch64_nonuniform_integer_cast_pressure_is_fail_closed() {
 #[test]
 fn aarch64_consecutive_narrow_cast_pressure_is_fail_closed() {
     check_aarch64_consecutive_narrow_cast_pressure_is_fail_closed();
+}
+
+#[test]
+fn aarch64_gapped_uniform_word_cast_pressure_is_fail_closed() {
+    check_aarch64_gapped_uniform_word_cast_pressure_is_fail_closed();
 }
 
 #[test]
