@@ -23,11 +23,13 @@ use super::{AARCH64_LINUX, LOC, X86_64_LINUX, block, cpu_for_triple, object_byte
 use crate::{CodeRecord, generate};
 
 mod abi;
+mod forwarding;
 mod x86;
 
 const U64: LayoutId = LayoutId(0);
 const BIG: LayoutId = LayoutId(1);
 const U128: LayoutId = LayoutId(2);
+const BIG32: LayoutId = LayoutId(3);
 
 fn checked_options() -> Options {
     Options {
@@ -90,8 +92,20 @@ fn big_layout() -> Layout {
     }
 }
 
+fn big32_layout() -> Layout {
+    Layout {
+        align: 32,
+        ..big_layout()
+    }
+}
+
 fn layouts() -> LayoutTable {
-    LayoutTable(vec![u64_layout(), big_layout(), u128_layout()])
+    LayoutTable(vec![
+        u64_layout(),
+        big_layout(),
+        u128_layout(),
+        big32_layout(),
+    ])
 }
 
 fn assign(target: Place, value: Rvalue) -> Statement {
@@ -111,9 +125,9 @@ fn direct_u64() -> ArgAbi {
     }
 }
 
-fn indirect_big() -> ArgAbi {
+fn indirect(layout: LayoutId) -> ArgAbi {
     ArgAbi {
-        layout: BIG,
+        layout,
         mode: PassMode::Indirect {
             stack_align: None,
             unsized_meta: false,
@@ -207,7 +221,60 @@ fn indirect_memory_argument_instance() -> (Code, Vec<Constant>, Vec<AbiRecord>) 
     (code, constants, vec![abi])
 }
 
+fn indirect_big() -> ArgAbi {
+    indirect(BIG)
+}
+
+fn forward_indirect_memory_call_instance_for(
+    layout: LayoutId,
+) -> (Code, Vec<Constant>, Vec<AbiRecord>, Vec<Symbol>) {
+    let outer = AbiRecord {
+        convention: Convention::Rust,
+        args: vec![indirect(layout)],
+        ret: direct_u64(),
+        variadic: false,
+        fixed_count: 1,
+        can_unwind: false,
+    };
+    let callee = AbiRecord {
+        convention: Convention::Rust,
+        args: vec![indirect(layout)],
+        ret: direct_u64(),
+        variadic: false,
+        fixed_count: 1,
+        can_unwind: false,
+    };
+    let call = block(TerminatorKind::Call {
+        callee: Callee::Direct {
+            symbol: SymbolId(0),
+            abi: AbiId(1),
+        },
+        args: vec![Operand::Copy(place(1))],
+        destination: place(0),
+        target: Some(BlockId(1)),
+        unwind: UnwindAction::Unreachable,
+    });
+    let code = Code {
+        abi: AbiId(0),
+        locals: vec![U64, layout],
+        arg_count: 1,
+        blocks: vec![call, block(TerminatorKind::Return)],
+    };
+    let symbols = vec![Symbol {
+        name: "indirect_callee".to_owned(),
+        kind: SymbolKind::Function,
+        weak: false,
+    }];
+    (code, Vec::new(), vec![outer, callee], symbols)
+}
+
 fn indirect_memory_call_instance() -> (Code, Vec<Constant>, Vec<AbiRecord>, Vec<Symbol>) {
+    indirect_memory_call_instance_for(BIG)
+}
+
+fn indirect_memory_call_instance_for(
+    layout: LayoutId,
+) -> (Code, Vec<Constant>, Vec<AbiRecord>, Vec<Symbol>) {
     let outer = AbiRecord {
         convention: Convention::Rust,
         args: Vec::new(),
@@ -218,7 +285,7 @@ fn indirect_memory_call_instance() -> (Code, Vec<Constant>, Vec<AbiRecord>, Vec<
     };
     let callee = AbiRecord {
         convention: Convention::Rust,
-        args: vec![indirect_big()],
+        args: vec![indirect(layout)],
         ret: direct_u64(),
         variadic: false,
         fixed_count: 1,
@@ -247,7 +314,7 @@ fn indirect_memory_call_instance() -> (Code, Vec<Constant>, Vec<AbiRecord>, Vec<
     }];
     let code = Code {
         abi: AbiId(0),
-        locals: vec![U64, BIG],
+        locals: vec![U64, layout],
         arg_count: 0,
         blocks: vec![call, block(TerminatorKind::Return)],
     };

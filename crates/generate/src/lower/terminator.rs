@@ -287,13 +287,37 @@ fn push_call_value(
             values.push(pair.1);
         }
         Passing::Indirect { layout } => {
-            let indirect_layout = lowerer.layout_of(layout)?;
-            let memory_spec = (indirect_layout.size, indirect_layout.align);
-            let slot = create_stack_slot(&mut lowerer.builder, memory_spec.0, memory_spec.1)?;
-            let address = lowerer.stack_slot_addr(slot);
+            let address = indirect_temporary_address(lowerer, layout)?;
             memory::copy_operand_to_addr(lowerer, address, operand, layout)?;
             values.push(address);
         }
     }
     Ok(())
+}
+
+fn indirect_temporary_address(
+    lowerer: &mut Lowerer<'_>,
+    layout: instance::layout::LayoutId,
+) -> Lowered<Value> {
+    let indirect_layout = lowerer.layout_of(layout)?;
+    let size = indirect_layout.size;
+    let align = indirect_layout.align;
+    if !align.is_power_of_two() {
+        return Err(unsupported());
+    }
+    if align <= 16 {
+        let slot = create_stack_slot(&mut lowerer.builder, size, align)?;
+        return Ok(lowerer.stack_slot_addr(slot));
+    }
+    let padded_size = size.checked_add(align - 1).ok_or_else(unsupported)?;
+    let slot = create_stack_slot(&mut lowerer.builder, padded_size, 16)?;
+    let raw = lowerer.stack_slot_addr(slot);
+    align_runtime_address(lowerer, raw, align)
+}
+
+fn align_runtime_address(lowerer: &mut Lowerer<'_>, raw: Value, align: u64) -> Lowered<Value> {
+    let padding = place::iconst_u64(lowerer, align - 1)?;
+    let padded = lowerer.builder.ins().iadd(raw, padding);
+    let mask = place::iconst_u64(lowerer, !(align - 1))?;
+    Ok(lowerer.builder.ins().band(padded, mask))
 }

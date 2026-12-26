@@ -194,3 +194,9 @@ pub(super) fn copies_call_argument_to_distinct_temporary(bytes: &[u8]) -> bool {
     };
     rdi_pointer == Some(first_destination)
 }
+
+/// Whether the x86-64 object aligns the outgoing indirect argument pointer to 32 bytes.
+pub(super) fn aligns_indirect_temporary_to_32(text: &[u8]) -> bool {
+    text.windows(4)
+        .any(|window| window == [0x48, 0x83, 0xe7, 0xe0])
+}
