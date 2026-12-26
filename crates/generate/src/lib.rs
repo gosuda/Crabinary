@@ -42,3 +42,13 @@ pub fn generate(
 ) -> Result<CodeRecord, Capability> {
     lower::generate(body, abis, options)
 }
+
+/// Builds an empty relocatable [`CodeRecord`] for `triple` when a unit has zero items.
+///
+/// # Errors
+///
+/// Returns `Err(capability)` when `triple` has no supported object format.
+pub fn empty_record(triple: &str) -> Result<CodeRecord, Capability> {
+    let format = lower::format_for_triple(triple)?;
+    Ok(CodeRecord::new(format, Vec::new(), Vec::new(), Vec::new()))
+}

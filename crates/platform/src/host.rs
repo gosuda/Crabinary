@@ -4,7 +4,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 /// The pinned Rust release of the product.
-pub const PIN_VERSION: &str = "1.100.1";
+pub const PIN_VERSION: &str = "1.101.0";
 
 #[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))]
 /// The host triple of this `crab` executable.
@@ -47,9 +47,9 @@ pub fn pinned_toolchain() -> String {
 /// relative `RUSTUP_HOME` from the current working directory, and otherwise uses
 /// `.rustup` inside the user home directory:
 /// <https://github.com/rust-lang/cargo/blob/75508e48b607ef099c71f8d8dd618afd1841688a/crates/home/src/env.rs#L100-L113>
-/// Pinned Rust 1.100.1 defines the user home as `HOME` or the user database on
+/// Pinned Rust 1.101.0 defines the user home as `HOME` or the user database on
 /// Unix and `USERPROFILE` or `GetUserProfileDirectory` on Windows:
-/// <https://doc.rust-lang.org/1.100.1/std/env/fn.home_dir.html>
+/// <https://doc.rust-lang.org/1.101.0/std/env/fn.home_dir.html>
 ///
 /// The result is `None` when the host cannot supply the current directory needed
 /// for a relative setting or cannot determine the user home.
@@ -134,7 +134,7 @@ mod tests {
     }
 
     fn check_the_pin_name_uses_the_host_tuple() {
-        assert_eq!(pinned_toolchain(), format!("1.100.1-{HOST_TRIPLE}"));
+        assert_eq!(pinned_toolchain(), format!("1.101.0-{HOST_TRIPLE}"));
     }
 
     #[test]
@@ -145,7 +145,7 @@ mod tests {
     fn check_pin_layout_is_below_toolchains() {
         assert_eq!(
             pin_in("/rustup"),
-            Path::new("/rustup/toolchains").join(format!("1.100.1-{HOST_TRIPLE}"))
+            Path::new("/rustup/toolchains").join(format!("1.101.0-{HOST_TRIPLE}"))
         );
     }
 

@@ -25,7 +25,7 @@ pub const BOOL: LayoutId = LayoutId(2);
 pub const PTR: LayoutId = LayoutId(3);
 
 pub fn pin() -> Pin {
-    Pin::new(Digest::of(b"rustc 1.100.1"))
+    Pin::new(Digest::of(b"rustc 1.101.0"))
 }
 
 fn scalar(size: u64, repr: Scalar, pointee: Option<LayoutId>) -> Layout {
