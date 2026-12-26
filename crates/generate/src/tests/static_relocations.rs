@@ -9,6 +9,8 @@ use receipt::capability::Capability;
 use super::{object_bytes, options, static_raw};
 use crate::{CodeRecord, generate};
 
+mod nested;
+
 const X86_64_LINUX: &str = "x86_64-unknown-linux-gnu";
 const AARCH64_LINUX: &str = "aarch64-unknown-linux-gnu";
 const X86_64_MACOS: &str = "x86_64-apple-darwin";
@@ -57,24 +59,6 @@ fn static_allocation_relocation_raw(triple: &str) -> RawInstance {
         },
     ];
     raw
-}
-
-fn nested_allocation_relocation_raw(triple: &str) -> RawInstance {
-    let mut raw = static_allocation_relocation_raw(triple);
-    raw.body.allocations[1].bytes.resize(8, 0);
-    raw.body.allocations[1].relocations = vec![Relocation {
-        offset: 0,
-        target: RelocTarget::Alloc(AllocId(1)),
-        addend: 0,
-    }];
-    raw
-}
-
-fn nested_allocation_relocation_record(triple: &str) -> Result<CodeRecord, Capability> {
-    let raw = nested_allocation_relocation_raw(triple);
-    let pin = raw.pin;
-    let (body, abis) = verify(raw, &pin).expect("the nested allocation relocation verifies");
-    generate(body, abis, options())
 }
 
 fn static_allocation_relocation_record(triple: &str) -> Result<CodeRecord, Capability> {
@@ -324,13 +308,4 @@ fn check_static_self_relocations_resolve_to_the_defined_symbol() {
 #[test]
 fn static_self_relocations_resolve_to_the_defined_symbol() {
     check_static_self_relocations_resolve_to_the_defined_symbol();
-}
-
-fn check_relocated_allocation_targets_have_no_product_lowering() {
-    assert!(nested_allocation_relocation_record(X86_64_LINUX).is_err());
-}
-
-#[test]
-fn relocated_allocation_targets_have_no_product_lowering() {
-    check_relocated_allocation_targets_have_no_product_lowering();
 }
