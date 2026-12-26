@@ -120,10 +120,48 @@ pub fn project_unit(tcx: TyCtxt<'_>, pin: &Pin) -> Result<Vec<RawInstance>, Proj
     let partitions = tcx.collect_and_partition_mono_items(());
     let mut seen = BTreeSet::new();
     let mut instances = Vec::new();
+    let mut imported_statics = Vec::new();
     for cgu in partitions.codegen_units {
-        project_cgu_into(tcx, cgu.name(), pin, &mut seen, &mut instances)?;
+        project_cgu_into(
+            tcx,
+            cgu.name(),
+            pin,
+            &mut seen,
+            &mut instances,
+            &mut imported_statics,
+        )?;
     }
+    append_import_static_slots(tcx, pin, &mut instances, &imported_statics)?;
     Ok(instances)
+}
+
+fn merge_imported_statics(imported_statics: &mut Vec<DefId>, item_imports: Vec<DefId>) {
+    for def_id in item_imports {
+        if !imported_statics.contains(&def_id) {
+            imported_statics.push(def_id);
+        }
+    }
+}
+
+fn append_import_static_slots(
+    tcx: TyCtxt<'_>,
+    pin: &Pin,
+    instances: &mut Vec<RawInstance>,
+    imported_statics: &[DefId],
+) -> Result<(), ProjectionError> {
+    for def_id in imported_statics {
+        let slot = constant::project_import_static_slot(tcx, *def_id, pin)?;
+        if instances
+            .iter()
+            .any(|instance| instance.body.symbol == slot.body.symbol)
+        {
+            return Err(ProjectionError::unknown(
+                "imported static slot symbol collides with a mono item",
+            ));
+        }
+        instances.push(slot);
+    }
+    Ok(())
 }
 
 fn project_cgu_into(
@@ -132,10 +170,12 @@ fn project_cgu_into(
     pin: &Pin,
     seen: &mut BTreeSet<String>,
     instances: &mut Vec<RawInstance>,
+    imported_statics: &mut Vec<DefId>,
 ) -> Result<(), ProjectionError> {
     let cgu = tcx.codegen_unit(cgu_name);
     for (item, data) in cgu.items_in_deterministic_order(tcx) {
-        let projected = project_mono_item(tcx, item, data, pin)?;
+        let (projected, item_imports) = project_mono_item(tcx, item, data, pin)?;
+        merge_imported_statics(imported_statics, item_imports);
         if seen.insert(projected.body.symbol.clone()) {
             instances.push(projected);
         }
@@ -156,13 +196,18 @@ pub fn project_cgu(
     let cgu = tcx.codegen_unit(cgu_name);
     let items = cgu.items_in_deterministic_order(tcx);
     let mut instances = Vec::with_capacity(items.len());
+    let mut imported_statics = Vec::new();
     for (item, data) in items {
-        instances.push(project_mono_item(tcx, item, data, pin)?);
+        let (projected, item_imports) = project_mono_item(tcx, item, data, pin)?;
+        merge_imported_statics(&mut imported_statics, item_imports);
+        instances.push(projected);
     }
+    append_import_static_slots(tcx, pin, &mut instances, &imported_statics)?;
     Ok(instances)
 }
 
-/// Projects one monomorphic function, shim or static item into a [`RawInstance`].
+/// Projects one monomorphic function, shim or static item into a [`RawInstance`]
+/// and records the foreign statics whose import slots it references.
 ///
 /// # Errors
 ///
@@ -172,7 +217,7 @@ pub fn project_mono_item<'tcx>(
     item: MonoItem<'tcx>,
     data: MonoItemData,
     pin: &Pin,
-) -> Result<RawInstance, ProjectionError> {
+) -> Result<(RawInstance, Vec<DefId>), ProjectionError> {
     match item {
         MonoItem::Fn(instance) => {
             let attrs = tcx.codegen_instance_attrs(instance.def);
