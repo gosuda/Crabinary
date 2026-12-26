@@ -5,7 +5,7 @@ use std::path::Path;
 use std::process::Command;
 
 use crate::artifact::{
-    DYNAMIC_LIBRARY_EXTENSION, executable_name, pinned_driver_prefix, target_dir,
+    DYNAMIC_LIBRARY_EXTENSION, OBJECT_INSPECTOR, executable_name, pinned_driver_prefix, target_dir,
     target_library_dir, toolchain_executable,
 };
 
@@ -80,14 +80,14 @@ pub fn installed_components(pin: &Path) -> Vec<String> {
 pub const PATH_TOOLS: &[&str] = if cfg!(windows) {
     &[]
 } else {
-    &["cc", "readelf"]
+    &["cc", OBJECT_INSPECTOR]
 };
 
 /// Host tools that must report a version.
 pub const VERSIONED_TOOLS: &[&str] = if cfg!(windows) {
     &["jq"]
 } else {
-    &["timeout", "readelf", "jq"]
+    &["timeout", OBJECT_INSPECTOR, "jq"]
 };
 
 /// Object inspector used by the Windows adapter build.

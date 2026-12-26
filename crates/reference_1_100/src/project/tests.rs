@@ -15,6 +15,8 @@ use rustc_span::FileName;
 use super::{ProjectionError, project_unit, synthesize_allocator_shims, synthesize_entry_shim};
 use crate::detect::{SessionOptions, required_capabilities};
 
+mod weak_linkage;
+
 const VIRTUAL_PATH: &str = "virtual_b5_input.rs";
 
 struct ProjectionProbe {
