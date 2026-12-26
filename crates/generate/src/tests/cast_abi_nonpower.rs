@@ -4,7 +4,7 @@ use instance::abi::{CastTarget, Reg, RegKind};
 use super::cast_abi_partial::{
     aarch64_exact_copy_count_after_call, cast_mode, lower_partial, partial_record, text_bytes,
 };
-use super::{AARCH64_LINUX, object_bytes};
+use super::{AARCH64_LINUX, X86_64_LINUX, object_bytes};
 
 fn nonpower_cast(size: u64) -> CastTarget {
     CastTarget {
@@ -91,18 +91,37 @@ fn check_nonpower_integer_registers_reject_unsafe_shapes() {
     repeated.rest_size = 6;
     let mut partial = nonpower_cast(3);
     partial.rest_size = 2;
-    let mut prefixed = prefixed_nonpower_cast(3);
-    prefixed.prefix.push(prefixed.rest);
+    let only_prefix = CastTarget {
+        prefix: vec![Reg {
+            kind: RegKind::Integer,
+            size: 3,
+        }],
+        rest_offset: None,
+        rest: Reg {
+            kind: RegKind::Integer,
+            size: 8,
+        },
+        rest_size: 0,
+        rest_consecutive: false,
+    };
     let mut float = nonpower_cast(3);
     float.rest.kind = RegKind::Float;
     let mut vector = nonpower_cast(3);
     vector.rest.kind = RegKind::Vector;
+    let mut explicit_offset = nonpower_cast(3);
+    explicit_offset.rest_offset = Some(0);
+    let mut gapped = prefixed_nonpower_cast(5);
+    gapped.prefix[0].size = 4;
+    let oversized = nonpower_cast(9);
     for (size, cast) in [
         (6, repeated),
         (3, partial),
-        (11, prefixed),
+        (3, only_prefix),
         (3, float),
         (3, vector),
+        (3, explicit_offset),
+        (13, gapped),
+        (9, oversized),
     ] {
         assert!(
             lower_partial(size, cast_mode(cast)).is_err(),
@@ -119,6 +138,20 @@ fn check_nonpower_object_uses_bounded_scratch_copies() {
         aarch64_exact_copy_count_after_call(&text_bytes(&bytes)) >= 3,
         "the non-power result is not copied through bounded scratch memory"
     );
+}
+
+fn check_nonpower_x86_objects_cover_unprefixed_and_prefixed_shapes() {
+    for (size, cast) in [
+        (3, nonpower_cast(3)),
+        (11, prefixed_nonpower_cast(3)),
+        (13, prefixed_nonpower_cast(5)),
+        (15, prefixed_nonpower_cast(7)),
+    ] {
+        let record = partial_record(X86_64_LINUX, size, cast_mode(cast))
+            .expect("x86 non-power cast generation succeeds");
+        let bytes = object_bytes(&record);
+        object::File::parse(bytes.as_slice()).expect("the x86 non-power object parses");
+    }
 }
 
 #[test]
@@ -139,4 +172,9 @@ fn nonpower_integer_registers_reject_unsafe_shapes() {
 #[test]
 fn nonpower_object_uses_bounded_scratch_copies() {
     check_nonpower_object_uses_bounded_scratch_copies();
+}
+
+#[test]
+fn nonpower_x86_objects_cover_unprefixed_and_prefixed_shapes() {
+    check_nonpower_x86_objects_cover_unprefixed_and_prefixed_shapes();
 }
