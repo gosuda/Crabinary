@@ -51,6 +51,9 @@ pub(crate) fn unsupported() -> Capability {
     capability_for_generate_construct("unknown")
 }
 
+/// The Cranelift user-name namespace for references to leaf allocations.
+pub(super) const ALLOCATION_NAMESPACE: u32 = 2;
+
 /// The Cranelift register type of one primitive scalar.
 pub(super) fn scalar_value_type(scalar: Scalar) -> Lowered<Type> {
     Ok(match scalar {
