@@ -163,13 +163,8 @@ fn flatten_rest(
     if cast.rest.size == 0 {
         return Err(unsupported());
     }
-    if nonpower_integer_rest(cast) && !valid_nonpower_integer_rest(cast) {
-        return Err(unsupported());
-    }
     let rest_start = cast_rest_start(cast, prefix_end)?;
-    if nonpower_integer_rest(cast) && rest_start != prefix_end {
-        return Err(unsupported());
-    }
+    validate_nonpower_rest(cast, rest_start, prefix_end)?;
     let mut cursor = rest_start;
     let mut remaining = cast.rest_size;
     while remaining > 0 {
@@ -194,6 +189,16 @@ fn cast_rest_start(cast: &CastTarget, prefix_end: u64) -> Lowered<u64> {
         return Err(unsupported());
     }
     Ok(rest_start)
+}
+
+fn validate_nonpower_rest(cast: &CastTarget, rest_start: u64, prefix_end: u64) -> Lowered<()> {
+    if !nonpower_integer_rest(cast) {
+        return Ok(());
+    }
+    if !valid_nonpower_integer_rest(cast) || rest_start != prefix_end {
+        return Err(unsupported());
+    }
+    Ok(())
 }
 
 fn splittable_piece(kind: RegKind, piece_bytes: u64, unit_size: u64) -> bool {
