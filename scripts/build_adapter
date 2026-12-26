@@ -3,7 +3,7 @@ set -eu
 
 cd "$(dirname "$0")/.."
 export RUSTC_WRAPPER='' RUSTC_WORKSPACE_WRAPPER=''
-unset CARGO_BUILD_BUILD_DIR RUSTFLAGS
+unset CARGO_BUILD_TARGET CARGO_BUILD_BUILD_DIR RUSTFLAGS
 export CARGO_TARGET_DIR="$PWD/target/adapter-target"
 
 RUSTC_BOOTSTRAP=reference_1_100 CARGO_TARGET_DIR="$PWD/target/adapter-target" cargo build -p reference_1_100 --locked --offline
