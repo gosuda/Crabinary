@@ -70,18 +70,7 @@ pub(crate) fn lower(
     } else {
         signature.returns.extend(returns);
     }
-    let aarch64 = matches!(triple.architecture, Architecture::Aarch64(_));
-    let (integer_capacity, float_capacity) = if aarch64 {
-        (
-            registers::AARCH64_INTEGER_ARGUMENT_REGISTERS,
-            registers::AARCH64_FLOAT_ARGUMENT_REGISTERS,
-        )
-    } else {
-        (
-            registers::SYSV_X64_INTEGER_ARGUMENT_REGISTERS,
-            registers::SYSV_X64_FLOAT_ARGUMENT_REGISTERS,
-        )
-    };
+    let (integer_capacity, float_capacity) = argument_capacities(triple);
     let args = lower_arguments(
         record,
         layouts,
@@ -98,6 +87,19 @@ pub(crate) fn lower(
         args,
         ret,
     })
+}
+
+fn argument_capacities(triple: &Triple) -> (u32, u32) {
+    if matches!(triple.architecture, Architecture::Aarch64(_)) {
+        return (
+            registers::AARCH64_INTEGER_ARGUMENT_REGISTERS,
+            registers::AARCH64_FLOAT_ARGUMENT_REGISTERS,
+        );
+    }
+    (
+        registers::SYSV_X64_INTEGER_ARGUMENT_REGISTERS,
+        registers::SYSV_X64_FLOAT_ARGUMENT_REGISTERS,
+    )
 }
 
 fn lower_arguments(
