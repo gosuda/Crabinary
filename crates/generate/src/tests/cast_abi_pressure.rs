@@ -132,6 +132,39 @@ fn check_aarch64_cast_register_pressure_is_fail_closed() {
     }
 }
 
+fn check_scoped_cast_piece_limit_is_fail_closed() {
+    let mut layouts = cast_layouts();
+    layouts.0[0].size = 72;
+    layouts.0[0].align = 8;
+    let cast = CastTarget {
+        prefix: vec![Reg {
+            kind: RegKind::Float,
+            size: 8,
+        }],
+        rest_offset: None,
+        rest: Reg {
+            kind: RegKind::Integer,
+            size: 8,
+        },
+        rest_size: 64,
+        rest_consecutive: false,
+    };
+    let mode = PassMode::Cast {
+        pad_i32: false,
+        cast,
+    };
+    let mut abi = cast_abi(16);
+    abi.args[0].mode = mode.clone();
+    abi.ret.mode = mode;
+    let result = crate::abi::lower(
+        &abi,
+        &layouts,
+        CallConv::SystemV,
+        &AARCH64_LINUX.parse().expect("the AArch64 triple parses"),
+    );
+    assert!(result.is_err(), "the scoped cast piece limit lowers");
+}
+
 #[test]
 fn cast_register_pressure_is_fail_closed() {
     check_cast_register_pressure_is_fail_closed();
@@ -150,4 +183,9 @@ fn cast_float_register_pressure_is_fail_closed() {
 #[test]
 fn single_piece_cast_register_pressure_is_fail_closed() {
     check_single_piece_cast_register_pressure_is_fail_closed();
+}
+
+#[test]
+fn scoped_cast_piece_limit_is_fail_closed() {
+    check_scoped_cast_piece_limit_is_fail_closed();
 }
