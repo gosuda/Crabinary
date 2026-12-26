@@ -119,7 +119,6 @@ fn check_relocated_allocation_targets_lower_through_object_sections() {
     }
 }
 
-
 fn check_nested_allocation_back_reference_uses_root_symbol() {
     let mut raw = nested_allocation_relocation_raw(X86_64_LINUX);
     raw.body.allocations[1].relocations[0].target = RelocTarget::Alloc(AllocId(0));
