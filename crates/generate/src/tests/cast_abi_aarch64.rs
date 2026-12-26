@@ -1,6 +1,8 @@
 use cranelift_codegen::ir::types;
 use cranelift_codegen::isa::CallConv;
-use instance::abi::{AbiId, AbiRecord, AbiRecords, ArgAbi, Convention, Extension, PassMode};
+use instance::abi::{
+    AbiId, AbiRecord, AbiRecords, ArgAbi, CastTarget, Convention, Extension, PassMode, Reg, RegKind,
+};
 use instance::body::{
     Body, BodyKind, Code, Linkage, Symbol, SymbolId, SymbolKind, TargetDescriptor, Visibility,
 };
@@ -320,6 +322,36 @@ fn check_aarch64_pressure_object_shape() {
     }
 }
 
+fn check_triple_word_pressure_is_fail_closed() {
+    let scalar = scalar_arg();
+    let mut cast = cast_arg(24);
+    cast.mode = PassMode::Cast {
+        pad_i32: false,
+        cast: CastTarget {
+            prefix: Vec::new(),
+            rest_offset: None,
+            rest: Reg {
+                kind: RegKind::Integer,
+                size: 8,
+            },
+            rest_size: 24,
+            rest_consecutive: false,
+        },
+    };
+    let mut abi = callee_abi(CALLER_SCALARS);
+    abi.args[CALLER_SCALARS] = cast;
+    abi.ret = scalar;
+    let mut layouts = cast_layouts();
+    layouts.0[0].size = 24;
+    let result = crate::abi::lower(
+        &abi,
+        &layouts,
+        CallConv::SystemV,
+        &AARCH64_LINUX.parse().expect("the AArch64 triple parses"),
+    );
+    assert!(result.is_err(), "three uniform words lower under pressure");
+}
+
 fn check_pressure_signature_shape() {
     let lowered = crate::abi::lower(
         &callee_abi(CALLER_SCALARS),
@@ -346,6 +378,11 @@ fn check_pressure_signature_shape() {
 #[test]
 fn aarch64_pressure_object_shape() {
     check_aarch64_pressure_object_shape();
+}
+
+#[test]
+fn triple_word_pressure_is_fail_closed() {
+    check_triple_word_pressure_is_fail_closed();
 }
 
 #[test]
