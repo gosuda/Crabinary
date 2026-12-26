@@ -3,6 +3,7 @@
 use instance::abi::AbiRecords;
 use instance::body::BodyKind;
 use instance::record::{InstanceBody, RawInstance, decode, encode};
+use instance::terminator::{Callee, TerminatorKind};
 use receipt::capability::Owner;
 use receipt::digest::Digest;
 use receipt::keys::Pin;
@@ -271,4 +272,57 @@ fn check_executable_entry_and_allocator_shims_verify() {
 #[test]
 fn executable_entry_and_allocator_shims_verify() {
     check_executable_entry_and_allocator_shims_verify();
+}
+
+fn check_atomic_seqcst_intrinsic_projection() {
+    let source = r"
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        #[unsafe(no_mangle)]
+        pub fn load_atomic(value: &AtomicU64) -> u64 {
+            value.load(Ordering::SeqCst)
+        }
+
+        #[unsafe(no_mangle)]
+        pub fn store_atomic(value: &AtomicU64, next: u64) {
+            value.store(next, Ordering::SeqCst)
+        }
+    ";
+    let projected =
+        compile_and_project(source, &["-Copt-level=3"]).expect("atomic projection succeeds");
+    let mut found = Vec::new();
+    for item in &projected {
+        let BodyKind::Function(code) = &item.body.kind else {
+            continue;
+        };
+        for block in &code.blocks {
+            if let TerminatorKind::Call {
+                callee:
+                    Callee::Intrinsic {
+                        name, const_args, ..
+                    },
+                ..
+            } = &block.terminator.kind
+            {
+                found.push((name.as_str(), const_args.as_slice()));
+            }
+        }
+    }
+    assert!(
+        found
+            .iter()
+            .any(|(name, args)| *name == "atomic_load" && *args == [4, 0]),
+        "SeqCst atomic load is not projected with exact ordering constants: {found:?}"
+    );
+    assert!(
+        found
+            .iter()
+            .any(|(name, args)| *name == "atomic_store" && *args == [4, 0]),
+        "SeqCst atomic store is not projected with exact ordering constants: {found:?}"
+    );
+}
+
+#[test]
+fn atomic_seqcst_intrinsic_projection() {
+    check_atomic_seqcst_intrinsic_projection();
 }
