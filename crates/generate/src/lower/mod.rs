@@ -350,6 +350,22 @@ impl Lowerer<'_> {
     }
 }
 
+/// Allocates temporary memory with its required alignment, padding over-aligned
+/// storage and aligning its runtime address when Cranelift's slot alignment limit is too low.
+fn temporary_memory_address(lowerer: &mut Lowerer<'_>, size: u64, align: u64) -> Lowered<Value> {
+    if !align.is_power_of_two() {
+        return Err(unsupported());
+    }
+    if align <= 16 {
+        let slot = create_stack_slot(&mut lowerer.builder, size, align)?;
+        return Ok(lowerer.stack_slot_addr(slot));
+    }
+    let padded_size = size.checked_add(align - 1).ok_or_else(unsupported)?;
+    let slot = create_stack_slot(&mut lowerer.builder, padded_size, 16)?;
+    let raw = lowerer.stack_slot_addr(slot);
+    align_runtime_address(lowerer, raw, align)
+}
+
 fn align_runtime_address(lowerer: &mut Lowerer<'_>, raw: Value, align: u64) -> Lowered<Value> {
     if !align.is_power_of_two() {
         return Err(unsupported());
