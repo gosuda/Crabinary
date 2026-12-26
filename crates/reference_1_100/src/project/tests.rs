@@ -12,7 +12,7 @@ use rustc_middle::ty::TyCtxt;
 use rustc_session::config::Input;
 use rustc_span::FileName;
 
-use super::{ProjectionError, project_unit};
+use super::{ProjectionError, project_unit, synthesize_allocator_shims, synthesize_entry_shim};
 use crate::detect::{SessionOptions, required_capabilities};
 
 const VIRTUAL_PATH: &str = "virtual_b5_input.rs";
@@ -32,9 +32,18 @@ impl Callbacks for ProjectionProbe {
     }
 
     fn after_analysis(&mut self, _compiler: &Compiler, tcx: TyCtxt<'_>) -> Compilation {
-        self.result = Some(project_unit(tcx, &self.pin));
+        self.result = Some(project_all_items(tcx, &self.pin));
         Compilation::Stop
     }
+}
+
+fn project_all_items(tcx: TyCtxt<'_>, pin: &Pin) -> Result<Vec<RawInstance>, ProjectionError> {
+    let mut items = project_unit(tcx, pin)?;
+    if let Some(entry) = synthesize_entry_shim(tcx, pin)? {
+        items.push(entry);
+    }
+    items.extend(synthesize_allocator_shims(tcx, pin)?);
+    Ok(items)
 }
 
 fn test_pin() -> Pin {
@@ -46,14 +55,19 @@ fn compile_and_project(
     extra_flags: &[&str],
 ) -> Result<Vec<RawInstance>, ProjectionError> {
     let sysroot = platform::host::pin_directory();
+    let explicit_crate_type = extra_flags
+        .iter()
+        .any(|flag| flag.starts_with("--crate-type"));
     let mut args = vec![
         "rustc".to_owned(),
         VIRTUAL_PATH.to_owned(),
-        "--crate-type=lib".to_owned(),
         "--edition=2024".to_owned(),
         "--sysroot".to_owned(),
         sysroot.to_string_lossy().into_owned(),
     ];
+    if !explicit_crate_type {
+        args.push("--crate-type=lib".to_owned());
+    }
     for flag in extra_flags {
         args.push((*flag).to_owned());
     }
@@ -62,7 +76,7 @@ fn compile_and_project(
         source: source.to_owned(),
         result: None,
     };
-    rustc_driver::run_compiler(&args, &mut probe);
+    rustc_driver::compiler_entrypoint(&args, &mut probe);
     probe.result.expect("compiler completed analysis")
 }
 
@@ -229,4 +243,30 @@ fn check_inline_asm_reports_inline_asm_capability_error() {
 #[test]
 fn inline_asm_reports_inline_asm_capability_error() {
     check_inline_asm_reports_inline_asm_capability_error();
+}
+
+fn check_executable_entry_and_allocator_shims_verify() {
+    let source = r"
+        fn main() {
+            let v = Box::new(42u64);
+            if *v != 42 {
+                std::process::abort();
+            }
+        }
+    ";
+    let projected = compile_and_project(source, &["--crate-type=bin", "-Cpanic=abort"])
+        .expect("binary projection succeeds");
+    assert!(projected.iter().any(|item| item.body.symbol == "main"));
+    assert!(
+        projected
+            .iter()
+            .any(|item| item.body.symbol.contains("__rust_alloc"))
+    );
+    let (bodies, abis) = verify_all(projected);
+    assert_eq!(bodies.len(), abis.len());
+}
+
+#[test]
+fn executable_entry_and_allocator_shims_verify() {
+    check_executable_entry_and_allocator_shims_verify();
 }

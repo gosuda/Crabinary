@@ -30,7 +30,7 @@ pub(super) fn intern_layout<'tcx>(
     let variants = project_variants(tables, ty, &ty_layout)?;
     tables.layouts[id.0 as usize] = Layout {
         size: ty_layout.size.bytes(),
-        align: ty_layout.align.abi.bytes(),
+        align: ty_layout.align.bytes(),
         repr,
         fields,
         variants,
@@ -166,6 +166,11 @@ fn project_float_scalar(float: Float) -> Result<Scalar, ProjectionError> {
                 "bfloat16 has no B5 scalar representation",
             ));
         }
+        Float::PpcF128 => {
+            return Err(ProjectionError::unknown(
+                "powerpc f128 float has no B5 scalar representation",
+            ));
+        }
     };
     Ok(Scalar::Float { bits })
 }
@@ -276,7 +281,7 @@ fn intern_one_variant<'tcx>(
     let discriminant = discriminant_value(tables, ty, variant_idx);
     tables.layouts[id.0 as usize] = Layout {
         size: sub.size.bytes(),
-        align: sub.align.abi.bytes(),
+        align: sub.align.bytes(),
         repr,
         fields,
         variants: Variants::Single {

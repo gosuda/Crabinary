@@ -8,9 +8,9 @@ use std::path::{Path, PathBuf};
 /// relative `CARGO_HOME` from the current working directory, and otherwise uses
 /// `.cargo` inside the user home directory:
 /// <https://github.com/rust-lang/cargo/blob/75508e48b607ef099c71f8d8dd618afd1841688a/crates/home/src/env.rs#L67-L80>
-/// Pinned Rust 1.100.1 defines the user home as `HOME` or the user database on
+/// Pinned Rust 1.101.0 defines the user home as `HOME` or the user database on
 /// Unix and `USERPROFILE` or `GetUserProfileDirectory` on Windows:
-/// <https://doc.rust-lang.org/1.100.1/std/env/fn.home_dir.html>
+/// <https://doc.rust-lang.org/1.101.0/std/env/fn.home_dir.html>
 ///
 /// # Errors
 ///
