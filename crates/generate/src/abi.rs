@@ -61,9 +61,6 @@ pub(crate) fn lower(
     let sysv_x86_64 = triple.architecture == Architecture::X86_64 && conv == CallConv::SystemV;
     let (ret, returns) = register(&record.ret, layouts, RegisterRole::Return)?;
     let indirect_return = matches!(ret, Passing::Indirect { .. });
-    let mut integer_slots = u32::from(indirect_return && sysv_x86_64);
-    let mut float_slots = 0u32;
-    let mut spilled_wide_boundary = false;
     if indirect_return {
         let hidden = returns.first().copied().ok_or_else(unsupported)?;
         signature.params.push(hidden);
@@ -71,17 +68,15 @@ pub(crate) fn lower(
         signature.returns.extend(returns);
     }
     let (integer_capacity, float_capacity) = argument_capacities(triple);
-    let args = lower_arguments(
-        record,
-        layouts,
-        &mut signature,
-        &mut integer_slots,
-        &mut float_slots,
+    let mut register_state = ArgumentRegisterState {
+        integer_slots: u32::from(indirect_return && sysv_x86_64),
+        float_slots: 0,
         integer_capacity,
         float_capacity,
         sysv_x86_64,
-        &mut spilled_wide_boundary,
-    )?;
+        spilled_wide_boundary: false,
+    };
+    let args = lower_arguments(record, layouts, &mut signature, &mut register_state)?;
     Ok(CallSignature {
         signature,
         args,
@@ -102,28 +97,32 @@ fn argument_capacities(triple: &Triple) -> (u32, u32) {
     )
 }
 
+struct ArgumentRegisterState {
+    integer_slots: u32,
+    float_slots: u32,
+    integer_capacity: u32,
+    float_capacity: u32,
+    sysv_x86_64: bool,
+    spilled_wide_boundary: bool,
+}
+
 fn lower_arguments(
     record: &AbiRecord,
     layouts: &LayoutTable,
     signature: &mut Signature,
-    integer_slots: &mut u32,
-    float_slots: &mut u32,
-    integer_capacity: u32,
-    float_capacity: u32,
-    sysv_x86_64: bool,
-    spilled_wide_boundary: &mut bool,
+    state: &mut ArgumentRegisterState,
 ) -> Lowered<Vec<Passing>> {
     let mut args = Vec::with_capacity(record.args.len());
     for arg in &record.args {
         let (passing, params) = register(arg, layouts, RegisterRole::Argument)?;
         if registers::wide_integer_boundary(
             passing,
-            integer_slots,
-            float_slots,
-            integer_capacity,
-            float_capacity,
-            sysv_x86_64,
-            spilled_wide_boundary,
+            &mut state.integer_slots,
+            &mut state.float_slots,
+            state.integer_capacity,
+            state.float_capacity,
+            state.sysv_x86_64,
+            &mut state.spilled_wide_boundary,
         ) {
             return Err(unsupported());
         }
