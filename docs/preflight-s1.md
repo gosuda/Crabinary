@@ -339,6 +339,10 @@ Two empty metadata outputs. `crab check --message-format=json` on `crates/gate/c
 
 Bench under Cargo. `crab bench --no-run` exits 0 on the receipt-lookup fixture and the bench receipt records `test: true`. The argument-list clause of the case cannot be observed yet: a unit receipt holds no argument list and the role exposes no trace of it, so the oracle has nothing to compare. Recording the argument list on the unit receipt would close it and would also serve the Restart capture; it changes the receipt schema, which `gate`, the coordinator and the store read, so it needs an owner decision.
 
+Quickstart. `target/debug/gate docs --quickstart crates/gate/cases/quickstart` exits 0: each extracted command runs, and the final outcome equals pinned `cargo test` on the same project. The same command on an empty directory also exits 0, because both sides fail equally, which is what the case asks for. The elapsed time and host class belong in `crates/gate/measurements/s1.toml`, which the CI host class still gates.
+
+Cases with nothing to exercise. `crates/crabinary/grants.json` is `{"rows":[]}`, so every unit runs `ReferenceCode`. After a cold and then a warm `crab build` of `crates/gate/cases/policy/`, both exit 0 and the store holds only `adapter/`, `locks/` and `restart/`, with no unit record. Warm equals clean, Changed grant between requests, Revoked grant between requests, Damaged unit receipt, Compiler wrapper, Restart, Crash restart and `receipt_accounting` have no product record to read until the promoting `gate run` writes the grant rows, which is the first item of Current S1 state.
+
 ## Current S1 state
 
 Three items block the S1 exit, and none is a lowering gap.
