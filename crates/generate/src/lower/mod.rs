@@ -17,6 +17,7 @@ mod debug;
 mod debug_emit;
 mod discriminant;
 mod index;
+mod intrinsic;
 mod locals;
 mod memory;
 mod params;

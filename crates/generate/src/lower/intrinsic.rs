@@ -1,0 +1,138 @@
+//! Exact bounded intrinsic lowerings.
+
+use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Type, types};
+use instance::layout::{LayoutId, Repr, Scalar};
+use instance::mir::{BlockId, Operand, Place};
+use instance::terminator::{Callee, UnwindAction};
+use receipt::capability::{Capability, capability_for_generate_construct};
+
+use super::terminator::CallSite;
+use super::{Lowered, Lowerer, place, scalar_value_type, unsupported};
+
+fn atomic() -> Capability {
+    capability_for_generate_construct("atomic")
+}
+
+pub(super) fn call(
+    lowerer: &mut Lowerer<'_>,
+    callee: &Callee,
+    unwind: UnwindAction,
+    site: &CallSite<'_>,
+) -> Lowered<()> {
+    let Callee::Intrinsic {
+        name,
+        type_args,
+        const_args,
+    } = callee
+    else {
+        return Err(unsupported());
+    };
+    if !name.starts_with("atomic_") {
+        return Err(unsupported());
+    }
+    if unwind != UnwindAction::Unreachable {
+        return Err(capability_for_generate_construct("unwind"));
+    }
+    match name.as_str() {
+        "atomic_load" => atomic_load(
+            lowerer,
+            type_args,
+            const_args,
+            site.args,
+            site.destination,
+            site.target,
+        ),
+        "atomic_store" => atomic_store(lowerer, type_args, const_args, site.args, site.target),
+        _ => Err(atomic()),
+    }
+}
+
+fn exact_seqcst(const_args: &[u128]) -> bool {
+    const_args == [4, 0]
+}
+
+fn atomic_type(lowerer: &Lowerer<'_>, type_args: &[LayoutId]) -> Lowered<(Type, LayoutId)> {
+    let [layout_id] = type_args else {
+        return Err(atomic());
+    };
+    let layout = lowerer.layout_of(*layout_id)?;
+    let Repr::Scalar(scalar) = layout.repr else {
+        return Err(atomic());
+    };
+    match scalar {
+        Scalar::Int { bits: 8..=64, .. } => scalar_value_type(scalar).map(|ty| (ty, *layout_id)),
+        Scalar::Pointer => Ok((types::I64, *layout_id)),
+        Scalar::Int { .. } | Scalar::Float { .. } => Err(atomic()),
+    }
+}
+
+fn atomic_address_value(
+    lowerer: &mut Lowerer<'_>,
+    type_args: &[LayoutId],
+    const_args: &[u128],
+    args: &[Operand],
+    value_count: usize,
+) -> Lowered<(Type, LayoutId, cranelift_codegen::ir::Value)> {
+    if !exact_seqcst(const_args) || args.len() != value_count {
+        return Err(atomic());
+    }
+    let (ty, type_layout) = atomic_type(lowerer, type_args)?;
+    let address_layout = lowerer.operand_layout(&args[0])?;
+    if !matches!(
+        lowerer.layout_of(address_layout)?.repr,
+        Repr::Scalar(Scalar::Pointer)
+    ) {
+        return Err(atomic());
+    }
+    let address = lowerer.typed_operand(&args[0], types::I64)?;
+    Ok((ty, type_layout, address))
+}
+
+fn atomic_load(
+    lowerer: &mut Lowerer<'_>,
+    type_args: &[LayoutId],
+    const_args: &[u128],
+    args: &[Operand],
+    destination: &Place,
+    target: Option<BlockId>,
+) -> Lowered<()> {
+    let target = target.ok_or_else(atomic)?;
+    let (ty, type_layout, address) = atomic_address_value(lowerer, type_args, const_args, args, 1)?;
+    if !lowerer
+        .body
+        .layouts
+        .compatible(type_layout, lowerer.place_layout(destination)?)
+    {
+        return Err(atomic());
+    }
+    let value = lowerer
+        .builder
+        .ins()
+        .atomic_load(ty, MemFlagsData::new(), address);
+    place::write_scalar_place(lowerer, destination, value)?;
+    lowerer.goto(target)
+}
+
+fn atomic_store(
+    lowerer: &mut Lowerer<'_>,
+    type_args: &[LayoutId],
+    const_args: &[u128],
+    args: &[Operand],
+    target: Option<BlockId>,
+) -> Lowered<()> {
+    let target = target.ok_or_else(atomic)?;
+    let (ty, type_layout, address) = atomic_address_value(lowerer, type_args, const_args, args, 2)?;
+    if !lowerer
+        .body
+        .layouts
+        .compatible(type_layout, lowerer.operand_layout(&args[1])?)
+    {
+        return Err(atomic());
+    }
+    let value = lowerer.typed_operand(&args[1], ty)?;
+    lowerer
+        .builder
+        .ins()
+        .atomic_store(MemFlagsData::new(), value, address);
+    lowerer.goto(target)
+}
