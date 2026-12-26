@@ -75,15 +75,9 @@ fn write_replacement(path: &Path, bytes: &[u8]) -> Result<(), LoadError> {
         .parent()
         .ok_or_else(|| LoadError::StoreWriteFailed(path.into()))?;
     fs::create_dir_all(parent).map_err(|_| LoadError::StoreWriteFailed(parent.into()))?;
-    let temp = parent.join(format!(
-        ".{}.{}.tmp",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("adapter"),
-        platform::process::current_process_id()
-    ));
+    let (temp, mut file) =
+        create_temporary(parent).map_err(|_| LoadError::StoreWriteFailed(path.into()))?;
     let result = (|| -> std::io::Result<()> {
-        let mut file = File::create_new(&temp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
         drop(file);
@@ -97,6 +91,19 @@ fn write_replacement(path: &Path, bytes: &[u8]) -> Result<(), LoadError> {
         }
     }
     Ok(())
+}
+
+fn create_temporary(parent: &Path) -> std::io::Result<(PathBuf, File)> {
+    let pid = platform::process::current_process_id();
+    for sequence in 0..64 {
+        let path = parent.join(format!(".adapter-{pid}-{sequence}.tmp"));
+        match File::create_new(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
 }
 
 pub(super) fn read_file(path: &Path) -> std::io::Result<(File, Vec<u8>)> {
