@@ -141,6 +141,9 @@ fn flatten_prefix(
 ) -> Lowered<u64> {
     let mut cursor = 0u64;
     for reg in &cast.prefix {
+        if reg.kind == RegKind::Integer && !reg.size.is_power_of_two() {
+            return Err(unsupported());
+        }
         cursor = aligned_cast_offset(cursor, reg)?;
         push_cast_piece(pieces, count, *reg, cursor)?;
         cursor = cursor.checked_add(reg.size).ok_or_else(unsupported)?;
