@@ -2,7 +2,7 @@
 
 use instance::mir::{BlockId, SourceLoc, Statement};
 use instance::terminator::{SwitchCase, Terminator, TerminatorKind, UnwindAction};
-use rustc_hir::attrs::lang_items::LangItem;
+use rustc_attr_ir::lang_items::LangItem;
 use rustc_middle::mir;
 use rustc_middle::ty::Instance;
 
@@ -31,7 +31,9 @@ fn try_lower_jump_terminator<'tcx>(
     term: &mir::Terminator<'tcx>,
 ) -> Result<Option<TerminatorKind>, ProjectionError> {
     match &term.kind {
-        mir::TerminatorKind::Goto { target } => Ok(Some(TerminatorKind::Goto(block_id(*target)))),
+        mir::TerminatorKind::Goto { target, .. } => {
+            Ok(Some(TerminatorKind::Goto(block_id(*target))))
+        }
         mir::TerminatorKind::SwitchInt { discr, targets } => {
             lower_switch(cx, discr, targets).map(Some)
         }

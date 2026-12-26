@@ -14,12 +14,16 @@ name = "crab"
 path = "src/main.rs"
 
 [dependencies]
-receipt = { path = "../receipt" }
+generate = { path = "../generate" }
+instance = { path = "../instance" }
 platform = { path = "../platform" }
+receipt = { path = "../receipt" }
+serde = { version = "1.0.230", features = ["derive"] }
+store = { path = "../store" }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2.192"
 
 [build-dependencies]
-receipt = { path = "../receipt" }
 platform = { path = "../platform" }
+receipt = { path = "../receipt" }

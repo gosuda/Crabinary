@@ -119,7 +119,7 @@ fn check_a_matrix_target_without_standard_library_is_refused_before_cargo_starts
 {
     let cwd = empty_directory("missing-target-std")?;
     let rustup = cwd.join("rustup");
-    fs::create_dir_all(rustup.join("toolchains/1.100.1-x86_64-unknown-linux-gnu/lib/rustlib"))?;
+    fs::create_dir_all(rustup.join("toolchains/1.101.0-x86_64-unknown-linux-gnu/lib/rustlib"))?;
     let marker = cwd.join("cargo-started");
     let cargo = fake_cargo(&cwd, "TARGET_STD_MARKER")?;
 
@@ -155,7 +155,7 @@ fn check_a_matrix_target_with_standard_library_reaches_cargo() -> io::Result<()>
     let cwd = empty_directory("present-target-std")?;
     let rustup = cwd.join("rustup");
     let library = rustup.join(
-        "toolchains/1.100.1-x86_64-unknown-linux-gnu/lib/rustlib/aarch64-unknown-linux-gnu/lib",
+        "toolchains/1.101.0-x86_64-unknown-linux-gnu/lib/rustlib/aarch64-unknown-linux-gnu/lib",
     );
     fs::create_dir_all(&library)?;
     fs::write(library.join("libstd-readiness.rlib"), b"std")?;
@@ -309,7 +309,7 @@ fn check_the_receipt_pin_is_the_digest_of_the_pinned_rustc_version() -> io::Resu
         )
         .join(".rustup"),
     };
-    let rustc = rustup.join("toolchains/1.100.1-x86_64-unknown-linux-gnu/bin/rustc");
+    let rustc = rustup.join("toolchains/1.101.0-x86_64-unknown-linux-gnu/bin/rustc");
     let version = Command::new(rustc).arg("-vV").output()?.stdout;
 
     let output = crab(&["repl"], &empty_directory("pin")?)?;

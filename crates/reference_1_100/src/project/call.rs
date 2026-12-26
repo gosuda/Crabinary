@@ -7,7 +7,6 @@ use instance::mir::{
 use instance::terminator::{Callee, TerminatorKind};
 use rustc_abi::{BackendRepr, ExternAbi};
 use rustc_middle::mir;
-use rustc_middle::ty::consts::ConstExt;
 use rustc_middle::ty::{self, GenericArgKind, Instance, InstanceKind, Ty};
 use rustc_span::Spanned;
 
