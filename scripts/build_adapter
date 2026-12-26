@@ -12,12 +12,29 @@ RUSTC_BOOTSTRAP=reference_1_100 CARGO_TARGET_DIR="$PWD/target/adapter-target" ca
 cargo --offline fmt --check -p reference_1_100
 
 mkdir -p target/adapter
-cp target/adapter-target/debug/libreference_1_100.so target/adapter/reference_1_100.so
-symbols=$(nm -D --defined-only --extern-only target/adapter/reference_1_100.so | awk '{print $3}')
-if [ "$symbols" != "crabinary_adapter_v1" ]; then
+case $(uname -s) in
+    Darwin)
+        extension=dylib
+        expected=_crabinary_adapter_v1
+        set -- nm -gUj
+        ;;
+    *)
+        extension=so
+        expected=crabinary_adapter_v1
+        set -- nm -D --defined-only --extern-only --format=just-symbols
+        ;;
+esac
+adapter="target/adapter/reference_1_100.$extension"
+cp "target/adapter-target/debug/libreference_1_100.$extension" "$adapter"
+symbols=$("$@" "$adapter")
+if [ "$symbols" != "$expected" ]; then
     echo "adapter export check failed: $symbols" >&2
     exit 1
 fi
-digest=$(sha256sum target/adapter/reference_1_100.so | cut -d' ' -f1)
-printf '%s\n' "$digest" > target/adapter/reference_1_100.so.sha256
-printf 'adapter %s %s\n' "$digest" "$PWD/target/adapter/reference_1_100.so"
+case $extension in
+    dylib) checksum=$(shasum -a 256 "$adapter") ;;
+    *) checksum=$(sha256sum "$adapter") ;;
+esac
+digest=${checksum%% *}
+printf '%s\n' "$digest" > "$adapter.sha256"
+printf 'adapter %s %s\n' "$digest" "$PWD/$adapter"

@@ -6,10 +6,11 @@ use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
-const TOOLCHAIN: &str = "toolchains/1.101.0-x86_64-unknown-linux-gnu";
+use platform::artifact::{DYNAMIC_LIBRARY_EXTENSION, OBJECT_INSPECTOR};
+use platform::host::{HOST_TRIPLE, pin_in};
+
 const MANIFEST: &str = "lib/rustlib/multirust-channel-manifest.toml";
 const COMPONENTS: &str = "lib/rustlib/components";
-const TARGET: &str = "lib/rustlib/x86_64-unknown-linux-gnu";
 
 fn real_pin() -> io::Result<PathBuf> {
     let rustup = match std::env::var_os("RUSTUP_HOME") {
@@ -18,7 +19,7 @@ fn real_pin() -> io::Result<PathBuf> {
             .map(|home| PathBuf::from(home).join(".rustup"))
             .ok_or_else(|| io::Error::other("HOME is unset"))?,
     };
-    Ok(rustup.join(TOOLCHAIN))
+    Ok(pin_in(rustup))
 }
 
 fn is_named(path: &Path, prefix: &str, suffix: &str) -> bool {
@@ -63,9 +64,17 @@ impl Fixture {
         let real = real_pin()?;
         let files = [
             real.join("bin/rustc"),
-            matching(&real.join("lib"), "librustc_driver-", ".so")?,
-            matching(&real.join(TARGET).join("lib"), "libstd-", ".rlib")?,
-            real.join(TARGET).join("bin/rust-lld"),
+            matching(
+                &real.join("lib"),
+                "librustc_driver-",
+                DYNAMIC_LIBRARY_EXTENSION,
+            )?,
+            matching(
+                &platform::artifact::target_dir(&real, HOST_TRIPLE).join("lib"),
+                "libstd-",
+                ".rlib",
+            )?,
+            platform::artifact::target_dir(&real, HOST_TRIPLE).join("bin/rust-lld"),
             real.join(MANIFEST),
             real.join(COMPONENTS),
         ];
@@ -81,7 +90,7 @@ impl Fixture {
     fn link_tools(&self) -> io::Result<()> {
         fs::create_dir_all(self.tools())?;
         let path = std::env::var_os("PATH").unwrap_or_default();
-        for tool in ["cc", "readelf", "timeout"] {
+        for tool in ["cc", OBJECT_INSPECTOR, "timeout"] {
             let found = std::env::split_paths(&path)
                 .map(|directory| directory.join(tool))
                 .find(|candidate| candidate.is_file())
@@ -93,7 +102,7 @@ impl Fixture {
     }
 
     fn pin(&self) -> PathBuf {
-        self.root.join(".rustup").join(TOOLCHAIN)
+        pin_in(self.root.join(".rustup"))
     }
 
     fn tools(&self) -> PathBuf {
@@ -155,7 +164,7 @@ fn assert_healthy(output: &Output) {
     let (items, versions) = lines.split_at(lines.len() - 3);
     assert_eq!(items.len(), 15, "{stdout}");
     assert!(items.iter().all(|line| line.ends_with(": ok")), "{stdout}");
-    for (line, tool) in versions.iter().zip(["timeout", "readelf", "jq"]) {
+    for (line, tool) in versions.iter().zip(["timeout", OBJECT_INSPECTOR, "jq"]) {
         assert!(line.starts_with(&format!("{tool} version: ")), "{stdout}");
     }
     let receipt = after_embedded(&stderr);
@@ -233,7 +242,7 @@ fn a_removed_driver_is_missing() -> io::Result<()> {
 
 fn check_a_removed_standard_library_is_missing() -> io::Result<()> {
     let fixture = Fixture::new("std")?;
-    fixture.remove_pin_file(&format!("{TARGET}/lib"), "libstd-")?;
+    fixture.remove_pin_file(&format!("lib/rustlib/{HOST_TRIPLE}/lib"), "libstd-")?;
     assert_finding(&fixture.doctor()?, &["std: missing"]);
     Ok(())
 }
@@ -245,7 +254,7 @@ fn a_removed_standard_library_is_missing() -> io::Result<()> {
 
 fn check_a_removed_linker_is_missing() -> io::Result<()> {
     let fixture = Fixture::new("linker")?;
-    fixture.remove_pin_file(&format!("{TARGET}/bin"), "rust-lld")?;
+    fixture.remove_pin_file(&format!("lib/rustlib/{HOST_TRIPLE}/bin"), "rust-lld")?;
     assert_finding(&fixture.doctor()?, &["rust-lld: missing"]);
     Ok(())
 }
@@ -267,17 +276,20 @@ fn a_path_without_cc_is_a_finding() -> io::Result<()> {
     check_a_path_without_cc_is_a_finding()
 }
 
-fn check_a_path_without_readelf_fails_the_item_and_the_version() -> io::Result<()> {
-    let fixture = Fixture::new("readelf")?;
-    fs::remove_file(fixture.tools().join("readelf"))?;
+fn check_a_path_without_object_inspector_fails_the_item_and_the_version() -> io::Result<()> {
+    let fixture = Fixture::new(OBJECT_INSPECTOR)?;
+    fs::remove_file(fixture.tools().join(OBJECT_INSPECTOR))?;
     assert_finding(
         &fixture.doctor()?,
-        &["readelf: missing", "readelf version: missing"],
+        &[
+            &format!("{OBJECT_INSPECTOR}: missing"),
+            &format!("{OBJECT_INSPECTOR} version: missing"),
+        ],
     );
     Ok(())
 }
 
 #[test]
-fn a_path_without_readelf_fails_the_item_and_the_version() -> io::Result<()> {
-    check_a_path_without_readelf_fails_the_item_and_the_version()
+fn a_path_without_object_inspector_fails_the_item_and_the_version() -> io::Result<()> {
+    check_a_path_without_object_inspector_fails_the_item_and_the_version()
 }
