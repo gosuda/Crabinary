@@ -122,11 +122,15 @@ impl<'a> Checker<'a> {
             });
         }
         self.types.expect(dst_pointee, src_pointee)?;
+        self.check_copy_count(count_id, src_bytes)
+    }
+
+    fn check_copy_count(&self, count_id: LayoutId, ptr_bytes: u64) -> Result<(), VerifyError> {
         let count_layout = layout(&self.types.body.layouts, count_id)?;
         let fits = matches!(
             count_layout.repr,
             Repr::Scalar(Scalar::Int { bits, signed: false })
-                if u64::from(bits) == src_bytes.saturating_mul(8)
+                if u64::from(bits) == ptr_bytes.saturating_mul(8)
         );
         if fits {
             Ok(())
