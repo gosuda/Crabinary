@@ -157,6 +157,57 @@ fn check_vector_piece_register_pressure_is_fail_closed() {
     }
 }
 
+fn check_aarch64_single_vector_consumes_a_vector_register() {
+    let scalar = ArgAbi {
+        layout: LayoutId(2),
+        mode: PassMode::Direct(Extension::None),
+    };
+    let vector = ArgAbi {
+        layout: LayoutId(0),
+        mode: vector_mode(16),
+    };
+    let float_pair = ArgAbi {
+        layout: LayoutId(0),
+        mode: cast_mode(CastTarget {
+            prefix: Vec::new(),
+            rest_offset: None,
+            rest: Reg {
+                kind: RegKind::Float,
+                size: 8,
+            },
+            rest_size: 16,
+            rest_consecutive: false,
+        }),
+    };
+    let mut layouts = partial_layouts(16);
+    layouts.0.push(single(
+        8,
+        8,
+        Repr::Scalar(Scalar::Float { bits: 64 }),
+        Fields::Primitive,
+    ));
+    for (float_count, expect_error) in [(5, false), (6, true)] {
+        let mut abi = partial_abi(vector_mode(16));
+        abi.ret = scalar.clone();
+        abi.args = (0..float_count)
+            .map(|_| scalar.clone())
+            .chain([vector.clone(), float_pair.clone()])
+            .collect();
+        abi.fixed_count = float_count + 2;
+        let result = crate::abi::lower(
+            &abi,
+            &layouts,
+            CallConv::SystemV,
+            &AARCH64_LINUX.parse().expect("the AArch64 triple parses"),
+        );
+        assert_eq!(
+            result.is_err(),
+            expect_error,
+            "AArch64 vector pressure shape {float_count} has the wrong outcome"
+        );
+    }
+}
+
 #[test]
 fn exact_vector_piece_uses_a_128_bit_vector() {
     check_exact_vector_piece_uses_a_128_bit_vector();
@@ -180,4 +231,9 @@ fn vector_prefixes_and_explicit_offsets_are_typed_refusals() {
 #[test]
 fn vector_piece_register_pressure_is_fail_closed() {
     check_vector_piece_register_pressure_is_fail_closed();
+}
+
+#[test]
+fn aarch64_single_vector_consumes_a_vector_register() {
+    check_aarch64_single_vector_consumes_a_vector_register();
 }
