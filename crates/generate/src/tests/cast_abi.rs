@@ -349,6 +349,18 @@ fn check_unsupported_cast_boundaries_are_typed_refusals() {
         );
         assert!(result.is_err(), "cast boundary {size}/{align} lowers");
     }
+    let mut abi = cast_abi(16);
+    abi.args[0].mode = PassMode::Cast {
+        pad_i32: false,
+        cast: uniform_cast(RegKind::Float, 8, 72),
+    };
+    let result = crate::abi::lower(
+        &abi,
+        &boundary_layouts(72, 8),
+        CallConv::SystemV,
+        &AARCH64_LINUX.parse().expect("the AArch64 triple parses"),
+    );
+    assert!(result.is_err(), "the scoped cast piece limit lowers");
 }
 #[test]
 fn cast_signature_uses_two_machine_words_in_order() {
