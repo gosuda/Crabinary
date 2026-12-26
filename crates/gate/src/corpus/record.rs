@@ -39,13 +39,17 @@ impl Invocation {
     }
 }
 
-/// Writes the executable `content` to `path` through a child process, so that
-/// no thread of this process holds a write descriptor of the file when another
-/// thread starts it.
+/// Writes the executable `content` to a temporary sibling of `path` and renames
+/// it into place. A child process writes, so that no thread of this process
+/// holds a write descriptor of the file when another thread starts it.
 pub(crate) fn write_script(path: &Path, content: &str) -> Result<(), Failure> {
     let mut command = Command::new("sh");
     command
-        .args(["-c", "cat >\"$1\" && chmod 700 \"$1\"", "sh"])
+        .args([
+            "-c",
+            "cat >\"$1.tmp\" && chmod 700 \"$1.tmp\" && mv \"$1.tmp\" \"$1\"",
+            "sh",
+        ])
         .arg(path);
     let output = run(&mut command, Some(content.as_bytes()))?;
     if !output.status.success() {
