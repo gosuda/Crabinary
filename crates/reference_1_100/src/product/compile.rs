@@ -16,7 +16,7 @@ use rustc_session::config::{DebugInfo, OptLevel};
 use rustc_target::spec::PanicStrategy;
 
 use super::PreparedUnit;
-use super::io::{encoded_output_paths, session_sources};
+use super::io::{encoded_created_output_paths, encoded_output_paths, session_sources};
 use crate::detect::{SessionOptions, required_capabilities};
 use crate::entry::{CallbackReply, HostCallbacks};
 use crate::project::{
@@ -64,6 +64,49 @@ pub fn compile_product_unit(
         regular_objects,
         allocator_object,
     })
+}
+
+/// Checks required unit capabilities for a forced `ReferenceCode` launch (D51).
+///
+/// # Errors
+///
+/// Returns `Err(ProductAbort)` when any required capability is absent from the active authority view.
+pub fn verify_reference_unit_grants(
+    tcx: TyCtxt<'_>,
+    host: HostCallbacks,
+    args: &[String],
+) -> Result<(), ProductAbort> {
+    let placeholder_pin = Pin::new(Digest::of(b"adapter-placeholder"));
+    let (regular_raw, alloc_raw) = match collect_raw_items(tcx, &placeholder_pin) {
+        Ok(pair) => pair,
+        Err(error) => return verify_single_capability(tcx, host, error.capability()),
+    };
+    let options = gen_options(tcx.sess);
+    let mut bodies = Vec::with_capacity(regular_raw.len() + alloc_raw.len());
+    let mut abis = Vec::with_capacity(regular_raw.len() + alloc_raw.len());
+    verify_batch(host, regular_raw, options, &mut bodies, &mut abis)?;
+    verify_batch(host, alloc_raw, options, &mut bodies, &mut abis)?;
+    check_unit_grants(tcx, host, args, &bodies, &abis).map(drop)
+}
+
+fn verify_single_capability(
+    tcx: TyCtxt<'_>,
+    host: HostCallbacks,
+    capability: &Capability,
+) -> Result<(), ProductAbort> {
+    let req = VerifyRequest::UnitCapabilities {
+        capabilities: vec![String::from(capability.clone())],
+        outputs: encoded_output_paths(tcx),
+        created_outputs: encoded_created_output_paths(tcx),
+    };
+    match host.verify(&req.encode_bytes()) {
+        CallbackReply::Ok(_) => Ok(()),
+        CallbackReply::Refuse(missed) => {
+            report_refused_capability(tcx, host, &missed);
+            Err(ProductAbort)
+        }
+        CallbackReply::Error => Err(ProductAbort),
+    }
 }
 
 fn collect_raw_items(
@@ -146,6 +189,7 @@ fn check_unit_grants(
     let req = VerifyRequest::UnitCapabilities {
         capabilities: required.iter().cloned().map(String::from).collect(),
         outputs: encoded_output_paths(tcx),
+        created_outputs: encoded_created_output_paths(tcx),
     };
     match host.verify(&req.encode_bytes()) {
         CallbackReply::Ok(_) => Ok(required),
@@ -279,6 +323,7 @@ fn send_miss(tcx: TyCtxt<'_>, host: HostCallbacks, capability: &Capability) {
     let req = ReportMissRequest {
         capability: String::from(capability.clone()),
         sources: session_sources(tcx.sess),
+        created_outputs: encoded_created_output_paths(tcx),
     };
     let _ = host.report_miss(&req.encode_bytes());
 }

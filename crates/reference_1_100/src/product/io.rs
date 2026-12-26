@@ -28,6 +28,7 @@ pub fn register_unit_outputs_only(
     let req = VerifyRequest::UnitCapabilities {
         capabilities: Vec::new(),
         outputs: encoded_output_paths(tcx),
+        created_outputs: encoded_created_output_paths(tcx),
     };
     match host.verify(&req.encode_bytes()) {
         CallbackReply::Ok(_) => Ok(()),
@@ -35,9 +36,9 @@ pub fn register_unit_outputs_only(
     }
 }
 
-/// Removes any early `--emit=dep-info` file written before `after_analysis` aborted the unit.
+/// Removes only attempt-owned files written before `after_analysis` aborted the unit.
 pub fn remove_aborted_outputs(tcx: TyCtxt<'_>) {
-    for path in unit_output_paths(tcx) {
+    for path in aborted_output_paths(tcx) {
         let _ = fs::remove_file(path);
     }
 }
@@ -95,6 +96,27 @@ pub(super) fn encoded_output_paths(tcx: TyCtxt<'_>) -> Vec<Vec<u8>> {
         .iter()
         .map(|path| platform::fs::encode_path(path))
         .collect()
+}
+
+pub(super) fn encoded_created_output_paths(tcx: TyCtxt<'_>) -> Vec<Vec<u8>> {
+    aborted_output_paths(tcx)
+        .iter()
+        .map(|path| platform::fs::encode_path(path))
+        .collect()
+}
+
+fn aborted_output_paths(tcx: TyCtxt<'_>) -> Vec<PathBuf> {
+    let outputs = tcx.output_filenames(());
+    let mut set = BTreeSet::new();
+    for (&kind, explicit) in outputs.outputs.iter() {
+        if kind == OutputType::DepInfo {
+            let candidate = explicit
+                .clone()
+                .unwrap_or_else(|| outputs.path(OutputType::DepInfo));
+            insert_real_path(candidate, &mut set);
+        }
+    }
+    set.into_iter().collect()
 }
 
 fn unit_output_paths(tcx: TyCtxt<'_>) -> Vec<PathBuf> {

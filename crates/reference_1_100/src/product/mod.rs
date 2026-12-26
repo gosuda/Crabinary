@@ -12,19 +12,17 @@ use rustc_codegen_ssa::back::archive::ArArchiveBuilderBuilder;
 use rustc_codegen_ssa::back::link::link_binary;
 use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_codegen_ssa::{CompiledModule, CompiledModules, CrateInfo, ModuleKind, TargetConfig};
-use rustc_data_structures::unord::UnordSet;
 use rustc_hir::def_id::LOCAL_CRATE;
 use rustc_metadata::EncodedMetadata;
 use rustc_middle::dep_graph::WorkProductMap;
 use rustc_middle::ty::TyCtxt;
 use rustc_session::config::{OutputFilenames, OutputType};
 use rustc_session::{CodegenBackendInit, EarlySession, IncrCompSession, Session};
-use rustc_span::{Symbol, sym};
-use rustc_target::spec::{Arch, CfgAbi, Env, Os};
+use rustc_span::sym;
 
 use crate::entry::HostCallbacks;
 
-pub use self::compile::{ProductAbort, compile_product_unit};
+pub use self::compile::{ProductAbort, compile_product_unit, verify_reference_unit_grants};
 pub use self::io::{register_unit_outputs_only, remove_aborted_outputs};
 
 /// Generated relocatable object byte blobs prepared for linking.
@@ -42,20 +40,23 @@ struct ProductOngoing {
 
 /// The product code generation backend installed when `BackendKind::Product` runs.
 pub struct ProductCodegenBackend {
+    reference: Box<dyn CodegenBackend>,
     host: Option<HostCallbacks>,
     args: Vec<String>,
     prepared: SharedPrepared,
 }
 
 impl ProductCodegenBackend {
-    /// Creates a product backend sharing `prepared` with [`crate::backend::AdapterCallbacks`].
+    /// Creates a product backend delegating target configuration to `reference`.
     #[must_use]
     pub fn new(
+        reference: Box<dyn CodegenBackend>,
         host: Option<HostCallbacks>,
         args: Vec<String>,
         prepared: SharedPrepared,
     ) -> ProductCodegenBackend {
         ProductCodegenBackend {
+            reference,
             host,
             args,
             prepared,
@@ -68,9 +69,10 @@ impl CodegenBackend for ProductCodegenBackend {
         "crabinary_product"
     }
 
-    fn init(&mut self, _sess: &EarlySession) -> CodegenBackendInit {
+    fn init(&mut self, sess: &EarlySession) -> CodegenBackendInit {
+        let ref_init = self.reference.init(sess);
         CodegenBackendInit {
-            global_backend_features: Vec::new(),
+            global_backend_features: ref_init.global_backend_features,
             replaced_intrinsics: Vec::new(),
             fallback_intrinsics: vec![sym::type_id_eq],
             thin_lto_supported: false,
@@ -78,15 +80,11 @@ impl CodegenBackend for ProductCodegenBackend {
     }
 
     fn target_config(&self, sess: &EarlySession) -> TargetConfig {
-        build_target_config(sess)
+        self.reference.target_config(sess)
     }
 
     fn target_cpu(&self, sess: &Session) -> String {
-        sess.opts
-            .cg
-            .target_cpu
-            .clone()
-            .unwrap_or_else(|| sess.target.cpu.to_string())
+        self.reference.target_cpu(sess)
     }
 
     fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {
@@ -123,36 +121,6 @@ impl CodegenBackend for ProductCodegenBackend {
             self.name(),
         );
     }
-}
-
-fn build_target_config(sess: &EarlySession) -> TargetConfig {
-    let features = default_target_features(&sess.target.arch, &sess.target.os);
-    let has_f16_f128 = !(sess.target.arch == Arch::X86_64
-        && sess.target.os == Os::Windows
-        && sess.target.env == Env::Gnu
-        && sess.target.cfg_abi != CfgAbi::Llvm);
-    let has_f128_math = has_f16_f128 && sess.target.env == Env::Gnu;
-    TargetConfig {
-        internal_target_features: UnordSet::from_iter(features),
-        has_reliable_f16: has_f16_f128,
-        has_reliable_f16_math: has_f16_f128,
-        has_reliable_f16b: false,
-        has_reliable_f128: has_f16_f128,
-        has_reliable_f128_math: has_f128_math,
-    }
-}
-
-fn default_target_features(arch: &Arch, os: &Os) -> Vec<Symbol> {
-    if matches!(*arch, Arch::X86_64 | Arch::X86) && *os != Os::None {
-        return vec![sym::fxsr, sym::sse, sym::sse2, Symbol::intern("x87")];
-    }
-    if *arch != Arch::AArch64 || *os == Os::None {
-        return Vec::new();
-    }
-    if *os == Os::MacOs {
-        return vec![sym::neon, sym::aes, sym::sha2, sym::sha3];
-    }
-    vec![sym::neon]
 }
 
 fn run_product_codegen(

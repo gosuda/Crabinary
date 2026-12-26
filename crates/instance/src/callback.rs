@@ -27,13 +27,17 @@ pub enum VerifyRequest {
         /// Generation options that participate in the instance key.
         options: Options,
     },
-    /// Check the sorted required capabilities of the unit and register its expected output paths.
+    /// Check the sorted required capabilities of the unit and register its output paths.
     UnitCapabilities {
         /// Required capability strings (`<owner>.<name>`).
         capabilities: Vec<String>,
-        /// Expected unit output file paths in host-encoded bytes.
+        /// Expected final unit output file paths in host-encoded bytes.
         outputs: Vec<Vec<u8>>,
+        /// Attempt-owned output paths already written before codegen in host-encoded bytes.
+        created_outputs: Vec<Vec<u8>>,
     },
+    /// Query whether `generate.unwind` is live before analysis for unforced lane selection (rule 5).
+    PreclassifyUnwind,
 }
 
 /// Reply payload of the `verify` callback on status `0`.
@@ -105,6 +109,8 @@ pub struct ReportMissRequest {
     pub capability: String,
     /// Non-secret source files read by the compiler session.
     pub sources: Vec<SourceDigest>,
+    /// Attempt-owned output paths already written before codegen in host-encoded bytes.
+    pub created_outputs: Vec<Vec<u8>>,
 }
 
 impl Wire for OptLevel {
@@ -140,11 +146,13 @@ wire_struct!(PublishInstanceRequest {
 wire_struct!(ReportMissRequest {
     capability,
     sources,
+    created_outputs,
 });
 
 wire_enum!(VerifyRequest {
     0 => Instance { body, abis, options },
-    1 => UnitCapabilities { capabilities, outputs },
+    1 => UnitCapabilities { capabilities, outputs, created_outputs },
+    2 => PreclassifyUnwind,
 });
 
 wire_enum!(VerifyReply {
@@ -213,10 +221,15 @@ mod tests {
         let unit_req = VerifyRequest::UnitCapabilities {
             capabilities: vec!["generate.core".to_owned()],
             outputs: vec![b"out/lib.rlib".to_vec()],
+            created_outputs: vec![b"out/lib.d".to_vec()],
         };
         assert_eq!(
             VerifyRequest::decode_bytes(&unit_req.encode_bytes()),
             Ok(unit_req)
+        );
+        assert_eq!(
+            VerifyRequest::decode_bytes(&VerifyRequest::PreclassifyUnwind.encode_bytes()),
+            Ok(VerifyRequest::PreclassifyUnwind)
         );
         let reply = VerifyReply::Verified {
             pin_hex: "aa".repeat(32),
@@ -254,6 +267,7 @@ mod tests {
                 path: b"/tmp/src.rs".to_vec(),
                 digest: "ee".repeat(32),
             }],
+            created_outputs: vec![b"/tmp/lib.d".to_vec()],
         };
         assert_eq!(
             ReportMissRequest::decode_bytes(&miss_req.encode_bytes()),

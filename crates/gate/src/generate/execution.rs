@@ -64,6 +64,22 @@ struct ResultFile {
     candidate: Outcome,
 }
 
+/// Computes the D20 sorted permitted capability set for `case`, optionally withholding `tested`.
+#[must_use]
+pub(crate) fn permitted_for_case(
+    case: &Case,
+    tested: &Capability,
+    withhold_tested: bool,
+) -> Vec<Capability> {
+    let mut permitted = case.capabilities.clone();
+    permitted.sort();
+    permitted.dedup();
+    if withhold_tested {
+        permitted.retain(|cap| cap != tested);
+    }
+    permitted
+}
+
 impl Tools {
     pub(crate) fn detect() -> Result<Tools, Failure> {
         let role = platform::process::current_executable()
@@ -96,7 +112,7 @@ impl Tools {
 
 impl Candidate<'_> {
     /// The one canonical line of the candidate descriptor.
-    fn line(&self) -> Result<Vec<u8>, Failure> {
+    pub(crate) fn line(&self) -> Result<Vec<u8>, Failure> {
         if !self.permitted.windows(2).all(|pair| pair[0] < pair[1]) {
             return Err(Failure::tool("candidate capabilities are not increasing"));
         }
@@ -322,11 +338,16 @@ fn store_result(
 fn pair(
     tools: &Tools,
     case: &Case,
-    candidate: &Candidate<'_>,
+    tested: &Capability,
     results: Option<&Path>,
 ) -> Result<Pair, Failure> {
+    let permitted = permitted_for_case(case, tested, false);
+    let candidate = Candidate {
+        tested,
+        permitted: &permitted,
+    };
     let line = candidate.line()?;
-    let (key, name) = result_key(case, candidate)?;
+    let (key, name) = result_key(case, &candidate)?;
     if let Some(cached) = cached_pair(case, &key, &name, results)? {
         return Ok(cached);
     }
@@ -350,13 +371,13 @@ fn create(results: Option<&Path>) -> Result<(), Failure> {
 fn drain_queue(
     tools: &Tools,
     queue: &Mutex<VecDeque<&&Case>>,
-    candidate: &Candidate<'_>,
+    tested: &Capability,
     results: Option<&Path>,
     found: &Mutex<Vec<Pair>>,
     failed: &Mutex<Vec<Failure>>,
 ) {
     while let Some(case) = with(queue, VecDeque::pop_front) {
-        let seen = pair(tools, case, candidate, results);
+        let seen = pair(tools, case, tested, results);
         match seen {
             Ok(seen) => with(found, |found| found.push(seen)),
             Err(failure) => with(failed, |failed| failed.push(failure)),
@@ -369,7 +390,7 @@ fn drain_queue(
 pub(crate) fn pairs(
     tools: &Tools,
     cases: &[&Case],
-    candidate: &Candidate<'_>,
+    tested: &Capability,
     results: Option<&Path>,
 ) -> Result<Vec<Pair>, Failure> {
     create(results)?;
@@ -379,7 +400,7 @@ pub(crate) fn pairs(
     let workers = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            scope.spawn(|| drain_queue(tools, &queue, candidate, results, &found, &failed));
+            scope.spawn(|| drain_queue(tools, &queue, tested, results, &found, &failed));
         }
     });
     with(&failed, Vec::pop).map_or(Ok(()), Err)?;

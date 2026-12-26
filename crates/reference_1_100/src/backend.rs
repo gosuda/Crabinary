@@ -2,17 +2,29 @@
 
 use std::sync::{Arc, Mutex};
 
+use instance::callback::VerifyRequest;
 use rustc_codegen_ssa::traits::CodegenBackend;
 use rustc_driver::Compilation;
 use rustc_interface::interface::{Compiler, Config};
 use rustc_middle::ty::TyCtxt;
 use rustc_session::EarlySession;
+use rustc_target::spec::PanicStrategy;
 
-use crate::entry::HostCallbacks;
+use crate::entry::{CallbackReply, HostCallbacks};
 use crate::product::{
     ProductCodegenBackend, SharedPrepared, compile_product_unit, register_unit_outputs_only,
-    remove_aborted_outputs,
+    remove_aborted_outputs, verify_reference_unit_grants,
 };
+
+type SharedLane = Arc<std::sync::atomic::AtomicU8>;
+
+struct SessionSelect {
+    host: Option<HostCallbacks>,
+    args: Vec<String>,
+    forced: bool,
+    active: SharedLane,
+    prepared: SharedPrepared,
+}
 
 /// The generation lane selected before analysis (D24).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -31,6 +43,13 @@ impl BackendKind {
             0 => Some(BackendKind::Product),
             1 => Some(BackendKind::Reference),
             _ => None,
+        }
+    }
+
+    const fn lane_byte(self) -> u8 {
+        match self {
+            BackendKind::Product => 0,
+            BackendKind::Reference => 1,
         }
     }
 }
@@ -58,6 +77,7 @@ pub fn reference_backend(sess: &EarlySession) -> Box<dyn CodegenBackend> {
 pub fn make_codegen_backend(kind: BackendKind, sess: &EarlySession) -> Box<dyn CodegenBackend> {
     match kind {
         BackendKind::Product => Box::new(ProductCodegenBackend::new(
+            reference_backend(sess),
             None,
             Vec::new(),
             Arc::new(Mutex::new(None)),
@@ -76,6 +96,7 @@ pub fn apply_config(kind: BackendKind, config: &mut Config) {
 /// The adapter callbacks driving lane selection, forced temp retention and pre-link product generation.
 pub struct AdapterCallbacks {
     kind: BackendKind,
+    active_kind: SharedLane,
     host: Option<HostCallbacks>,
     args: Vec<String>,
     forced: bool,
@@ -89,6 +110,7 @@ impl AdapterCallbacks {
     pub fn new(kind: BackendKind) -> AdapterCallbacks {
         AdapterCallbacks {
             kind,
+            active_kind: Arc::new(std::sync::atomic::AtomicU8::new(kind.lane_byte())),
             host: None,
             args: Vec::new(),
             forced: false,
@@ -107,6 +129,7 @@ impl AdapterCallbacks {
     ) -> AdapterCallbacks {
         AdapterCallbacks {
             kind,
+            active_kind: Arc::new(std::sync::atomic::AtomicU8::new(kind.lane_byte())),
             host: Some(host),
             args,
             forced,
@@ -118,7 +141,8 @@ impl AdapterCallbacks {
     /// The lane these callbacks select.
     #[must_use]
     pub fn kind(&self) -> BackendKind {
-        self.kind
+        let raw = self.active_kind.load(std::sync::atomic::Ordering::Relaxed);
+        BackendKind::from_lane_byte(raw).unwrap_or(self.kind)
     }
 
     /// Whether `ProductCode` aborted cleanly after reporting a capability miss or callback failure.
@@ -143,13 +167,39 @@ fn configure_adapter(state: &AdapterCallbacks, config: &mut Config) {
         config.opts.cg.save_temps = true;
     }
     if state.kind == BackendKind::Product {
-        let host = state.host;
-        let args = state.args.clone();
-        let prepared = Arc::clone(&state.prepared);
-        config.make_codegen_backend = Some(Box::new(move |_| {
-            Box::new(ProductCodegenBackend::new(host, args, prepared))
-        }));
+        let sel = SessionSelect {
+            host: state.host,
+            args: state.args.clone(),
+            forced: state.forced,
+            active: Arc::clone(&state.active_kind),
+            prepared: Arc::clone(&state.prepared),
+        };
+        config.make_codegen_backend = Some(Box::new(move |sess| select_backend(sess, sel)));
     }
+}
+
+fn select_backend(sess: &EarlySession, sel: SessionSelect) -> Box<dyn CodegenBackend> {
+    let strategy = sess.opts.cg.panic.unwrap_or(sess.target.panic_strategy);
+    if !sel.forced
+        && strategy == PanicStrategy::Unwind
+        && let Some(cb) = sel.host
+        && !matches!(
+            cb.verify(&VerifyRequest::PreclassifyUnwind.encode_bytes()),
+            CallbackReply::Ok(_)
+        )
+    {
+        sel.active.store(
+            BackendKind::Reference.lane_byte(),
+            std::sync::atomic::Ordering::Relaxed,
+        );
+        return reference_backend(sess);
+    }
+    Box::new(ProductCodegenBackend::new(
+        reference_backend(sess),
+        sel.host,
+        sel.args,
+        sel.prepared,
+    ))
 }
 
 fn run_after_analysis(state: &mut AdapterCallbacks, tcx: TyCtxt<'_>) -> Compilation {
@@ -159,7 +209,7 @@ fn run_after_analysis(state: &mut AdapterCallbacks, tcx: TyCtxt<'_>) -> Compilat
     if tcx.sess.dcx().has_errors_or_delayed_bugs().is_some() {
         return Compilation::Continue;
     }
-    if state.kind == BackendKind::Reference {
+    if state.kind() == BackendKind::Reference {
         return after_reference_analysis(state, tcx, host);
     }
     if !tcx.sess.opts.output_types.should_codegen() {
@@ -173,7 +223,16 @@ fn after_reference_analysis(
     tcx: TyCtxt<'_>,
     host: HostCallbacks,
 ) -> Compilation {
-    if host.has_report_fd() && register_unit_outputs_only(tcx, host).is_err() {
+    if state.forced && tcx.sess.opts.output_types.should_codegen() {
+        if verify_reference_unit_grants(tcx, host, &state.args).is_err() {
+            remove_aborted_outputs(tcx);
+            state.aborted = true;
+            return Compilation::Stop;
+        }
+        return Compilation::Continue;
+    }
+    if (state.forced || host.has_report_fd()) && register_unit_outputs_only(tcx, host).is_err() {
+        remove_aborted_outputs(tcx);
         state.aborted = true;
         return Compilation::Stop;
     }
