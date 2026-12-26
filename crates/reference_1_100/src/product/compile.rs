@@ -79,7 +79,17 @@ pub fn verify_reference_unit_grants(
     let placeholder_pin = Pin::new(Digest::of(b"adapter-placeholder"));
     let (regular_raw, alloc_raw) = match collect_raw_items(tcx, &placeholder_pin) {
         Ok(pair) => pair,
-        Err(error) => return verify_single_capability(tcx, host, error.capability()),
+        Err(error) => {
+            return check_unit_grants_with_extra(
+                tcx,
+                host,
+                args,
+                &[],
+                &[],
+                Some(error.capability()),
+            )
+            .map(drop);
+        }
     };
     let options = gen_options(tcx.sess);
     let mut bodies = Vec::with_capacity(regular_raw.len() + alloc_raw.len());
@@ -87,26 +97,6 @@ pub fn verify_reference_unit_grants(
     verify_batch(host, regular_raw, options, &mut bodies, &mut abis)?;
     verify_batch(host, alloc_raw, options, &mut bodies, &mut abis)?;
     check_unit_grants(tcx, host, args, &bodies, &abis).map(drop)
-}
-
-fn verify_single_capability(
-    tcx: TyCtxt<'_>,
-    host: HostCallbacks,
-    capability: &Capability,
-) -> Result<(), ProductAbort> {
-    let req = VerifyRequest::UnitCapabilities {
-        capabilities: vec![String::from(capability.clone())],
-        outputs: encoded_output_paths(tcx),
-        created_outputs: encoded_created_output_paths(tcx),
-    };
-    match host.verify(&req.encode_bytes()) {
-        CallbackReply::Ok(_) => Ok(()),
-        CallbackReply::Refuse(missed) => {
-            report_refused_capability(tcx, host, &missed);
-            Err(ProductAbort)
-        }
-        CallbackReply::Error => Err(ProductAbort),
-    }
 }
 
 fn collect_raw_items(
@@ -177,15 +167,29 @@ fn check_unit_grants(
     bodies: &[InstanceBody],
     abis: &[AbiRecords],
 ) -> Result<Vec<Capability>, ProductAbort> {
+    check_unit_grants_with_extra(tcx, host, args, bodies, abis, None)
+}
+
+fn check_unit_grants_with_extra(
+    tcx: TyCtxt<'_>,
+    host: HostCallbacks,
+    args: &[String],
+    bodies: &[InstanceBody],
+    abis: &[AbiRecords],
+    extra: Option<&Capability>,
+) -> Result<Vec<Capability>, ProductAbort> {
     let mut session_options = SessionOptions::from_args(args.to_vec());
     session_options.needs_codegen = tcx.sess.opts.output_types.should_codegen();
     session_options.panic_unwind = tcx.sess.panic_strategy() == PanicStrategy::Unwind;
     let mut required = required_capabilities(&session_options, bodies, abis);
     if session_options.needs_codegen && !required.iter().any(|cap| cap.owner() == Owner::Generate) {
         required.push(generate_named_capability("core"));
-        required.sort();
-        required.dedup();
     }
+    if let Some(capability) = extra {
+        required.push(capability.clone());
+    }
+    required.sort();
+    required.dedup();
     let req = VerifyRequest::UnitCapabilities {
         capabilities: required.iter().cloned().map(String::from).collect(),
         outputs: encoded_output_paths(tcx),
