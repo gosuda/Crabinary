@@ -351,7 +351,7 @@ Cases with nothing to exercise. `crates/crabinary/grants.json` is `{"rows":[]}`,
 
 Ungranted capabilities and Intrinsic without a grant. The fixture `crates/gate/corpus/fixtures/capability_units/` holds a `global_asm!` unit, an `_mm_pause` unit and a `[profile.release] lto = "fat"` table. With an empty store and no grants, `crab build` on the workspace exits 0, and the `--release` run exits 0. Each unit receipt names `generate.unwind` at `ReferenceCode`, including the `global_asm!` unit and the `_mm_pause` unit; the release run records `lto` and `lto_requested` as `bitcode`. `RUSTFLAGS='-C lto=fat'` on the dev profile exits 101 from rustc with `options -C embed-bitcode=no and -C lto are incompatible`.
 
-Both cases fail on the receipt clause. The role picks the lane from a restart record, a fail-closed ledger read or the unwind rule, and nothing names `generate.global-asm`, `generate.lto` or `generate.coverage` for an unforced unit. Detection of the item and of the option must run before generation and must decide the capability the receipt names.
+Both cases are grant-blocked, not defective. With an empty grant table no unit attempts `ProductCode`, so the adapter never reports a capability and the receipt names the unwind rule that decided the lane. `crates/crabinary/build.rs` embeds `grants.json`, and only `gate run` writes it, so the three clauses of these cases can be read only after the promoting run writes a `generate.unwind` row. `crates/reference_1_100/src/detect.rs` already derives lto and coverage from the finalized arguments, and `crates/reference_1_100/src/project/mod.rs:113` refuses a `global_asm` item during projection, which precedes generation.
 
 ## Current S1 state
 
