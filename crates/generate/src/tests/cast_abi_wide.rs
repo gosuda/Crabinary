@@ -328,6 +328,35 @@ fn check_aarch64_wide_integer_odd_skip_pressures_cast() {
     }
 }
 
+fn check_aarch64_windows_spilled_wide_integer_uses_x7_padding() {
+    let scalar = scalar_arg();
+    let wide = ArgAbi {
+        layout: U128,
+        mode: PassMode::Direct(Extension::None),
+    };
+    let mut abi = cast_abi(16);
+    abi.ret = scalar.clone();
+    abi.args = (0..7)
+        .map(|_| scalar.clone())
+        .chain([wide, cast_arg(16), scalar.clone()])
+        .collect();
+    abi.fixed_count = 10;
+    let lowered = crate::abi::lower(
+        &abi,
+        &wide_layouts(),
+        CallConv::WindowsFastcall,
+        &"aarch64-pc-windows-msvc"
+            .parse()
+            .expect("the AArch64 Windows triple parses"),
+    )
+    .expect("the Windows spilled wide-integer pressure ABI lowers");
+    let Passing::Cast(plan) = lowered.args[8] else {
+        panic!("the pressure argument is not a cast")
+    };
+    assert_eq!(plan.register_padding(), 1);
+    assert_eq!(lowered.signature.params.len(), 12);
+}
+
 #[test]
 fn aarch64_wide_integer_odd_skip_pressures_cast() {
     check_aarch64_wide_integer_odd_skip_pressures_cast();
@@ -346,4 +375,9 @@ fn aarch64_spilled_wide_integer_exhausts_registers() {
 #[test]
 fn aarch64_apple_wide_integer_pressure_uses_x7_padding() {
     check_aarch64_apple_wide_integer_pressure_uses_x7_padding();
+}
+
+#[test]
+fn aarch64_windows_spilled_wide_integer_uses_x7_padding() {
+    check_aarch64_windows_spilled_wide_integer_uses_x7_padding();
 }
