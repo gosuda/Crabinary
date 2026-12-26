@@ -1,7 +1,7 @@
 //! In-memory `rustc_driver` round-trip, verifier and detector tests for B5 projection.
 
 use instance::abi::AbiRecords;
-use instance::body::BodyKind;
+use instance::body::{BodyKind, SymbolKind};
 use instance::record::{InstanceBody, RawInstance, decode, encode};
 use receipt::capability::Owner;
 use receipt::digest::Digest;
@@ -229,4 +229,48 @@ fn check_inline_asm_reports_inline_asm_capability_error() {
 #[test]
 fn inline_asm_reports_inline_asm_capability_error() {
     check_inline_asm_reports_inline_asm_capability_error();
+}
+
+fn check_extern_weak_imports_are_the_only_weak_references() {
+    let source = r#"
+        #![feature(linkage)]
+        unsafe extern "C" {
+            #[linkage = "extern_weak"]
+            static extern_weak_import: *const u32;
+            #[linkage = "weak_odr"]
+            static weak_odr_import: *const u32;
+            #[linkage = "weak"]
+            static weak_any_import: *const u32;
+        }
+
+        #[unsafe(no_mangle)]
+        pub unsafe fn use_weak() -> usize {
+            unsafe {
+                (extern_weak_import as usize)
+                    .wrapping_add(weak_odr_import as usize)
+                    .wrapping_add(weak_any_import as usize)
+            }
+        }
+    "#;
+    let projected = compile_and_project(source, &["--crate-name", "reference_1_100"])
+        .expect("weak-linkage projection succeeds");
+    let (bodies, _) = verify_all(projected);
+    for (name, weak) in [
+        ("extern_weak_import", true),
+        ("weak_odr_import", false),
+        ("weak_any_import", false),
+    ] {
+        let symbol = bodies
+            .iter()
+            .flat_map(|body| body.body().symbols.iter())
+            .find(|symbol| symbol.name == name)
+            .unwrap_or_else(|| panic!("the {name} symbol is projected"));
+        assert_eq!(symbol.kind, SymbolKind::Data);
+        assert_eq!(symbol.weak, weak, "unexpected weakness for {name}");
+    }
+}
+
+#[test]
+fn extern_weak_imports_are_the_only_weak_references() {
+    check_extern_weak_imports_are_the_only_weak_references();
 }
