@@ -131,7 +131,7 @@ fn build_line_program(
     let mut program = LineProgram::new(
         dwarf_encoding(),
         LineEncoding::default(),
-        LineString::String(comp_dir_bytes(body).to_vec()),
+        LineString::String(Vec::new()),
         primary_dir.map(|bytes| LineString::String(bytes.to_vec())),
         LineString::String(primary_file.to_vec()),
         None,

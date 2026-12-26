@@ -17,10 +17,14 @@ use receipt::keys::Pin;
 use super::{AARCH64_LINUX, U32, X86_64_LINUX, cpu_for_triple, layout, options, place, static_raw};
 use crate::{CodeRecord, SectionKind, generate};
 
-const X86_64_MACOS: &str = "x86_64-apple-darwin";
-const AARCH64_MACOS: &str = "aarch64-apple-darwin";
-const X86_64_WINDOWS: &str = "x86_64-pc-windows-msvc";
-const AARCH64_WINDOWS: &str = "aarch64-pc-windows-msvc";
+const ALL_TRIPLES: [&str; 6] = [
+    X86_64_LINUX,
+    AARCH64_LINUX,
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+];
 
 type SliceReader<'a> = EndianSlice<'a, LittleEndian>;
 
@@ -31,67 +35,50 @@ fn debug_options(debug_lines: bool) -> Options {
     }
 }
 
-fn multiline_raw(triple: &str, symbol: &str, base_line: u32) -> RawInstance {
-    let loc_a = SourceLoc {
-        file: 0,
-        line: base_line,
-        column: 5,
-    };
-    let loc_b = SourceLoc {
-        file: 1,
-        line: base_line + 10,
-        column: 9,
-    };
-    let loc_ret = SourceLoc {
-        file: 2,
-        line: base_line + 2,
-        column: 2,
-    };
-    let stmt_a = Statement {
-        loc: loc_a,
+fn loc(file: u32, line: u32, column: u32) -> SourceLoc {
+    SourceLoc { file, line, column }
+}
+
+fn bin_assign(loc: SourceLoc, dst: u32, op: BinaryOp, lhs: u32, rhs: u32) -> Statement {
+    Statement {
+        loc,
         kind: StatementKind::Assign {
-            place: place(2),
+            place: place(dst),
             value: Rvalue::Binary {
-                op: BinaryOp::Add,
-                left: Operand::Copy(place(1)),
-                right: Operand::Copy(place(1)),
+                op,
+                left: Operand::Copy(place(lhs)),
+                right: Operand::Copy(place(rhs)),
             },
         },
-    };
-    let stmt_b = Statement {
-        loc: loc_b,
-        kind: StatementKind::Assign {
-            place: place(0),
-            value: Rvalue::Binary {
-                op: BinaryOp::Mul,
-                left: Operand::Copy(place(2)),
-                right: Operand::Copy(place(1)),
-            },
-        },
-    };
+    }
+}
+
+fn multiline_raw(triple: &str, symbol: &str, base: u32) -> RawInstance {
+    let stmts = vec![
+        bin_assign(loc(0, base, 5), 2, BinaryOp::Add, 1, 1),
+        bin_assign(loc(1, base + 10, 9), 0, BinaryOp::Mul, 2, 1),
+    ];
     let code = Code {
         abi: AbiId(0),
         locals: vec![U32, U32, U32],
         arg_count: 1,
         blocks: vec![Block {
-            statements: vec![stmt_a, stmt_b],
+            statements: stmts,
             terminator: Terminator {
-                loc: loc_ret,
+                loc: loc(2, base + 2, 2),
                 kind: TerminatorKind::Return,
             },
             cleanup: false,
         }],
     };
+    let direct_u32 = ArgAbi {
+        layout: U32,
+        mode: PassMode::Direct(Extension::None),
+    };
     let abi = AbiRecord {
         convention: Convention::Rust,
-        args: vec![ArgAbi {
-            layout: U32,
-            mode: PassMode::Direct(Extension::None),
-        }],
-        ret: ArgAbi {
-            layout: U32,
-            mode: PassMode::Direct(Extension::None),
-        },
+        args: vec![direct_u32.clone()],
+        ret: direct_u32,
         variadic: false,
         fixed_count: 1,
         can_unwind: false,
@@ -197,7 +184,7 @@ fn implicit_i64(bytes: &[u8], start: usize, enabled: bool) -> i128 {
     i128::from(i64::from_le_bytes(raw))
 }
 
-fn parse_unit_lines(bytes: &[u8]) -> Vec<Vec<(String, u64)>> {
+fn parse_unit_lines_for_dir(bytes: &[u8], expected_comp_dir: &str) -> Vec<Vec<(String, u64)>> {
     let object = object::File::parse(bytes).expect("emitted object parses");
     let sections =
         DwarfSections::load(|id| Ok::<_, gimli::Error>(relocated_dwarf_section(&object, id)))
@@ -211,7 +198,7 @@ fn parse_unit_lines(bytes: &[u8]) -> Vec<Vec<(String, u64)>> {
             .comp_dir
             .as_ref()
             .map(|dir| dir.to_string_lossy().into_owned());
-        assert_eq!(comp.as_deref(), Some("/workspace"));
+        assert_eq!(comp.as_deref(), Some(expected_comp_dir));
         units_out.push(decode_unit_rows(&dwarf, &unit));
     }
     units_out
@@ -260,7 +247,7 @@ fn directory_prefix(
     };
     let dir_str = dwarf.attr_string(unit, dir).expect("dir string reads");
     let text = dir_str.to_string_lossy();
-    let resolved = if text.starts_with('/') {
+    let resolved = if file.directory_index() == 0 || text.starts_with('/') {
         text.into_owned()
     } else if let Some(comp) = unit.comp_dir.as_ref() {
         format!("{}/{text}", comp.to_string_lossy())
@@ -275,14 +262,7 @@ fn directory_prefix(
 }
 
 fn check_debug_level_zero_emits_no_debug_sections() {
-    for triple in [
-        X86_64_LINUX,
-        AARCH64_LINUX,
-        X86_64_MACOS,
-        AARCH64_MACOS,
-        X86_64_WINDOWS,
-        AARCH64_WINDOWS,
-    ] {
+    for triple in ALL_TRIPLES {
         let record = lower_multiline(triple, "compute", 10, false);
         assert!(
             !record
@@ -291,19 +271,12 @@ fn check_debug_level_zero_emits_no_debug_sections() {
                 .any(|sec| sec.kind == SectionKind::Debug)
         );
         let bytes = record.emit().expect("level-0 object emits");
-        assert_eq!(parse_unit_lines(&bytes).len(), 0);
+        assert_eq!(parse_unit_lines_for_dir(&bytes, "/workspace").len(), 0);
     }
 }
 
 fn check_debug_lines_emit_valid_dwarf_across_all_supported_formats() {
-    for triple in [
-        X86_64_LINUX,
-        AARCH64_LINUX,
-        X86_64_MACOS,
-        AARCH64_MACOS,
-        X86_64_WINDOWS,
-        AARCH64_WINDOWS,
-    ] {
+    for triple in ALL_TRIPLES {
         let record = lower_multiline(triple, "compute", 10, true);
         assert!(
             record
@@ -312,37 +285,47 @@ fn check_debug_lines_emit_valid_dwarf_across_all_supported_formats() {
                 .any(|sec| sec.name == ".debug_line" && sec.kind == SectionKind::Debug)
         );
         let bytes = record.emit().expect("debug-line object emits");
-        let units = parse_unit_lines(&bytes);
+        let units = parse_unit_lines_for_dir(&bytes, "/workspace");
         assert_eq!(units.len(), 1, "{triple}");
         let rows = &units[0];
-        assert!(
-            rows.contains(&("/abs/main.rs".to_owned(), 10)),
-            "{triple}: {rows:?}"
-        );
+        assert!(rows.contains(&("/abs/main.rs".to_owned(), 10)), "{triple}");
         assert!(
             rows.contains(&("/workspace/src/helper.rs".to_owned(), 20)),
-            "{triple}: {rows:?}"
+            "{triple}"
         );
         assert!(
             rows.contains(&("/workspace/root.rs".to_owned(), 12)),
-            "{triple}: {rows:?}"
+            "{triple}"
         );
     }
 }
 
 fn check_merged_records_preserve_distinct_unit_line_tables() {
-    for triple in [X86_64_LINUX, AARCH64_MACOS, X86_64_WINDOWS] {
+    for triple in [X86_64_LINUX, "aarch64-apple-darwin", "x86_64-pc-windows-msvc"] {
         let first = lower_multiline(triple, "first_fn", 10, true);
         let second = lower_multiline(triple, "second_fn", 50, true);
         let merged = CodeRecord::merge(&[first, second]).expect("records merge");
         let bytes = merged.emit().expect("merged debug object emits");
-        let units = parse_unit_lines(&bytes);
+        let units = parse_unit_lines_for_dir(&bytes, "/workspace");
         assert_eq!(units.len(), 2, "{triple}");
         assert!(units[0].contains(&("/abs/main.rs".to_owned(), 10)));
         assert!(units[0].contains(&("/workspace/src/helper.rs".to_owned(), 20)));
         assert!(units[1].contains(&("/abs/main.rs".to_owned(), 50)));
         assert!(units[1].contains(&("/workspace/src/helper.rs".to_owned(), 60)));
     }
+}
+
+fn check_remapped_comp_dir_matching_relative_parent_keeps_subdirectory() {
+    let mut raw = multiline_raw(X86_64_LINUX, "remapped_fn", 10);
+    raw.body.comp_dir = "src".to_owned();
+    let pin = raw.pin;
+    let (body, abis) = verify(raw, &pin).expect("remapped instance verifies");
+    let record = generate(body, abis, debug_options(true)).expect("remapped lowering succeeds");
+    let bytes = record.emit().expect("remapped object emits");
+    let units = parse_unit_lines_for_dir(&bytes, "src");
+    assert_eq!(units.len(), 1);
+    assert!(units[0].contains(&("src/src/helper.rs".to_owned(), 20)));
+    assert!(units[0].contains(&("src/root.rs".to_owned(), 12)));
 }
 
 fn check_static_items_accept_debug_lines_without_emitting_line_tables() {
@@ -386,6 +369,11 @@ fn debug_lines_emit_valid_dwarf_across_all_supported_formats() {
 #[test]
 fn merged_records_preserve_distinct_unit_line_tables() {
     check_merged_records_preserve_distinct_unit_line_tables();
+}
+
+#[test]
+fn remapped_comp_dir_matching_relative_parent_keeps_subdirectory() {
+    check_remapped_comp_dir_matching_relative_parent_keeps_subdirectory();
 }
 
 #[test]
