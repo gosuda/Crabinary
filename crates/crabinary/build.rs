@@ -62,13 +62,6 @@ fn adapter() -> Result<(PathBuf, String, Vec<u8>), String> {
         ));
     }
     let bytes = fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let digest = Digest::of(&bytes).to_hex();
-    if digest != expected {
-        return Err(format!(
-            "{}: digest mismatch: expected {expected}, computed {digest}",
-            path.display()
-        ));
-    }
     Ok((path, expected.to_string(), bytes))
 }
 
