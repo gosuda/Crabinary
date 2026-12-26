@@ -165,6 +165,17 @@ fn flatten_rest(
     }
     let rest_start = cast_rest_start(cast, prefix_end)?;
     validate_nonpower_rest(cast, rest_start, prefix_end)?;
+    let cursor = flatten_rest_pieces(cast, rest_start, pieces, count)?;
+    let logical_end = checked_end(rest_start, cast.rest_size)?;
+    Ok((logical_end, cursor))
+}
+
+fn flatten_rest_pieces(
+    cast: &CastTarget,
+    rest_start: u64,
+    pieces: &mut [Option<CastPiece>; CAST_PIECE_LIMIT],
+    count: &mut usize,
+) -> Lowered<u64> {
     let mut cursor = rest_start;
     let mut remaining = cast.rest_size;
     while remaining > 0 {
@@ -176,8 +187,7 @@ fn flatten_rest(
         cursor = cursor.checked_add(cast.rest.size).ok_or_else(unsupported)?;
         remaining = remaining.saturating_sub(cast.rest.size);
     }
-    let logical_end = checked_end(rest_start, cast.rest_size)?;
-    Ok((logical_end, cursor))
+    Ok(cursor)
 }
 
 fn cast_rest_start(cast: &CastTarget, prefix_end: u64) -> Lowered<u64> {
