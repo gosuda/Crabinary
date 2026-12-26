@@ -62,6 +62,74 @@ pub(super) fn lowered_version() {
     }
 }
 
+fn version_repo(base: &str, current: &str) -> Repo {
+    let repo = Repo::new();
+    repo.write(GENERATE, &manifest(base));
+    repo.commit();
+    repo.write("crates/generate/src/a.rs", "fn f() {}\n");
+    repo.write(GENERATE, &manifest(current));
+    repo
+}
+
+pub(super) fn prerelease_order() {
+    let ascending = [
+        ("1.0.0-18446744073709551615", "1.0.0-18446744073709551616"),
+        ("1.0.0-18446744073709551616", "1.0.0-100000000000000000000"),
+        ("1.0.0-18446744073709551616", "1.0.0-0a"),
+        ("1.0.0-18446744073709551616", "1.0.0--"),
+        ("1.0.0-18446744073709551616", "1.0.0-18446744073709551616.0"),
+        ("1.0.0-0", "1.0.0-1"),
+        ("1.0.0-01a", "1.0.0-01b"),
+        ("1.0.0-alpha-1", "1.0.0-alpha-2"),
+        ("1.0.0-alpha", "1.0.0-alpha.1"),
+        ("1.0.0-alpha+001", "1.0.0-alpha.1+001"),
+        ("1.0.0-alpha", "1.0.0"),
+        ("18446744073709551616.0.0", "100000000000000000000.0.0"),
+    ];
+    for (base, current) in ascending {
+        version_repo(base, current).clean();
+        version_repo(current, base).rejects("stage-version", GENERATE);
+    }
+    version_repo("1.0.0-alpha+001", "1.0.0-alpha+002").rejects("stage-version", GENERATE);
+    version_repo("1.0.0-alpha+2", "1.0.0-alpha+1").rejects("stage-version", GENERATE);
+}
+
+pub(super) fn invalid_versions() {
+    let invalid = [
+        "1.0.0-",
+        "1.0.0-.",
+        "1.0.0-alpha..1",
+        "1.0.0-.alpha",
+        "1.0.0-alpha.",
+        "1.0.0-alpha.01",
+        "1.0.0-01",
+        "1.0.0-00",
+        "1.0.0-+1",
+        "1.0.0-alpha_1",
+        "1.0.0-alpha 1",
+        "1.0.0+",
+        "1.0.0+a..b",
+        "1.0.0+a.",
+        "1.0.0+.a",
+        "1.0.0+a+b",
+        "1.0.0+a_b",
+        "01.0.0",
+        "1.02.0",
+        "1.0.03",
+        "+1.0.0",
+        "1.+0.0",
+        "1.0.+1",
+        "1.0.0\\n",
+        "1.0.0 ",
+        " 1.0.0",
+        "1.0",
+        "1.0.0.0",
+    ];
+    for bad in invalid {
+        version_repo("1.0.0", bad).tool_error(GENERATE);
+    }
+}
+
 pub(super) fn final_gate() {
     let repo = Repo::new();
     repo.write("crates/gate/stage", "S10");
