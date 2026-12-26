@@ -243,6 +243,39 @@ fn check_aarch64_spilled_wide_integer_exhausts_registers() {
     assert_eq!(lowered.signature.params.len(), 11);
 }
 
+fn check_aarch64_apple_wide_integer_pressure_uses_x7_padding() {
+    let scalar = ArgAbi {
+        layout: U64,
+        mode: PassMode::Direct(Extension::None),
+    };
+    let wide = ArgAbi {
+        layout: U128,
+        mode: PassMode::Direct(Extension::None),
+    };
+    let mut abi = cast_abi(16);
+    abi.ret = scalar.clone();
+    abi.args = [scalar.clone(), wide]
+        .into_iter()
+        .chain((0..4).map(|_| scalar.clone()))
+        .chain([cast_arg(16), scalar.clone()])
+        .collect();
+    abi.fixed_count = 8;
+    let lowered = crate::abi::lower(
+        &abi,
+        &wide_layouts(),
+        CallConv::AppleAarch64,
+        &"aarch64-apple-darwin"
+            .parse()
+            .expect("the AArch64 Apple triple parses"),
+    )
+    .expect("the Apple wide-integer pressure ABI lowers");
+    let Passing::Cast(plan) = lowered.args[6] else {
+        panic!("the pressure argument is not a cast")
+    };
+    assert_eq!(plan.register_padding(), 1);
+    assert_eq!(lowered.signature.params.len(), 10);
+}
+
 fn check_aarch64_wide_integer_odd_skip_pressures_cast() {
     let scalar = ArgAbi {
         layout: U64,
@@ -308,4 +341,9 @@ fn aarch64_wide_pressure_object_shape() {
 #[test]
 fn aarch64_spilled_wide_integer_exhausts_registers() {
     check_aarch64_spilled_wide_integer_exhausts_registers();
+}
+
+#[test]
+fn aarch64_apple_wide_integer_pressure_uses_x7_padding() {
+    check_aarch64_apple_wide_integer_pressure_uses_x7_padding();
 }
