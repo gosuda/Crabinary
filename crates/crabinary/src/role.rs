@@ -133,6 +133,7 @@ fn decode_views(forced_lane: u8) -> Result<Vec<receipt::candidate::CandidateView
 fn install_state(decision: &lane::LaneDecision) {
     callbacks::install(RoleState {
         allowed: decision.allowed.clone(),
+        product_lane: decision.lane == 0,
         miss: None,
         error: None,
         sources: Vec::new(),

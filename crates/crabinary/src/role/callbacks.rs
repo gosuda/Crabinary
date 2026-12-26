@@ -1,5 +1,6 @@
 //! Compiler-role callbacks for the adapter (D24, D51).
 
+mod miss;
 mod wire;
 
 use wire::{is_secret_path, parse_generate, parse_miss};
@@ -21,6 +22,8 @@ use super::loader::{Reply, request_bytes, set_reply};
 /// The mutable state of one compiler-role process.
 pub(crate) struct RoleState {
     pub(crate) allowed: BTreeSet<Capability>,
+    /// Whether the adapter lowers this attempt with the product backend.
+    pub(crate) product_lane: bool,
     pub(crate) miss: Option<Capability>,
     pub(crate) error: Option<String>,
     pub(crate) sources: Vec<(PathBuf, Digest)>,
@@ -361,19 +364,11 @@ pub(crate) extern "C" fn report_miss_callback(
         let Some(state_value) = guard.as_mut() else {
             return 2;
         };
-        if state_value.allowed.contains(&capability) {
-            drop(guard);
+        let recorded = miss::record_report(state_value, capability, &sources);
+        drop(guard);
+        if !recorded {
             return 1;
         }
-        if state_value.crash.is_some() {
-            drop(guard);
-            return respond(reply, Vec::new());
-        }
-        if state_value.miss.is_none() {
-            state_value.miss = Some(capability);
-            state_value.sources = sources_of_files(&sources);
-        }
-        drop(guard);
         respond(reply, Vec::new())
     })
 }

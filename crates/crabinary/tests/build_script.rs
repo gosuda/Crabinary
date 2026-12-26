@@ -1,6 +1,5 @@
 //! Cargo rebuild inputs of the pin-binding build script.
 
-use std::ffi::OsStr;
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt as _;
@@ -40,6 +39,9 @@ fn real_rustc() -> io::Result<PathBuf> {
 
 fn fake_home(root: &Path, name: &str, output: &[u8]) -> io::Result<PathBuf> {
     let home = root.join(name);
+    if home.exists() {
+        fs::remove_dir_all(&home)?;
+    }
     let rustc = home.join(".rustup").join(TOOLCHAIN).join("bin/rustc");
     fs::create_dir_all(
         rustc
@@ -109,46 +111,7 @@ fn write_cargo_config(repository: &Path, fixture: &Path) -> io::Result<()> {
 }
 
 fn clear_fixture(fixture: &Path) -> io::Result<()> {
-    for entry in fs::read_dir(fixture)? {
-        let entry = entry?;
-        if entry.file_name() == OsStr::new("target") {
-            continue;
-        }
-        let path = entry.path();
-        if path.is_dir() {
-            fs::remove_dir_all(&path)?;
-        } else {
-            fs::remove_file(&path)?;
-        }
-    }
-    Ok(())
-}
-
-fn clear_stale_build_output(fixture: &Path) -> io::Result<()> {
-    let build = fixture.join("target/debug/build");
-    let entries = match fs::read_dir(&build) {
-        Ok(entries) => entries,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    let stale_paths: Vec<PathBuf> = entries
-        .map(|entry| entry.map(|entry| entry.path()))
-        .collect::<Result<Vec<_>, _>>()?
-        .into_iter()
-        .filter(|path| {
-            path.file_name()
-                .and_then(OsStr::to_str)
-                .is_some_and(|name| name.starts_with("home-cache-probe-"))
-        })
-        .collect();
-    for path in stale_paths {
-        if path.is_dir() {
-            fs::remove_dir_all(&path)?;
-        } else {
-            fs::remove_file(&path)?;
-        }
-    }
-    Ok(())
+    fs::remove_dir_all(fixture)
 }
 
 fn write_fixture(root: &Path) -> io::Result<PathBuf> {
@@ -157,7 +120,6 @@ fn write_fixture(root: &Path) -> io::Result<PathBuf> {
     if fixture.exists() {
         clear_fixture(&fixture)?;
     }
-    clear_stale_build_output(&fixture)?;
     write_package(&repository, &fixture.join("crates/crabinary"))?;
     write_cargo_config(&repository, &fixture)?;
     copy_corpus(&repository, &fixture)?;
