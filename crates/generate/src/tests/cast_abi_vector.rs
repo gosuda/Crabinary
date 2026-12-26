@@ -16,6 +16,8 @@ const X86_64_WINDOWS: &str = "x86_64-pc-windows-msvc";
 const AARCH64_WINDOWS: &str = "aarch64-pc-windows-msvc";
 const AARCH64_ANDROID: &str = "aarch64-linux-android";
 const AARCH64_IOS: &str = "aarch64-apple-ios";
+const AARCH64_IOS_SIM: &str = "aarch64-apple-ios-sim";
+const X86_64_IOS_SIM: &str = "x86_64-apple-ios";
 const X86_64_LINUX: &str = "x86_64-unknown-linux-gnu";
 
 fn vector_cast(unit_size: u64, rest_size: u64) -> CastTarget {
@@ -63,6 +65,8 @@ fn check_vector_piece_objects_cover_the_object_matrix() {
         (AARCH64_WINDOWS, BinaryFormat::Coff),
         (AARCH64_ANDROID, BinaryFormat::Elf),
         (AARCH64_IOS, BinaryFormat::MachO),
+        (AARCH64_IOS_SIM, BinaryFormat::MachO),
+        (X86_64_IOS_SIM, BinaryFormat::MachO),
     ] {
         let record = partial_record(triple, 16, vector_mode(16))
             .unwrap_or_else(|_| panic!("vector cast generation fails for {triple}"));
