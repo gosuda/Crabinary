@@ -1,13 +1,18 @@
 //! Constant evaluation, memory allocations, vtables and static initializers.
 
-use instance::body::{BodyKind, StaticData};
+use instance::abi::AbiRecords;
+use instance::body::{
+    Body, BodyKind, Linkage, StaticData, Symbol, SymbolId, SymbolKind, Visibility,
+};
 use instance::constant::{
     AllocId, Allocation, ConstId, ConstScalar, ConstValue, Constant, RelocTarget, Relocation,
 };
+use instance::layout::LayoutTable;
 use instance::record::RawInstance;
 use receipt::keys::Pin;
 use rustc_abi::{HasDataLayout, Size};
-use rustc_hir::def_id::DefId;
+use rustc_attr_ir::Linkage as HirLinkage;
+use rustc_hir::def_id::{DefId, LOCAL_CRATE};
 use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
 use rustc_middle::mir::interpret::{
     AllocId as RustcAllocId, ConstAllocation, GlobalAlloc, Scalar as InterpScalar, read_target_uint,
@@ -15,9 +20,9 @@ use rustc_middle::mir::interpret::{
 use rustc_middle::mir::{ConstOperand, ConstValue as MirConstValue};
 use rustc_middle::ty::{ExistentialTraitRef, Instance, Ty, TyCtxt};
 
-use super::ProjectionError;
 use super::layout::{intern_layout, layout_of};
 use super::tables::{BodyTables, ItemMeta};
+use super::{ProjectionError, target_descriptor};
 
 const WORD_BYTES: usize = 8;
 
@@ -27,7 +32,7 @@ pub(super) fn project_static(
     def_id: DefId,
     meta: ItemMeta,
     pin: &Pin,
-) -> Result<RawInstance, ProjectionError> {
+) -> Result<(RawInstance, Vec<DefId>), ProjectionError> {
     let mut tables = BodyTables::new(tcx);
     let const_alloc = tcx
         .eval_static_initializer(def_id)
@@ -39,7 +44,8 @@ pub(super) fn project_static(
         alloc,
         thread_local,
     });
-    Ok(tables.into_raw_instance(pin, kind, meta))
+    let imported_statics = tables.imported_statics.clone();
+    Ok((tables.into_raw_instance(pin, kind, meta), imported_statics))
 }
 
 /// Evaluates and interns one MIR [`ConstOperand`].
@@ -131,6 +137,97 @@ fn project_interp_scalar(
     }
 }
 
+pub(super) fn imported_static_slot_name(tcx: TyCtxt<'_>, def_id: DefId) -> String {
+    let instance = Instance::mono(tcx, def_id);
+    let symbol = tcx.symbol_name(instance).name;
+    format!(
+        "_rust_extern_with_linkage_{:016x}_{symbol}",
+        tcx.stable_crate_id(LOCAL_CRATE)
+    )
+}
+
+/// Projects the crate-wide pointer storage for one foreign static with import linkage.
+pub(super) fn project_import_static_slot(
+    tcx: TyCtxt<'_>,
+    def_id: DefId,
+    pin: &Pin,
+) -> Result<RawInstance, ProjectionError> {
+    let attrs = tcx.codegen_fn_attrs(def_id);
+    if attrs.import_linkage.is_none() {
+        return Err(ProjectionError::unknown(
+            "imported static slot requested for a non-import static",
+        ));
+    }
+    let ptr_bytes = usize::try_from(tcx.data_layout().pointer_size().bytes())
+        .map_err(|_| ProjectionError::unknown("invalid target pointer width"))?;
+    if ptr_bytes != WORD_BYTES {
+        return Err(ProjectionError::unknown(
+            "imported static slots require 64-bit pointer relocations",
+        ));
+    }
+    let instance = Instance::mono(tcx, def_id);
+    let import_name = tcx.symbol_name(instance).name.to_owned();
+    let thread_local = attrs.flags.contains(CodegenFnAttrFlags::THREAD_LOCAL);
+    let import_kind = if thread_local {
+        SymbolKind::ThreadLocal
+    } else {
+        SymbolKind::Data
+    };
+    let import_weak = matches!(attrs.import_linkage, Some(HirLinkage::ExternalWeak));
+    let allocation = Allocation {
+        bytes: vec![0; ptr_bytes],
+        align: ptr_bytes as u64,
+        mutable: true,
+        relocations: vec![Relocation {
+            offset: 0,
+            target: RelocTarget::Symbol(SymbolId(0)),
+            addend: 0,
+        }],
+    };
+    let body = Body {
+        kind: BodyKind::Static(StaticData {
+            alloc: AllocId(0),
+            thread_local: false,
+        }),
+        symbol: imported_static_slot_name(tcx, def_id),
+        linkage: Linkage::External,
+        visibility: Visibility::Hidden,
+        section: None,
+        layouts: LayoutTable::default(),
+        constants: Vec::new(),
+        allocations: vec![allocation],
+        symbols: vec![Symbol {
+            name: import_name,
+            kind: import_kind,
+            weak: import_weak,
+        }],
+        files: Vec::new(),
+        target: target_descriptor(tcx.sess),
+    };
+    Ok(RawInstance {
+        pin: *pin,
+        body,
+        abis: AbiRecords(Vec::new()),
+    })
+}
+
+fn intern_static_target(
+    tables: &mut BodyTables<'_>,
+    def_id: DefId,
+) -> Result<RelocTarget, ProjectionError> {
+    let attrs = tables.tcx.codegen_fn_attrs(def_id);
+    if attrs.import_linkage.is_some() {
+        if !tables.imported_statics.contains(&def_id) {
+            tables.imported_statics.push(def_id);
+        }
+        let name = imported_static_slot_name(tables.tcx, def_id);
+        let symbol = tables.intern_symbol(name, SymbolKind::Data, false)?;
+        return Ok(RelocTarget::Symbol(symbol));
+    }
+    let symbol = tables.intern_static_symbol(def_id)?;
+    Ok(RelocTarget::Symbol(symbol))
+}
+
 fn resolve_provenance_target(
     tables: &mut BodyTables<'_>,
     alloc_id: RustcAllocId,
@@ -144,10 +241,7 @@ fn resolve_provenance_target(
             let sym = tables.intern_function_symbol(instance)?;
             Ok(Some(RelocTarget::Symbol(sym)))
         }
-        GlobalAlloc::Static(def_id) => {
-            let sym = tables.intern_static_symbol(def_id)?;
-            Ok(Some(RelocTarget::Symbol(sym)))
-        }
+        GlobalAlloc::Static(def_id) => intern_static_target(tables, def_id).map(Some),
         GlobalAlloc::VTable(ty, dyn_ty) => {
             let principal = dyn_ty
                 .principal()

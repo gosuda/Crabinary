@@ -39,6 +39,7 @@ pub(super) struct BodyTables<'tcx> {
     pub(super) constants: Vec<Constant>,
     pub(super) allocations: Vec<Allocation>,
     pub(super) alloc_ids: HashMap<RustcAllocId, AllocId>,
+    pub(super) imported_statics: Vec<DefId>,
     pub(super) symbols: Vec<Symbol>,
     pub(super) symbol_ids: HashMap<(String, u8, bool), SymbolId>,
     pub(super) files: Vec<String>,
@@ -58,6 +59,7 @@ impl<'tcx> BodyTables<'tcx> {
             constants: Vec::new(),
             allocations: Vec::new(),
             alloc_ids: HashMap::new(),
+            imported_statics: Vec::new(),
             symbols: Vec::new(),
             symbol_ids: HashMap::new(),
             files: Vec::new(),
@@ -100,12 +102,7 @@ impl<'tcx> BodyTables<'tcx> {
         instance: Instance<'tcx>,
     ) -> Result<SymbolId, ProjectionError> {
         let name = self.tcx.symbol_name(instance).name.to_owned();
-        let attrs = self.tcx.codegen_instance_attrs(instance.def);
-        let weak = matches!(
-            attrs.linkage,
-            Some(HirLinkage::ExternalWeak | HirLinkage::WeakAny | HirLinkage::WeakODR)
-        );
-        self.intern_symbol(name, SymbolKind::Function, weak)
+        self.intern_symbol(name, SymbolKind::Function, false)
     }
 
     pub(super) fn intern_static_symbol(
@@ -121,10 +118,7 @@ impl<'tcx> BodyTables<'tcx> {
         } else {
             SymbolKind::Data
         };
-        let weak = matches!(
-            attrs.linkage,
-            Some(HirLinkage::ExternalWeak | HirLinkage::WeakAny | HirLinkage::WeakODR)
-        );
+        let weak = matches!(attrs.import_linkage, Some(HirLinkage::ExternalWeak));
         self.intern_symbol(name, kind, weak)
     }
 

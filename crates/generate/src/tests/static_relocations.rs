@@ -123,6 +123,7 @@ fn relocation_symbol_name(bytes: &[u8], relocation: &object::read::Relocation) -
         .symbol_by_index(index)
         .expect("the relocation target symbol parses");
     assert!(symbol.is_undefined());
+    assert!(!symbol.is_weak());
     symbol
         .name()
         .expect("the target symbol has a name")
@@ -285,6 +286,94 @@ fn target_in_candidates(
 #[test]
 fn leaf_allocation_relocations_stay_in_target_sections() {
     check_leaf_allocation_relocations_stay_in_target_sections();
+}
+
+fn weak_symbol_relocation_record(triple: &str) -> Result<CodeRecord, Capability> {
+    let mut raw = static_relocation_raw(triple);
+    raw.body.allocations[0].bytes.resize(16, 0);
+    raw.body.allocations[0].relocations.push(Relocation {
+        offset: 8,
+        target: RelocTarget::Symbol(SymbolId(0)),
+        addend: 5,
+    });
+    raw.body.symbols[0].weak = true;
+    let pin = raw.pin;
+    let (body, abis) = verify(raw, &pin).expect("the weak-relocated static verifies");
+    generate(body, abis, options())
+}
+
+fn check_relocation_target_weak(bytes: &[u8], section_name: &str) {
+    let object = object::File::parse(bytes).expect("the emitted bytes parse as an object");
+    let section = object
+        .sections()
+        .find(|section| section.name() == Ok(section_name))
+        .expect("the weak relocation section exists");
+    let relocations = section.relocations().collect::<Vec<_>>();
+    let mut offsets = relocations
+        .iter()
+        .map(|(offset, _)| *offset)
+        .collect::<Vec<_>>();
+    offsets.sort_unstable();
+    assert_eq!(offsets, [0, 8]);
+    let targets = relocations
+        .iter()
+        .map(|(_, relocation)| match relocation.target() {
+            RelocationTarget::Symbol(index) => index,
+            _ => panic!("the weak relocations target symbols"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(targets[0], targets[1]);
+    let symbol = object
+        .symbol_by_index(targets[0])
+        .expect("the weak relocation target symbol parses");
+    assert_eq!(symbol.section_index(), None);
+    assert!(symbol.is_weak());
+}
+
+fn check_coff_weak_external_auxiliary(bytes: &[u8]) {
+    let coff: object::read::coff::CoffFile<'_, &[u8], object::pe::ImageFileHeader> =
+        object::read::coff::CoffFile::parse(bytes).expect("the COFF object parses");
+    let weak = coff
+        .symbols()
+        .find(|symbol| symbol.name() == Ok("callee"))
+        .expect("the weak COFF symbol exists");
+    assert!(weak.is_weak());
+    let auxiliary = coff
+        .coff_symbol_table()
+        .aux_weak_external(weak.index())
+        .expect("the weak COFF auxiliary record exists");
+    let default = coff
+        .symbol_by_index(auxiliary.default_symbol())
+        .expect("the weak COFF default symbol exists");
+    assert!(
+        default
+            .name()
+            .is_ok_and(|name| name.starts_with(".weak.callee."))
+    );
+    assert!(!default.is_weak());
+}
+
+fn check_weak_relocation_targets_stay_weak() {
+    for (triple, section) in [
+        (X86_64_LINUX, ".data.rel.ro"),
+        (AARCH64_LINUX, ".data.rel.ro"),
+        (X86_64_MACOS, "__const"),
+        (AARCH64_MACOS, "__const"),
+        (X86_64_WINDOWS, ".rdata"),
+        (AARCH64_WINDOWS, ".rdata"),
+    ] {
+        let record = weak_symbol_relocation_record(triple).expect("a weak-relocated static lowers");
+        let bytes = object_bytes(&record);
+        check_relocation_target_weak(&bytes, section);
+        if matches!(triple, X86_64_WINDOWS | AARCH64_WINDOWS) {
+            check_coff_weak_external_auxiliary(&bytes);
+        }
+    }
+}
+
+#[test]
+fn weak_relocation_targets_stay_weak() {
+    check_weak_relocation_targets_stay_weak();
 }
 
 fn check_static_self_relocations_resolve_to_the_defined_symbol() {
