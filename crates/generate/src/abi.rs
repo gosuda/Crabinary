@@ -59,7 +59,13 @@ pub(crate) fn lower(
     let conv = call_conv(record.convention, default_call_conv)?;
     let mut signature = Signature::new(conv);
     let sysv_x86_64 = triple.architecture == Architecture::X86_64 && conv == CallConv::SystemV;
-    let (ret, returns) = register(&record.ret, layouts, RegisterRole::Return)?;
+    let consecutive_float_casts = matches!(triple.architecture, Architecture::Aarch64(_));
+    let (ret, returns) = register(
+        &record.ret,
+        layouts,
+        RegisterRole::Return,
+        consecutive_float_casts,
+    )?;
     let indirect_return = matches!(ret, Passing::Indirect { .. });
     if indirect_return {
         let hidden = returns.first().copied().ok_or_else(unsupported)?;
@@ -77,7 +83,13 @@ pub(crate) fn lower(
         spilled_wide_boundary: false,
         windows_wide_spill_padding: 0,
     };
-    let args = lower_arguments(record, layouts, &mut signature, &mut register_state)?;
+    let args = lower_arguments(
+        record,
+        layouts,
+        &mut signature,
+        &mut register_state,
+        consecutive_float_casts,
+    )?;
     Ok(CallSignature {
         signature,
         args,
@@ -119,10 +131,16 @@ fn lower_arguments(
     layouts: &LayoutTable,
     signature: &mut Signature,
     state: &mut registers::ArgumentRegisterState,
+    consecutive_float_casts: bool,
 ) -> Lowered<Vec<Passing>> {
     let mut args = Vec::with_capacity(record.args.len());
     for arg in &record.args {
-        let (mut passing, mut params) = register(arg, layouts, RegisterRole::Argument)?;
+        let (mut passing, mut params) = register(
+            arg,
+            layouts,
+            RegisterRole::Argument,
+            consecutive_float_casts,
+        )?;
         let forced_stack =
             registers::force_uniform_word_cast_stack(&mut passing, &mut params, state);
         if !forced_stack && registers::wide_integer_boundary(passing, state) {
@@ -153,6 +171,7 @@ fn register(
     arg: &ArgAbi,
     layouts: &LayoutTable,
     role: RegisterRole,
+    consecutive_float_casts: bool,
 ) -> Lowered<(Passing, Vec<AbiParam>)> {
     match arg.mode {
         PassMode::Ignore => Ok((Passing::Ignore, Vec::new())),
@@ -172,7 +191,9 @@ fn register(
         } if role == RegisterRole::Return => {
             indirect_return_register(arg, layouts, stack_align, unsized_meta)
         }
-        PassMode::Cast { pad_i32, ref cast } => cast::cast_register(arg, layouts, pad_i32, cast),
+        PassMode::Cast { pad_i32, ref cast } => {
+            cast::cast_register(arg, layouts, pad_i32, cast, consecutive_float_casts)
+        }
         PassMode::Indirect { .. } => Err(unsupported()),
     }
 }
