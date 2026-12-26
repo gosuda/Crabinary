@@ -264,18 +264,14 @@ fn check_append_failure_releases_lock() {
     lock.unlock().unwrap();
 }
 
-fn child_revoke() -> Option<()> {
-    let authority = PathBuf::from(std::env::var("CRABINARY_REVOKE_TEST_AUTHORITY").ok()?);
-    let cap: Capability = std::env::var("CRABINARY_REVOKE_TEST_CAP")
-        .ok()?
-        .parse()
-        .ok()?;
-    revoke_in(Some(&authority), &cap, &binding(1), &HOST).ok()?;
-    Some(())
-}
-
 fn check_two_processes() {
-    if child_revoke().is_some() {
+    if std::env::var_os("CRABINARY_REVOKE_TEST_CHILD").is_some() {
+        let authority = PathBuf::from(std::env::var_os("CRABINARY_REVOKE_TEST_AUTHORITY").unwrap());
+        let cap: Capability = std::env::var("CRABINARY_REVOKE_TEST_CAP")
+            .unwrap()
+            .parse()
+            .unwrap();
+        revoke_in(Some(&authority), &cap, &binding(1), &HOST).unwrap();
         return;
     }
     let authority = temp_authority("twoproc");

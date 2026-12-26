@@ -3,7 +3,7 @@ set -eu
 
 cd "$(dirname "$0")/.."
 export RUSTC_WRAPPER='' RUSTC_WORKSPACE_WRAPPER=''
-unset CARGO_BUILD_BUILD_DIR RUSTFLAGS
+unset CARGO_BUILD_TARGET CARGO_BUILD_BUILD_DIR RUSTFLAGS
 export CARGO_TARGET_DIR="$PWD/target/adapter-target"
 
 RUSTC_BOOTSTRAP=reference_1_100 CARGO_TARGET_DIR="$PWD/target/adapter-target" cargo build -p reference_1_100 --locked --offline
@@ -12,12 +12,25 @@ RUSTC_BOOTSTRAP=reference_1_100 CARGO_TARGET_DIR="$PWD/target/adapter-target" ca
 cargo --offline fmt --check -p reference_1_100
 
 mkdir -p target/adapter
-cp target/adapter-target/debug/libreference_1_100.so target/adapter/reference_1_100.so
-symbols=$(nm -D --defined-only --extern-only target/adapter/reference_1_100.so | awk '{print $3}')
+host=$(rustc --print host-tuple)
+case "$host" in
+    *-windows-msvc)
+        adapter=target/adapter/reference_1_100.dll
+        cp target/adapter-target/debug/reference_1_100.dll "$adapter"
+        sysroot=$(rustc --print sysroot)
+        exports=$("$sysroot/lib/rustlib/$host/bin/llvm-readobj.exe" --coff-exports "$adapter")
+        symbols=$(printf '%s\n' "$exports" | tr -d '\r' | awk '$1 == "Name:" {print $2}')
+        ;;
+    *)
+        adapter=target/adapter/reference_1_100.so
+        cp target/adapter-target/debug/libreference_1_100.so "$adapter"
+        symbols=$(nm -D --defined-only --extern-only "$adapter" | awk '{print $3}')
+        ;;
+esac
 if [ "$symbols" != "crabinary_adapter_v1" ]; then
     echo "adapter export check failed: $symbols" >&2
     exit 1
 fi
-digest=$(sha256sum target/adapter/reference_1_100.so | cut -d' ' -f1)
-printf '%s\n' "$digest" > target/adapter/reference_1_100.so.sha256
-printf 'adapter %s %s\n' "$digest" "$PWD/target/adapter/reference_1_100.so"
+digest=$(sha256sum "$adapter" | cut -d' ' -f1)
+printf '%s\n' "$digest" > "$adapter.sha256"
+printf 'adapter %s %s\n' "$digest" "$PWD/$adapter"

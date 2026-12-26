@@ -1,4 +1,5 @@
 //! `crab doctor` against linked copies of the pin and of the host tools.
+#![cfg(unix)]
 
 use std::fs;
 use std::io;

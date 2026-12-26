@@ -1,14 +1,11 @@
 //! Safe file verification and replacement helpers for the embedded adapter library (D24, D51).
 
-#[cfg(unix)]
+use std::ffi::c_int;
 use std::fs::{self, File};
-#[cfg(unix)]
 use std::io::{Read as _, Write as _};
-#[cfg(unix)]
 use std::path::Path;
 use std::path::PathBuf;
 
-#[cfg(unix)]
 use receipt::digest::Digest;
 
 /// Specific cause of an [`LoadError::AdapterDamaged`] failure (D51).
@@ -69,63 +66,54 @@ impl std::fmt::Display for LoadError {
 
 impl std::error::Error for LoadError {}
 
-#[cfg(unix)]
-pub(super) fn driver_library() -> Option<PathBuf> {
-    let directory = platform::host::pin_directory().join("lib");
-    let entries = fs::read_dir(directory).ok()?;
-    let prefix = platform::artifact::pinned_driver_prefix();
-    entries.flatten().map(|entry| entry.path()).find(|path| {
-        path.file_name().is_some_and(|name| {
-            let name = name.to_string_lossy();
-            name.starts_with(&prefix)
-                && name.ends_with(platform::artifact::DYNAMIC_LIBRARY_EXTENSION)
-                && path.is_file()
-        })
-    })
-}
-
-#[cfg(unix)]
 pub(super) fn digest_of(bytes: &[u8]) -> String {
     Digest::of(bytes).to_hex()
 }
 
-#[cfg(unix)]
-pub(super) fn write_replacement(path: &Path, bytes: &[u8]) -> Result<(), LoadError> {
+fn write_replacement(path: &Path, bytes: &[u8]) -> Result<(), LoadError> {
     let parent = path
         .parent()
         .ok_or_else(|| LoadError::StoreWriteFailed(path.into()))?;
     fs::create_dir_all(parent).map_err(|_| LoadError::StoreWriteFailed(parent.into()))?;
-    let temp = parent.join(format!(
-        ".{}.{}.tmp",
-        path.file_name()
-            .and_then(|name| name.to_str())
-            .unwrap_or("adapter"),
-        platform::process::current_process_id()
-    ));
+    let (temp, mut file) =
+        create_temporary(parent).map_err(|_| LoadError::StoreWriteFailed(path.into()))?;
     let result = (|| -> std::io::Result<()> {
-        let mut file = File::create(&temp)?;
         file.write_all(bytes)?;
         file.sync_all()?;
+        drop(file);
         fs::rename(&temp, path)?;
         Ok(())
     })();
     if result.is_err() {
         let _ = fs::remove_file(&temp);
-        return Err(LoadError::StoreWriteFailed(path.into()));
+        if !path.is_file() {
+            return Err(LoadError::StoreWriteFailed(path.into()));
+        }
     }
     Ok(())
 }
 
-#[cfg(unix)]
+fn create_temporary(parent: &Path) -> std::io::Result<(PathBuf, File)> {
+    let pid = platform::process::current_process_id();
+    for sequence in 0..64 {
+        let path = parent.join(format!(".adapter-{pid}-{sequence}.tmp"));
+        match File::create_new(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Err(std::io::ErrorKind::AlreadyExists.into())
+}
+
 pub(super) fn read_file(path: &Path) -> std::io::Result<(File, Vec<u8>)> {
-    let mut file = File::open(path)?;
+    let mut file = platform::fs::open_library(path)?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)?;
     Ok((file, bytes))
 }
 
-#[cfg(unix)]
-pub(super) fn open_adapter(path: &Path) -> Result<(File, Vec<u8>), LoadError> {
+fn open_adapter(path: &Path) -> Result<(File, Vec<u8>), LoadError> {
     match read_file(path) {
         Ok(result) => Ok(result),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
@@ -134,4 +122,51 @@ pub(super) fn open_adapter(path: &Path) -> Result<(File, Vec<u8>), LoadError> {
         }
         Err(_) => Err(LoadError::StoreWriteFailed(path.into())),
     }
+}
+
+pub(super) fn verified_adapter(path: &Path) -> Result<File, LoadError> {
+    let (file, bytes) = open_adapter(path)?;
+    if digest_of(&bytes) != crate::ADAPTER_DIGEST {
+        drop(file);
+        write_replacement(path, crate::ADAPTER_BYTES)?;
+        let (file, bytes) =
+            read_file(path).map_err(|_| LoadError::StoreWriteFailed(path.into()))?;
+        if digest_of(&bytes) != crate::ADAPTER_DIGEST {
+            drop(file);
+            return Err(LoadError::AdapterDamaged(AdapterDamageKind::Digest));
+        }
+        return Ok(file);
+    }
+    Ok(file)
+}
+
+#[cfg(unix)]
+/// Writes `bytes` to an open file descriptor `fd` without taking ownership or closing `fd` (D24).
+///
+/// # Errors
+///
+/// Returns an I/O error if `fd` is negative or `libc::write` fails.
+pub fn write_descriptor(fd: c_int, bytes: &[u8]) -> std::io::Result<()> {
+    if fd < 0 {
+        return Err(std::io::Error::from_raw_os_error(libc::EBADF));
+    }
+    let mut written = 0;
+    while written < bytes.len() {
+        written += super::loader::write_chunk(fd, &bytes[written..])?;
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+/// Windows has no inherited Unix report descriptor.
+///
+/// # Errors
+///
+/// Always returns `Unsupported`.
+pub fn write_descriptor(fd: c_int, bytes: &[u8]) -> std::io::Result<()> {
+    let _ = (fd, bytes);
+    Err(std::io::Error::new(
+        std::io::ErrorKind::Unsupported,
+        "raw descriptor reporting is only supported on Unix hosts",
+    ))
 }

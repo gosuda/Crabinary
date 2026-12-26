@@ -199,6 +199,7 @@ pub fn target_library_dir(pin: &Path, compilation_target: &str) -> PathBuf {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(unix)]
     use std::io::Write as _;
     #[cfg(unix)]
     use std::os::unix::fs::PermissionsExt as _;

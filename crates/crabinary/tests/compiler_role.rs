@@ -154,7 +154,7 @@ fn check_forced_role_rejects_invalid_candidate_authority() -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn first_file(directory: &Path) -> io::Result<PathBuf> {
     for entry in fs::read_dir(directory)? {
         let path = entry?.path();
@@ -200,7 +200,7 @@ fn check_forced_candidate_and_no_store_adapter_copy() -> io::Result<()> {
     check_damaged_adapter_copy_is_not_repaired(&cwd, &source_path, &blocked_store)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn check_damaged_adapter_copy_is_not_repaired(
     cwd: &Path,
     source_path: &Path,
@@ -219,27 +219,6 @@ fn check_damaged_adapter_copy_is_not_repaired(
     assert_eq!(fs::read(&damaged)?, b"tampered");
     assert!(!damaged_out.exists());
     Ok(())
-}
-
-#[cfg(target_os = "linux")]
-fn non_empty_env(name: &str) -> Option<PathBuf> {
-    let value = std::env::var_os(name)?;
-    if value.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(value))
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn resolved_rustup_home() -> io::Result<PathBuf> {
-    if let Some(rustup) = non_empty_env("RUSTUP_HOME") {
-        return Ok(rustup);
-    }
-    let Some(home) = non_empty_env("HOME") else {
-        return Err(io::Error::other("neither RUSTUP_HOME nor HOME is set"));
-    };
-    Ok(home.join(".rustup"))
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -318,9 +297,10 @@ fn check_forced_product_rejects_reference_only_emit() -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn check_missing_store_reports_store_write_failed() -> io::Result<()> {
-    let rustup = resolved_rustup_home()?;
+    let rustup =
+        platform::host::rustup_home().ok_or_else(|| io::Error::other("rustup home unavailable"))?;
     let cwd = role_temp_dir("role-missing-store")?;
     let source_path = cwd.join("lib.rs");
     let output_rlib = cwd.join("libmissing.rlib");
@@ -330,6 +310,7 @@ fn check_missing_store_reports_store_write_failed() -> io::Result<()> {
     command.env_remove("CRABINARY_STORE");
     command.env_remove("XDG_CACHE_HOME");
     command.env_remove("HOME");
+    command.env_remove("LOCALAPPDATA");
     let output = run_with_stdin(&mut command, None)?;
     assert_eq!(output.status.code(), Some(101));
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -355,7 +336,7 @@ fn forced_candidate_and_no_store_adapter_copy_execute_cleanly() -> io::Result<()
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", windows))]
 fn missing_store_without_adapter_copy_reports_store_write_failed() -> io::Result<()> {
     check_missing_store_reports_store_write_failed()
 }
@@ -376,4 +357,42 @@ fn forced_reference_projection_failure_still_checks_session_grants() -> io::Resu
 #[cfg(target_os = "linux")]
 fn forced_product_rejects_reference_only_emit() -> io::Result<()> {
     check_forced_product_rejects_reference_only_emit()
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_loads_the_verified_dll_and_repairs_only_the_store() -> io::Result<()> {
+    check_windows_adapter()
+}
+
+#[cfg(windows)]
+fn check_windows_adapter() -> io::Result<()> {
+    let cwd = role_temp_dir("role DLL 測試")?;
+    let source = cwd.join("lib.rs");
+    let store = cwd.join("crabinary/store");
+    fs::write(
+        &source,
+        b"pub fn answer() -> u32 { let unused_example = 1; 42 }",
+    )?;
+    for name in ["first", "repaired"] {
+        let output = cwd.join(format!("lib{name}.rlib"));
+        let run = role_command(&cwd, &source, &output)
+            .env_remove("CRABINARY_STORE")
+            .env("LOCALAPPDATA", &cwd)
+            .output()?;
+        assert!(run.status.success(), "{run:?}");
+        assert!(output.is_file());
+        let diagnostics = String::from_utf8_lossy(&run.stderr);
+        assert_eq!(
+            diagnostics.matches("warning: unused variable").count(),
+            1,
+            "{diagnostics}"
+        );
+        let library = first_file(&store.join("adapter"))?;
+        assert_eq!(library.extension(), Some(std::ffi::OsStr::new("dll")));
+        if name == "first" {
+            fs::write(library, b"damaged")?;
+        }
+    }
+    check_damaged_adapter_copy_is_not_repaired(&cwd, &source, &store)
 }

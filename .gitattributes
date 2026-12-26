@@ -1,1 +1,5 @@
 vendor/** -text
+
+scripts/* text eol=lf
+.githooks/* text eol=lf
+crates/gate/corpus/locks/* -text

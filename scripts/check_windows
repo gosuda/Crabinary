@@ -1,0 +1,43 @@
+#!/bin/sh
+set -eu
+
+finish() {
+    case "$1" in
+        0) exit 0 ;;
+        1|101) echo failed; exit 1 ;;
+        *) echo infrastructure; exit 2 ;;
+    esac
+}
+trap 'finish "$?"' EXIT
+
+cd "$(dirname "$0")/.."
+export CARGO_TARGET_DIR="$PWD/target"
+channel=$(awk -F'"' '/^channel = / {print $2}' rust-toolchain.toml)
+[ -n "$channel" ] || exit 2
+case "${RUSTUP_TOOLCHAIN:-}" in
+    "$channel"-*-pc-windows-msvc) ;;
+    *) unset RUSTUP_TOOLCHAIN ;;
+esac
+unset CARGO_BUILD_TARGET CARGO_BUILD_BUILD_DIR RUSTFLAGS
+export RUSTC_WRAPPER='' RUSTC_WORKSPACE_WRAPPER=''
+
+cargo fmt --version >/dev/null || exit 2
+cargo clippy --version >/dev/null || exit 2
+jq --version >/dev/null || exit 2
+sysroot=$(rustc --print sysroot) || exit 2
+host=$(rustc --print host-tuple) || exit 2
+case "$host" in
+    *-pc-windows-msvc) ;;
+    *) echo "Windows checks require Rust $channel for MSVC" >&2; exit 2 ;;
+esac
+"$sysroot/lib/rustlib/$host/bin/llvm-readobj.exe" --version >/dev/null || exit 2
+
+cargo fmt --all --check
+sh scripts/build_adapter
+export CRABINARY_ADAPTER_PATH="$PWD/target/adapter/reference_1_100.dll"
+cargo build -p gate -p crabinary --locked --offline
+target/debug/gate.exe scan floor
+cargo clippy -p platform -p crabinary -p receipt --all-targets --locked --offline -- -D warnings
+cargo test -p platform -p crabinary --locked --offline
+cargo test -p receipt --locked --offline revoke::
+target/debug/crab.exe doctor
