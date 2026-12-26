@@ -160,6 +160,23 @@ fn flatten_rest(
     if cast.rest.size == 0 {
         return Err(unsupported());
     }
+    let rest_start = cast_rest_start(cast, prefix_end)?;
+    let mut cursor = rest_start;
+    let mut remaining = cast.rest_size;
+    while remaining > 0 {
+        let piece_bytes = remaining.min(cast.rest.size);
+        if !splittable_piece(cast.rest.kind, piece_bytes, cast.rest.size) {
+            return Err(unsupported());
+        }
+        push_cast_piece(pieces, count, cast.rest, cursor)?;
+        cursor = cursor.checked_add(cast.rest.size).ok_or_else(unsupported)?;
+        remaining = remaining.saturating_sub(cast.rest.size);
+    }
+    let logical_end = checked_end(rest_start, cast.rest_size)?;
+    Ok((logical_end, cursor))
+}
+
+fn cast_rest_start(cast: &CastTarget, prefix_end: u64) -> Lowered<u64> {
     let rest_start = match cast.rest_offset {
         Some(offset) => offset,
         None => aligned_cast_offset(prefix_end, &cast.rest)?,
@@ -167,21 +184,15 @@ fn flatten_rest(
     if rest_start < prefix_end {
         return Err(unsupported());
     }
-    let mut cursor = rest_start;
-    let mut remaining = cast.rest_size;
-    while remaining > 0 {
-        let piece_bytes = remaining.min(cast.rest.size);
-        if piece_bytes < cast.rest.size && cast.rest.kind != RegKind::Integer {
-            return Err(unsupported());
-        }
-        push_cast_piece(pieces, count, cast.rest, cursor)?;
-        cursor = cursor.checked_add(cast.rest.size).ok_or_else(unsupported)?;
-        remaining = remaining.saturating_sub(cast.rest.size);
-    }
-    let logical_end = rest_start
-        .checked_add(cast.rest_size)
-        .ok_or_else(unsupported)?;
-    Ok((logical_end, cursor))
+    Ok(rest_start)
+}
+
+fn splittable_piece(kind: RegKind, piece_bytes: u64, unit_size: u64) -> bool {
+    piece_bytes == unit_size || kind == RegKind::Integer
+}
+
+fn checked_end(start: u64, size: u64) -> Lowered<u64> {
+    start.checked_add(size).ok_or_else(unsupported)
 }
 
 fn aligned_cast_offset(offset: u64, reg: &Reg) -> Lowered<u64> {
