@@ -101,7 +101,7 @@ impl Lowerer<'_> {
                 values.push(pair.0);
                 values.push(pair.1);
             }
-            Passing::Indirect { .. } => return Err(unsupported()),
+            Passing::Indirect { .. } => {}
         }
         self.builder.ins().return_(&values);
         Ok(())
@@ -254,7 +254,7 @@ impl Lowerer<'_> {
                     (first_ty, second_ty),
                 )?;
             }
-            Passing::Indirect { .. } => return Err(unsupported()),
+            Passing::Indirect { .. } => {}
         }
         self.goto(target)
     }
@@ -265,7 +265,12 @@ fn call_values(
     signature: &CallSignature,
     site: &CallSite<'_>,
 ) -> Lowered<Vec<Value>> {
-    let mut values = Vec::with_capacity(site.args.len());
+    let hidden_return = usize::from(matches!(signature.ret, Passing::Indirect { .. }));
+    let mut values = Vec::with_capacity(site.args.len() + hidden_return);
+    if hidden_return == 1 {
+        let destination = place::expect_memory_place(lowerer, site.destination)?;
+        values.push(destination);
+    }
     for (operand, passing) in site.args.iter().zip(&signature.args) {
         push_call_value(lowerer, &mut values, *passing, operand)?;
     }
