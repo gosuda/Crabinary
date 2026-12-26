@@ -352,7 +352,10 @@ fn check_unsupported_cast_boundaries_are_typed_refusals() {
     let mut abi = cast_abi(16);
     let mut cast = float_then_word_cast();
     cast.rest_size = 64;
-    let mode = PassMode::Cast { pad_i32: false, cast };
+    let mode = PassMode::Cast {
+        pad_i32: false,
+        cast,
+    };
     abi.args[0].mode = mode.clone();
     abi.ret.mode = mode;
     let result = crate::abi::lower(
