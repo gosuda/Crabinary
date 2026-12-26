@@ -140,6 +140,78 @@ fn nested_allocation_back_reference_uses_root_symbol() {
     check_nested_allocation_back_reference_uses_root_symbol();
 }
 
+fn mutable_import_slot_raw(triple: &str) -> RawInstance {
+    let mut raw = static_allocation_relocation_raw(triple);
+    raw.body.allocations[0].relocations[0].addend = 0;
+    raw.body.allocations[1] = Allocation {
+        bytes: vec![0; 8],
+        align: 8,
+        mutable: true,
+        relocations: vec![Relocation {
+            offset: 0,
+            target: RelocTarget::Symbol(SymbolId(0)),
+            addend: 0,
+        }],
+    };
+    raw.body.symbols = vec![Symbol {
+        name: "extern_weak_import".to_owned(),
+        kind: SymbolKind::Data,
+        weak: true,
+    }];
+    raw
+}
+
+fn mutable_import_slot_record(triple: &str) -> Result<CodeRecord, Capability> {
+    let raw = mutable_import_slot_raw(triple);
+    let pin = raw.pin;
+    let (body, abis) = verify(raw, &pin).expect("the mutable import slot verifies");
+    generate(body, abis, options())
+}
+
+fn check_mutable_import_slots_lower_through_data_sections() {
+    for triple in [
+        X86_64_LINUX,
+        AARCH64_LINUX,
+        X86_64_MACOS,
+        AARCH64_MACOS,
+        X86_64_WINDOWS,
+        AARCH64_WINDOWS,
+    ] {
+        let record = mutable_import_slot_record(triple).expect("a mutable import slot lowers");
+        let slot_symbol = record
+            .symbols()
+            .iter()
+            .find(|symbol| symbol.name == "crab.alloc.1")
+            .expect("the import slot symbol exists");
+        let slot_section = slot_symbol
+            .section
+            .expect("the import slot symbol is defined");
+        assert_eq!(record.sections()[slot_section].kind, SectionKind::Data);
+        let root = record
+            .relocations()
+            .iter()
+            .find(|relocation| relocation.section == 0)
+            .expect("the root static relocation exists");
+        assert_eq!(record.symbols()[root.symbol].name, "crab.alloc.1");
+        let slot = record
+            .relocations()
+            .iter()
+            .find(|relocation| relocation.section == slot_section)
+            .expect("the import slot relocation exists");
+        let target = &record.symbols()[slot.symbol];
+        assert_eq!(target.name, "extern_weak_import");
+        assert_eq!(target.linkage, crate::record::SymbolLinkage::Weak);
+        assert_eq!(target.section, None);
+        let bytes = object_bytes(&record);
+        object::File::parse(&bytes[..]).expect("the mutable import slot object parses");
+    }
+}
+
+#[test]
+fn mutable_import_slots_lower_through_data_sections() {
+    check_mutable_import_slots_lower_through_data_sections();
+}
+
 #[test]
 fn relocated_allocation_targets_lower_through_object_sections() {
     check_relocated_allocation_targets_lower_through_object_sections();
