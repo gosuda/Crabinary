@@ -101,10 +101,7 @@ impl<'tcx> BodyTables<'tcx> {
     ) -> Result<SymbolId, ProjectionError> {
         let name = self.tcx.symbol_name(instance).name.to_owned();
         let attrs = self.tcx.codegen_instance_attrs(instance.def);
-        let weak = matches!(
-            attrs.linkage,
-            Some(HirLinkage::ExternalWeak | HirLinkage::WeakAny | HirLinkage::WeakODR)
-        );
+        let weak = matches!(attrs.import_linkage, Some(HirLinkage::ExternalWeak));
         self.intern_symbol(name, SymbolKind::Function, weak)
     }
 
@@ -121,10 +118,7 @@ impl<'tcx> BodyTables<'tcx> {
         } else {
             SymbolKind::Data
         };
-        let weak = matches!(
-            attrs.linkage,
-            Some(HirLinkage::ExternalWeak | HirLinkage::WeakAny | HirLinkage::WeakODR)
-        );
+        let weak = matches!(attrs.import_linkage, Some(HirLinkage::ExternalWeak));
         self.intern_symbol(name, kind, weak)
     }
 
