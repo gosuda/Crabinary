@@ -42,15 +42,19 @@ impl Lowerer<'_> {
 
     pub(super) fn binary(&mut self, op: BinaryOp, left: &Operand, right: &Operand) -> Lowered<Val> {
         let signed = self.is_signed(left)?;
-        let lhs = self.value(left)?;
-        let rhs = self.value(right)?;
+        let lhs = self.operand(left)?.0;
+        let rhs = self.operand(right)?.0;
+        if let (Ok(pair), Ok(other)) = (lhs.pair(), rhs.pair()) {
+            return self.pair_compare(op, pair, other).map(Val::Scalar);
+        }
+        let lhs = lhs.scalar()?;
+        let rhs = rhs.scalar()?;
         if op == BinaryOp::Offset {
             return self.pointer_offset(left, lhs, rhs).map(Val::Scalar);
         }
         if is_shift(op) {
             return self.shift(op, lhs, rhs, signed).map(Val::Scalar);
         }
-        ensure(self.type_of(lhs) == self.type_of(rhs))?;
         self.matched_binary(op, (lhs, rhs), signed)
     }
 
@@ -60,6 +64,7 @@ impl Lowerer<'_> {
         (lhs, rhs): (Value, Value),
         signed: bool,
     ) -> Lowered<Val> {
+        ensure(self.type_of(lhs) == self.type_of(rhs))?;
         if self.type_of(lhs).is_float() {
             return self.float_binary(op, lhs, rhs).map(Val::Scalar);
         }
@@ -83,6 +88,29 @@ impl Lowerer<'_> {
         let greater = self.builder.ins().icmp(greater, lhs, rhs);
         let less = self.builder.ins().icmp(less, lhs, rhs);
         self.builder.ins().isub(greater, less)
+    }
+
+    /// Equality or inequality of a pair of words.
+    fn pair_compare(
+        &mut self,
+        op: BinaryOp,
+        a: (Value, Value),
+        b: (Value, Value),
+    ) -> Lowered<Value> {
+        ensure(matches!(op, BinaryOp::Eq | BinaryOp::Ne))?;
+        ensure(self.type_of(a.0) == self.type_of(b.0) && self.type_of(a.0).is_int())?;
+        ensure(self.type_of(a.1) == self.type_of(b.1) && self.type_of(a.1).is_int())?;
+        let cc = if op == BinaryOp::Eq {
+            IntCC::Equal
+        } else {
+            IntCC::NotEqual
+        };
+        let first = self.builder.ins().icmp(cc, a.0, b.0);
+        let second = self.builder.ins().icmp(cc, a.1, b.1);
+        Ok(match op {
+            BinaryOp::Eq => self.builder.ins().band(first, second),
+            _ => self.builder.ins().bor(first, second),
+        })
     }
 
     /// Cranelift masks the shift amount by the width of the shifted value.
@@ -180,19 +208,7 @@ impl Lowerer<'_> {
     }
 
     fn mul128_overflow(&mut self, lhs: Value, rhs: Value, signed: bool) -> Lowered<(Value, Value)> {
-        if signed {
-            self.mul128_overflow_signed(lhs, rhs)
-        } else {
-            self.mul128_overflow_unsigned(lhs, rhs)
-        }
-    }
-
-    fn mul128_overflow_signed(&mut self, lhs: Value, rhs: Value) -> Lowered<(Value, Value)> {
-        self.mul128_overflow_bits(lhs, rhs, true)
-    }
-
-    fn mul128_overflow_unsigned(&mut self, lhs: Value, rhs: Value) -> Lowered<(Value, Value)> {
-        self.mul128_overflow_bits(lhs, rhs, false)
+        self.mul128_overflow_bits(lhs, rhs, signed)
     }
 
     /// 128-bit multiply-with-overflow from four 64-bit partial products.
