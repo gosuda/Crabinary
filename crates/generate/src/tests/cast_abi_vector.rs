@@ -16,13 +16,13 @@ const AARCH64_ANDROID: &str = "aarch64-linux-android";
 const AARCH64_IOS: &str = "aarch64-apple-ios";
 const X86_64_LINUX: &str = "x86_64-unknown-linux-gnu";
 
-fn vector_cast(rest_size: u64) -> CastTarget {
+fn vector_cast(unit_size: u64, rest_size: u64) -> CastTarget {
     CastTarget {
         prefix: Vec::new(),
         rest_offset: None,
         rest: Reg {
             kind: RegKind::Vector,
-            size: 16,
+            size: unit_size,
         },
         rest_size,
         rest_consecutive: false,
@@ -30,7 +30,7 @@ fn vector_cast(rest_size: u64) -> CastTarget {
 }
 
 fn vector_mode(rest_size: u64) -> PassMode {
-    cast_mode(vector_cast(rest_size))
+    cast_mode(vector_cast(16, rest_size))
 }
 
 fn check_exact_vector_piece_uses_a_128_bit_vector() {
@@ -72,14 +72,14 @@ fn check_vector_piece_objects_cover_the_object_matrix() {
 }
 
 fn check_unverified_vector_shapes_are_typed_refusals() {
-    for (size, rest_size, label) in [
-        (8, 8, "a narrow vector"),
-        (32, 32, "a wide vector"),
-        (12, 12, "a partial vector"),
-        (32, 32, "a repeated vector"),
+    for (size, unit_size, rest_size, label) in [
+        (8, 8, 8, "a narrow vector"),
+        (32, 32, 32, "a wide vector"),
+        (16, 16, 12, "a partial vector"),
+        (32, 16, 32, "a repeated vector"),
     ] {
         assert!(
-            lower_partial(size, vector_mode(rest_size)).is_err(),
+            lower_partial(size, cast_mode(vector_cast(unit_size, rest_size))).is_err(),
             "{label} cast lowers"
         );
     }
