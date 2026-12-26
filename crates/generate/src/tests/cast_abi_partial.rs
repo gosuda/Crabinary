@@ -286,6 +286,22 @@ fn check_short_final_integer_piece_uses_full_physical_words() {
     }
 }
 
+fn check_prefixed_short_final_piece_uses_two_physical_words() {
+    let mut cast = word_cast(3);
+    cast.prefix.push(Reg {
+        kind: RegKind::Integer,
+        size: 8,
+    });
+    let signature = lower_partial(11, cast_mode(cast)).expect("the prefixed partial cast lowers");
+    let params = signature
+        .signature
+        .params
+        .iter()
+        .map(|param| param.value_type)
+        .collect::<Vec<_>>();
+    assert_eq!(params, [types::I64, types::I64]);
+}
+
 fn check_only_integer_rests_may_end_short() {
     let mut float = word_cast(3);
     float.rest.kind = RegKind::Float;
@@ -333,6 +349,11 @@ fn check_partial_cast_objects_cover_the_object_matrix() {
 #[test]
 fn short_final_integer_piece_uses_full_physical_words() {
     check_short_final_integer_piece_uses_full_physical_words();
+}
+
+#[test]
+fn prefixed_short_final_piece_uses_two_physical_words() {
+    check_prefixed_short_final_piece_uses_two_physical_words();
 }
 
 #[test]
