@@ -17,7 +17,7 @@ use instance::mir::SourceLoc;
 use receipt::capability::capability_for_generate_construct;
 
 use crate::dwarf::{RelocWriter, offset, reloc_kind};
-use crate::lower::{Lowered, unsupported};
+use crate::lower::{Lowered, construct, unsupported};
 use crate::object::ObjectBuilder;
 use crate::record::{RelocationRecord, SectionKind};
 
@@ -198,7 +198,7 @@ pub(crate) fn append(object: &mut ObjectBuilder, sections: &[CodeSection<'_>]) -
             }
             Ok::<(), ()>(())
         })
-        .map_err(|()| unsupported())?;
+        .map_err(|()| construct("line-info"))?;
     let labels: Vec<(SectionId, usize, usize)> = written
         .iter()
         .map(|(id, writer)| add_section(object, *id, writer))

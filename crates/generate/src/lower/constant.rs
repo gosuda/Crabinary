@@ -84,7 +84,7 @@ impl Lowerer<'_> {
     }
 
     fn memory_constant(&mut self, scalar: &ConstScalar, layout: &Layout) -> Lowered<Val> {
-        let bits = u16::try_from(layout.size * 8).map_err(|_| unsupported())?;
+        let bits = u16::try_from(layout.size * 8).map_err(|_| construct("scalar-constant"))?;
         let ty = Type::int(bits).ok_or_else(unsupported)?;
         let value = self.const_scalar(scalar, ty)?;
         let address = self.slot(layout.size, layout.align)?;
@@ -104,7 +104,7 @@ impl Lowerer<'_> {
 
     fn vector_constant(&mut self, ty: Type, scalar: &ConstScalar) -> Lowered<Value> {
         let ConstScalar::Int(bits) = *scalar else {
-            return Err(unsupported());
+            return Err(construct("scalar-constant"));
         };
         let data = ConstantData::from(&bits.to_le_bytes()[..]);
         let handle = self.builder.func.dfg.constants.insert(data);

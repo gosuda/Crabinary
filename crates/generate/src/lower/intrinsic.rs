@@ -183,7 +183,7 @@ impl<'a> Lowerer<'a> {
 
     fn intrinsic_binary(&mut self, op: BinaryOp, call: &Intrinsic<'_>) -> Lowered<Val> {
         let [left, right] = call.args else {
-            return Err(unsupported());
+            return Err(capability_for_generate_construct("arithmetic"));
         };
         self.binary(op, left, right)
     }
@@ -218,7 +218,7 @@ impl<'a> Lowerer<'a> {
 
     fn discriminant_value(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
         let [reference] = call.args else {
-            return Err(unsupported());
+            return Err(capability_for_generate_construct("memory-access"));
         };
         let id = self.operand_layout(reference)?;
         let pointee = self.layout(id)?.pointee.ok_or_else(unsupported)?;

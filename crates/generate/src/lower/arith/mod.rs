@@ -158,7 +158,7 @@ impl Lowerer<'_> {
             BinaryOp::Mul | BinaryOp::MulUnchecked => self.builder.ins().imul(lhs, rhs),
             BinaryOp::Div => return self.quotient((lhs, rhs), signed),
             BinaryOp::Rem => return self.remainder((lhs, rhs), signed),
-            _ => return Err(unsupported()),
+            _ => return Err(construct("arithmetic")),
         })
     }
 
@@ -210,7 +210,7 @@ impl Lowerer<'_> {
             BinaryOp::Mul => self.builder.ins().fmul(lhs, rhs),
             BinaryOp::Div => self.builder.ins().fdiv(lhs, rhs),
             BinaryOp::Rem => return self.float_remainder(lhs, rhs),
-            _ => return Err(unsupported()),
+            _ => return Err(construct("arithmetic")),
         })
     }
 
@@ -237,7 +237,7 @@ impl Lowerer<'_> {
             UnaryOp::Not if ty.is_int() => Ok(Val::Scalar(self.builder.ins().bnot(value))),
             UnaryOp::Neg if ty.is_int() => Ok(Val::Scalar(self.builder.ins().ineg(value))),
             UnaryOp::Neg if ty.is_float() => Ok(Val::Scalar(self.builder.ins().fneg(value))),
-            UnaryOp::Not | UnaryOp::Neg | UnaryOp::PtrMetadata => Err(unsupported()),
+            UnaryOp::Not | UnaryOp::Neg | UnaryOp::PtrMetadata => Err(construct("arithmetic")),
         }
     }
 
@@ -245,7 +245,7 @@ impl Lowerer<'_> {
         match self.operand(operand)?.0 {
             Val::Pair(_, meta) => Ok(Val::Scalar(meta)),
             Val::Scalar(_) | Val::None => Ok(Val::None),
-            Val::Wide(_) | Val::Memory(_) => Err(unsupported()),
+            Val::Wide(_) | Val::Memory(_) => Err(construct("memory-access")),
         }
     }
 }

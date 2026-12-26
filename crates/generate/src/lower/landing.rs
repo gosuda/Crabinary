@@ -9,7 +9,7 @@ use instance::terminator::UnwindAction;
 
 use super::call::{CallTerm, Target};
 use super::memory::Val;
-use super::{Lowered, Lowerer, unsupported};
+use super::{Lowered, Lowerer, construct};
 
 /// The exception tag of a cleanup pad.
 const CLEANUP_TAG: u32 = 0;
@@ -85,7 +85,7 @@ impl Lowerer<'_> {
                 self.goto(target)
             }
             UnwindAction::Terminate(symbol) => self.abort(symbol),
-            UnwindAction::Continue | UnwindAction::Unreachable => Err(unsupported()),
+            UnwindAction::Continue | UnwindAction::Unreachable => Err(construct("unwind")),
         }
     }
 
@@ -93,7 +93,7 @@ impl Lowerer<'_> {
     /// true after `catch_fn` handled its panic.
     pub(super) fn catch_unwind(&mut self, term: &CallTerm<'_>) -> Lowered<()> {
         let [try_fn, data, catch_fn] = term.args else {
-            return Err(unsupported());
+            return Err(construct("unwind"));
         };
         let try_fn = self.value(try_fn)?;
         let data = self.value(data)?;

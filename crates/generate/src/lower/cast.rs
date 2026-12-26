@@ -5,7 +5,7 @@ use instance::layout::LayoutId;
 use instance::mir::{CastKind, Operand};
 
 use super::memory::Val;
-use super::{Lowered, Lowerer, ensure, register_type, unsupported};
+use super::{Lowered, Lowerer, construct, ensure, register_type};
 
 impl Lowerer<'_> {
     pub(super) fn cast(&mut self, kind: CastKind, operand: &Operand, to: LayoutId) -> Lowered<Val> {
@@ -41,7 +41,7 @@ impl Lowerer<'_> {
         match value {
             Val::Pair(data, _) if target.size < source.size => Ok(Val::Scalar(data)),
             Val::Pair(..) | Val::Scalar(_) if target.size == source.size => Ok(value),
-            _ => Err(unsupported()),
+            _ => Err(construct("cast")),
         }
     }
 

@@ -47,7 +47,7 @@ impl Lowerer<'_> {
     /// `copy(source, destination, count)` in elements of the source pointee.
     fn copy_call(&mut self, call: &Intrinsic<'_>, routine: &'static str) -> Lowered<Val> {
         let [source, destination, count] = call.args else {
-            return Err(unsupported());
+            return Err(construct("memory-access"));
         };
         self.copy_elements([destination, source, count], routine)?;
         Ok(Val::None)
@@ -67,7 +67,7 @@ impl Lowerer<'_> {
 
     fn write_bytes(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
         let [destination, byte, count] = call.args else {
-            return Err(unsupported());
+            return Err(construct("memory-access"));
         };
         let size = self.pointee_size(destination)?;
         let destination = self.value(destination)?;
@@ -232,7 +232,7 @@ impl Lowerer<'_> {
 
     fn offset_bytes(&mut self, call: &Intrinsic<'_>) -> Lowered<(Value, Value)> {
         let [left, right] = call.args else {
-            return Err(unsupported());
+            return Err(construct("memory-access"));
         };
         let size = self.pointee_size(left)?;
         ensure(size > 0)?;
@@ -255,7 +255,7 @@ impl Lowerer<'_> {
 
     fn raw_eq(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
         let [left, right] = call.args else {
-            return Err(unsupported());
+            return Err(construct("memory-access"));
         };
         let size = self.pointee_size(left)?;
         let left = self.value(left)?;
@@ -290,7 +290,7 @@ impl Lowerer<'_> {
 
     fn compare_bytes(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
         let [left, right, count] = call.args else {
-            return Err(unsupported());
+            return Err(construct("memory-access"));
         };
         let left = self.value(left)?;
         let right = self.value(right)?;
@@ -302,7 +302,7 @@ impl Lowerer<'_> {
 
     fn swap(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
         let [left, right] = call.args else {
-            return Err(unsupported());
+            return Err(construct("memory-access"));
         };
         let size = self.pointee_size(left)?;
         let layout = self.layout(self.operand_layout(left)?)?;

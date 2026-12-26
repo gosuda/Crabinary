@@ -6,7 +6,7 @@ use instance::layout::{Fields, LayoutId, Repr, Tail};
 
 use super::intrinsic::Intrinsic;
 use super::memory::Val;
-use super::{Lowered, Lowerer, unsupported};
+use super::{Lowered, Lowerer, construct, unsupported};
 
 /// The byte size and alignment of one value.
 #[derive(Clone, Copy)]
@@ -26,7 +26,7 @@ impl Lowerer<'_> {
 
     fn value_extent(&mut self, call: &Intrinsic<'_>) -> Lowered<Extent> {
         let [id] = call.type_args else {
-            return Err(unsupported());
+            return Err(construct("memory-access"));
         };
         let meta = match self.argument_value(call, 0)? {
             Val::Pair(_, meta) => Some(meta),
@@ -70,7 +70,7 @@ impl Lowerer<'_> {
                 let tail = self.extent(field, Some(meta))?;
                 Ok(self.struct_extent(layout.align, offset, tail))
             }
-            _ => Err(unsupported()),
+            _ => Err(construct("memory-access")),
         }
     }
 

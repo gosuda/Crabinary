@@ -8,7 +8,7 @@ use instance::mir::Operand;
 use super::discriminant::variant_at;
 use super::memory::Val;
 use super::place::field_offset;
-use super::{Lowered, Lowerer, ensure, unsupported};
+use super::{Lowered, Lowerer, construct, ensure};
 
 /// Repeats above this count loop instead of unrolling.
 const UNROLL: u64 = 16;
@@ -52,7 +52,7 @@ impl Lowerer<'_> {
         let value = match self.operand(metadata)?.0 {
             Val::None => Val::Scalar(data),
             Val::Scalar(meta) => Val::Pair(data, meta),
-            Val::Pair(..) | Val::Wide(_) | Val::Memory(_) => return Err(unsupported()),
+            Val::Pair(..) | Val::Wide(_) | Val::Memory(_) => return Err(construct("aggregate")),
         };
         self.store(address, dest, value)
     }
@@ -82,7 +82,7 @@ impl Lowerer<'_> {
     pub(super) fn repeat(&mut self, dest: LayoutId, value: &Operand, count: u64) -> Lowered<Val> {
         let layout = self.layout(dest)?;
         let Fields::Array { stride, .. } = layout.fields else {
-            return Err(unsupported());
+            return Err(construct("aggregate"));
         };
         let address = self.slot(layout.size, layout.align)?;
         let (value, id) = self.operand(value)?;

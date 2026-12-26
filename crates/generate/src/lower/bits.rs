@@ -4,7 +4,7 @@ use cranelift_codegen::ir::{InstBuilder, Value, types};
 
 use super::intrinsic::{Handler, Intrinsic};
 use super::memory::Val;
-use super::{Lowered, Lowerer, ensure, register_type, unsupported};
+use super::{Lowered, Lowerer, construct, ensure, register_type};
 
 #[derive(Clone, Copy)]
 enum Count {
@@ -118,7 +118,7 @@ impl Lowerer<'_> {
 
     fn saturating_operands(&mut self, call: &Intrinsic<'_>) -> Lowered<(bool, Value, Value)> {
         let [left, right] = call.args else {
-            return Err(unsupported());
+            return Err(construct("arithmetic"));
         };
         let signed = self.is_signed(left)?;
         let lhs = self.value(left)?;

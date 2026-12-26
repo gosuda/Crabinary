@@ -98,7 +98,7 @@ impl Lowerer<'_> {
             self.thunks.push(thunk);
             self.thunks.len() - 1
         });
-        let index = u32::try_from(index).map_err(|_| unsupported())?;
+        let index = u32::try_from(index).map_err(|_| construct("c-variadic-call"))?;
         Ok(self.import(4, index, signature))
     }
 
@@ -119,7 +119,7 @@ impl Lowerer<'_> {
         match referenced.kind {
             SymbolKind::Function => Ok(()),
             SymbolKind::ThreadLocal => Err(capability_for_generate_construct("thread-local")),
-            SymbolKind::Data => Err(unsupported()),
+            SymbolKind::Data => Err(construct("call")),
         }
     }
 
@@ -300,7 +300,7 @@ impl Lowerer<'_> {
     ) -> Lowered<Val> {
         match ret {
             Passing::Ignore => Ok(Val::None),
-            Passing::Promoted { .. } => Err(unsupported()),
+            Passing::Promoted { .. } => Err(construct("call")),
             Passing::Direct => results
                 .first()
                 .copied()
@@ -308,7 +308,7 @@ impl Lowerer<'_> {
                 .ok_or_else(unsupported),
             Passing::Pair => match results {
                 [first, second] => Ok(Val::Pair(*first, *second)),
-                _ => Err(unsupported()),
+                _ => Err(construct("call")),
             },
             Passing::Cast(plan) => self.spread(plan, results, id),
             Passing::Indirect => self.load(slot.ok_or_else(unsupported)?, id),

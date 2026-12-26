@@ -7,7 +7,7 @@ use receipt::capability::capability_for_generate_construct;
 
 use super::intrinsic::{Handler, Intrinsic};
 use super::memory::Val;
-use super::{Lowered, Lowerer, register_type, unsupported};
+use super::{Lowered, Lowerer, construct, register_type};
 
 pub(super) const HANDLERS: &[(&str, Handler)] = &[
     ("atomic_load", |lowerer, call| lowerer.atomic_load(call)),
@@ -109,7 +109,7 @@ impl Lowerer<'_> {
         let expected = self.atomic_operand(call, 1)?;
         let replacement = self.atomic_operand(call, 2)?;
         if self.type_of(expected) != self.type_of(replacement) {
-            return Err(unsupported());
+            return Err(construct("atomic"));
         }
         let previous =
             self.builder

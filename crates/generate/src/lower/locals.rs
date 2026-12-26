@@ -200,7 +200,7 @@ impl Lowerer<'_> {
     ) -> Lowered<()> {
         match passing {
             Passing::Ignore => Ok(()),
-            Passing::Promoted { .. } => Err(unsupported()),
+            Passing::Promoted { .. } => Err(construct("call")),
             Passing::Direct => self.assign_local(index, Val::Scalar(next(params)?)),
             Passing::Pair => self.define_pair(index, params),
             Passing::Cast(plan) => self.define_cast(index, plan, params),
@@ -269,13 +269,15 @@ impl Lowerer<'_> {
     }
 
     fn use_var(&mut self, var: Variable) -> Lowered<Value> {
-        self.builder.try_use_var(var).map_err(|_| unsupported())
+        self.builder
+            .try_use_var(var)
+            .map_err(|_| construct("memory-access"))
     }
 
     fn def_var(&mut self, var: Variable, value: Value) -> Lowered<()> {
         self.builder
             .try_def_var(var, value)
-            .map_err(|_| unsupported())
+            .map_err(|_| construct("memory-access"))
     }
 
     fn def_pair(&mut self, first: Variable, second: Variable, value: Val) -> Lowered<()> {

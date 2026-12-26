@@ -194,7 +194,7 @@ fn compile_one(
 ) -> Lowered<(Context, Imports, Vec<SourceLoc>)> {
     match &body.kind {
         BodyKind::Function(code) | BodyKind::Shim(code) => compile_to_context(body, code, abi, isa),
-        BodyKind::Static(_) => Err(unsupported()),
+        BodyKind::Static(_) => Err(construct("global-access")),
     }
 }
 
@@ -275,7 +275,7 @@ impl Lowerer<'_> {
             .iter()
             .position(|candidate| *candidate == loc)
             .ok_or_else(unsupported)?;
-        let bits = u32::try_from(index + 1).map_err(|_| unsupported())?;
+        let bits = u32::try_from(index + 1).map_err(|_| construct("line-info"))?;
         self.builder
             .set_srcloc(cranelift_codegen::ir::SourceLoc::new(bits));
         Ok(())

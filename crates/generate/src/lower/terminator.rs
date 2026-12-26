@@ -43,7 +43,7 @@ impl Lowerer<'_> {
     }
 
     pub(super) fn block_of(&self, id: BlockId) -> Lowered<Block> {
-        let index = usize::try_from(id.0).map_err(|_| unsupported())?;
+        let index = usize::try_from(id.0).map_err(|_| construct("control-flow"))?;
         self.blocks.get(index).copied().ok_or_else(unsupported)
     }
 
@@ -87,7 +87,7 @@ impl Lowerer<'_> {
         let signature = self.signature;
         match &signature.ret {
             Passing::Ignore | Passing::Indirect => Ok(Vec::new()),
-            Passing::Promoted { .. } => Err(unsupported()),
+            Passing::Promoted { .. } => Err(construct("return")),
             Passing::Direct => Ok(vec![self.read_local(0)?.scalar(construct("return"))?]),
             Passing::Pair => {
                 let (first, second) = self.read_local(0)?.pair(construct("return"))?;
@@ -120,7 +120,7 @@ impl Lowerer<'_> {
         let exception = self
             .builder
             .try_use_var(self.exception)
-            .map_err(|_| unsupported())?;
+            .map_err(|_| construct("unwind"))?;
         let pointer = AbiParam::new(types::I64);
         self.call_runtime("_Unwind_Resume", &[pointer], &[], &[exception])?;
         self.trap()

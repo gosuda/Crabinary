@@ -5,7 +5,7 @@ use instance::layout::{Fields, Layout, LayoutId, Repr, Tail};
 use instance::mir::{LocalId, Operand, Place, Projection, ProjectionKind};
 
 use super::memory::Val;
-use super::{Local, Lowered, Lowerer, ensure, unsupported};
+use super::{Local, Lowered, Lowerer, construct, ensure, unsupported};
 
 /// A place in memory, with the metadata of an unsized place.
 #[derive(Clone, Copy)]
@@ -42,7 +42,7 @@ fn is_slice(layout: &Layout) -> bool {
 
 impl Lowerer<'_> {
     pub(super) fn place(&mut self, place: &Place) -> Lowered<PlaceRef> {
-        let index = usize::try_from(place.local.0).map_err(|_| unsupported())?;
+        let index = usize::try_from(place.local.0).map_err(|_| construct("memory-access"))?;
         let local = *self.locals.get(index).ok_or_else(unsupported)?;
         let (cursor, rest) = match (local, place.projection.split_first()) {
             (Local::Memory(addr), _) => {
@@ -59,7 +59,7 @@ impl Lowerer<'_> {
                 let value = self.read_local(index)?;
                 (deref_value(value, first.layout)?, rest)
             }
-            _ => return Err(unsupported()),
+            _ => return Err(construct("memory-access")),
         };
         rest.iter()
             .try_fold(cursor, |cursor, step| self.project(cursor, *step))
@@ -128,7 +128,7 @@ impl Lowerer<'_> {
     fn stride(&self, layout: LayoutId) -> Lowered<u64> {
         match self.layout(layout)?.fields {
             Fields::Array { stride, .. } => Ok(stride),
-            _ => Err(unsupported()),
+            _ => Err(construct("memory-access")),
         }
     }
 
@@ -167,7 +167,7 @@ impl Lowerer<'_> {
         }
         match layout.fields {
             Fields::Array { count, .. } => Ok(self.iconst(types::I64, count)),
-            _ => Err(unsupported()),
+            _ => Err(construct("memory-access")),
         }
     }
 
@@ -235,7 +235,7 @@ impl Lowerer<'_> {
     pub(super) fn memory(&mut self, place: &Place) -> Lowered<Cursor> {
         match self.place(place)? {
             PlaceRef::Memory(cursor) => Ok(cursor),
-            PlaceRef::Local(_) => Err(unsupported()),
+            PlaceRef::Local(_) => Err(construct("memory-access")),
         }
     }
 }
@@ -245,7 +245,7 @@ pub(super) fn deref_value(value: Val, layout: LayoutId) -> Lowered<Cursor> {
     let (addr, meta) = match value {
         Val::Scalar(addr) => (addr, None),
         Val::Pair(addr, meta) => (addr, Some(meta)),
-        Val::None | Val::Wide(_) | Val::Memory(_) => return Err(unsupported()),
+        Val::None | Val::Wide(_) | Val::Memory(_) => return Err(construct("memory-access")),
     };
     Ok(Cursor { addr, meta, layout })
 }
