@@ -212,6 +212,14 @@ impl<'tcx> BodyTables<'tcx> {
         meta: ItemMeta,
     ) -> RawInstance {
         let target = target_descriptor(self.tcx.sess);
+        let comp_dir = self
+            .tcx
+            .sess
+            .opts
+            .working_dir
+            .path(RemapPathScopeComponents::DEBUGINFO)
+            .to_string_lossy()
+            .into_owned();
         let body = Body {
             kind,
             symbol: meta.symbol,
@@ -222,6 +230,7 @@ impl<'tcx> BodyTables<'tcx> {
             constants: self.constants,
             allocations: self.allocations,
             symbols: self.symbols,
+            comp_dir,
             files: self.files,
             target,
         };

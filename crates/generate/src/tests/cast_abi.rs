@@ -184,6 +184,7 @@ fn cast_raw(triple: &str) -> RawInstance {
             kind: SymbolKind::Function,
             weak: false,
         }],
+        comp_dir: String::new(),
         files: vec!["src/lib.rs".to_owned()],
         target: TargetDescriptor {
             triple: triple.to_owned(),

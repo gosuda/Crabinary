@@ -99,6 +99,8 @@ pub enum RelocKind {
     Abs4,
     /// A 64-bit absolute address.
     Abs8,
+    /// A 32-bit section-relative offset.
+    SecRel4,
     /// A 32-bit PC-relative address.
     PcRel4,
     /// A 32-bit PC-relative call.

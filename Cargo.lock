@@ -398,6 +398,7 @@ version = "0.1.28"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
+ "gimli",
  "instance",
  "object",
  "receipt",

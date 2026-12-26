@@ -87,6 +87,7 @@ fn constant_pair_raw(triple: &str) -> RawInstance {
             kind: SymbolKind::Function,
             weak: false,
         }],
+        comp_dir: ".".to_owned(),
         files: vec!["src/lib.rs".to_owned()],
         target: TargetDescriptor {
             triple: triple.to_owned(),

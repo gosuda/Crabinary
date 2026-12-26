@@ -296,12 +296,13 @@ fn body() -> impl Strategy<Value = Body> {
         vec((id(LayoutId), const_value()), 0..3),
         vec(allocation(), 0..3),
         vec(symbol(), 0..3),
+        name(),
         vec(name(), 0..3),
         target_descriptor(),
     );
     let head = (kind(), name(), linkage(), of(name()));
     (head, tables).prop_map(|((kind, symbol, (linkage, visibility), section), tables)| {
-        let (layouts, constants, allocations, symbols, files, target) = tables;
+        let (layouts, constants, allocations, symbols, comp_dir, files, target) = tables;
         Body {
             kind,
             symbol,
@@ -315,6 +316,7 @@ fn body() -> impl Strategy<Value = Body> {
                 .collect(),
             allocations,
             symbols,
+            comp_dir,
             files,
             target,
         }

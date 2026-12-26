@@ -201,6 +201,7 @@ pub(super) fn project_import_static_slot(
             kind: import_kind,
             weak: import_weak,
         }],
+        comp_dir: String::new(),
         files: Vec::new(),
         target: target_descriptor(tcx.sess),
     };

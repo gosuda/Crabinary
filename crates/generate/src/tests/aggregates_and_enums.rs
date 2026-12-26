@@ -339,6 +339,7 @@ fn compile_aggregate_case(triple: &str) -> Result<CodeRecord, Capability> {
         constants,
         allocations: Vec::new(),
         symbols: Vec::new(),
+        comp_dir: ".".to_owned(),
         files: vec!["src/lib.rs".to_owned()],
         target: TargetDescriptor {
             triple: triple.to_owned(),
