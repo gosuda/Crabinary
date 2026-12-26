@@ -10,6 +10,8 @@ use object::read::ObjectSection;
 use receipt::digest::Digest;
 use receipt::keys::Pin;
 
+mod widths;
+
 use super::cast_abi::single;
 use super::{AARCH64_LINUX, X86_64_LINUX, block, cpu_for_triple, object_bytes, options, place};
 use crate::generate;
@@ -285,15 +287,6 @@ fn check_non_seqcst_and_i128_are_typed_refusals() {
     );
 }
 
-fn check_integer_widths_lower() {
-    for triple in [X86_64_LINUX, AARCH64_LINUX] {
-        for layout in [U8, U16, U32, U64, PTR] {
-            record(false, triple, layout).expect("SeqCst atomic load generation succeeds");
-            record(true, triple, layout).expect("SeqCst atomic store generation succeeds");
-        }
-    }
-}
-
 fn check_mismatched_atomic_shapes_are_typed_refusals() {
     for raw in [
         mismatched_type_arg(false, U32),
@@ -334,11 +327,6 @@ fn aarch64_seqcst_load_store_match_pinned_oracle() {
 #[test]
 fn non_seqcst_and_i128_are_typed_refusals() {
     check_non_seqcst_and_i128_are_typed_refusals();
-}
-
-#[test]
-fn integer_widths_lower() {
-    check_integer_widths_lower();
 }
 
 #[test]
