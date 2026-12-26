@@ -14,10 +14,10 @@ use target_lexicon::{Architecture, Triple};
 use crate::lower::{Lowered, scalar_type, scalar_value_type, unsupported};
 
 mod cast;
+mod registers;
 
 pub(crate) use cast::CastPlan;
 
-const SYSV_X64_INTEGER_ARGUMENT_REGISTERS: u32 = 6;
 /// How one ABI value is passed in machine registers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Passing {
@@ -62,6 +62,7 @@ pub(crate) fn lower(
     let (ret, returns) = register(&record.ret, layouts, RegisterRole::Return)?;
     let indirect_return = matches!(ret, Passing::Indirect { .. });
     let mut integer_slots = u32::from(indirect_return && sysv_x86_64);
+    let mut float_slots = 0u32;
     let mut spilled_wide_boundary = false;
     if indirect_return {
         let hidden = returns.first().copied().ok_or_else(unsupported)?;
@@ -74,6 +75,7 @@ pub(crate) fn lower(
         layouts,
         &mut signature,
         &mut integer_slots,
+        &mut float_slots,
         sysv_x86_64,
         &mut spilled_wide_boundary,
     )?;
@@ -89,16 +91,19 @@ fn lower_arguments(
     layouts: &LayoutTable,
     signature: &mut Signature,
     integer_slots: &mut u32,
+    float_slots: &mut u32,
     sysv_x86_64: bool,
     spilled_wide_boundary: &mut bool,
 ) -> Lowered<Vec<Passing>> {
     let mut args = Vec::with_capacity(record.args.len());
     for arg in &record.args {
         let (passing, params) = register(arg, layouts, RegisterRole::Argument)?;
-        if wide_integer_boundary(
+        if registers::wide_integer_boundary(
             passing,
             integer_slots,
-            SYSV_X64_INTEGER_ARGUMENT_REGISTERS,
+            float_slots,
+            registers::SYSV_X64_INTEGER_ARGUMENT_REGISTERS,
+            registers::SYSV_X64_FLOAT_ARGUMENT_REGISTERS,
             sysv_x86_64,
             spilled_wide_boundary,
         ) {
@@ -108,86 +113,6 @@ fn lower_arguments(
         args.push(passing);
     }
     Ok(args)
-}
-
-fn wide_integer_boundary(
-    passing: Passing,
-    slots: &mut u32,
-    capacity: u32,
-    sysv_x86_64: bool,
-    spilled_wide_boundary: &mut bool,
-) -> bool {
-    let narrow_spilled = sysv_x86_64 && *spilled_wide_boundary;
-    match passing {
-        Passing::Ignore => false,
-        Passing::One(types::I128) => {
-            account_wide_integer(slots, capacity, sysv_x86_64, spilled_wide_boundary);
-            false
-        }
-        Passing::One(ty) => account_narrow_integer(ty, slots, capacity, narrow_spilled),
-        Passing::Pair(first, second) => {
-            pair_integer_boundary(first, second, slots, capacity, narrow_spilled)
-        }
-        Passing::Cast(plan) => cast_integer_boundary(plan, slots, capacity, narrow_spilled),
-        Passing::Indirect { .. } => {
-            account_narrow_integer(types::I64, slots, capacity, narrow_spilled)
-        }
-    }
-}
-
-fn cast_integer_boundary(
-    plan: CastPlan,
-    slots: &mut u32,
-    capacity: u32,
-    spilled_wide_boundary: bool,
-) -> bool {
-    let mut boundary = false;
-    for piece in plan.pieces() {
-        boundary |= account_narrow_integer(piece.ty, slots, capacity, spilled_wide_boundary);
-    }
-    boundary
-}
-
-fn account_wide_integer(
-    slots: &mut u32,
-    capacity: u32,
-    sysv_x86_64: bool,
-    spilled_wide_boundary: &mut bool,
-) {
-    let available = capacity.saturating_sub(*slots);
-    if sysv_x86_64 && available == 1 {
-        *spilled_wide_boundary = true;
-    } else if available >= 2 {
-        *slots += 2;
-    }
-}
-
-fn pair_integer_boundary(
-    first: Type,
-    second: Type,
-    slots: &mut u32,
-    capacity: u32,
-    spilled_wide_boundary: bool,
-) -> bool {
-    let first_boundary = account_narrow_integer(first, slots, capacity, spilled_wide_boundary);
-    let second_boundary = account_narrow_integer(second, slots, capacity, spilled_wide_boundary);
-    first_boundary || second_boundary
-}
-
-fn account_narrow_integer(
-    ty: Type,
-    slots: &mut u32,
-    capacity: u32,
-    spilled_wide_boundary: bool,
-) -> bool {
-    if !ty.is_int() || *slots >= capacity {
-        return false;
-    }
-    if spilled_wide_boundary {
-        return true;
-    }
-    *slots += 1;
-    false
 }
 
 fn call_conv(convention: Convention, default: CallConv) -> Lowered<CallConv> {
