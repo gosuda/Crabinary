@@ -48,6 +48,10 @@ fn role_command(cwd: &Path, source_path: &Path, output: &Path) -> Command {
             "rlib",
             "--edition",
             "2024",
+            "-C",
+            "panic=abort",
+            "-C",
+            "embed-bitcode=no",
             "-o",
         ])
         .arg(output)
