@@ -329,6 +329,9 @@ fn push_memory_call_value(
 ) -> Lowered<()> {
     match passing {
         Passing::Cast(plan) => {
+            for _ in 0..plan.register_padding() {
+                values.push(lowerer.builder.ins().iconst(types::I64, 0));
+            }
             values.extend(cast_abi::operand_piece_values(lowerer, plan, operand)?);
         }
         Passing::Indirect { layout } => {
