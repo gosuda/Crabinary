@@ -20,6 +20,7 @@ use super::{Lowered, Lowerer, Registers, Wide, read_lane, reinterpret, unsupport
 use crate::abi::{CallSignature, Passing};
 
 mod bytes;
+mod shifts;
 
 const SYMBOL: &str = "gen_narrow";
 

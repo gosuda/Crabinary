@@ -1,4 +1,4 @@
-//! Vector shifts by a uniform constant count.
+//! Vector shifts, by one amount for a uniform constant count and lane by lane otherwise.
 
 use cranelift_codegen::ir::{InstBuilder, Type, Value};
 use instance::layout::{Repr, Scalar};
@@ -7,12 +7,12 @@ use instance::mir::Operand;
 use super::super::intrinsic::Intrinsic;
 use super::super::memory::Val;
 use super::{
-    LaneSign, Lowered, Lowerer, Registers, ensure, first_register, lane_integer_type,
-    register_type, unsupported,
+    LaneSign, Lowered, Lowerer, Registers, ensure, first_register, lane_integer_type, read_lane,
+    register_type, unsupported, write_lane,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum ShiftKind {
+pub(super) enum ShiftKind {
     Left,
     Right,
 }
@@ -70,11 +70,66 @@ impl Lowerer<'_> {
         let ty = self.shift_type(call, shape.is_some(), value)?;
         let lane_ty = lane_integer_type(ty.lane_type().bits())?;
         let sign = self.value_sign(call)?;
-        let count = self.uniform_shift_count(call, self.lane_count(value))?;
+        let Ok(count) = self.uniform_shift_count(call, self.lane_count(value)) else {
+            let counts = self.registers(call, 1, shape)?;
+            return self.shift_each_lane(kind, sign, [value, counts]);
+        };
         let amount = self.iconst(lane_ty, count);
         self.per_register([value], |lowerer, [value]| {
             Ok(lowerer.shifted(kind, sign, value, amount))
         })
+    }
+
+    /// Shifts every lane of the value by the same lane of the count.
+    pub(super) fn shift_each_lane(
+        &mut self,
+        kind: ShiftKind,
+        sign: LaneSign,
+        operands: [Registers; 2],
+    ) -> Lowered<Val> {
+        self.per_register(operands, |lowerer, [value, count]| {
+            lowerer.shift_register(kind, sign, value, count)
+        })
+    }
+
+    /// One register, or the single lane that `per_register` takes out of a
+    /// register narrower than 128 bits. The x64 backend shifts a vector by one
+    /// amount only, so a register is rebuilt from its scalar lanes.
+    fn shift_register(
+        &mut self,
+        kind: ShiftKind,
+        sign: LaneSign,
+        value: Value,
+        count: Value,
+    ) -> Lowered<Value> {
+        let ty = self.type_of(value);
+        ensure(self.type_of(count) == ty)?;
+        if !ty.is_vector() {
+            return Ok(self.shifted_modulo_width(kind, sign, value, count));
+        }
+        let lanes = u8::try_from(ty.lane_count()).map_err(|_| unsupported())?;
+        let zero = self.iconst(ty.lane_type(), 0);
+        let empty = self.splat_register(ty, zero)?;
+        (0..lanes).try_fold(empty, |result, lane| {
+            let value = read_lane(&mut self.builder, value, lane)?;
+            let count = read_lane(&mut self.builder, count, lane)?;
+            let shifted = self.shifted_modulo_width(kind, sign, value, count);
+            write_lane(&mut self.builder, result, shifted, lane)
+        })
+    }
+
+    /// A scalar shift by the count modulo the width of the value, as Rust's
+    /// wrapping shifts take it.
+    fn shifted_modulo_width(
+        &mut self,
+        kind: ShiftKind,
+        sign: LaneSign,
+        value: Value,
+        count: Value,
+    ) -> Value {
+        let mask = i64::from(self.type_of(value).bits() - 1);
+        let amount = self.builder.ins().band_imm_u(count, mask);
+        self.shifted(kind, sign, value, amount)
     }
 
     fn shift_type(&self, call: &Intrinsic<'_>, wide: bool, value: Registers) -> Lowered<Type> {
