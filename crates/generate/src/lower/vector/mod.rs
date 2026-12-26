@@ -15,6 +15,9 @@ use super::{Lowered, Lowerer, ensure, register_type, unsupported};
 
 mod reduction;
 mod shuffle;
+mod x86;
+
+pub(super) use x86::HANDLERS as X86_HANDLERS;
 
 #[derive(Clone, Copy)]
 enum Lanewise {

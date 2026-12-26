@@ -119,6 +119,7 @@ fn handler(name: &str) -> Option<Handler> {
         .or_else(|| find(float::HANDLERS, name))
         .or_else(|| find(atomic::HANDLERS, name))
         .or_else(|| find(vector::HANDLERS, name))
+        .or_else(|| find(super::vector::X86_HANDLERS, name))
 }
 
 /// Selects which operand an integer extreme returns.

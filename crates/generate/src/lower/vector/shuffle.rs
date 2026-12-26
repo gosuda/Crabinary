@@ -64,7 +64,11 @@ impl Lowerer<'_> {
         decode_lane_indices(&bytes, elem, lanes, source_lanes)
     }
 
-    fn shuffle_index_bytes(&self, constant: &Constant, total: usize) -> Lowered<Vec<u8>> {
+    pub(super) fn shuffle_index_bytes(
+        &self,
+        constant: &Constant,
+        total: usize,
+    ) -> Lowered<Vec<u8>> {
         match &constant.value {
             ConstValue::Scalar(ConstScalar::Int(bits)) => scalar_index_bytes(*bits, total),
             ConstValue::Indirect { alloc, offset } => {
@@ -87,7 +91,7 @@ fn checked_shuffle_dest(dest: Type, source: Type) -> Lowered<()> {
     Ok(())
 }
 
-fn shuffle_mask(indices: &[u32], elem_bytes: u32, source_lanes: u32) -> u128 {
+pub(super) fn shuffle_mask(indices: &[u32], elem_bytes: u32, source_lanes: u32) -> u128 {
     let mut mask = 0u128;
     for byte in 0..16u32 {
         let lane = (byte / elem_bytes) as usize;
