@@ -153,7 +153,7 @@ fn link_llvm(copy: &Path) -> Result<String, Failure> {
          println!(\"cargo:rustc-link-arg-bins=-Wl,--no-as-needed\");\n    \
          println!(\"cargo:rustc-link-arg-bins=-L{{lib}}\");\n    \
          println!(\"cargo:rustc-link-arg-bins=-Wl,-rpath,{{lib}}\");\n    \
-         println!(\"cargo:rustc-link-arg-bins=-lLLVM-23-rust-1.100.1-stable\");"
+         println!(\"cargo:rustc-link-arg-bins=-lLLVM-23-rust-1.101.0-stable\");"
     );
     after(copy, BUILD_RS, "fn main(", &lines)?;
     Ok(BUILD_RS.to_string())

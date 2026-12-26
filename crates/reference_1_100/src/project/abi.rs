@@ -96,7 +96,7 @@ fn project_arg_abi<'tcx>(
     arg: &TargetArgAbi<'tcx, Ty<'tcx>>,
 ) -> Result<ArgAbi, ProjectionError> {
     let layout = intern_layout(tables, arg.layout.ty)?;
-    let mode = project_pass_mode(&arg.mode, arg.layout.align.abi.bytes())?;
+    let mode = project_pass_mode(&arg.mode, arg.layout.align.bytes())?;
     Ok(ArgAbi { layout, mode })
 }
 
@@ -119,20 +119,17 @@ fn project_pass_mode(mode: &TargetPassMode, abi_align: u64) -> Result<PassMode, 
             }
             Ok(PassMode::Cast {
                 pad_i32: *pad_i32_count == 1,
-                cast: project_cast_target(cast),
+                cast: project_cast_target(cast)?,
             })
         }
         TargetPassMode::Indirect {
             attrs,
-            meta_attrs,
             mode: indirect_mode,
             ..
-        } => project_indirect_mode(
-            attrs.pointee_align,
-            abi_align,
-            meta_attrs.is_some(),
-            *indirect_mode,
-        ),
+        } => project_indirect_mode(attrs.pointee_align, abi_align, false, *indirect_mode),
+        TargetPassMode::IndirectUnsized { attrs, .. } => {
+            project_indirect_mode(attrs.pointee_align, abi_align, true, IndirectMode::Pointer)
+        }
     }
 }
 
@@ -165,26 +162,34 @@ fn project_extension(ext: ArgExtension) -> Extension {
     }
 }
 
-fn project_cast_target(target: &TargetCastTarget) -> CastTarget {
-    let prefix = target.prefix.iter().copied().map(project_reg).collect();
+fn project_cast_target(target: &TargetCastTarget) -> Result<CastTarget, ProjectionError> {
+    let mut prefix = Vec::with_capacity(target.prefix.len());
+    for &item in &target.prefix {
+        prefix.push(project_reg(item)?);
+    }
     let rest_offset = target.rest_offset.map(Size::bytes);
-    CastTarget {
+    Ok(CastTarget {
         prefix,
         rest_offset,
-        rest: project_reg(target.rest.unit),
+        rest: project_reg(target.rest.unit)?,
         rest_size: target.rest.total.bytes(),
         rest_consecutive: target.rest.is_consecutive,
-    }
+    })
 }
 
-fn project_reg(reg: AbiReg) -> Reg {
+fn project_reg(reg: AbiReg) -> Result<Reg, ProjectionError> {
     let kind = match reg.kind {
         AbiRegKind::Integer => RegKind::Integer,
         AbiRegKind::Float => RegKind::Float,
         AbiRegKind::Vector { .. } => RegKind::Vector,
+        AbiRegKind::PpcF128 => {
+            return Err(ProjectionError::unknown(
+                "powerpc f128 register has no B5 representation",
+            ));
+        }
     };
-    Reg {
+    Ok(Reg {
         kind,
         size: reg.size.bytes(),
-    }
+    })
 }

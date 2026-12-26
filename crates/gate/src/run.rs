@@ -161,16 +161,11 @@ fn live_pairs(request: &Request<'_>, selected: &[&Case]) -> Result<Vec<Pair>, Fa
         }
         cases.push(*case);
     }
-    let permitted = vec![request.capability.clone()];
-    let candidate = execution::Candidate {
-        tested: &request.capability,
-        permitted: &permitted,
-    };
     let name = String::from(request.capability.clone());
     execution::pairs(
         &execution::Tools::detect()?,
         &cases,
-        &candidate,
+        &request.capability,
         request.results.as_deref(),
     )
     .map_err(|failure| Failure::tool(format!("{name}: {}", failure.message)))

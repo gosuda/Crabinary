@@ -4,7 +4,6 @@ use instance::mir::{BinaryOp, CastKind, Operand, Rvalue, SourceLoc, Statement, U
 use rustc_abi::FieldIdx;
 use rustc_middle::mir::{self, AggregateKind, BinOp, UnOp};
 use rustc_middle::ty::Ty;
-use rustc_middle::ty::consts::ConstExt;
 
 use super::ProjectionError;
 use super::coercion::lower_cast;
