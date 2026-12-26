@@ -90,14 +90,20 @@ fn check_x86_fixed_stack_indirect_objects_lower() {
 }
 
 fn check_x86_fixed_stack_forwarding_copies_through_stack_memory() {
-    let (code, constants, mut abis, symbols) = forward_indirect_memory_call_instance_for(BIG);
-    abis[0].args[0].mode = stack_mode();
-    abis[1].args[0].mode = stack_mode();
-    let record = compile(X86_64_LINUX, code, constants, abis, symbols)
-        .expect("a fixed-stack indirect forwarding call lowers");
-    let text = text_section(&record);
-    assert_ne!(text.len(), 0);
-    check_caller_copies_the_exact_size_to_the_outgoing_stack(&record, &text);
+    for triple in [X86_64_LINUX, X86_64_MACOS, X86_64_IOS_SIM] {
+        let (code, constants, mut abis, symbols) = forward_indirect_memory_call_instance_for(BIG);
+        abis[0].args[0].mode = stack_mode();
+        abis[1].args[0].mode = stack_mode();
+        let record = compile(triple, code, constants, abis, symbols)
+            .expect("a fixed-stack indirect forwarding call lowers");
+        let bytes = super::super::object_bytes(&record);
+        object::File::parse(bytes.as_slice()).expect("the forwarding object parses");
+        let text = text_section(&record);
+        assert_ne!(text.len(), 0);
+        if triple == X86_64_LINUX {
+            check_caller_copies_the_exact_size_to_the_outgoing_stack(&record, &text);
+        }
+    }
 }
 
 fn two_word_cast_mode() -> PassMode {
