@@ -208,15 +208,36 @@ fn exact_three_byte_copy(events: &[MemoryEvent]) -> bool {
     let [first16, first8, second16, second8] = events else {
         return false;
     };
-    first16.load
-        && first8.load
-        && !second16.load
-        && !second8.load
-        && first16.width == 2
-        && first8.width == 1
-        && second16.width == 2
-        && second8.width == 1
-        && first16.base == first8.base
+    copy_directions(first16, first8, second16, second8)
+        && copy_widths(first16, first8, second16, second8)
+        && copy_placement(first16, first8, second16, second8)
+}
+
+fn copy_directions(
+    first16: &MemoryEvent,
+    first8: &MemoryEvent,
+    second16: &MemoryEvent,
+    second8: &MemoryEvent,
+) -> bool {
+    first16.load && first8.load && !second16.load && !second8.load
+}
+
+fn copy_widths(
+    first16: &MemoryEvent,
+    first8: &MemoryEvent,
+    second16: &MemoryEvent,
+    second8: &MemoryEvent,
+) -> bool {
+    first16.width == 2 && first8.width == 1 && second16.width == 2 && second8.width == 1
+}
+
+fn copy_placement(
+    first16: &MemoryEvent,
+    first8: &MemoryEvent,
+    second16: &MemoryEvent,
+    second8: &MemoryEvent,
+) -> bool {
+    first16.base == first8.base
         && second16.base == second8.base
         && first8.offset == first16.offset + 2
         && second8.offset == second16.offset + 2
