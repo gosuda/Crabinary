@@ -89,11 +89,10 @@ impl Lowerer<'_> {
 
     fn field(&mut self, cursor: Cursor, index: u32, layout: LayoutId) -> Lowered<Cursor> {
         let offset = field_offset(&self.layout(cursor.layout)?.fields, u64::from(index))?;
-        let meta = match self.layout(layout)?.repr {
-            Repr::Memory(Tail::Slice) => cursor.meta,
-            Repr::Memory(Tail::TraitObject) => return Err(unsupported()),
-            _ if self.slice_tailed(layout, &mut Vec::new())? => cursor.meta,
-            _ => None,
+        let meta = if self.unsized_tailed(layout, &mut Vec::new())? {
+            cursor.meta
+        } else {
+            None
         };
         Ok(Cursor {
             addr: self.add_offset(cursor.addr, offset),
@@ -102,26 +101,27 @@ impl Lowerer<'_> {
         })
     }
 
-    /// Whether `layout` is, or ends in, a slice.
-    fn slice_tailed(&self, layout: LayoutId, seen: &mut Vec<LayoutId>) -> Lowered<bool> {
+    /// Whether `layout` is, or ends in, an unsized type.
+    fn unsized_tailed(&self, layout: LayoutId, seen: &mut Vec<LayoutId>) -> Lowered<bool> {
         if seen.contains(&layout) {
             return Ok(false);
         }
         seen.push(layout);
         let current = self.layout(layout)?;
-        if is_slice(current) {
+        if matches!(current.repr, Repr::Memory(Tail::Slice | Tail::TraitObject)) {
             return Ok(true);
         }
         let fields: Vec<LayoutId> = match &current.fields {
             Fields::Offsets(fields) => fields.iter().map(|field| field.layout).collect(),
+            Fields::Union(members) => members.clone(),
             _ => return Ok(false),
         };
-        self.any_slice_tailed(&fields, seen)
+        self.any_unsized_tailed(&fields, seen)
     }
 
-    fn any_slice_tailed(&self, fields: &[LayoutId], seen: &mut Vec<LayoutId>) -> Lowered<bool> {
+    fn any_unsized_tailed(&self, fields: &[LayoutId], seen: &mut Vec<LayoutId>) -> Lowered<bool> {
         fields.iter().try_fold(false, |found, field| {
-            Ok(found || self.slice_tailed(*field, seen)?)
+            Ok(found || self.unsized_tailed(*field, seen)?)
         })
     }
 
@@ -143,6 +143,12 @@ impl Lowerer<'_> {
         })
     }
 
+    fn sized_element(&mut self, cursor: Cursor, index: Value, layout: LayoutId) -> Lowered<Cursor> {
+        let cursor = self.element(cursor, index, layout)?;
+        ensure(!self.unsized_tailed(layout, &mut Vec::new())?)?;
+        Ok(cursor)
+    }
+
     fn index(&mut self, cursor: Cursor, local: LocalId, layout: LayoutId) -> Lowered<Cursor> {
         let index = Place {
             local,
@@ -150,7 +156,7 @@ impl Lowerer<'_> {
         };
         let index = self.value(&Operand::Copy(index))?;
         ensure(self.builder.func.dfg.value_type(index) == types::I64)?;
-        self.element(cursor, index, layout)
+        self.sized_element(cursor, index, layout)
     }
 
     /// The element count of an array or slice cursor.
@@ -176,7 +182,7 @@ impl Lowerer<'_> {
             let length = self.length(cursor)?;
             index = self.builder.ins().isub(length, index);
         }
-        self.element(cursor, index, layout)
+        self.sized_element(cursor, index, layout)
     }
 
     fn subslice(
@@ -185,17 +191,30 @@ impl Lowerer<'_> {
         (from, to, from_end): (u64, u64, bool),
         layout: LayoutId,
     ) -> Lowered<Cursor> {
-        let slice = is_slice(self.layout(cursor.layout)?);
+        let parent = self.layout(cursor.layout)?;
+        let counted = is_slice(parent) || matches!(parent.fields, Fields::Array { .. });
         let start = self.iconst(types::I64, from);
         let mut result = self.element(cursor, start, layout)?;
-        if slice && from_end {
-            let length = self.length(cursor)?;
-            let cut = self.iconst(types::I64, from + to);
-            result.meta = Some(self.builder.ins().isub(length, cut));
-        } else if slice {
-            result.meta = Some(self.iconst(types::I64, to - from));
+        if counted {
+            result.meta = Some(self.span_length(cursor, from, to, from_end)?);
         }
         Ok(result)
+    }
+
+    fn span_length(
+        &mut self,
+        cursor: Cursor,
+        from: u64,
+        to: u64,
+        from_end: bool,
+    ) -> Lowered<Value> {
+        if from_end {
+            let length = self.length(cursor)?;
+            let cut = self.iconst(types::I64, from + to);
+            Ok(self.builder.ins().isub(length, cut))
+        } else {
+            Ok(self.iconst(types::I64, to - from))
+        }
     }
 
     pub(super) fn read(&mut self, place: &Place) -> Lowered<Val> {
