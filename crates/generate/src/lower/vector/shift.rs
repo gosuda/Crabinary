@@ -6,7 +6,10 @@ use instance::mir::Operand;
 
 use super::super::intrinsic::Intrinsic;
 use super::super::memory::Val;
-use super::{LaneSign, Lowered, Lowerer, ensure, lane_integer_type, register_type, unsupported};
+use super::{
+    LaneSign, Lowered, Lowerer, Registers, ensure, first_register, lane_integer_type,
+    register_type, unsupported,
+};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum ShiftKind {
@@ -62,19 +65,24 @@ impl Lowerer<'_> {
     }
 
     fn shift_lanes(&mut self, call: &Intrinsic<'_>, kind: ShiftKind) -> Lowered<Val> {
-        let value = self.vector_argument(call, 0)?;
-        let ty = self.shift_type(call, value)?;
+        let shape = self.dest_shape(call)?;
+        let value = self.registers(call, 0, shape)?;
+        let ty = self.shift_type(call, shape.is_some(), value)?;
         let lane_ty = lane_integer_type(ty.lane_type().bits())?;
         let sign = self.value_sign(call)?;
-        let count = self.uniform_shift_count(call, ty.lane_count())?;
+        let count = self.uniform_shift_count(call, self.lane_count(value))?;
         let amount = self.iconst(lane_ty, count);
-        Ok(Val::Scalar(self.shifted(kind, sign, value, amount)))
+        self.per_register([value], |lowerer, [value]| {
+            Ok(lowerer.shifted(kind, sign, value, amount))
+        })
     }
 
-    fn shift_type(&self, call: &Intrinsic<'_>, value: Value) -> Lowered<Type> {
-        let ty = self.type_of(value);
+    fn shift_type(&self, call: &Intrinsic<'_>, wide: bool, value: Registers) -> Lowered<Type> {
+        let ty = self.type_of(first_register(value));
         ensure(ty.is_vector() && ty.bits() <= 128 && ty.lane_type().is_int())?;
-        ensure(register_type(self.layout(call.dest)?)? == ty)?;
+        if !wide {
+            ensure(register_type(self.layout(call.dest)?)? == ty)?;
+        }
         Ok(ty)
     }
 

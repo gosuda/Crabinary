@@ -19,6 +19,7 @@ pub(crate) fn scalar_type(scalar: Scalar) -> Lowered<Type> {
 }
 
 /// The type of a layout passed in one register: a scalar or a vector of at most 128 bits.
+#[track_caller]
 pub(crate) fn register_type(layout: &Layout) -> Lowered<Type> {
     match layout.repr {
         Repr::Scalar(scalar) => scalar_type(scalar),
@@ -27,11 +28,27 @@ pub(crate) fn register_type(layout: &Layout) -> Lowered<Type> {
     }
 }
 
+/// The registers of a vector of 129 to 512 bits and their count, lower lanes
+/// first. No register class holds more than 128 bits, so such a value is two to
+/// four 128-bit registers. Only the first `count` entries are meaningful.
+pub(crate) fn wide_registers(layout: &Layout) -> Option<([Type; 4], u8)> {
+    let Repr::Vector { element, count } = layout.repr else {
+        return None;
+    };
+    let lanes = 128 / u64::from(scalar_type(element).ok()?.bits());
+    let registers = u8::try_from(count / lanes).ok()?;
+    if !count.is_multiple_of(lanes) || !(2..=4).contains(&registers) {
+        return None;
+    }
+    let register = vector_type(element, lanes).ok()?;
+    Some(([register; 4], registers))
+}
+
 fn vector_type(element: Scalar, count: u64) -> Lowered<Type> {
     let lane = scalar_type(element)?;
     let count = u32::try_from(count).map_err(|_| unsupported())?;
     let ty = lane.by(count).ok_or_else(unsupported)?;
-    ensure(ty.bits() <= 256)?;
+    ensure(ty.bits() <= 128)?;
     Ok(ty)
 }
 
@@ -43,13 +60,13 @@ pub(crate) struct PairTypes {
     pub(crate) offset: u64,
 }
 
-/// The second scalar sits at the first size rounded up to its own alignment.
+/// The registers of a scalar pair. The second sits at the first size rounded up
+/// to its own alignment.
 pub(crate) fn pair_types(layout: &Layout) -> Lowered<PairTypes> {
     let Repr::ScalarPair(first, second) = layout.repr else {
         return Err(unsupported());
     };
-    let first = scalar_type(first)?;
-    let second = scalar_type(second)?;
+    let (first, second) = (scalar_type(first)?, scalar_type(second)?);
     Ok(PairTypes {
         first,
         second,

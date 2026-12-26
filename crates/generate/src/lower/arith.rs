@@ -342,7 +342,7 @@ impl Lowerer<'_> {
         match self.operand(operand)?.0 {
             Val::Pair(_, meta) => Ok(Val::Scalar(meta)),
             Val::Scalar(_) | Val::None => Ok(Val::None),
-            Val::Memory(_) => Err(unsupported()),
+            Val::Wide(_) | Val::Memory(_) => Err(unsupported()),
         }
     }
 }

@@ -1,13 +1,14 @@
 //! Local storage selection, parameters and whole-local access.
 
-use cranelift_codegen::ir::{Block, Value, types};
+use cranelift_codegen::ir::{Block, Type, Value, types};
+use cranelift_frontend::Variable;
 use instance::body::Code;
 use instance::layout::{Layout, LayoutId, Repr};
 use instance::mir::{LocalId, Operand, Place, ProjectionKind, Rvalue, StatementKind};
 use instance::terminator::{Callee, TerminatorKind};
 
-use super::memory::Val;
-use super::{Local, Lowered, Lowerer, ensure, pair_types, register_type, scalar_type, unsupported};
+use super::memory::{Val, Wide, wide_types};
+use super::{Local, Lowered, Lowerer, ensure, pair_types, register_type, unsupported};
 use crate::abi::{CastPlan, Passing};
 
 /// How a statement reaches a place.
@@ -149,21 +150,31 @@ impl Lowerer<'_> {
         if layout.size == 0 {
             return Ok(Local::Memory(self.iconst(types::I64, layout.align.max(1))));
         }
+        if let Some(types) = wide_types(layout).filter(|_| !memory) {
+            return self.declare_wide(types);
+        }
         match layout.repr {
-            Repr::ScalarPair(first, second) if !memory => {
-                let first = scalar_type(first)?;
-                let second = scalar_type(second)?;
-                Ok(Local::Pair(
-                    self.builder.declare_var(first),
-                    self.builder.declare_var(second),
-                ))
-            }
+            Repr::ScalarPair(..) if !memory => self.declare_pair(layout),
             Repr::Scalar(_) | Repr::Vector { .. } if !memory => {
                 let ty = register_type(layout)?;
                 Ok(Local::Scalar(self.builder.declare_var(ty)))
             }
             _ => Ok(Local::Memory(self.slot(layout.size, layout.align)?)),
         }
+    }
+
+    fn declare_pair(&mut self, layout: &Layout) -> Lowered<Local> {
+        let parts = pair_types(layout)?;
+        Ok(Local::Pair(
+            self.builder.declare_var(parts.first),
+            self.builder.declare_var(parts.second),
+        ))
+    }
+
+    fn declare_wide(&mut self, types: Wide<Type>) -> Lowered<Local> {
+        types
+            .try_map(|_, ty| Ok(self.builder.declare_var(ty)))
+            .map(Local::Wide)
     }
 
     pub(super) fn define_params(&mut self, entry: Block) -> Lowered<()> {
@@ -230,6 +241,7 @@ impl Lowerer<'_> {
             Local::Pair(first, second) => {
                 Ok(Val::Pair(self.use_var(first)?, self.use_var(second)?))
             }
+            Local::Wide(vars) => vars.try_map(|_, var| self.use_var(var)).map(Val::Wide),
             Local::Memory(address) => self.read_memory_local(index, address),
         }
     }
@@ -252,24 +264,35 @@ impl Lowerer<'_> {
         Ok(Val::Pair(first, second))
     }
 
-    fn use_var(&mut self, var: cranelift_frontend::Variable) -> Lowered<Value> {
+    fn use_var(&mut self, var: Variable) -> Lowered<Value> {
         self.builder.try_use_var(var).map_err(|_| unsupported())
     }
 
-    fn def_var(&mut self, var: cranelift_frontend::Variable, value: Value) -> Lowered<()> {
+    fn def_var(&mut self, var: Variable, value: Value) -> Lowered<()> {
         self.builder
             .try_def_var(var, value)
             .map_err(|_| unsupported())
     }
 
+    fn def_pair(&mut self, first: Variable, second: Variable, value: Val) -> Lowered<()> {
+        let (left, right) = value.pair()?;
+        self.def_var(first, left)?;
+        self.def_var(second, right)
+    }
+
+    fn def_wide(&mut self, vars: Wide<Variable>, value: Wide<Value>) -> Lowered<()> {
+        ensure(vars.as_slice().len() == value.as_slice().len())?;
+        for (var, register) in vars.as_slice().iter().zip(value.as_slice()) {
+            self.def_var(*var, *register)?;
+        }
+        Ok(())
+    }
+
     pub(super) fn assign_local(&mut self, index: usize, value: Val) -> Lowered<()> {
         match *self.locals.get(index).ok_or_else(unsupported)? {
             Local::Scalar(var) => self.def_var(var, value.scalar()?),
-            Local::Pair(first, second) => {
-                let (left, right) = value.pair()?;
-                self.def_var(first, left)?;
-                self.def_var(second, right)
-            }
+            Local::Pair(first, second) => self.def_pair(first, second, value),
+            Local::Wide(vars) => self.def_wide(vars, value.wide()?),
             Local::Memory(address) => {
                 let id = self.local_layout(index)?;
                 self.store(address, id, value)

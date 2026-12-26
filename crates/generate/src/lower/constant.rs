@@ -2,15 +2,15 @@
 
 use cranelift_codegen::ir::immediates::{Ieee32, Ieee64, Imm64};
 use cranelift_codegen::ir::{
-    ExternalName, GlobalValueData, InstBuilder, Type, UserExternalName, Value, types,
+    ConstantData, ExternalName, GlobalValueData, InstBuilder, Type, UserExternalName, Value, types,
 };
 use instance::body::{SymbolId, SymbolKind};
 use instance::constant::{ConstId, ConstScalar, ConstValue, RelocTarget};
-use instance::layout::{LayoutId, Repr};
+use instance::layout::{Layout, LayoutId, Repr};
 use instance::mir::Operand;
 use receipt::capability::capability_for_generate_construct;
 
-use super::memory::Val;
+use super::memory::{Val, Wide, wide_types};
 use super::{Lowered, Lowerer, ensure, pair_types, register_type, unsupported};
 
 impl Lowerer<'_> {
@@ -58,7 +58,12 @@ impl Lowerer<'_> {
         second: &ConstScalar,
         id: LayoutId,
     ) -> Lowered<Val> {
-        let parts = pair_types(self.layout(id)?)?;
+        let layout = self.layout(id)?;
+        if let Some(types) = wide_types(layout) {
+            ensure(types.as_slice().len() == 2)?;
+            return self.wide_constant(types, &[first, second]);
+        }
+        let parts = pair_types(layout)?;
         let first = self.const_scalar(first, parts.first)?;
         Ok(Val::Pair(first, self.const_scalar(second, parts.second)?))
     }
@@ -66,16 +71,42 @@ impl Lowerer<'_> {
     /// A scalar constant of a memory layout is its little-endian bytes.
     fn scalar_constant(&mut self, scalar: &ConstScalar, id: LayoutId) -> Lowered<Val> {
         let layout = self.layout(id)?;
+        if let Some(types) = wide_types(layout) {
+            return self.wide_constant(types, &[scalar]);
+        }
         if !matches!(layout.repr, Repr::Memory(_)) {
             let ty = register_type(layout)?;
             return Ok(Val::Scalar(self.const_scalar(scalar, ty)?));
         }
+        self.memory_constant(scalar, layout)
+    }
+
+    fn memory_constant(&mut self, scalar: &ConstScalar, layout: &Layout) -> Lowered<Val> {
         let bits = u16::try_from(layout.size * 8).map_err(|_| unsupported())?;
         let ty = Type::int(bits).ok_or_else(unsupported)?;
         let value = self.const_scalar(scalar, ty)?;
         let address = self.slot(layout.size, layout.align)?;
         self.store_at(address, value);
         Ok(Val::Memory(address))
+    }
+
+    /// A wide vector constant is one 128-bit constant per register, lower lanes
+    /// first. Raw bits are zero-extended, so registers past the scalars are zero.
+    fn wide_constant(&mut self, types: Wide<Type>, scalars: &[&ConstScalar]) -> Lowered<Val> {
+        let zero = ConstScalar::Int(0);
+        let mut scalars = scalars.iter().copied();
+        types
+            .try_map(|_, ty| self.vector_constant(ty, scalars.next().unwrap_or(&zero)))
+            .map(Val::Wide)
+    }
+
+    fn vector_constant(&mut self, ty: Type, scalar: &ConstScalar) -> Lowered<Value> {
+        let ConstScalar::Int(bits) = *scalar else {
+            return Err(unsupported());
+        };
+        let data = ConstantData::from(&bits.to_le_bytes()[..]);
+        let handle = self.builder.func.dfg.constants.insert(data);
+        Ok(self.builder.ins().vconst(ty, handle))
     }
 
     fn const_scalar(&mut self, scalar: &ConstScalar, ty: Type) -> Lowered<Value> {

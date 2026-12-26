@@ -7,17 +7,93 @@ use instance::mir::Operand;
 
 use super::super::intrinsic::Intrinsic;
 use super::super::memory::Val;
-use super::{Lowered, Lowerer, ensure, register_type, unsupported};
+use super::wide::Shape;
+use super::{
+    Lowered, Lowerer, MAX_REGISTERS, ensure, first_register, register_type, unsupported,
+    vector_value,
+};
+
+/// Both shuffle inputs as byte vectors, in lane index order.
+#[derive(Clone, Copy)]
+struct Sources {
+    registers: [Value; 2 * MAX_REGISTERS],
+    count: usize,
+    /// The register type of the inputs.
+    ty: Type,
+    /// The lanes of one whole input.
+    lanes: u32,
+}
 
 impl Lowerer<'_> {
     pub(super) fn shuffle(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
-        let (left, right) = self.vector_pair(call)?;
-        let source = checked_shuffle_source(self.type_of(left))?;
-        let dest = register_type(self.layout(call.dest)?)?;
-        checked_shuffle_dest(dest, source)?;
+        let sources = self.shuffle_sources(call)?;
+        let dest = self.shuffle_dest(call, sources.ty)?;
         let operand = call.args.get(2).ok_or_else(unsupported)?;
-        let indices = self.shuffle_indices(operand, dest.lane_count(), source.lane_count())?;
-        let mask = shuffle_mask(&indices, source.lane_type().bits() / 8, source.lane_count());
+        let count = u32::try_from(dest.count).map_err(|_| unsupported())?;
+        let indices = self.shuffle_indices(operand, dest.ty.lane_count() * count, sources.lanes)?;
+        self.shuffle_registers(&sources, &indices, dest)
+    }
+
+    fn shuffle_sources(&mut self, call: &Intrinsic<'_>) -> Lowered<Sources> {
+        let shape = self.argument_shape(call, 0)?;
+        let left = self.registers(call, 0, shape)?;
+        let right = self.registers(call, 1, shape)?;
+        let ty = checked_shuffle_source(self.type_of(first_register(left)))?;
+        ensure(self.type_of(first_register(right)) == ty)?;
+        let mut registers = [first_register(left); 2 * MAX_REGISTERS];
+        let inputs = left.as_slice().iter().chain(right.as_slice());
+        for (slot, &register) in registers.iter_mut().zip(inputs) {
+            *slot = self.retype(register, types::I8X16);
+        }
+        Ok(Sources {
+            registers,
+            count: 2 * left.as_slice().len(),
+            ty,
+            lanes: self.lane_count(left),
+        })
+    }
+
+    fn shuffle_dest(&self, call: &Intrinsic<'_>, source: Type) -> Lowered<Shape> {
+        let dest = match self.dest_shape(call)? {
+            Some(shape) => shape,
+            None => Shape {
+                ty: register_type(self.layout(call.dest)?)?,
+                count: 1,
+            },
+        };
+        checked_shuffle_dest(dest.ty, source)?;
+        Ok(dest)
+    }
+
+    fn shuffle_registers(
+        &mut self,
+        sources: &Sources,
+        indices: &[u32],
+        dest: Shape,
+    ) -> Lowered<Val> {
+        let inputs = &sources.registers[..sources.count];
+        let mut results = [inputs[0]; MAX_REGISTERS];
+        let chunks = indices.chunks(dest.ty.lane_count() as usize);
+        for (result, chunk) in results.iter_mut().zip(chunks) {
+            *result = self.shuffle_register(inputs, chunk, dest.ty)?;
+        }
+        vector_value(&results[..dest.count])
+    }
+
+    fn shuffle_register(
+        &mut self,
+        inputs: &[Value],
+        indices: &[u32],
+        dest: Type,
+    ) -> Lowered<Value> {
+        let width = dest.lane_type().bits() / 8;
+        let shuffled = chained_shuffle(inputs, indices, width, |pair, mask| {
+            self.shuffle_pair(pair, mask)
+        });
+        self.shuffle_result(shuffled, dest)
+    }
+
+    fn shuffle_pair(&mut self, (left, right): (Value, Value), mask: u128) -> Value {
         let bytes = mask.to_le_bytes();
         let immediate = self
             .builder
@@ -25,10 +101,7 @@ impl Lowerer<'_> {
             .dfg
             .immediates
             .push(ConstantData::from(bytes.as_ref()));
-        let left = self.retype(left, types::I8X16);
-        let right = self.retype(right, types::I8X16);
-        let shuffled = self.builder.ins().shuffle(left, right, immediate);
-        Ok(Val::Scalar(self.shuffle_result(shuffled, dest)?))
+        self.builder.ins().shuffle(left, right, immediate)
     }
 
     fn shuffle_result(&mut self, shuffled: Value, dest: Type) -> Lowered<Value> {
@@ -89,6 +162,56 @@ fn checked_shuffle_dest(dest: Type, source: Type) -> Lowered<()> {
     ensure(dest.is_vector() && dest.bits() <= 128 && dest.lane_count() <= 16)?;
     ensure(dest.lane_type().bits() == source.lane_type().bits())?;
     Ok(())
+}
+
+/// One destination register: a shuffle of the first two inputs, then one
+/// further shuffle for each other input that a lane selects from. `indices`
+/// count lanes of `width` bytes through all of `inputs`.
+fn chained_shuffle<T: Copy>(
+    inputs: &[T],
+    indices: &[u32],
+    width: u32,
+    mut shuffle: impl FnMut((T, T), u128) -> T,
+) -> T {
+    let source_lanes = 16 / width;
+    let selected = relocated(
+        indices,
+        |_, index| {
+            if index < 2 * source_lanes { index } else { 0 }
+        },
+    );
+    let mask = shuffle_mask(&selected[..indices.len()], width, source_lanes);
+    let mut shuffled = shuffle((inputs[0], inputs[1]), mask);
+    for (position, &input) in (0u32..).zip(inputs).skip(2) {
+        if indices.iter().all(|index| index / source_lanes != position) {
+            continue;
+        }
+        let selected = relocated(indices, |lane, index| {
+            chained_lane(lane, index, position, source_lanes)
+        });
+        let mask = shuffle_mask(&selected[..indices.len()], width, source_lanes);
+        shuffled = shuffle((shuffled, input), mask);
+    }
+    shuffled
+}
+
+/// Where a further shuffle takes `lane` from: the new input, at `position`
+/// among all inputs, or the same lane of the result so far.
+fn chained_lane(lane: u32, index: u32, position: u32, source_lanes: u32) -> u32 {
+    if index / source_lanes == position {
+        source_lanes + index % source_lanes
+    } else {
+        lane
+    }
+}
+
+/// The lane indices of one native shuffle, mapped from indices into all inputs.
+fn relocated(indices: &[u32], local: impl Fn(u32, u32) -> u32) -> [u32; 16] {
+    let mut selected = [0; 16];
+    for ((lane, &index), slot) in (0u32..).zip(indices).zip(&mut selected) {
+        *slot = local(lane, index);
+    }
+    selected
 }
 
 pub(super) fn shuffle_mask(indices: &[u32], elem_bytes: u32, source_lanes: u32) -> u128 {
@@ -167,7 +290,7 @@ fn range_is_unrelocated(relocations: &[Relocation], start: u64, total: u64) -> b
 /// read byte 15 down to byte 0, and byte `i` is at bits `8*i`.
 #[cfg(test)]
 mod tests {
-    use super::shuffle_mask;
+    use super::{chained_shuffle, shuffle_mask};
 
     /// Asserts the mask and its little-endian bytes for one index list.
     fn check_mask(indices: &[u32], width: u32, source_lanes: u32, mask: u128, bytes: [u8; 16]) {
@@ -222,5 +345,41 @@ mod tests {
             0x0000_0000_0000_0000_0706_0504_0302_0100,
             [0, 1, 2, 3, 4, 5, 6, 7, 0, 0, 0, 0, 0, 0, 0, 0],
         );
+    }
+
+    /// The byte-level meaning of one Cranelift `shuffle`.
+    fn shuffle_bytes((left, right): ([u8; 16], [u8; 16]), mask: u128) -> [u8; 16] {
+        mask.to_le_bytes()
+            .map(|at| [left, right].as_flattened()[usize::from(at)])
+    }
+
+    /// Every byte of the eight inputs is distinct, so a destination lane holds
+    /// the expected bytes only if it came from the expected input lane.
+    fn check_chain(indices: &[u32], width: u32) {
+        let bytes: Vec<u8> = (0..128).collect();
+        let (inputs, _) = bytes.as_chunks::<16>();
+        let register = chained_shuffle(inputs, indices, width, shuffle_bytes);
+        let width = width as usize;
+        for (lane, &index) in register.chunks(width).zip(indices) {
+            let start = index as usize * width;
+            assert_eq!(lane, &bytes[start..start + width]);
+        }
+    }
+
+    /// Chains over byte, four-byte and eight-byte lanes.
+    fn check_eight_input_chains() {
+        check_chain(
+            &[
+                127, 0, 17, 34, 51, 68, 85, 102, 119, 15, 16, 31, 32, 63, 64, 95,
+            ],
+            1,
+        );
+        check_chain(&[31, 0, 5, 30], 4);
+        check_chain(&[9, 9], 8);
+    }
+
+    #[test]
+    fn lanes_gathered_from_all_eight_inputs() {
+        check_eight_input_chains();
     }
 }

@@ -2,13 +2,13 @@
 //! never a run-time trap (D45).
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{InstBuilder, types};
+use cranelift_codegen::ir::{InstBuilder, Value, types};
 use instance::layout::{Layout, LayoutId};
 use instance::mir::{BinaryOp, Operand};
 use receipt::capability::{Capability, capability_for_generate_construct};
 
 use super::call::CallTerm;
-use super::memory::Val;
+use super::memory::{Val, Wide};
 use super::place::deref_value;
 use super::{Lowered, Lowerer, atomic, float, pointer, unsupported, vector};
 
@@ -183,11 +183,7 @@ impl<'a> Lowerer<'a> {
     }
 
     /// The scalar value of one intrinsic operand.
-    pub(super) fn scalar_argument(
-        &mut self,
-        call: &Intrinsic<'_>,
-        index: usize,
-    ) -> Lowered<cranelift_codegen::ir::Value> {
+    pub(super) fn scalar_argument(&mut self, call: &Intrinsic<'_>, index: usize) -> Lowered<Value> {
         self.argument_value(call, index)?.scalar()
     }
 
@@ -232,11 +228,27 @@ impl<'a> Lowerer<'a> {
                 self.builder.ins().select(condition, a, c),
                 self.builder.ins().select(condition, b, d),
             )),
+            (Val::Wide(first), Val::Wide(second)) => self.select_wide(condition, first, second),
             (Val::Memory(a), Val::Memory(b)) => {
                 Ok(Val::Memory(self.builder.ins().select(condition, a, b)))
             }
             _ => Err(unsupported()),
         }
+    }
+
+    fn select_wide(
+        &mut self,
+        condition: Value,
+        first: Wide<Value>,
+        second: Wide<Value>,
+    ) -> Lowered<Val> {
+        let mut second = second.as_slice().iter();
+        first
+            .try_map(|_, register| {
+                let other = *second.next().ok_or_else(unsupported)?;
+                Ok(self.builder.ins().select(condition, register, other))
+            })
+            .map(Val::Wide)
     }
 
     fn integer_extreme(&mut self, call: &Intrinsic<'_>, ordering: Ordering) -> Lowered<Val> {

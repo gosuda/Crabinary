@@ -52,7 +52,7 @@ impl Lowerer<'_> {
         let value = match self.operand(metadata)?.0 {
             Val::None => Val::Scalar(data),
             Val::Scalar(meta) => Val::Pair(data, meta),
-            Val::Pair(..) | Val::Memory(_) => return Err(unsupported()),
+            Val::Pair(..) | Val::Wide(_) | Val::Memory(_) => return Err(unsupported()),
         };
         self.store(address, dest, value)
     }

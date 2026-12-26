@@ -226,7 +226,7 @@ pub(super) fn deref_value(value: Val, layout: LayoutId) -> Lowered<Cursor> {
     let (addr, meta) = match value {
         Val::Scalar(addr) => (addr, None),
         Val::Pair(addr, meta) => (addr, Some(meta)),
-        Val::None | Val::Memory(_) => return Err(unsupported()),
+        Val::None | Val::Wide(_) | Val::Memory(_) => return Err(unsupported()),
     };
     Ok(Cursor { addr, meta, layout })
 }

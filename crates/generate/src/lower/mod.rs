@@ -51,11 +51,13 @@ pub(crate) use types::{pair_types, register_type, scalar_type};
 pub(crate) type Lowered<T> = Result<T, Capability>;
 
 /// The capability of a construct with no lowering in this crate.
+#[track_caller]
 pub(crate) fn unsupported() -> Capability {
     capability_for_generate_construct("unknown")
 }
 
 /// `generate.unknown` unless the condition holds.
+#[track_caller]
 pub(crate) fn ensure(condition: bool) -> Lowered<()> {
     if condition {
         Ok(())

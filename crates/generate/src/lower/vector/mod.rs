@@ -1,7 +1,7 @@
-//! 128-bit SIMD intrinsics.
+//! SIMD intrinsics over one 128-bit register or the registers of a wide vector.
 
 use cranelift_codegen::ir::{
-    Endianness, InstBuilder, MemFlagsData, Type, Value,
+    InstBuilder, Type, Value,
     condcodes::{FloatCC, IntCC},
     types,
 };
@@ -16,8 +16,13 @@ use super::{Lowered, Lowerer, ensure, register_type, unsupported};
 mod reduction;
 mod shift;
 mod shuffle;
+mod wide;
 mod x86;
 
+use wide::{
+    Lane, MAX_REGISTERS, Registers, first_register, read_lane, reinterpret, replaced, vector_value,
+    write_lane,
+};
 pub(super) use x86::HANDLERS as X86_HANDLERS;
 
 #[derive(Clone, Copy)]
@@ -141,23 +146,22 @@ impl Lowerer<'_> {
         Ok(value)
     }
 
-    /// The first two vector arguments, of one register type.
-    fn vector_pair(&mut self, call: &Intrinsic<'_>) -> Lowered<(Value, Value)> {
-        let left = self.vector_argument(call, 0)?;
-        let right = self.vector_argument(call, 1)?;
-        ensure(self.type_of(left) == self.type_of(right))?;
-        Ok((left, right))
+    fn lanewise(&mut self, call: &Intrinsic<'_>, op: Lanewise) -> Lowered<Val> {
+        let shape = self.dest_shape(call)?;
+        let left = self.registers(call, 0, shape)?;
+        let right = self.registers(call, 1, shape)?;
+        self.per_register([left, right], |lowerer, [left, right]| {
+            lowerer.lanewise_register(op, left, right)
+        })
     }
 
-    fn lanewise(&mut self, call: &Intrinsic<'_>, op: Lanewise) -> Lowered<Val> {
-        let (left, right) = self.vector_pair(call)?;
-        let float = self.type_of(left).lane_type().is_float();
-        let result = if float {
-            self.float_lanes(op, left, right)?
+    fn lanewise_register(&mut self, op: Lanewise, left: Value, right: Value) -> Lowered<Value> {
+        ensure(self.type_of(left) == self.type_of(right))?;
+        if self.type_of(left).lane_type().is_float() {
+            self.float_lanes(op, left, right)
         } else {
-            self.integer_lanes(op, left, right)
-        };
-        Ok(Val::Scalar(result))
+            Ok(self.integer_lanes(op, left, right))
+        }
     }
 
     /// How the integer lanes of the first argument compare.
@@ -180,11 +184,36 @@ impl Lowerer<'_> {
 
     /// A lane mask of all ones where the comparison holds.
     fn compare_lanes(&mut self, call: &Intrinsic<'_>, comparison: Comparison) -> Lowered<Val> {
-        let (left, right) = self.vector_pair(call)?;
+        let dest = self.dest_shape(call)?;
+        let source = self.source_shape(call, dest)?;
+        let ty = match dest {
+            Some(shape) => shape.ty,
+            None => register_type(self.layout(call.dest)?)?,
+        };
+        let left = self.registers(call, 0, source)?;
+        let right = self.registers(call, 1, source)?;
+        self.per_register([left, right], |lowerer, [left, right]| {
+            lowerer.compare_register(call, comparison, ty, (left, right))
+        })
+    }
+
+    fn compare_register(
+        &mut self,
+        call: &Intrinsic<'_>,
+        comparison: Comparison,
+        ty: Type,
+        (left, right): (Value, Value),
+    ) -> Lowered<Value> {
+        ensure(self.type_of(left) == self.type_of(right))?;
         let mask = self.comparison_mask(call, comparison, (left, right))?;
-        let ty = register_type(self.layout(call.dest)?)?;
-        ensure(ty.bits() == self.type_of(mask).bits())?;
-        Ok(Val::Scalar(self.retype(mask, ty)))
+        let found = self.type_of(mask);
+        let ty = if found.is_vector() {
+            ty
+        } else {
+            ty.lane_type()
+        };
+        ensure(ty.bits() == found.bits())?;
+        Ok(self.retype(mask, ty))
     }
 
     fn comparison_mask(
@@ -193,60 +222,91 @@ impl Lowerer<'_> {
         Comparison(signed, unsigned, float): Comparison,
         (left, right): (Value, Value),
     ) -> Lowered<Value> {
-        if self.type_of(left).lane_type().is_float() {
-            return Ok(self.builder.ins().fcmp(float, left, right));
-        }
-        let code = match self.lane_sign(call)? {
-            LaneSign::Signed => signed,
-            LaneSign::Unsigned => unsigned,
+        let operand = self.type_of(left);
+        let holds = if operand.lane_type().is_float() {
+            self.builder.ins().fcmp(float, left, right)
+        } else {
+            let code = match self.lane_sign(call)? {
+                LaneSign::Signed => signed,
+                LaneSign::Unsigned => unsigned,
+            };
+            self.builder.ins().icmp(code, left, right)
         };
-        Ok(self.builder.ins().icmp(code, left, right))
+        if operand.is_vector() {
+            return Ok(holds);
+        }
+        let mask = lane_integer_type(operand.bits())?;
+        Ok(self.builder.ins().bmask(mask, holds))
     }
 
     /// Reinterprets a vector register as another lane shape.
-    fn retype(&mut self, value: Value, ty: cranelift_codegen::ir::Type) -> Value {
-        if self.type_of(value) == ty {
-            value
-        } else {
-            let flags = MemFlagsData::new().with_endianness(Endianness::Little);
-            self.builder.ins().bitcast(ty, flags, value)
-        }
+    fn retype(&mut self, value: Value, ty: Type) -> Value {
+        reinterpret(&mut self.builder, value, ty)
     }
 
     fn select_lanes(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
-        let mask = self.vector_argument(call, 0)?;
-        let a = self.vector_argument(call, 1)?;
-        let b = self.vector_argument(call, 2)?;
+        let shape = self.dest_shape(call)?;
+        let mask_shape = self.source_shape(call, shape)?;
+        let mask = self.registers(call, 0, mask_shape)?;
+        let a = self.registers(call, 1, shape)?;
+        let b = self.registers(call, 2, shape)?;
+        self.per_register([mask, a, b], |lowerer, [mask, a, b]| {
+            lowerer.select_register(mask, a, b)
+        })
+    }
+
+    fn select_register(&mut self, mask: Value, a: Value, b: Value) -> Lowered<Value> {
         let ty = self.type_of(a);
         ensure(
             ty == self.type_of(b)
                 && self.type_of(mask).bits() == ty.bits()
                 && self.type_of(mask).lane_count() == ty.lane_count(),
         )?;
-        let mask = self.retype(mask, ty);
-        Ok(Val::Scalar(self.builder.ins().bitselect(mask, a, b)))
+        let bits = if ty.is_vector() {
+            ty
+        } else {
+            lane_integer_type(ty.bits())?
+        };
+        let [mask, a, b] = [mask, a, b].map(|value| self.retype(value, bits));
+        let selected = self.builder.ins().bitselect(mask, a, b);
+        Ok(self.retype(selected, ty))
     }
 
     fn negate_lanes(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
-        let value = self.vector_argument(call, 0)?;
-        let result = if self.type_of(value).lane_type().is_float() {
-            self.builder.ins().fneg(value)
-        } else {
-            self.builder.ins().ineg(value)
-        };
-        Ok(Val::Scalar(result))
+        let shape = self.dest_shape(call)?;
+        let value = self.registers(call, 0, shape)?;
+        self.per_register([value], |lowerer, [value]| {
+            Ok(lowerer.negate_register(value))
+        })
+    }
+
+    fn negate_register(&mut self, value: Value) -> Value {
+        if self.type_of(value).lane_type().is_float() {
+            return self.builder.ins().fneg(value);
+        }
+        self.builder.ins().ineg(value)
     }
 
     fn extremum_lanes(&mut self, call: &Intrinsic<'_>, kind: Extremum) -> Lowered<Val> {
-        let (left, right) = self.vector_pair(call)?;
+        let shape = self.dest_shape(call)?;
+        let left = self.registers(call, 0, shape)?;
+        let right = self.registers(call, 1, shape)?;
+        let sign = self.lane_sign(call)?;
+        self.per_register([left, right], |lowerer, [left, right]| {
+            lowerer.extremum_register((kind, sign), left, right)
+        })
+    }
+
+    fn extremum_register(
+        &mut self,
+        pick: (Extremum, LaneSign),
+        left: Value,
+        right: Value,
+    ) -> Lowered<Value> {
+        ensure(self.type_of(left) == self.type_of(right))?;
         let lane = self.type_of(left).lane_type();
         ensure(!lane.is_float() && lane.bits() <= 32)?;
-        let sign = self.lane_sign(call)?;
-        Ok(Val::Scalar(self.integer_extremum(
-            (kind, sign),
-            left,
-            right,
-        )))
+        Ok(self.integer_extremum(pick, left, right))
     }
 
     fn integer_extremum(&mut self, pick: (Extremum, LaneSign), left: Value, right: Value) -> Value {
@@ -279,7 +339,7 @@ impl Lowerer<'_> {
     }
 
     /// The constant lane index of an extract or insert.
-    fn lane(&self, operand: &Operand, vector: Value) -> Lowered<u8> {
+    fn lane(&self, operand: &Operand, vector: Registers) -> Lowered<Lane> {
         let Operand::Constant(id) = operand else {
             return Err(unsupported());
         };
@@ -287,35 +347,39 @@ impl Lowerer<'_> {
         let ConstValue::Scalar(ConstScalar::Int(bits)) = constant.value else {
             return Err(unsupported());
         };
-        let lane = u8::try_from(bits).map_err(|_| unsupported())?;
-        ensure(u32::from(lane) < self.type_of(vector).lane_count())?;
-        Ok(lane)
+        let index = u32::try_from(bits).map_err(|_| unsupported())?;
+        self.locate(vector, index)
     }
 
     fn extract(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
-        let vector = self.vector_argument(call, 0)?;
+        let shape = self.argument_shape(call, 0)?;
+        let vector = self.registers(call, 0, shape)?;
         let index = call.args.get(1).ok_or_else(unsupported)?;
         let lane = self.lane(index, vector)?;
-        ensure(register_type(self.layout(call.dest)?)? == self.type_of(vector).lane_type())?;
-        Ok(Val::Scalar(self.builder.ins().extractlane(vector, lane)))
+        ensure(register_type(self.layout(call.dest)?)? == self.type_of(lane.register).lane_type())?;
+        read_lane(&mut self.builder, lane.register, lane.index).map(Val::Scalar)
     }
 
     fn insert(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
-        let vector = self.vector_argument(call, 0)?;
+        let shape = self.dest_shape(call)?;
+        let vector = self.registers(call, 0, shape)?;
         let index = call.args.get(1).ok_or_else(unsupported)?;
         let lane = self.lane(index, vector)?;
         let value = self.scalar_argument(call, 2)?;
-        ensure(self.type_of(value) == self.type_of(vector).lane_type())?;
-        Ok(Val::Scalar(
-            self.builder.ins().insertlane(vector, value, lane),
-        ))
+        ensure(self.type_of(value) == self.type_of(lane.register).lane_type())?;
+        let updated = write_lane(&mut self.builder, lane.register, value, lane.index)?;
+        replaced(vector, lane, updated)
     }
 
     fn splat(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
         let value = self.scalar_argument(call, 0)?;
-        let ty = register_type(self.layout(call.dest)?)?;
+        let (ty, count) = match self.dest_shape(call)? {
+            Some(shape) => (shape.ty, shape.count),
+            None => (register_type(self.layout(call.dest)?)?, 1),
+        };
         ensure(ty.is_vector() && ty.lane_type() == self.type_of(value))?;
-        Ok(Val::Scalar(self.builder.ins().splat(ty, value)))
+        let splat = self.builder.ins().splat(ty, value);
+        vector_value(&[splat; MAX_REGISTERS][..count])
     }
 }
 

@@ -3,7 +3,7 @@
 use cranelift_codegen::ir::{AbiParam, ArgumentPurpose, Signature, Type, types};
 use cranelift_codegen::isa::CallConv;
 use instance::abi::{AbiRecord, ArgAbi, CastTarget, Convention, Extension, PassMode, Reg, RegKind};
-use instance::layout::{Layout, LayoutTable};
+use instance::layout::{Layout, LayoutTable, Repr};
 use receipt::capability::capability_for_generate_construct;
 
 use crate::lower::{Lowered, ensure, pair_types, register_type, unsupported};
@@ -118,6 +118,7 @@ fn direct(params: &mut Vec<AbiParam>, layout: &Layout, extension: Extension) -> 
 }
 
 fn pair(params: &mut Vec<AbiParam>, layout: &Layout, ext: [Extension; 2]) -> Lowered<Passing> {
+    ensure(matches!(layout.repr, Repr::ScalarPair(..)))?;
     let parts = pair_types(layout)?;
     params.push(extended(parts.first, ext[0]));
     params.push(extended(parts.second, ext[1]));
