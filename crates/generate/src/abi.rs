@@ -7,10 +7,10 @@ use instance::layout::{Layout, LayoutTable, Repr, Scalar};
 
 use crate::lower::{Lowered, ensure, pair_types, register_type, scalar_type, unsupported};
 
-/// The registers of a cast value with their byte offsets in the value.
+/// The registers of a cast value with their byte offsets in the value; each register carries its declared byte count.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct CastPlan {
-    pub(crate) regs: Vec<(u64, Type)>,
+    pub(crate) regs: Vec<(u64, u64, Type)>,
     pub(crate) size: u64,
 }
 
@@ -146,7 +146,7 @@ fn pair(params: &mut Vec<AbiParam>, layout: &Layout, ext: [Extension; 2]) -> Low
 fn cast_value(params: &mut Vec<AbiParam>, pad: bool, cast: &CastTarget) -> Lowered<Passing> {
     ensure(!pad)?;
     let plan = cast_plan(cast)?;
-    params.extend(plan.regs.iter().map(|(_, ty)| AbiParam::new(*ty)));
+    params.extend(plan.regs.iter().map(|(_, _, ty)| AbiParam::new(*ty)));
     Ok(Passing::Cast(plan))
 }
 
@@ -175,32 +175,52 @@ fn cast_plan(cast: &CastTarget) -> Lowered<CastPlan> {
     let mut offset = 0u64;
     for reg in &cast.prefix {
         offset = offset.next_multiple_of(reg.size.max(1));
-        regs.push((offset, reg_type(*reg)?));
+        regs.push((offset, reg.size, reg_type(*reg)?));
         offset += reg.size;
     }
     if cast.rest_size > 0 {
         let unit = cast.rest;
-        let ty = reg_type(unit)?;
         let start = cast
             .rest_offset
             .unwrap_or_else(|| offset.next_multiple_of(unit.size.max(1)));
         let count = cast.rest_size.div_ceil(unit.size.max(1));
-        regs.extend((0..count).map(|index| (start + index * unit.size, ty)));
+        regs.extend(rest_regs(start, count, unit, cast.rest_size)?);
     }
     let size = regs
         .iter()
-        .map(|(offset, ty)| offset + u64::from(ty.bytes()))
+        .map(|(offset, bytes, _)| offset + bytes)
         .max()
         .unwrap_or(0);
     Ok(CastPlan { regs, size })
+}
+
+fn rest_regs(start: u64, count: u64, unit: Reg, rest_size: u64) -> Lowered<Vec<(u64, u64, Type)>> {
+    let ty = reg_type(unit)?;
+    Ok((0..count)
+        .map(|index| {
+            (
+                start + index * unit.size,
+                rest_bytes(index, count, unit, rest_size),
+                ty,
+            )
+        })
+        .collect())
+}
+
+fn rest_bytes(index: u64, count: u64, unit: Reg, rest_size: u64) -> u64 {
+    if index + 1 == count {
+        (rest_size - index * unit.size).min(unit.size.max(1))
+    } else {
+        unit.size
+    }
 }
 
 fn reg_type(reg: Reg) -> Lowered<Type> {
     match (reg.kind, reg.size) {
         (RegKind::Integer, 1) => Ok(types::I8),
         (RegKind::Integer, 2) => Ok(types::I16),
-        (RegKind::Integer, 4) => Ok(types::I32),
-        (RegKind::Integer, 8) => Ok(types::I64),
+        (RegKind::Integer, 3 | 4) => Ok(types::I32),
+        (RegKind::Integer, 5..=8) => Ok(types::I64),
         (RegKind::Float, 4) => Ok(types::F32),
         (RegKind::Float, 8) => Ok(types::F64),
         (RegKind::Vector, 16) => Ok(types::I8X16),

@@ -1,12 +1,13 @@
 //! Local storage selection, parameters and whole-local access.
 
-use cranelift_codegen::ir::{Block, Type, Value, types};
+use cranelift_codegen::ir::{Block, Type, Value};
 use cranelift_frontend::Variable;
 use instance::body::Code;
 use instance::layout::{Layout, LayoutId, Repr};
 use instance::mir::{LocalId, Operand, Place, ProjectionKind, Rvalue, StatementKind};
 use instance::terminator::{Callee, TerminatorKind};
 
+mod exact;
 use super::memory::{Val, Wide, wide_types};
 use super::{Local, Lowered, Lowerer, ensure, pair_types, register_type, unsupported};
 use crate::abi::{CastPlan, Passing};
@@ -148,7 +149,9 @@ impl Lowerer<'_> {
     fn declare_local(&mut self, id: LayoutId, memory: bool) -> Lowered<Local> {
         let layout = self.layout(id)?;
         if layout.size == 0 {
-            return Ok(Local::Memory(self.iconst(types::I64, layout.align.max(1))));
+            return Ok(Local::Memory(
+                self.iconst(cranelift_codegen::ir::types::I64, layout.align.max(1)),
+            ));
         }
         if let Some(types) = wide_types(layout).filter(|_| !memory) {
             return self.declare_wide(types);
@@ -310,9 +313,9 @@ impl Lowerer<'_> {
     /// Writes cast registers into memory and reads the value back.
     pub(super) fn spread(&mut self, plan: &CastPlan, regs: &[Value], id: LayoutId) -> Lowered<Val> {
         let address = self.cast_slot(plan, id)?;
-        for ((offset, _), value) in plan.regs.iter().zip(regs) {
+        for ((offset, bytes, _), value) in plan.regs.iter().zip(regs) {
             let at = self.add_offset(address, *offset);
-            self.store_at(at, *value);
+            self.store_exact(at, *value, *bytes);
         }
         self.load(address, id)
     }
@@ -329,9 +332,9 @@ impl Lowerer<'_> {
         Ok(plan
             .regs
             .iter()
-            .map(|(offset, ty)| {
+            .map(|(offset, bytes, ty)| {
                 let at = self.add_offset(address, *offset);
-                self.load_as(*ty, at)
+                self.load_exact(*ty, *bytes, at)
             })
             .collect())
     }
