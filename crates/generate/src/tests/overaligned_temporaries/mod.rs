@@ -47,6 +47,14 @@ fn over_big32_layout() -> Layout {
                 layout: U64,
             },
             Field {
+                offset: 8,
+                layout: U64,
+            },
+            Field {
+                offset: 16,
+                layout: U64,
+            },
+            Field {
                 offset: 24,
                 layout: U64,
             },
