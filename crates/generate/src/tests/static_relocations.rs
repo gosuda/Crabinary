@@ -123,6 +123,7 @@ fn relocation_symbol_name(bytes: &[u8], relocation: &object::read::Relocation) -
         .symbol_by_index(index)
         .expect("the relocation target symbol parses");
     assert!(symbol.is_undefined());
+    assert!(!symbol.is_weak());
     symbol
         .name()
         .expect("the target symbol has a name")
@@ -289,6 +290,12 @@ fn leaf_allocation_relocations_stay_in_target_sections() {
 
 fn weak_symbol_relocation_record(triple: &str) -> Result<CodeRecord, Capability> {
     let mut raw = static_relocation_raw(triple);
+    raw.body.allocations[0].bytes.resize(16, 0);
+    raw.body.allocations[0].relocations.push(Relocation {
+        offset: 8,
+        target: RelocTarget::Symbol(SymbolId(0)),
+        addend: 5,
+    });
     raw.body.symbols[0].weak = true;
     let pin = raw.pin;
     let (body, abis) = verify(raw, &pin).expect("the weak-relocated static verifies");
@@ -297,12 +304,25 @@ fn weak_symbol_relocation_record(triple: &str) -> Result<CodeRecord, Capability>
 
 fn check_relocation_target_weak(bytes: &[u8], section_name: &str) {
     let object = object::File::parse(bytes).expect("the emitted bytes parse as an object");
-    let relocation = first_relocation(bytes, section_name);
-    let RelocationTarget::Symbol(index) = relocation.target() else {
-        panic!("the weak relocation targets a symbol");
-    };
+    let section = object
+        .sections()
+        .find(|section| section.name() == Ok(section_name))
+        .expect("the weak relocation section exists");
+    let relocations = section.relocations().collect::<Vec<_>>();
+    assert_eq!(
+        relocations.iter().map(|(offset, _)| *offset).collect::<Vec<_>>(),
+        [0, 8]
+    );
+    let targets = relocations
+        .iter()
+        .map(|(_, relocation)| match relocation.target() {
+            RelocationTarget::Symbol(index) => index,
+            _ => panic!("the weak relocations target symbols"),
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(targets[0], targets[1]);
     let symbol = object
-        .symbol_by_index(index)
+        .symbol_by_index(targets[0])
         .expect("the weak relocation target symbol parses");
     assert_eq!(symbol.section_index(), None);
     assert!(symbol.is_weak());
