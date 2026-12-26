@@ -83,7 +83,7 @@ fn binop(op: BinOp) -> Result<BinaryOp, ProjectError> {
         .or_else(|| binop_bits(op))
         .or_else(|| binop_compare(op))
         .or_else(|| binop_offset(op))
-        .ok_or(ProjectError::Unsupported("binary operator"))
+        .ok_or(ProjectError::Unsupported("arithmetic"))
 }
 
 fn unop(op: UnOp) -> UnaryOp {
@@ -143,7 +143,7 @@ fn aggregate_parts(kind: &AggregateKind<'_>) -> Result<(u32, Option<u32>), Proje
         | AggregateKind::Closure(_, _)
         | AggregateKind::Coroutine(_, _)
         | AggregateKind::CoroutineClosure(_, _) => Ok((0, None)),
-        AggregateKind::RawPtr(_, _) => Err(ProjectError::Unsupported("raw pointer aggregate")),
+        AggregateKind::RawPtr(_, _) => Err(ProjectError::Unsupported("aggregate")),
     }
 }
 
@@ -302,7 +302,7 @@ impl<'tcx> Projection<'tcx> {
         fields: &[MirOperand<'tcx>],
     ) -> Result<Rvalue, ProjectError> {
         let [data, metadata] = fields else {
-            return Err(ProjectError::Unsupported("raw pointer aggregate"));
+            return Err(ProjectError::Unsupported("aggregate"));
         };
         Ok(Rvalue::WidePointer {
             data: self.operand(tables, body, data)?,

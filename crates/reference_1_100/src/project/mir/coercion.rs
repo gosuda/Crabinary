@@ -138,10 +138,10 @@ impl<'tcx> Projection<'tcx> {
         let (ty::Adt(source_def, source_args), ty::Adt(target_def, target_args)) =
             (*source.kind(), *target.kind())
         else {
-            return Err(ProjectError::Unsupported("unsizing"));
+            return Err(ProjectError::Unsupported("cast"));
         };
         if source_def != target_def || source_def.is_enum() {
-            return Err(ProjectError::Unsupported("unsizing"));
+            return Err(ProjectError::Unsupported("cast"));
         }
         let (source_field, target_field) =
             self.unique_field_pair(source_def, source_args, target_args)?;
@@ -164,7 +164,7 @@ impl<'tcx> Projection<'tcx> {
                 let size = self
                     .tcx
                     .layout_of(typing_env.as_query_input(source_field))
-                    .map_err(|_| ProjectError::Unsupported("unsizing"))?
+                    .map_err(|_| ProjectError::Unsupported("cast"))?
                     .size
                     .bytes();
                 let target_field = self
@@ -175,9 +175,9 @@ impl<'tcx> Projection<'tcx> {
             .collect::<Result<Vec<_>, _>>()?;
         let mut fields = fields.into_iter().filter(|(_, _, size)| *size != 0);
         let (source_field, target_field, _) =
-            fields.next().ok_or(ProjectError::Unsupported("unsizing"))?;
+            fields.next().ok_or(ProjectError::Unsupported("cast"))?;
         if fields.next().is_some() {
-            return Err(ProjectError::Unsupported("unsizing"));
+            return Err(ProjectError::Unsupported("cast"));
         }
         Ok((source_field, target_field))
     }
@@ -206,12 +206,12 @@ impl<'tcx> Projection<'tcx> {
             {
                 Ok(None)
             }
-            (ty::Dynamic(..), ty::Dynamic(..)) => Err(ProjectError::Unsupported("trait upcasting")),
+            (ty::Dynamic(..), ty::Dynamic(..)) => Err(ProjectError::Unsupported("cast")),
             (_, ty::Dynamic(predicates, _)) => {
                 let metadata = self.vtable_pointer(tables, source, predicates)?;
                 Ok(Some(metadata))
             }
-            _ => Err(ProjectError::Unsupported("unsizing")),
+            _ => Err(ProjectError::Unsupported("cast")),
         }
     }
 
