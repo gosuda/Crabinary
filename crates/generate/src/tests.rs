@@ -31,6 +31,7 @@ mod indirect_and_memory;
 mod indirect_memory_arguments;
 mod indirect_memory_returns;
 mod object_formats;
+mod overaligned_temporaries;
 mod pair_abi;
 mod pointer_constants;
 mod pointer_offsets;
