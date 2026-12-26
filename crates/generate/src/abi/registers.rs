@@ -31,7 +31,7 @@ pub(super) fn force_uniform_word_cast_stack(
             .and_then(|index| index.checked_mul(8))
             == Some(piece.offset)
     });
-    if pieces < 2 || !contiguous || !plan.pieces().all(|piece| piece.ty == types::I64) {
+    if pieces != 2 || !contiguous || !plan.pieces().all(|piece| piece.ty == types::I64) {
         return false;
     }
     let remaining = capacity.saturating_sub(*slots);
