@@ -88,6 +88,7 @@ pub(super) enum LocalStorage {
     ZeroSized,
     Var(Variable),
     Slot(StackSlot),
+    AlignedSlot { slot: StackSlot, align: u64 },
     External(Value),
 }
 
@@ -201,8 +202,26 @@ fn declare_one_local(
             return Ok(LocalStorage::Var(builder.declare_var(ty)));
         }
     }
-    let slot = create_stack_slot(builder, layout.size, layout.align)?;
-    Ok(LocalStorage::Slot(slot))
+    declare_memory_local(builder, layout)
+}
+
+fn declare_memory_local(
+    builder: &mut FunctionBuilder<'_>,
+    layout: &instance::layout::Layout,
+) -> Lowered<LocalStorage> {
+    if layout.align <= 16 {
+        let slot = create_stack_slot(builder, layout.size, layout.align)?;
+        return Ok(LocalStorage::Slot(slot));
+    }
+    let padded_size = layout
+        .size
+        .checked_add(layout.align - 1)
+        .ok_or_else(unsupported)?;
+    let slot = create_stack_slot(builder, padded_size, 16)?;
+    Ok(LocalStorage::AlignedSlot {
+        slot,
+        align: layout.align,
+    })
 }
 
 fn declare_argument_local(
@@ -240,6 +259,11 @@ impl Lowerer<'_> {
 
     pub(super) fn stack_slot_addr(&mut self, slot: StackSlot) -> Value {
         self.builder.ins().stack_addr(types::I64, slot, 0)
+    }
+
+    pub(super) fn aligned_slot_addr(&mut self, slot: StackSlot, align: u64) -> Lowered<Value> {
+        let raw = self.stack_slot_addr(slot);
+        align_runtime_address(self, raw, align)
     }
 
     fn declare_locals(&mut self, signature: &CallSignature) -> Lowered<()> {
@@ -289,6 +313,11 @@ impl Lowerer<'_> {
                 self.store_mem(value, addr, 0);
                 Ok(())
             }
+            LocalStorage::AlignedSlot { slot, align } => {
+                let addr = self.aligned_slot_addr(slot, align)?;
+                self.store_mem(value, addr, 0);
+                Ok(())
+            }
             LocalStorage::ZeroSized | LocalStorage::External(_) => Err(unsupported()),
         }
     }
@@ -318,6 +347,16 @@ impl Lowerer<'_> {
             } => bulk::copy_non_overlapping(self, source, destination, count),
         }
     }
+}
+
+fn align_runtime_address(lowerer: &mut Lowerer<'_>, raw: Value, align: u64) -> Lowered<Value> {
+    if !align.is_power_of_two() {
+        return Err(unsupported());
+    }
+    let padding = place::iconst_u64(lowerer, align - 1)?;
+    let padded = lowerer.builder.ins().iadd(raw, padding);
+    let mask = place::iconst_u64(lowerer, !(align - 1))?;
+    Ok(lowerer.builder.ins().band(padded, mask))
 }
 
 fn lower_statements(lowerer: &mut Lowerer<'_>, statements: &[Statement]) -> Lowered<()> {

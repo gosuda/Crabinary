@@ -7,7 +7,7 @@ use instance::mir::{BlockId, Operand, Rvalue};
 use instance::terminator::{Callee, TerminatorKind, UnwindAction};
 
 use super::indirect_memory_arguments::{
-    BIG, U64, assign, compile, direct_u64, first_element, indirect, text_section,
+    BIG, BIG32, U64, assign, compile, direct_u64, first_element, indirect, text_section,
 };
 use super::{AARCH64_LINUX, X86_64_LINUX, block, place};
 
@@ -99,6 +99,57 @@ fn indirect_memory_return_call_instance() -> (Code, Vec<Constant>, Vec<AbiRecord
     (code, constants, vec![outer, callee], symbols)
 }
 
+fn over_aligned_indirect_memory_return_call_instance()
+-> (Code, Vec<Constant>, Vec<AbiRecord>, Vec<Symbol>) {
+    let outer = AbiRecord {
+        convention: instance::abi::Convention::Rust,
+        args: Vec::new(),
+        ret: direct_u64(),
+        variadic: false,
+        fixed_count: 0,
+        can_unwind: false,
+    };
+    let callee = AbiRecord {
+        convention: instance::abi::Convention::Rust,
+        args: vec![direct_u64()],
+        ret: indirect(BIG32),
+        variadic: false,
+        fixed_count: 1,
+        can_unwind: false,
+    };
+    let call = block(TerminatorKind::Call {
+        callee: Callee::Direct {
+            symbol: SymbolId(0),
+            abi: AbiId(1),
+        },
+        args: vec![Operand::Constant(ConstId(0))],
+        destination: place(1),
+        target: Some(BlockId(1)),
+        unwind: UnwindAction::Unreachable,
+    });
+    let mut ret = block(TerminatorKind::Return);
+    ret.statements.push(assign(
+        place(0),
+        Rvalue::Use(Operand::Copy(first_element(1))),
+    ));
+    let constants = vec![Constant {
+        layout: U64,
+        value: ConstValue::Scalar(ConstScalar::Int(7)),
+    }];
+    let code = Code {
+        abi: AbiId(0),
+        locals: vec![U64, BIG32],
+        arg_count: 0,
+        blocks: vec![call, ret],
+    };
+    let symbols = vec![Symbol {
+        name: "over_aligned_indirect_return_callee".to_owned(),
+        kind: SymbolKind::Function,
+        weak: false,
+    }];
+    (code, constants, vec![outer, callee], symbols)
+}
+
 fn check_indirect_memory_return_callee_lowers() {
     for triple in OBJECT_TRIPLES {
         let (code, constants, abis) = indirect_memory_return_callee_instance();
@@ -139,6 +190,19 @@ fn check_indirect_memory_return_call_lowers() {
     }
 }
 
+fn check_over_aligned_indirect_memory_return_call_lowers() {
+    for triple in OBJECT_TRIPLES {
+        let (code, constants, abis, symbols) = over_aligned_indirect_memory_return_call_instance();
+        let record = compile(triple, code, constants, abis, symbols)
+            .expect("an over-aligned indirect memory return call lowers");
+        let text = text_section(&record);
+        assert_ne!(text.len(), 0);
+        if triple == X86_64_LINUX {
+            assert!(machine::x86_overaligned_return_call_aligns_memory(&text));
+        }
+    }
+}
+
 #[test]
 fn indirect_memory_return_callee_lowers() {
     check_indirect_memory_return_callee_lowers();
@@ -147,4 +211,9 @@ fn indirect_memory_return_callee_lowers() {
 #[test]
 fn indirect_memory_return_call_lowers() {
     check_indirect_memory_return_call_lowers();
+}
+
+#[test]
+fn over_aligned_indirect_memory_return_call_lowers() {
+    check_over_aligned_indirect_memory_return_call_lowers();
 }

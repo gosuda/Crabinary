@@ -12,7 +12,9 @@ use instance::terminator::{Callee, SwitchCase, TerminatorKind, UnwindAction};
 use receipt::capability::capability_for_generate_construct;
 
 use super::value::mask_bits;
-use super::{Lowered, Lowerer, create_stack_slot, memory, place, unsupported};
+use super::{
+    Lowered, Lowerer, align_runtime_address, create_stack_slot, memory, place, unsupported,
+};
 use crate::abi::{CallSignature, Passing};
 
 /// The parts of one call terminator that do not name the callee.
@@ -316,11 +318,4 @@ fn indirect_temporary_address(
     let slot = create_stack_slot(&mut lowerer.builder, padded_size, 16)?;
     let raw = lowerer.stack_slot_addr(slot);
     align_runtime_address(lowerer, raw, align)
-}
-
-fn align_runtime_address(lowerer: &mut Lowerer<'_>, raw: Value, align: u64) -> Lowered<Value> {
-    let padding = place::iconst_u64(lowerer, align - 1)?;
-    let padded = lowerer.builder.ins().iadd(raw, padding);
-    let mask = place::iconst_u64(lowerer, !(align - 1))?;
-    Ok(lowerer.builder.ins().band(padded, mask))
 }

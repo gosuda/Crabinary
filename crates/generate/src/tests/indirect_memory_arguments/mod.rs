@@ -30,7 +30,7 @@ mod x86;
 pub(super) const U64: LayoutId = LayoutId(0);
 pub(super) const BIG: LayoutId = LayoutId(1);
 pub(super) const U128: LayoutId = LayoutId(2);
-const BIG32: LayoutId = LayoutId(3);
+pub(super) const BIG32: LayoutId = LayoutId(3);
 const BIG128: LayoutId = LayoutId(4);
 
 fn checked_options() -> Options {

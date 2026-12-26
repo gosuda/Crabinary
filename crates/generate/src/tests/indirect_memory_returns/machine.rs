@@ -99,3 +99,24 @@ pub(super) fn aarch64_call_passes_destination_and_reads_memory(text: &[u8]) -> b
         &[&[0x80, 0x00, 0x3f, 0xd6], &[0xe0, 0x03, 0x40, 0xf8]],
     )
 }
+
+/// Whether an x86-64 caller aligns an over-aligned return destination before and after the call.
+pub(super) fn x86_overaligned_return_call_aligns_memory(text: &[u8]) -> bool {
+    let allocate_padded_frame = &[0x48, 0x83, 0xec, 0x50];
+    let align_destination = &[0x48, 0x83, 0xe7, 0xe0];
+    let seed = &[0xbe, 0x07, 0x00, 0x00, 0x00];
+    let call = &[0x41, 0xff, 0xd0];
+    let align_result = &[0x48, 0x83, 0xe3, 0xe0];
+    let read_result = &[0x48, 0x8b, 0x03];
+    ordered(
+        text,
+        &[
+            allocate_padded_frame,
+            align_destination,
+            seed,
+            call,
+            align_result,
+            read_result,
+        ],
+    )
+}
