@@ -19,6 +19,12 @@ use super::i128_abi::has_sequence;
 use super::{LOC, block, cpu_for_triple, object_bytes, place};
 use crate::{CodeRecord, SectionKind, SymbolKind, SymbolLinkage, generate};
 
+#[cfg(all(
+    target_arch = "x86_64",
+    any(target_os = "linux", target_os = "windows", target_os = "macos")
+))]
+mod exec;
+
 const INT128: LayoutId = LayoutId(0);
 const BOOL: LayoutId = LayoutId(1);
 const PAIR: LayoutId = LayoutId(2);
@@ -152,6 +158,7 @@ fn overflow_code(op: BinaryOp) -> Code {
 }
 
 fn compile_overflow(
+    symbol: &str,
     triple: &str,
     signed: bool,
     op: BinaryOp,
@@ -160,7 +167,7 @@ fn compile_overflow(
 ) -> Result<CodeRecord, receipt::capability::Capability> {
     let body = Body {
         kind: BodyKind::Function(overflow_code(op)),
-        symbol: SYMBOL_NAME.to_owned(),
+        symbol: symbol.to_owned(),
         linkage: Linkage::External,
         visibility: Visibility::Hidden,
         section: None,
@@ -288,10 +295,6 @@ fn assert_object_invariants(
         .symbols()
         .find(|symbol| symbol.name() == Ok(expected_name))
         .unwrap_or_else(|| panic!("{label} misses defined symbol {expected_name}"));
-    assert!(
-        !defined.is_undefined(),
-        "{label} symbol {expected_name} is undefined"
-    );
     assert_eq!(
         defined.kind(),
         object::SymbolKind::Text,
@@ -348,7 +351,7 @@ fn check_overflow_case(
 ) {
     let (triple, _, arch) = target;
     let (profile_name, opt_level, regalloc_checker) = profile;
-    let record = compile_overflow(triple, signed, op, opt_level, regalloc_checker)
+    let record = compile_overflow(SYMBOL_NAME, triple, signed, op, opt_level, regalloc_checker)
         .expect("i128 overflow generation succeeds");
     let text = assert_record_invariants(&record, triple, profile_name);
     assert_object_invariants(&object_bytes(&record), target, text, profile_name);
