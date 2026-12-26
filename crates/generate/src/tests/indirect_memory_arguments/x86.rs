@@ -200,3 +200,14 @@ pub(super) fn aligns_indirect_temporary_to_32(text: &[u8]) -> bool {
     text.windows(4)
         .any(|window| window == [0x48, 0x83, 0xe7, 0xe0])
 }
+
+/// Whether the x86-64 object contains a 128-byte qword copy loop.
+pub(super) fn copies_128_bytes_in_a_loop(text: &[u8]) -> bool {
+    let compare_limit = [0x48, 0x81, 0xfa, 0x80, 0x00, 0x00, 0x00];
+    let copy_qword = [0x48, 0x8b, 0x34, 0x10, 0x48, 0x89, 0x34, 0x11];
+    text.windows(compare_limit.len())
+        .any(|window| window == compare_limit)
+        && text
+            .windows(copy_qword.len())
+            .any(|window| window == copy_qword)
+}

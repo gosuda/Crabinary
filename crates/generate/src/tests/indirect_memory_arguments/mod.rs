@@ -4,7 +4,7 @@ use instance::abi::{AbiId, AbiRecord, AbiRecords, ArgAbi, Convention, Extension,
 use instance::body::{
     Body, BodyKind, Code, Linkage, Symbol, SymbolId, SymbolKind, TargetDescriptor, Visibility,
 };
-use instance::constant::{ConstId, ConstScalar, ConstValue, Constant};
+use instance::constant::{Allocation, ConstId, ConstScalar, ConstValue, Constant};
 use instance::key::{OptLevel, Options};
 use instance::layout::{Layout, LayoutId, LayoutTable, Repr, Scalar, Tail, Variants};
 use instance::mir::{
@@ -24,12 +24,14 @@ use crate::{CodeRecord, generate};
 
 mod abi;
 mod forwarding;
+mod large_constants;
 mod x86;
 
 const U64: LayoutId = LayoutId(0);
 const BIG: LayoutId = LayoutId(1);
 const U128: LayoutId = LayoutId(2);
 const BIG32: LayoutId = LayoutId(3);
+const BIG128: LayoutId = LayoutId(4);
 
 fn checked_options() -> Options {
     Options {
@@ -99,12 +101,25 @@ fn big32_layout() -> Layout {
     }
 }
 
+fn big128_layout() -> Layout {
+    Layout {
+        size: 128,
+        fields: instance::layout::Fields::Array {
+            element: U64,
+            stride: 8,
+            count: 16,
+        },
+        ..big_layout()
+    }
+}
+
 fn layouts() -> LayoutTable {
     LayoutTable(vec![
         u64_layout(),
         big_layout(),
         u128_layout(),
         big32_layout(),
+        big128_layout(),
     ])
 }
 
@@ -142,6 +157,17 @@ fn compile(
     abis: Vec<AbiRecord>,
     symbols: Vec<Symbol>,
 ) -> Result<CodeRecord, Capability> {
+    compile_with_allocations(triple, code, constants, abis, symbols, Vec::new())
+}
+
+fn compile_with_allocations(
+    triple: &str,
+    code: Code,
+    constants: Vec<Constant>,
+    abis: Vec<AbiRecord>,
+    symbols: Vec<Symbol>,
+    allocations: Vec<Allocation>,
+) -> Result<CodeRecord, Capability> {
     let body = Body {
         kind: BodyKind::Function(code),
         symbol: "entry".to_owned(),
@@ -150,7 +176,7 @@ fn compile(
         section: None,
         layouts: layouts(),
         constants,
-        allocations: Vec::new(),
+        allocations,
         symbols,
         files: vec!["src/lib.rs".to_owned()],
         target: TargetDescriptor {
