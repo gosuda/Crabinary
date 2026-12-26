@@ -46,6 +46,7 @@ mod probestack;
 mod srem_overflow;
 mod static_relocations;
 mod target_cpu;
+mod unwind;
 use crate::{CodeRecord, generate};
 const U32: LayoutId = LayoutId(0);
 const X86_64_LINUX: &str = "x86_64-unknown-linux-gnu";

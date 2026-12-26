@@ -3,8 +3,8 @@
 //! Unaddressed primitive scalar locals map to SSA variables of their exact
 //! width, while addressed, projected, `ScalarPair` and sized memory locals use
 //! explicit Cranelift stack slots. A construct without a lowering returns the
-//! capability that owns it, or `generate.unknown` (D45). Calls are lowered
-//! only when they cannot unwind, because no unwind rows are written.
+//! capability that owns it, or `generate.unknown` (D45). Unwinding calls,
+//! `Resume` and `.eh_frame` with `.gcc_except_table` lower on Linux `x86-64` (D18).
 
 mod aggregate;
 mod apple;
@@ -25,6 +25,8 @@ mod target_format;
 mod target_isa;
 mod terminator;
 mod unit;
+mod unwind;
+mod unwind_call;
 mod value;
 
 use cranelift_codegen::Context;
@@ -109,6 +111,8 @@ struct Lowerer<'a> {
     default_call_conv: CallConv,
     target_triple: target_lexicon::Triple,
     windows_x86_64_compiler_rt: bool,
+    supports_unwind: bool,
+    exc_ptr_slot: Option<StackSlot>,
     debug_locs: Option<DebugLocs>,
 }
 
@@ -138,6 +142,8 @@ fn compile(
     debug_lines: bool,
 ) -> Lowered<CodeRecord> {
     let record = abis.get(code.abi).ok_or_else(unsupported)?;
+    let emit_unwind =
+        unwind_call::check_function_unwind(record, code, &abis, target.supports_unwind())?;
     let default_call_conv = isa.default_call_conv();
     let signature = crate::abi::lower(record, &body.layouts, default_call_conv, &target.triple)?;
     let (func, debug_locs) =
@@ -153,6 +159,7 @@ fn compile(
         compiled,
         target.format,
         debug_locs.as_ref(),
+        emit_unwind.then_some(isa),
     )
 }
 
@@ -179,6 +186,8 @@ fn lower_ir_function(
         default_call_conv: isa.default_call_conv(),
         target_triple: target.triple.clone(),
         windows_x86_64_compiler_rt: target.is_windows_x86_64(),
+        supports_unwind: target.supports_unwind(),
+        exc_ptr_slot: None,
         debug_locs: debug_lines.then(DebugLocs::new),
     };
     lowerer.init_entry_source_loc()?;
@@ -259,6 +268,9 @@ impl Lowerer<'_> {
                 locals::declare_argument_local(&mut self.builder, self.body, id, force, indirect)?;
             self.locals.push(storage);
         }
+        if unwind_call::needs_exc_slot(self.code) {
+            self.exc_ptr_slot = Some(create_stack_slot(&mut self.builder, 8, 8)?);
+        }
         Ok(())
     }
 
@@ -271,6 +283,11 @@ impl Lowerer<'_> {
         self.builder.append_block_params_for_function_params(entry);
         self.builder.switch_to_block(entry);
         params::define_params(self, signature, entry)?;
+        if let Some(slot) = self.exc_ptr_slot {
+            let zero = self.builder.ins().iconst(types::I64, 0);
+            let addr = self.stack_slot_addr(slot);
+            self.store_mem(zero, addr, 0);
+        }
         self.blocks = self
             .code
             .blocks
