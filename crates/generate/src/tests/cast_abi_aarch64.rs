@@ -1,0 +1,314 @@
+use cranelift_codegen::ir::types;
+use cranelift_codegen::isa::CallConv;
+use instance::abi::{AbiId, AbiRecord, AbiRecords, ArgAbi, Convention, Extension, PassMode};
+use instance::body::{
+    Body, BodyKind, Code, Linkage, Symbol, SymbolId, SymbolKind, TargetDescriptor, Visibility,
+};
+use instance::constant::{ConstId, ConstScalar, ConstValue, Constant};
+use instance::mir::{BlockId, Operand, Rvalue, Statement, StatementKind};
+use instance::record::RawInstance;
+use instance::terminator::{Callee, TerminatorKind, UnwindAction};
+use instance::verify::verify;
+use object::Object;
+use object::read::ObjectSection;
+use receipt::digest::Digest;
+use receipt::keys::Pin;
+
+use super::cast_abi::{U64, cast_arg, cast_layouts};
+use super::{AARCH64_LINUX, LOC, block, cpu_for_triple, object_bytes, options, place};
+use crate::abi::Passing;
+use crate::{CodeRecord, generate};
+
+const TWO_WORDS: instance::layout::LayoutId = instance::layout::LayoutId(0);
+const CALLER_SCALARS: usize = 7;
+
+fn scalar_arg() -> ArgAbi {
+    ArgAbi {
+        layout: U64,
+        mode: PassMode::Direct(Extension::None),
+    }
+}
+
+fn caller_abi() -> AbiRecord {
+    AbiRecord {
+        convention: Convention::Rust,
+        args: vec![cast_arg(16)],
+        ret: scalar_arg(),
+        variadic: false,
+        fixed_count: 1,
+        can_unwind: false,
+    }
+}
+
+fn callee_abi() -> AbiRecord {
+    let scalar = scalar_arg();
+    AbiRecord {
+        convention: Convention::Rust,
+        args: (0..CALLER_SCALARS)
+            .map(|_| scalar.clone())
+            .chain([cast_arg(16), scalar.clone()])
+            .collect(),
+        ret: scalar_arg(),
+        variadic: false,
+        fixed_count: (CALLER_SCALARS + 2) as u32,
+        can_unwind: false,
+    }
+}
+
+fn pressure_caller_code() -> Code {
+    let constants = (0..CALLER_SCALARS)
+        .map(|index| Operand::Constant(ConstId(index as u32)))
+        .chain([
+            Operand::Copy(place(1)),
+            Operand::Constant(ConstId(CALLER_SCALARS as u32)),
+        ])
+        .collect();
+    let call_block = block(TerminatorKind::Call {
+        callee: Callee::Direct {
+            symbol: SymbolId(0),
+            abi: AbiId(1),
+        },
+        args: constants,
+        destination: place(2),
+        target: Some(BlockId(1)),
+        unwind: UnwindAction::Unreachable,
+    });
+    let mut return_block = block(TerminatorKind::Return);
+    return_block.statements.push(Statement {
+        loc: LOC,
+        kind: StatementKind::Assign {
+            place: place(0),
+            value: Rvalue::Use(Operand::Copy(place(2))),
+        },
+    });
+    Code {
+        abi: AbiId(0),
+        locals: vec![U64, TWO_WORDS, U64],
+        arg_count: 1,
+        blocks: vec![call_block, return_block],
+    }
+}
+
+fn pressure_callee_code() -> Code {
+    let mut return_block = block(TerminatorKind::Return);
+    return_block.statements.push(Statement {
+        loc: LOC,
+        kind: StatementKind::Assign {
+            place: place(0),
+            value: Rvalue::Use(Operand::Copy(place(9))),
+        },
+    });
+    Code {
+        abi: AbiId(1),
+        locals: vec![U64, U64, U64, U64, U64, U64, U64, U64, TWO_WORDS, U64],
+        arg_count: 9,
+        blocks: vec![return_block],
+    }
+}
+
+fn pressure_constants() -> Vec<Constant> {
+    (1..=CALLER_SCALARS as u128)
+        .chain([10])
+        .map(|value| Constant {
+            layout: U64,
+            value: ConstValue::Scalar(ConstScalar::Int(value)),
+        })
+        .collect()
+}
+
+fn pressure_raw(triple: &str, callee: bool) -> RawInstance {
+    let body = Body {
+        kind: BodyKind::Function(if callee {
+            pressure_callee_code()
+        } else {
+            pressure_caller_code()
+        }),
+        symbol: if callee {
+            "pressurecallee".to_owned()
+        } else {
+            "pressurecaller".to_owned()
+        },
+        linkage: Linkage::External,
+        visibility: Visibility::Hidden,
+        section: None,
+        layouts: cast_layouts(),
+        constants: if callee {
+            Vec::new()
+        } else {
+            pressure_constants()
+        },
+        allocations: Vec::new(),
+        symbols: if callee {
+            Vec::new()
+        } else {
+            vec![Symbol {
+                name: "pressurecallee".to_owned(),
+                kind: SymbolKind::Function,
+                weak: false,
+            }]
+        },
+        files: vec!["src/lib.rs".to_owned()],
+        target: TargetDescriptor {
+            triple: triple.to_owned(),
+            cpu: cpu_for_triple(triple).to_owned(),
+            features: Vec::new(),
+            pic: true,
+        },
+    };
+    RawInstance {
+        pin: Pin::new(Digest::of(b"crab generate cast ABI pressure test")),
+        body,
+        abis: AbiRecords(vec![caller_abi(), callee_abi()]),
+    }
+}
+
+fn pressure_record(
+    triple: &str,
+    callee: bool,
+) -> Result<CodeRecord, receipt::capability::Capability> {
+    let raw = pressure_raw(triple, callee);
+    let pin = raw.pin;
+    let (body, abis) = verify(raw, &pin).expect("the cast pressure instance verifies");
+    generate(body, abis, options())
+}
+
+fn text_bytes(bytes: &[u8]) -> Vec<u8> {
+    let object = object::File::parse(bytes).expect("the cast pressure object parses");
+    let section = object
+        .sections()
+        .find(|section| section.kind() == object::SectionKind::Text)
+        .expect("the cast pressure object has a text section");
+    section.data().expect("the text section has bytes").to_vec()
+}
+
+fn a64_words(bytes: &[u8]) -> impl Iterator<Item = u32> + '_ {
+    bytes
+        .chunks_exact(4)
+        .map(|word| u32::from_le_bytes(word.try_into().expect("A64 words are four bytes")))
+}
+
+fn movz64(word: u32) -> Option<(usize, u64)> {
+    if word & 0xff80_0000 != 0xd280_0000 {
+        return None;
+    }
+    let shift = u64::from((word >> 21) & 3) * 16;
+    let immediate = u64::from((word >> 5) & 0xffff) << shift;
+    Some(((word & 31) as usize, immediate))
+}
+
+fn sp_store64(word: u32) -> Option<(i32, usize)> {
+    if word & 0xffe0_0000 != 0xf800_0000 || (word >> 5) & 31 != 31 {
+        return None;
+    }
+    let raw = ((word >> 12) & 0x1ff) as i32;
+    let offset = if raw & 0x100 != 0 { raw - 0x200 } else { raw };
+    Some((offset, (word & 31) as usize))
+}
+
+fn sp_load64(word: u32) -> Option<i32> {
+    if word & 0xffe0_0000 != 0xf840_0000 || (word >> 5) & 31 != 31 {
+        return None;
+    }
+    let raw = ((word >> 12) & 0x1ff) as i32;
+    Some(if raw & 0x100 != 0 { raw - 0x200 } else { raw })
+}
+
+fn is_blr(word: u32) -> bool {
+    word & 0xffff_fc1f == 0xd63f_0000
+}
+
+fn caller_call_shape(immediates: &[Option<u64>; 32], outgoing: &[Option<usize>; 3]) -> bool {
+    let scalar_values = (0..7).all(|register| {
+        immediates[register] == Some(u64::try_from(register).expect("small index") + 1)
+    });
+    let aggregate_slots = outgoing.iter().all(Option::is_some);
+    let trailing_slot = outgoing[2].is_some_and(|source| immediates[source] == Some(10));
+    scalar_values && immediates[7] == Some(0) && aggregate_slots && trailing_slot
+}
+
+fn note_possible_register_write(immediates: &mut [Option<u64>; 32], word: u32) {
+    if let Some((register, immediate)) = movz64(word) {
+        immediates[register] = Some(immediate);
+    } else if (word & 31) < 8 {
+        immediates[(word & 31) as usize] = None;
+    }
+}
+
+fn caller_shape_matches(text: &[u8]) -> bool {
+    let mut immediates = [None; 32];
+    let mut outgoing = [None; 3];
+    for word in a64_words(text) {
+        if is_blr(word) {
+            return caller_call_shape(&immediates, &outgoing);
+        }
+        note_possible_register_write(&mut immediates, word);
+        if let Some((offset, source)) = sp_store64(word)
+            && let index @ 0..=2 = (offset / 8) as usize
+            && offset % 8 == 0
+        {
+            outgoing[index] = Some(source);
+        }
+    }
+    false
+}
+
+fn callee_shape_matches(text: &[u8]) -> bool {
+    let mut incoming = [false; 3];
+    for word in a64_words(text) {
+        if let Some(offset) = sp_load64(word)
+            && (32..=48).contains(&offset)
+            && offset % 8 == 0
+        {
+            incoming[((offset - 32) / 8) as usize] = true;
+        }
+    }
+    incoming.into_iter().all(|seen| seen)
+}
+
+fn check_aarch64_pressure_object_shape() {
+    for (callee, matches) in [
+        (false, caller_shape_matches as fn(&[u8]) -> bool),
+        (true, callee_shape_matches as fn(&[u8]) -> bool),
+    ] {
+        let record =
+            pressure_record(AARCH64_LINUX, callee).expect("AArch64 pressure generation succeeds");
+        let text = text_bytes(&object_bytes(&record));
+        assert!(
+            matches(&text),
+            "the AArch64 pressure object has the wrong caller/callee stack shape"
+        );
+    }
+}
+
+fn check_pressure_signature_shape() {
+    let lowered = crate::abi::lower(
+        &callee_abi(),
+        &cast_layouts(),
+        CallConv::SystemV,
+        &AARCH64_LINUX.parse().expect("the AArch64 triple parses"),
+    )
+    .expect("the AArch64 pressure ABI lowers");
+    let params = lowered
+        .signature
+        .params
+        .iter()
+        .map(|param| param.value_type)
+        .collect::<Vec<_>>();
+    assert_eq!(params.len(), CALLER_SCALARS + 4);
+    assert!(params.iter().all(|ty| *ty == types::I64));
+    let Passing::Cast(plan) = lowered.args[CALLER_SCALARS] else {
+        panic!("the pressure argument is not a cast")
+    };
+    assert_eq!(plan.register_padding(), 1);
+    assert_eq!(plan.piece_count(), 2);
+}
+
+#[test]
+fn aarch64_pressure_object_shape() {
+    check_aarch64_pressure_object_shape();
+}
+
+#[test]
+fn pressure_signature_shape() {
+    check_pressure_signature_shape();
+}

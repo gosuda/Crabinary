@@ -20,6 +20,7 @@ mod aggregates_and_enums;
 mod apple_deployment;
 mod calling_conventions;
 mod cast_abi;
+mod cast_abi_aarch64;
 mod cast_abi_pressure;
 mod cast_abi_x86;
 mod cmp_ordering;

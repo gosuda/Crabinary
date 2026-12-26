@@ -4,6 +4,7 @@ use instance::layout::{Fields, LayoutId, Repr, Scalar};
 
 use super::cast_abi::{U64, cast_abi, cast_arg, cast_layouts, single};
 use super::{AARCH64_LINUX, X86_64_LINUX};
+use crate::abi::Passing;
 
 fn check_cast_register_pressure_is_fail_closed() {
     let scalar = ArgAbi {
@@ -124,11 +125,145 @@ fn check_aarch64_uniform_word_cast_stack_pressure_lowers() {
             CallConv::SystemV,
             &AARCH64_LINUX.parse().expect("the AArch64 triple parses"),
         );
-        assert!(
-            result.is_ok(),
-            "AArch64 uniform-word pressure shape {scalar_count} is rejected"
+        let lowered = result.unwrap_or_else(|_| {
+            panic!("AArch64 uniform-word pressure shape {scalar_count} is rejected")
+        });
+        let Passing::Cast(plan) = lowered.args[usize::try_from(scalar_count).expect("small count")]
+        else {
+            panic!("AArch64 pressure shape {scalar_count} is not a cast")
+        };
+        let expected_padding = u32::from(scalar_count == 7);
+        assert_eq!(
+            plan.register_padding(),
+            expected_padding,
+            "AArch64 pressure shape {scalar_count} has wrong register padding"
         );
     }
+}
+
+fn cast_mode(kind: RegKind, size: u64, rest_size: u64, prefix: Vec<Reg>) -> PassMode {
+    PassMode::Cast {
+        pad_i32: false,
+        cast: CastTarget {
+            prefix,
+            rest_offset: None,
+            rest: Reg { kind, size },
+            rest_size,
+            rest_consecutive: false,
+        },
+    }
+}
+
+fn aarch64_integer_pressure_result(
+    layouts: &instance::layout::LayoutTable,
+    mode: PassMode,
+) -> bool {
+    let scalar = ArgAbi {
+        layout: U64,
+        mode: PassMode::Direct(Extension::None),
+    };
+    let cast = ArgAbi {
+        layout: LayoutId(0),
+        mode,
+    };
+    let mut baseline = cast_abi(16);
+    baseline.ret = scalar.clone();
+    baseline.args = vec![cast.clone()];
+    baseline.fixed_count = 1;
+    assert!(
+        crate::abi::lower(
+            &baseline,
+            layouts,
+            CallConv::SystemV,
+            &AARCH64_LINUX.parse().expect("the AArch64 triple parses"),
+        )
+        .is_ok(),
+        "the non-pressure cast shape does not lower"
+    );
+    let mut abi = cast_abi(16);
+    abi.ret = scalar.clone();
+    abi.args = (0..7)
+        .map(|_| scalar.clone())
+        .chain([cast, scalar.clone()])
+        .collect();
+    abi.fixed_count = 9;
+    crate::abi::lower(
+        &abi,
+        layouts,
+        CallConv::SystemV,
+        &AARCH64_LINUX.parse().expect("the AArch64 triple parses"),
+    )
+    .is_err()
+}
+
+fn check_aarch64_nonuniform_integer_cast_pressure_is_fail_closed() {
+    let narrow = cast_mode(RegKind::Integer, 4, 16, Vec::new());
+    assert!(
+        aarch64_integer_pressure_result(&cast_layouts(), narrow),
+        "narrow pieces lower under AArch64 integer pressure"
+    );
+
+    let mixed = cast_mode(
+        RegKind::Integer,
+        8,
+        16,
+        vec![Reg {
+            kind: RegKind::Float,
+            size: 8,
+        }],
+    );
+    let mut mixed_layouts = cast_layouts();
+    mixed_layouts.0[0].size = 24;
+    assert!(
+        aarch64_integer_pressure_result(&mixed_layouts, mixed),
+        "mixed pieces lower under AArch64 integer pressure"
+    );
+}
+
+fn check_aarch64_float_cast_pressure_is_fail_closed() {
+    let scalar = ArgAbi {
+        layout: LayoutId(2),
+        mode: PassMode::Direct(Extension::None),
+    };
+    let cast = ArgAbi {
+        layout: LayoutId(0),
+        mode: cast_mode(RegKind::Float, 8, 16, Vec::new()),
+    };
+    let mut layouts = cast_layouts();
+    layouts.0.push(single(
+        8,
+        8,
+        Repr::Scalar(Scalar::Float { bits: 64 }),
+        Fields::Primitive,
+    ));
+    let mut baseline = cast_abi(16);
+    baseline.ret = scalar.clone();
+    baseline.args = vec![cast.clone()];
+    baseline.fixed_count = 1;
+    assert!(
+        crate::abi::lower(
+            &baseline,
+            &layouts,
+            CallConv::SystemV,
+            &AARCH64_LINUX.parse().expect("the AArch64 triple parses"),
+        )
+        .is_ok(),
+        "the non-pressure float cast shape does not lower"
+    );
+    let mut abi = cast_abi(16);
+    abi.ret = scalar.clone();
+    abi.args = (0..7).map(|_| scalar.clone()).chain([cast]).collect();
+    abi.fixed_count = 8;
+    let result = crate::abi::lower(
+        &abi,
+        &layouts,
+        CallConv::SystemV,
+        &AARCH64_LINUX.parse().expect("the AArch64 triple parses"),
+    );
+    assert!(
+        result.is_err(),
+        "float pieces lower under AArch64 float pressure"
+    );
 }
 
 fn check_scoped_cast_piece_limit_is_fail_closed() {
@@ -177,6 +312,16 @@ fn aarch64_uniform_word_cast_stack_pressure_lowers() {
 #[test]
 fn cast_float_register_pressure_is_fail_closed() {
     check_cast_float_register_pressure_is_fail_closed();
+}
+
+#[test]
+fn aarch64_nonuniform_integer_cast_pressure_is_fail_closed() {
+    check_aarch64_nonuniform_integer_cast_pressure_is_fail_closed();
+}
+
+#[test]
+fn aarch64_float_cast_pressure_is_fail_closed() {
+    check_aarch64_float_cast_pressure_is_fail_closed();
 }
 
 #[test]
