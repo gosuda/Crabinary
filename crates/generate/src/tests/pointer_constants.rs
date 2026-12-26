@@ -360,14 +360,27 @@ fn check_non_leaf_pointer_constants_keep_their_capability() {
     raw.body.allocations[0].bytes.resize(8, 0);
     raw.body.allocations[0].relocations = vec![Relocation {
         offset: 0,
-        target: RelocTarget::Alloc(AllocId(0)),
+        target: RelocTarget::Alloc(AllocId(1)),
         addend: 0,
     }];
+    raw.body.allocations.push(Allocation {
+        bytes: b"nested".to_vec(),
+        align: 1,
+        mutable: false,
+        relocations: Vec::new(),
+    });
     let pin = raw.pin;
     let (body, abis) = verify(raw, &pin).expect("the relocated allocation verifies");
-    let relocated = generate(body, abis, options())
-        .expect_err("a relocated allocation pointer constant is refused");
-    assert_eq!(relocated.name(), "core");
+    let record =
+        generate(body, abis, options()).expect("a relocated allocation pointer constant lowers");
+    assert_eq!(record.sections().len(), 3);
+    assert_eq!(record.sections()[2].bytes, b"nested");
+    let nested = record
+        .relocations()
+        .iter()
+        .find(|relocation| relocation.section == 1)
+        .expect("the allocation relocation exists");
+    assert_eq!(record.symbols()[nested.symbol].section, Some(2));
 
     for external_first in [false, true] {
         let collision = colliding_allocation_record(external_first)
