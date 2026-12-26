@@ -103,7 +103,7 @@ fn check_vector_prefixes_and_explicit_offsets_are_typed_refusals() {
         size: 8,
     });
     assert!(
-        lower_partial(24, cast_mode(mixed)).is_err(),
+        lower_partial(32, cast_mode(mixed)).is_err(),
         "an integer-prefixed vector rest lowers"
     );
 
