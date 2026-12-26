@@ -25,20 +25,31 @@ fn nested_allocation_relocation_record(triple: &str) -> Result<CodeRecord, Capab
     generate(body, abis, options())
 }
 
-fn object_section_at(bytes: &[u8], index: usize) -> object::read::SectionIndex {
+fn data_section_indices(bytes: &[u8]) -> Vec<object::read::SectionIndex> {
     object::File::parse(bytes)
         .expect("the emitted bytes parse as an object")
         .sections()
-        .nth(index)
-        .expect("the record section order is preserved")
-        .index()
+        .filter(|section| {
+            matches!(
+                section.kind(),
+                object::SectionKind::ReadOnlyData
+                    | object::SectionKind::ReadOnlyDataWithRel
+                    | object::SectionKind::Data
+            )
+        })
+        .map(|section| section.index())
+        .collect()
+}
+
+fn object_section_at(bytes: &[u8], index: usize) -> object::read::SectionIndex {
+    data_section_indices(bytes)[index]
 }
 
 fn only_relocation_in_section(bytes: &[u8], index: usize) -> object::read::Relocation {
     let object = object::File::parse(bytes).expect("the emitted bytes parse as an object");
+    let index = data_section_indices(bytes)[index];
     let section = object
-        .sections()
-        .nth(index)
+        .section_by_index(index)
         .expect("the nested relocation section exists");
     let mut relocations = section.relocations();
     let (offset, relocation) = relocations
