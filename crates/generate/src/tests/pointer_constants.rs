@@ -341,7 +341,7 @@ fn colliding_allocation_record(
     generate(body, abis, options())
 }
 
-fn check_non_leaf_pointer_constants_keep_their_capability() {
+fn check_pointer_constant_capability_boundaries() {
     let thread_local = pointer_record(
         X86_64_LINUX,
         RelocTarget::Symbol(SymbolId(0)),
@@ -390,6 +390,6 @@ fn check_non_leaf_pointer_constants_keep_their_capability() {
 }
 
 #[test]
-fn non_leaf_pointer_constants_keep_their_capability() {
-    check_non_leaf_pointer_constants_keep_their_capability();
+fn pointer_constant_capability_boundaries() {
+    check_pointer_constant_capability_boundaries();
 }
