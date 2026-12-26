@@ -104,7 +104,7 @@ impl Lowerer<'_> {
                 let addr = place::expect_memory_place(self, &ret_place)?;
                 values.extend(cast_abi::load_piece_values(self, addr, plan)?);
             }
-            Passing::Ignore | Passing::Indirect { .. } => {}
+            Passing::Ignore | Passing::Indirect { .. } | Passing::StackArgument { .. } => {}
         }
         self.builder.ins().return_(&values);
         Ok(())
@@ -274,7 +274,7 @@ impl Lowerer<'_> {
             Passing::Pair(first_ty, second_ty) => {
                 self.write_pair_call_result(inst, site.destination, first_ty, second_ty)?;
             }
-            Passing::Cast(..) | Passing::Indirect { .. } => {
+            Passing::Cast(..) | Passing::Indirect { .. } | Passing::StackArgument { .. } => {
                 self.write_memory_call_result(inst, signature.ret, site.destination)?;
             }
             Passing::Ignore => {}
@@ -314,7 +314,7 @@ fn push_call_value(
             values.push(pair.0);
             values.push(pair.1);
         }
-        Passing::Cast(..) | Passing::Indirect { .. } => {
+        Passing::Cast(..) | Passing::Indirect { .. } | Passing::StackArgument { .. } => {
             push_memory_call_value(lowerer, values, passing, operand)?;
         }
     }
@@ -335,8 +335,14 @@ fn push_memory_call_value(
             values.extend(cast_abi::operand_piece_values(lowerer, plan, operand)?);
         }
         Passing::Indirect { layout } => {
-            let address = indirect_temporary_address(lowerer, layout)?;
+            let address = indirect_temporary_address(lowerer, layout, None)?;
             memory::copy_operand_to_addr(lowerer, address, operand, layout)?;
+            values.push(address);
+        }
+        Passing::StackArgument { layout, copy_size } => {
+            let address = indirect_temporary_address(lowerer, layout, Some(copy_size))?;
+            memory::copy_operand_to_addr(lowerer, address, operand, layout)?;
+            zero_stack_argument_tail(lowerer, address, layout, copy_size)?;
             values.push(address);
         }
         _ => return Err(unsupported()),
@@ -344,10 +350,30 @@ fn push_memory_call_value(
     Ok(())
 }
 
+fn zero_stack_argument_tail(
+    lowerer: &mut Lowerer<'_>,
+    address: Value,
+    layout: instance::layout::LayoutId,
+    copy_size: u64,
+) -> Lowered<()> {
+    let size = lowerer.layout_of(layout)?.size;
+    if copy_size < size || copy_size - size >= 8 {
+        return Err(unsupported());
+    }
+    let zero = lowerer.builder.ins().iconst(types::I8, 0);
+    for cursor in size..copy_size {
+        let offset = i32::try_from(cursor).map_err(|_| unsupported())?;
+        lowerer.store_mem(zero, address, offset);
+    }
+    Ok(())
+}
+
 fn indirect_temporary_address(
     lowerer: &mut Lowerer<'_>,
     layout: instance::layout::LayoutId,
+    copy_size: Option<u64>,
 ) -> Lowered<Value> {
     let indirect_layout = lowerer.layout_of(layout)?;
-    temporary_memory_address(lowerer, indirect_layout.size, indirect_layout.align)
+    let size = copy_size.unwrap_or(indirect_layout.size);
+    temporary_memory_address(lowerer, size, indirect_layout.align)
 }

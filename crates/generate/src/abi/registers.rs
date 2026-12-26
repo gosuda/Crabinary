@@ -101,6 +101,7 @@ fn consumes_integer_before_forced_cast(passing: Passing, state: &ArgumentRegiste
         Passing::Pair(first, second) => first.is_int() || second.is_int(),
         Passing::Cast(plan) => plan.pieces().any(|piece| piece.ty.is_int()),
         Passing::Indirect { .. } => true,
+        Passing::StackArgument { .. } => false,
     }
 }
 
@@ -149,6 +150,7 @@ pub(super) fn wide_integer_boundary(passing: Passing, state: &mut ArgumentRegist
         Passing::Indirect { .. } => {
             account_narrow_integer(types::I64, slots, capacity, narrow_spilled)
         }
+        Passing::StackArgument { .. } => false,
     }
 }
 
