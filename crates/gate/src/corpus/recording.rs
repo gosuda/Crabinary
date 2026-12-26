@@ -3,6 +3,8 @@
 use std::path::Path;
 use std::process::{Command, Output};
 
+use serde::Deserialize;
+
 use super::detect::missed;
 use super::order::dependency_order;
 use super::output::Build;
@@ -74,7 +76,9 @@ fn failure_line(stderr: &[u8]) -> Option<String> {
     };
     for line in text.lines() {
         if line.contains("\"level\":\"error\"") && !line.contains("aborting due to") {
-            return json_message(line).or_else(|| Some(truncated(line)));
+            return rendered(line)
+                .or_else(|| json_message(line))
+                .or_else(|| Some(truncated(line)));
         }
     }
     for line in text.lines().rev() {
@@ -87,6 +91,39 @@ fn failure_line(stderr: &[u8]) -> Option<String> {
     None
 }
 
+const HEAD: usize = 300;
+const TAIL: usize = 900;
+const ELISION: &str = "...";
+
+#[derive(Deserialize)]
+struct Diagnostic {
+    rendered: Option<String>,
+}
+
+/// The compiler's human text as one line, without its colour sequences.
+fn rendered(line: &str) -> Option<String> {
+    let text = sonic_rs::from_str::<Diagnostic>(line).ok()?.rendered?;
+    let mut parts = text.split('\u{1b}');
+    let first = parts.next().unwrap_or_default().to_owned();
+    let plain = parts.fold(first, |mut plain, part| {
+        plain.push_str(part.split_once('m').map_or(part, |(_, rest)| rest));
+        plain
+    });
+    let escaped = plain.trim_end().replace('\r', "\\r").replace('\n', "\\n");
+    Some(bounded(escaped))
+}
+
+/// Elides the middle of a long text: the head holds the summary, and the linker's
+/// own lines follow its long command at the tail.
+fn bounded(text: String) -> String {
+    if text.len() <= HEAD + TAIL {
+        return text;
+    }
+    let head = text.floor_char_boundary(HEAD);
+    let tail = text.ceil_char_boundary(text.len() - TAIL + ELISION.len());
+    format!("{}{ELISION}{}", &text[..head], &text[tail..])
+}
+
 fn json_message(line: &str) -> Option<String> {
     let rest = line.split_once("\"message\":\"")?.1;
     let message = rest.split_once('"')?.0;
@@ -97,4 +134,37 @@ fn json_message(line: &str) -> Option<String> {
             .map(|(_, character)| character)
             .collect(),
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HEAD, TAIL, failure_line};
+
+    #[test]
+    fn a_link_failure_keeps_the_undefined_symbol_on_one_line() {
+        assert_a_link_failure_keeps_the_undefined_symbol_on_one_line();
+    }
+
+    fn assert_a_link_failure_keeps_the_undefined_symbol_on_one_line() {
+        let command = "-lc ".repeat(HEAD + TAIL);
+        let stderr = format!(
+            r#"{{"message":"linking with `cc` failed","level":"error","rendered":"\u001b[1m\u001b[91merror\u001b[0m: linking with `cc` failed\n  = note: \"cc\" {command}\n  = note: rust-lld: error: undefined symbol: crab_missing\n          >>> referenced by main.o\n\n"}}"#
+        );
+        let detail = failure_line(stderr.as_bytes()).unwrap();
+        assert!(detail.starts_with(r#"error: linking with `cc` failed\n  = note: "cc" -lc"#));
+        assert!(detail.contains(r"undefined symbol: crab_missing\n"));
+        assert!(detail.contains("..."));
+        assert!(!detail.contains(['\n', '\u{1b}']));
+        assert!(detail.len() <= HEAD + TAIL);
+    }
+
+    #[test]
+    fn a_diagnostic_without_rendered_text_keeps_its_message() {
+        assert_a_diagnostic_without_rendered_text_keeps_its_message();
+    }
+
+    fn assert_a_diagnostic_without_rendered_text_keeps_its_message() {
+        let stderr = br#"{"message":"mismatched types","level":"error","rendered":null}"#;
+        assert_eq!(failure_line(stderr).as_deref(), Some("mismatched types"));
+    }
 }
