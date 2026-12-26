@@ -23,7 +23,6 @@ use super::indirect_memory_arguments::assign;
 use super::{AARCH64_LINUX, block, cpu_for_triple, object_bytes, options, place};
 use crate::abi::Passing;
 use crate::{CodeRecord, generate};
-
 const TWO_WORDS: instance::layout::LayoutId = instance::layout::LayoutId(0);
 const CALLER_SCALARS: usize = 7;
 const AARCH64_MACOS: &str = "aarch64-apple-darwin";
@@ -183,6 +182,7 @@ fn pressure_raw(triple: &str, callee: bool, scalar_count: usize) -> RawInstance 
             }]
         },
         files: vec!["src/lib.rs".to_owned()],
+        comp_dir: String::new(),
         target: TargetDescriptor {
             triple: triple.to_owned(),
             cpu: cpu_for_triple(triple).to_owned(),
