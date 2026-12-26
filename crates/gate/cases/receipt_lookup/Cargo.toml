@@ -1,0 +1,4 @@
+[workspace]
+members = ["app"]
+exclude = ["a", "b"]
+resolver = "3"
