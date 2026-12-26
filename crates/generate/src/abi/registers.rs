@@ -64,7 +64,7 @@ fn cast_integer_boundary(
     sysv_x86_64: bool,
     spilled_wide_boundary: bool,
 ) -> bool {
-    if !sysv_x86_64 || plan.piece_count() == 1 {
+    if !sysv_x86_64 {
         return cast_independent_boundary(
             plan,
             slots,
