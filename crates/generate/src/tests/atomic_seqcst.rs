@@ -1,7 +1,5 @@
 use instance::abi::{AbiId, AbiRecord, AbiRecords, ArgAbi, Convention, Extension, PassMode};
-use instance::body::{
-    Body, BodyKind, Code, Linkage, Symbol, TargetDescriptor, Visibility,
-};
+use instance::body::{Body, BodyKind, Code, Linkage, Symbol, TargetDescriptor, Visibility};
 use instance::layout::{Fields, Layout, LayoutId, LayoutTable, Repr, Scalar, Tail, Variants};
 use instance::mir::{BlockId, Operand};
 use instance::record::RawInstance;
@@ -20,6 +18,9 @@ const U64: LayoutId = LayoutId(0);
 const PTR: LayoutId = LayoutId(1);
 const UNIT: LayoutId = LayoutId(2);
 const U128: LayoutId = LayoutId(3);
+const U8: LayoutId = LayoutId(4);
+const U16: LayoutId = LayoutId(5);
+const U32: LayoutId = LayoutId(6);
 
 fn direct(layout: LayoutId) -> ArgAbi {
     ArgAbi {
@@ -49,7 +50,7 @@ fn layouts() -> LayoutTable {
             index: 0,
             discriminant: 0,
         },
-        pointee: Some(U64),
+        pointee: None,
     };
     let unit = Layout {
         size: 0,
@@ -62,7 +63,15 @@ fn layouts() -> LayoutTable {
         },
         pointee: None,
     };
-    LayoutTable(vec![int(64), pointer, unit, int(128)])
+    LayoutTable(vec![
+        int(64),
+        pointer,
+        unit,
+        int(128),
+        int(8),
+        int(16),
+        int(32),
+    ])
 }
 
 fn abi(args: Vec<ArgAbi>, ret: ArgAbi) -> AbiRecord {
@@ -76,22 +85,22 @@ fn abi(args: Vec<ArgAbi>, ret: ArgAbi) -> AbiRecord {
     }
 }
 
-fn atomic_call(store: bool, result_layout: LayoutId) -> Code {
+fn atomic_call(store: bool, result_layout: LayoutId, const_args: Vec<u128>) -> Code {
     let (args, locals, arg_count) = if store {
         (
             vec![Operand::Copy(place(1)), Operand::Copy(place(2))],
-            vec![UNIT, PTR, U64],
+            vec![UNIT, PTR, result_layout],
             2,
         )
     } else {
-        (vec![Operand::Copy(place(1))], vec![U64, PTR], 1)
+        (vec![Operand::Copy(place(1))], vec![result_layout, PTR], 1)
     };
     let name = if store { "atomic_store" } else { "atomic_load" };
     let call = block(TerminatorKind::Call {
         callee: Callee::Intrinsic {
             name: name.to_owned(),
             type_args: vec![result_layout],
-            const_args: vec![4, 0],
+            const_args,
         },
         args,
         destination: place(0),
@@ -106,20 +115,20 @@ fn atomic_call(store: bool, result_layout: LayoutId) -> Code {
     }
 }
 
-fn raw(store: bool, triple: &str, result_layout: LayoutId) -> RawInstance {
+fn raw(store: bool, triple: &str, result_layout: LayoutId, const_args: Vec<u128>) -> RawInstance {
     let (args, ret) = if store {
         (
-            vec![direct(PTR), direct(U64)],
+            vec![direct(PTR), direct(result_layout)],
             ArgAbi {
                 layout: UNIT,
                 mode: PassMode::Ignore,
             },
         )
     } else {
-        (vec![direct(PTR)], direct(U64))
+        (vec![direct(PTR)], direct(result_layout))
     };
     let body = Body {
-        kind: BodyKind::Function(atomic_call(store, result_layout)),
+        kind: BodyKind::Function(atomic_call(store, result_layout, const_args)),
         symbol: if store { "atomicstore" } else { "atomicload" }.to_owned(),
         linkage: Linkage::External,
         visibility: Visibility::Hidden,
@@ -144,11 +153,52 @@ fn raw(store: bool, triple: &str, result_layout: LayoutId) -> RawInstance {
     }
 }
 
-fn record(store: bool, triple: &str, result_layout: LayoutId) -> Result<crate::CodeRecord, receipt::capability::Capability> {
-    let raw = raw(store, triple, result_layout);
+fn record(
+    store: bool,
+    triple: &str,
+    result_layout: LayoutId,
+) -> Result<crate::CodeRecord, receipt::capability::Capability> {
+    record_with_consts(store, triple, result_layout, vec![4, 0])
+}
+
+fn record_with_consts(
+    store: bool,
+    triple: &str,
+    result_layout: LayoutId,
+    const_args: Vec<u128>,
+) -> Result<crate::CodeRecord, receipt::capability::Capability> {
+    generate_raw(raw(store, triple, result_layout, const_args))
+}
+
+fn generate_raw(raw: RawInstance) -> Result<crate::CodeRecord, receipt::capability::Capability> {
     let pin = raw.pin;
     let (body, abis) = verify(raw, &pin).expect("the seqcst atomic instance verifies");
     generate(body, abis, options())
+}
+
+fn mismatched_type_arg(store: bool, type_layout: LayoutId) -> RawInstance {
+    let mut raw = raw(store, X86_64_LINUX, U64, vec![4, 0]);
+    let instance::body::BodyKind::Function(code) = &mut raw.body.kind else {
+        panic!("the atomic test body is a function")
+    };
+    let TerminatorKind::Call { callee, .. } = &mut code.blocks[0].terminator.kind else {
+        panic!("the atomic test entry is a call")
+    };
+    let Callee::Intrinsic { type_args, .. } = callee else {
+        panic!("the atomic test callee is an intrinsic")
+    };
+    type_args[0] = type_layout;
+    raw
+}
+
+fn integer_address() -> RawInstance {
+    let mut raw = raw(false, X86_64_LINUX, U64, vec![4, 0]);
+    let instance::body::BodyKind::Function(code) = &mut raw.body.kind else {
+        panic!("the atomic test body is a function")
+    };
+    code.locals[1] = U64;
+    raw.abis.0[0].args[0].layout = U64;
+    raw
 }
 
 fn text(record: &crate::CodeRecord) -> Vec<u8> {
@@ -179,11 +229,15 @@ fn check_x86_seqcst_load_matches_pinned_oracle() {
 fn check_x86_seqcst_store_matches_pinned_oracle() {
     let record = record(true, X86_64_LINUX, U64).expect("SeqCst atomic store generation succeeds");
     let text = text(&record);
+    let fence = text
+        .windows(3)
+        .position(|window| window == [0x0f, 0xae, 0xf0])
+        .unwrap_or_else(|| panic!("x86 SeqCst atomic store has no mfence: {text:02x?}"));
     assert!(
-        text.windows(3).any(|window| {
-            window[0] == 0x48 && window[1] == 0x87 && matches!(window[2], 0x01 | 0x08 | 0x09 | 0x11 | 0x19)
-        }),
-        "x86 SeqCst atomic store is not the pinned xchg oracle: {text:02x?}"
+        text[..fence]
+            .windows(3)
+            .any(|window| { window[0] == 0x48 && window[1] == 0x89 && window[2] & 0xc7 == 0x07 }),
+        "x86 SeqCst atomic store has no memory store before its mfence: {text:02x?}"
     );
 }
 
@@ -193,23 +247,69 @@ fn check_aarch64_seqcst_load_store_match_pinned_oracle() {
     let load_text = text(&load);
     let store_text = text(&store);
     assert!(
-        contains(&load_text, &[0x08, 0xfd, 0xdf, 0xc8])
-            || contains(&load_text, &[0x00, 0xfd, 0xdf, 0xc8]),
+        load_text
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .any(|word| { word & 0xffff_fc00 == 0xc8df_fc00 }),
         "AArch64 SeqCst atomic load is not the pinned ldar oracle: {load_text:02x?}"
     );
     assert!(
-        store_text.as_chunks::<4>().0.iter().copied().map(u32::from_le_bytes).any(|word| {
-            word & 0xffff_fc00 == 0xc89f_fc00
-        }),
+        store_text
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .any(|word| { word & 0xffff_fc00 == 0xc89f_fc00 }),
         "AArch64 SeqCst atomic store is not the pinned stlr oracle: {store_text:02x?}"
     );
 }
 
 fn check_non_seqcst_and_i128_are_typed_refusals() {
-    for result_layout in [U128] {
+    for const_args in [vec![0, 0], vec![4, 1]] {
         assert_eq!(
-            record(false, X86_64_LINUX, result_layout)
-                .expect_err("an i128 SeqCst atomic load is refused")
+            record_with_consts(false, X86_64_LINUX, U64, const_args)
+                .expect_err("a non-exact atomic load ordering or volatility is refused")
+                .name(),
+            "atomics"
+        );
+    }
+    assert_eq!(
+        record(false, X86_64_LINUX, U128)
+            .expect_err("an i128 SeqCst atomic load is refused")
+            .name(),
+        "atomics"
+    );
+}
+
+fn check_integer_widths_lower() {
+    for triple in [X86_64_LINUX, AARCH64_LINUX] {
+        for layout in [U8, U16, U32, U64, PTR] {
+            record(false, triple, layout).expect("SeqCst atomic load generation succeeds");
+            record(true, triple, layout).expect("SeqCst atomic store generation succeeds");
+        }
+    }
+}
+
+fn check_mismatched_atomic_shapes_are_typed_refusals() {
+    for raw in [
+        mismatched_type_arg(false, U32),
+        mismatched_type_arg(true, U32),
+        integer_address(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (index, raw) = raw;
+        let pin = raw.pin;
+        let (body, abis) = verify(raw, &pin)
+            .unwrap_or_else(|error| panic!("mismatched atomic case {index} verifies: {error:?}"));
+        assert_eq!(
+            generate(body, abis, options())
+                .expect_err("a mismatched atomic intrinsic shape is refused")
                 .name(),
             "atomics"
         );
@@ -234,4 +334,14 @@ fn aarch64_seqcst_load_store_match_pinned_oracle() {
 #[test]
 fn non_seqcst_and_i128_are_typed_refusals() {
     check_non_seqcst_and_i128_are_typed_refusals();
+}
+
+#[test]
+fn integer_widths_lower() {
+    check_integer_widths_lower();
+}
+
+#[test]
+fn mismatched_atomic_shapes_are_typed_refusals() {
+    check_mismatched_atomic_shapes_are_typed_refusals();
 }
