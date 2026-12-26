@@ -5,7 +5,9 @@ use instance::layout::{Fields, LayoutId, Repr, Scalar};
 use object::BinaryFormat;
 
 use super::cast_abi::single;
-use super::cast_abi_partial::{cast_mode, lower_partial, partial_abi, partial_layouts, partial_record};
+use super::cast_abi_partial::{
+    cast_mode, lower_partial, partial_abi, partial_layouts, partial_record,
+};
 use super::{AARCH64_LINUX, object_bytes};
 
 const X86_64_MACOS: &str = "x86_64-apple-darwin";
@@ -65,8 +67,7 @@ fn check_vector_piece_objects_cover_the_object_matrix() {
         let record = partial_record(triple, 16, vector_mode(16))
             .unwrap_or_else(|_| panic!("vector cast generation fails for {triple}"));
         let bytes = object_bytes(&record);
-        let object = object::File::parse(bytes.as_slice())
-            .expect("the vector cast object parses");
+        let object = object::File::parse(bytes.as_slice()).expect("the vector cast object parses");
         assert_eq!(object.format(), format, "wrong object format for {triple}");
     }
 }
