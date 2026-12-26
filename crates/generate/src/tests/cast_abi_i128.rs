@@ -227,17 +227,50 @@ fn check_exact_i128_cast_signature_is_one_wide_integer() {
     }
 }
 
+fn positions(bytes: &[u8], sequence: &[u8]) -> Vec<usize> {
+    bytes
+        .windows(sequence.len())
+        .enumerate()
+        .filter_map(|(index, window)| (window == sequence).then_some(index))
+        .collect()
+}
+
+fn check_aarch64_pair_loads_bracket_call_and_return(text: &[u8], triple: &str) {
+    let pair_loads = positions(text, &[0x00, 0x04, 0x40, 0xa9]);
+    let call = positions(text, &[0x40, 0x00, 0x3f, 0xd6])
+        .first()
+        .copied()
+        .unwrap_or_else(|| panic!("the callee is not reached through blr x2 for {triple}"));
+    let ret = positions(text, &[0xc0, 0x03, 0x5f, 0xd6])
+        .last()
+        .copied()
+        .unwrap_or_else(|| panic!("the function does not return for {triple}"));
+    let before_call = pair_loads.iter().copied().filter(|index| *index < call);
+    let after_call = pair_loads
+        .iter()
+        .copied()
+        .filter(|index| *index > call && *index < ret);
+    assert!(
+        before_call.count() == 1 && after_call.count() == 1,
+        "x0/x1 pair loads do not bracket the call and return for {triple}: {text:02x?}"
+    );
+}
+
 fn check_exact_i128_cast_objects_cover_aarch64_targets() {
     for triple in [AARCH64_LINUX, AARCH64_MACOS, AARCH64_WINDOWS] {
         let record = forwarding_record(triple).expect("the exact i128 cast object lowers");
         let bytes = object_bytes(&record);
         let object = object::File::parse(bytes.as_slice()).expect("the object parses");
-        assert!(
-            object.sections().any(|section| section
-                .name()
-                .is_ok_and(|name| name == ".text" || name == "__text")),
-            "no text section for {triple}"
-        );
+        let section = object
+            .sections()
+            .find(|section| {
+                section
+                    .name()
+                    .is_ok_and(|name| name == ".text" || name == "__text")
+            })
+            .unwrap_or_else(|| panic!("no text section for {triple}"));
+        let text = section.data().expect("the text section has bytes");
+        check_aarch64_pair_loads_bracket_call_and_return(text, triple);
     }
 }
 
