@@ -142,7 +142,7 @@ fn flatten_prefix(
     let mut cursor = 0u64;
     for reg in &cast.prefix {
         if reg.kind == RegKind::Vector
-            || (reg.kind == RegKind::Integer && !reg.size.is_power_of_two())
+            || (reg.kind == RegKind::Integer && (!reg.size.is_power_of_two() || reg.size == 16))
         {
             return Err(unsupported());
         }
@@ -167,6 +167,7 @@ fn flatten_rest(
     }
     let rest_start = cast_rest_start(cast, prefix_end)?;
     validate_nonpower_rest(cast, rest_start, prefix_end)?;
+    validate_i128_rest(cast)?;
     validate_vector_rest(cast)?;
     let cursor = flatten_rest_pieces(cast, rest_start, pieces, count)?;
     let logical_end = checked_end(rest_start, cast.rest_size)?;
@@ -212,6 +213,16 @@ fn validate_nonpower_rest(cast: &CastTarget, rest_start: u64, prefix_end: u64) -
         return Err(unsupported());
     }
     Ok(())
+}
+
+fn validate_i128_rest(cast: &CastTarget) -> Lowered<()> {
+    if cast.rest.kind != RegKind::Integer || cast.rest.size != 16 {
+        return Ok(());
+    }
+    if cast.prefix.is_empty() && cast.rest_offset.is_none() && cast.rest_size == 16 {
+        return Ok(());
+    }
+    Err(unsupported())
 }
 
 fn validate_vector_rest(cast: &CastTarget) -> Lowered<()> {
@@ -262,6 +273,7 @@ fn cast_offset_align(reg: &Reg) -> Lowered<u64> {
         (RegKind::Integer, 2) => Ok(2),
         (RegKind::Integer, 3 | 4) => Ok(4),
         (RegKind::Integer, 5..=8) => Ok(8),
+        (RegKind::Integer, 16) => Ok(16),
         (RegKind::Float | RegKind::Vector, size) if size.is_power_of_two() => Ok(size),
         (RegKind::Integer | RegKind::Float | RegKind::Vector, _) => Err(unsupported()),
     }
@@ -286,6 +298,7 @@ fn cast_piece_type(kind: RegKind, size: u64) -> Lowered<Type> {
         (RegKind::Integer, 2) => Ok(types::I16),
         (RegKind::Integer, 3 | 4) => Ok(types::I32),
         (RegKind::Integer, 5..=8) => Ok(types::I64),
+        (RegKind::Integer, 16) => Ok(types::I128),
         (RegKind::Float, 4) => Ok(types::F32),
         (RegKind::Float, 8) => Ok(types::F64),
         (RegKind::Vector, 16) => Ok(types::I8X16),
