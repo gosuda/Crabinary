@@ -74,6 +74,7 @@ pub(crate) fn lower(
         integer_capacity,
         float_capacity,
         sysv_x86_64,
+        aarch64: matches!(triple.architecture, Architecture::Aarch64(_)),
         spilled_wide_boundary: false,
     };
     let args = lower_arguments(record, layouts, &mut signature, &mut register_state)?;
@@ -103,6 +104,7 @@ struct ArgumentRegisterState {
     integer_capacity: u32,
     float_capacity: u32,
     sysv_x86_64: bool,
+    aarch64: bool,
     spilled_wide_boundary: bool,
 }
 
@@ -114,16 +116,25 @@ fn lower_arguments(
 ) -> Lowered<Vec<Passing>> {
     let mut args = Vec::with_capacity(record.args.len());
     for arg in &record.args {
-        let (passing, params) = register(arg, layouts, RegisterRole::Argument)?;
-        if registers::wide_integer_boundary(
-            passing,
+        let (mut passing, mut params) = register(arg, layouts, RegisterRole::Argument)?;
+        let forced_stack = registers::force_uniform_word_cast_stack(
+            &mut passing,
+            &mut params,
             &mut state.integer_slots,
-            &mut state.float_slots,
             state.integer_capacity,
-            state.float_capacity,
-            state.sysv_x86_64,
-            &mut state.spilled_wide_boundary,
-        ) {
+            state.aarch64,
+        );
+        if !forced_stack
+            && registers::wide_integer_boundary(
+                passing,
+                &mut state.integer_slots,
+                &mut state.float_slots,
+                state.integer_capacity,
+                state.float_capacity,
+                state.sysv_x86_64,
+                &mut state.spilled_wide_boundary,
+            )
+        {
             return Err(unsupported());
         }
         signature.params.extend(params);

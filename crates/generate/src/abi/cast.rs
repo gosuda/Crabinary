@@ -25,6 +25,9 @@ pub(crate) struct CastPlan {
     pub layout: LayoutId,
     /// Ordered ABI pieces; entries after the last piece are `None`.
     pieces: [Option<CastPiece>; CAST_PIECE_LIMIT],
+    /// Synthetic integer parameters inserted before the pieces to exhaust
+    /// integer argument registers for a whole-aggregate stack argument.
+    register_padding: u32,
 }
 
 impl CastPlan {
@@ -36,6 +39,17 @@ impl CastPlan {
     /// The number of machine values in the cast.
     pub(crate) fn piece_count(&self) -> usize {
         self.pieces().count()
+    }
+
+    /// The number of synthetic integer parameters before the pieces.
+    pub(crate) fn register_padding(&self) -> u32 {
+        self.register_padding
+    }
+
+    /// Returns this plan with synthetic integer parameters before the pieces.
+    pub(crate) fn with_register_padding(mut self, count: u32) -> Self {
+        self.register_padding = count;
+        self
     }
 }
 
@@ -65,7 +79,11 @@ fn flatten_cast(layout: LayoutId, cast: &CastTarget, layout_size: u64) -> Lowere
     if count == 0 || cursor != layout_size {
         return Err(unsupported());
     }
-    Ok(CastPlan { layout, pieces })
+    Ok(CastPlan {
+        layout,
+        pieces,
+        register_padding: 0,
+    })
 }
 
 fn flatten_prefix(

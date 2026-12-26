@@ -1,6 +1,6 @@
 //! Argument register-pressure accounting for aggregate ABI values.
 
-use cranelift_codegen::ir::{Type, types};
+use cranelift_codegen::ir::{AbiParam, Type, types};
 
 use super::{CastPlan, Passing};
 
@@ -8,6 +8,40 @@ pub(super) const SYSV_X64_INTEGER_ARGUMENT_REGISTERS: u32 = 6;
 pub(super) const SYSV_X64_FLOAT_ARGUMENT_REGISTERS: u32 = 8;
 pub(super) const AARCH64_INTEGER_ARGUMENT_REGISTERS: u32 = 8;
 pub(super) const AARCH64_FLOAT_ARGUMENT_REGISTERS: u32 = 8;
+
+/// Forces a multi-piece uniform-word cast wholly to the stack on AArch64 by
+/// consuming the remaining integer argument registers explicitly.
+pub(super) fn force_uniform_word_cast_stack(
+    passing: &mut Passing,
+    params: &mut Vec<AbiParam>,
+    slots: &mut u32,
+    capacity: u32,
+    aarch64: bool,
+) -> bool {
+    if !aarch64 {
+        return false;
+    }
+    let Passing::Cast(plan) = *passing else {
+        return false;
+    };
+    let pieces = u32::try_from(plan.piece_count()).unwrap_or(u32::MAX);
+    if pieces < 2 || !plan.pieces().all(|piece| piece.ty == types::I64) {
+        return false;
+    }
+    let remaining = capacity.saturating_sub(*slots);
+    if pieces <= remaining {
+        return false;
+    }
+    *passing = Passing::Cast(plan.with_register_padding(remaining));
+    if remaining != 0 {
+        let mut padded = Vec::with_capacity(params.len() + remaining as usize);
+        padded.extend((0..remaining).map(|_| AbiParam::new(types::I64)));
+        padded.append(params);
+        *params = padded;
+    }
+    *slots = capacity;
+    true
+}
 
 pub(super) fn wide_integer_boundary(
     passing: Passing,
