@@ -6,7 +6,7 @@ use cranelift_frontend::Variable;
 use instance::layout::{Fields, LayoutId};
 use instance::mir::Operand;
 
-use super::{Lowered, Lowerer, create_stack_slot, memory, place, unsupported};
+use super::{Lowered, Lowerer, memory, place, temporary_memory_address, unsupported};
 
 const UNROLLED_COPY_LIMIT: u64 = 32;
 const UNROLLED_REPEAT_LIMIT: u64 = 16;
@@ -227,8 +227,7 @@ pub(super) fn lower_repeat(
     if count == 0 || elem_size == 0 {
         return Ok(());
     }
-    let elem_slot = create_stack_slot(&mut lowerer.builder, elem_size, elem_align)?;
-    let elem_addr = lowerer.stack_slot_addr(elem_slot);
+    let elem_addr = temporary_memory_address(lowerer, elem_size, elem_align)?;
     memory::copy_operand_to_addr(lowerer, elem_addr, value, element)?;
     let spec = RepeatSpec {
         elem_addr,
