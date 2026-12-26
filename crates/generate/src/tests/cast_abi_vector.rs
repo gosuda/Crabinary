@@ -94,6 +94,16 @@ fn check_vector_prefixes_and_explicit_offsets_are_typed_refusals() {
         "a vector-only prefix lowers"
     );
 
+    let mut mixed = vector_cast(16);
+    mixed.prefix.push(Reg {
+        kind: RegKind::Integer,
+        size: 8,
+    });
+    assert!(
+        lower_partial(24, cast_mode(mixed)).is_err(),
+        "an integer-prefixed vector rest lowers"
+    );
+
     let mut explicit = vector_cast(16);
     explicit.rest_offset = Some(0);
     assert!(
