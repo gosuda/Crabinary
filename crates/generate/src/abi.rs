@@ -9,7 +9,7 @@ use cranelift_codegen::isa::CallConv;
 use instance::abi::{AbiRecord, ArgAbi, Convention, Extension, PassMode};
 use instance::layout::{LayoutId, LayoutTable, Repr, Tail};
 use receipt::capability::capability_for_generate_construct;
-use target_lexicon::{Architecture, Triple};
+use target_lexicon::{Architecture, CallingConvention, Triple};
 
 use crate::lower::{Lowered, scalar_type, scalar_value_type, unsupported};
 
@@ -65,7 +65,9 @@ pub(crate) fn lower(
     }
     let conv = call_conv(record.convention, default_call_conv)?;
     let mut signature = Signature::new(conv);
-    let sysv_x86_64 = triple.architecture == Architecture::X86_64 && conv == CallConv::SystemV;
+    let sysv_x86_64 = triple.architecture == Architecture::X86_64
+        && conv == CallConv::SystemV
+        && triple.default_calling_convention() == Ok(CallingConvention::SystemV);
     let consecutive_float_casts = matches!(triple.architecture, Architecture::Aarch64(_));
     let (ret, returns) = register(
         &record.ret,
