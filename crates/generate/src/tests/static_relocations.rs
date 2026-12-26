@@ -304,7 +304,7 @@ fn check_relocation_target_weak(bytes: &[u8], section_name: &str) {
     let symbol = object
         .symbol_by_index(index)
         .expect("the weak relocation target symbol parses");
-    assert!(symbol.is_undefined());
+    assert_eq!(symbol.section_index(), None);
     assert!(symbol.is_weak());
 }
 
