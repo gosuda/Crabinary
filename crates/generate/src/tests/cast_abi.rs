@@ -95,7 +95,7 @@ fn float_then_word_cast() -> CastTarget {
     }
 }
 
-fn padded_word_layouts() -> LayoutTable {
+pub(super) fn padded_word_layouts() -> LayoutTable {
     let mut layouts = cast_layouts();
     let Fields::Offsets(fields) = &mut layouts.0[0].fields else {
         panic!("the cast layout has offsets");
