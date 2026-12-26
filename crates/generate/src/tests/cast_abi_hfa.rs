@@ -128,6 +128,49 @@ fn shape(lowered: &crate::abi::CallSignature) -> (Vec<Type>, Vec<Type>) {
     (params, returns)
 }
 
+fn homogeneous_shape(unit_size: u64, count: u64) -> (Vec<Type>, Vec<Type>) {
+    let size = unit_size * count;
+    let layouts = LayoutTable(vec![single(
+        size,
+        unit_size,
+        Repr::Memory(Tail::Sized),
+        Fields::Primitive,
+    )]);
+    let cast = CastTarget {
+        prefix: Vec::new(),
+        rest_offset: None,
+        rest: Reg {
+            kind: RegKind::Float,
+            size: unit_size,
+        },
+        rest_size: size,
+        rest_consecutive: true,
+    };
+    let arg = ArgAbi {
+        layout: HFA2,
+        mode: PassMode::Cast {
+            pad_i32: false,
+            cast,
+        },
+    };
+    let abi = AbiRecord {
+        convention: Convention::Rust,
+        args: vec![arg.clone()],
+        ret: arg,
+        variadic: false,
+        fixed_count: 1,
+        can_unwind: false,
+    };
+    let lowered = crate::abi::lower(
+        &abi,
+        &layouts,
+        CallConv::SystemV,
+        &AARCH64_LINUX.parse().expect("the AArch64 triple parses"),
+    )
+    .expect("a homogeneous float aggregate lowers");
+    shape(&lowered)
+}
+
 pub(super) fn check_aarch64_consecutive_float_cast_signature() {
     for (triple, conv) in [
         (AARCH64_LINUX, CallConv::SystemV),
@@ -141,6 +184,20 @@ pub(super) fn check_aarch64_consecutive_float_cast_signature() {
             (vec![types::F64, types::F64], vec![types::F64, types::F64]),
             "wrong homogeneous float pair shape for {triple}"
         );
+    }
+    for unit_size in [4, 8] {
+        let ty = if unit_size == 4 {
+            types::F32
+        } else {
+            types::F64
+        };
+        for count in 1..=4usize {
+            assert_eq!(
+                homogeneous_shape(unit_size, u64::try_from(count).expect("the count fits")),
+                (vec![ty; count], vec![ty; count]),
+                "wrong homogeneous float shape for unit {unit_size} count {count}"
+            );
+        }
     }
 }
 
