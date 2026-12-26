@@ -5,7 +5,7 @@ use super::tables::{all_layouts, layout};
 use super::types::Types;
 use crate::abi::{AbiId, AbiRecord, AbiRecords};
 use crate::body::{Body, Code};
-use crate::layout::{LayoutId, Variants};
+use crate::layout::{LayoutId, Repr, Scalar, Tail, Variants};
 use crate::mir::{Block, BlockId, LocalId, Operand, Place, SourceLoc, Statement, StatementKind};
 use crate::terminator::{Callee, Terminator, TerminatorKind, UnwindAction};
 
@@ -85,7 +85,7 @@ impl<'a> Checker<'a> {
                 source,
                 destination,
                 count,
-            } => self.operands([source, destination, count]),
+            } => self.copy_non_overlapping(source, destination, count),
         }
     }
 
@@ -103,6 +103,56 @@ impl<'a> Checker<'a> {
         } else {
             Err(VerifyError::Variant(id))
         }
+    }
+
+    fn copy_non_overlapping(
+        &self,
+        source: &Operand,
+        destination: &Operand,
+        count: &Operand,
+    ) -> Result<(), VerifyError> {
+        let src_id = self.types.operand(source)?;
+        let dst_id = self.types.operand(destination)?;
+        let count_id = self.types.operand(count)?;
+        let (src_bytes, src_pointee) = self.thin_sized_pointee(src_id)?;
+        let (dst_bytes, dst_pointee) = self.thin_sized_pointee(dst_id)?;
+        if src_bytes != dst_bytes {
+            return Err(VerifyError::TypeMismatch {
+                destination: dst_id,
+            });
+        }
+        self.types.expect(dst_pointee, src_pointee)?;
+        let count_layout = layout(&self.types.body.layouts, count_id)?;
+        let fits = matches!(
+            count_layout.repr,
+            Repr::Scalar(Scalar::Int { bits, signed: false })
+                if u64::from(bits) == src_bytes.saturating_mul(8)
+        );
+        if fits {
+            Ok(())
+        } else {
+            Err(VerifyError::TypeMismatch {
+                destination: count_id,
+            })
+        }
+    }
+
+    fn thin_sized_pointee(&self, ptr_id: LayoutId) -> Result<(u64, LayoutId), VerifyError> {
+        let ptr = layout(&self.types.body.layouts, ptr_id)?;
+        let (Repr::Scalar(Scalar::Pointer), 4 | 8, Some(pointee_id)) =
+            (&ptr.repr, ptr.size, ptr.pointee)
+        else {
+            return Err(VerifyError::TypeMismatch {
+                destination: ptr_id,
+            });
+        };
+        let pointee = layout(&self.types.body.layouts, pointee_id)?;
+        if matches!(pointee.repr, Repr::Memory(Tail::Slice | Tail::TraitObject)) {
+            return Err(VerifyError::TypeMismatch {
+                destination: ptr_id,
+            });
+        }
+        Ok((ptr.size, pointee_id))
     }
 
     fn operands<const N: usize>(&self, operands: [&Operand; N]) -> Result<(), VerifyError> {
