@@ -82,8 +82,6 @@ fn valid_consecutive_float_cast(
 ) -> bool {
     if !consecutive_float_casts
         || !cast.prefix.is_empty()
-        || cast.rest_offset.is_some_and(|offset| offset != 0)
-        || cast.rest.kind != RegKind::Float
         || cast.rest.size == 0
         || cast.rest_size == 0
         || cast.rest_size % cast.rest.size != 0
