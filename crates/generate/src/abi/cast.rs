@@ -141,6 +141,9 @@ fn flatten_prefix(
 ) -> Lowered<u64> {
     let mut cursor = 0u64;
     for reg in &cast.prefix {
+        if reg.kind == RegKind::Integer && !reg.size.is_power_of_two() {
+            return Err(unsupported());
+        }
         cursor = aligned_cast_offset(cursor, reg)?;
         push_cast_piece(pieces, count, *reg, cursor)?;
         cursor = cursor.checked_add(reg.size).ok_or_else(unsupported)?;
@@ -161,6 +164,18 @@ fn flatten_rest(
         return Err(unsupported());
     }
     let rest_start = cast_rest_start(cast, prefix_end)?;
+    validate_nonpower_rest(cast, rest_start, prefix_end)?;
+    let cursor = flatten_rest_pieces(cast, rest_start, pieces, count)?;
+    let logical_end = checked_end(rest_start, cast.rest_size)?;
+    Ok((logical_end, cursor))
+}
+
+fn flatten_rest_pieces(
+    cast: &CastTarget,
+    rest_start: u64,
+    pieces: &mut [Option<CastPiece>; CAST_PIECE_LIMIT],
+    count: &mut usize,
+) -> Lowered<u64> {
     let mut cursor = rest_start;
     let mut remaining = cast.rest_size;
     while remaining > 0 {
@@ -172,8 +187,7 @@ fn flatten_rest(
         cursor = cursor.checked_add(cast.rest.size).ok_or_else(unsupported)?;
         remaining = remaining.saturating_sub(cast.rest.size);
     }
-    let logical_end = checked_end(rest_start, cast.rest_size)?;
-    Ok((logical_end, cursor))
+    Ok(cursor)
 }
 
 fn cast_rest_start(cast: &CastTarget, prefix_end: u64) -> Lowered<u64> {
@@ -187,8 +201,29 @@ fn cast_rest_start(cast: &CastTarget, prefix_end: u64) -> Lowered<u64> {
     Ok(rest_start)
 }
 
+fn validate_nonpower_rest(cast: &CastTarget, rest_start: u64, prefix_end: u64) -> Lowered<()> {
+    if !nonpower_integer_rest(cast) {
+        return Ok(());
+    }
+    if !valid_nonpower_integer_rest(cast) || rest_start != prefix_end {
+        return Err(unsupported());
+    }
+    Ok(())
+}
+
 fn splittable_piece(kind: RegKind, piece_bytes: u64, unit_size: u64) -> bool {
     piece_bytes == unit_size || kind == RegKind::Integer
+}
+
+fn nonpower_integer_rest(cast: &CastTarget) -> bool {
+    cast.rest.kind == RegKind::Integer && !cast.rest.size.is_power_of_two()
+}
+
+fn valid_nonpower_integer_rest(cast: &CastTarget) -> bool {
+    cast.rest_offset.is_none()
+        && cast.rest.size <= 8
+        && cast.rest_size == cast.rest.size
+        && cast.prefix.iter().all(|reg| reg.size.is_power_of_two())
 }
 
 fn checked_end(start: u64, size: u64) -> Lowered<u64> {
@@ -196,14 +231,23 @@ fn checked_end(start: u64, size: u64) -> Lowered<u64> {
 }
 
 fn aligned_cast_offset(offset: u64, reg: &Reg) -> Lowered<u64> {
-    if !reg.size.is_power_of_two() {
-        return Err(unsupported());
-    }
-    let mask = reg.size - 1;
+    let align = cast_offset_align(reg)?;
+    let mask = align - 1;
     offset
         .checked_add(mask)
         .map(|value| value & !mask)
         .ok_or_else(unsupported)
+}
+
+fn cast_offset_align(reg: &Reg) -> Lowered<u64> {
+    match (reg.kind, reg.size) {
+        (RegKind::Integer, 1) => Ok(1),
+        (RegKind::Integer, 2) => Ok(2),
+        (RegKind::Integer, 3 | 4) => Ok(4),
+        (RegKind::Integer, 5..=8) => Ok(8),
+        (RegKind::Float | RegKind::Vector, size) if size.is_power_of_two() => Ok(size),
+        (RegKind::Integer | RegKind::Float | RegKind::Vector, _) => Err(unsupported()),
+    }
 }
 
 fn push_cast_piece(
@@ -223,8 +267,8 @@ fn cast_piece_type(kind: RegKind, size: u64) -> Lowered<Type> {
     match (kind, size) {
         (RegKind::Integer, 1) => Ok(types::I8),
         (RegKind::Integer, 2) => Ok(types::I16),
-        (RegKind::Integer, 4) => Ok(types::I32),
-        (RegKind::Integer, 8) => Ok(types::I64),
+        (RegKind::Integer, 3 | 4) => Ok(types::I32),
+        (RegKind::Integer, 5..=8) => Ok(types::I64),
         (RegKind::Float, 4) => Ok(types::F32),
         (RegKind::Float, 8) => Ok(types::F64),
         (RegKind::Integer | RegKind::Float | RegKind::Vector, _) => Err(unsupported()),

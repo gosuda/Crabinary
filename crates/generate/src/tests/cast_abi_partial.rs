@@ -31,7 +31,7 @@ const AARCH64_ANDROID: &str = "aarch64-linux-android";
 const AARCH64_IOS: &str = "aarch64-apple-ios";
 const AARCH64_IOS_SIM: &str = "aarch64-apple-ios-sim";
 
-fn partial_layouts(size: u64) -> LayoutTable {
+pub(super) fn partial_layouts(size: u64) -> LayoutTable {
     LayoutTable(vec![
         single(
             size,
@@ -68,14 +68,14 @@ fn word_cast(rest_size: u64) -> CastTarget {
     }
 }
 
-fn cast_mode(cast: CastTarget) -> PassMode {
+pub(super) fn cast_mode(cast: CastTarget) -> PassMode {
     PassMode::Cast {
         pad_i32: false,
         cast,
     }
 }
 
-fn partial_abi(mode: PassMode) -> AbiRecord {
+pub(super) fn partial_abi(mode: PassMode) -> AbiRecord {
     let arg = ArgAbi {
         layout: PARTIAL,
         mode,
@@ -90,7 +90,7 @@ fn partial_abi(mode: PassMode) -> AbiRecord {
     }
 }
 
-fn lower_partial(
+pub(super) fn lower_partial(
     size: u64,
     mode: PassMode,
 ) -> Result<crate::abi::CallSignature, receipt::capability::Capability> {
@@ -129,7 +129,7 @@ fn caller_code() -> Code {
     }
 }
 
-fn partial_raw(triple: &str, size: u64) -> RawInstance {
+pub(super) fn partial_raw(triple: &str, size: u64, mode: PassMode) -> RawInstance {
     let body = Body {
         kind: BodyKind::Function(caller_code()),
         symbol: "partialforward".to_owned(),
@@ -153,7 +153,6 @@ fn partial_raw(triple: &str, size: u64) -> RawInstance {
             pic: true,
         },
     };
-    let mode = cast_mode(word_cast(size));
     RawInstance {
         pin: Pin::new(Digest::of(b"crab generate partial cast test")),
         body,
@@ -161,17 +160,18 @@ fn partial_raw(triple: &str, size: u64) -> RawInstance {
     }
 }
 
-fn partial_record(
+pub(super) fn partial_record(
     triple: &str,
     size: u64,
+    mode: PassMode,
 ) -> Result<crate::CodeRecord, receipt::capability::Capability> {
-    let raw = partial_raw(triple, size);
+    let raw = partial_raw(triple, size, mode);
     let pin = raw.pin;
     let (body, abis) = verify(raw, &pin).expect("the partial cast instance verifies");
     crate::generate(body, abis, options())
 }
 
-fn text_bytes(bytes: &[u8]) -> Vec<u8> {
+pub(super) fn text_bytes(bytes: &[u8]) -> Vec<u8> {
     object::File::parse(bytes)
         .expect("the object parses")
         .sections()
@@ -244,7 +244,7 @@ fn copy_placement(
         && (first16.base, first16.offset) != (second16.base, second16.offset)
 }
 
-fn aarch64_exact_copy_count_after_call(text: &[u8]) -> usize {
+pub(super) fn aarch64_exact_copy_count_after_call(text: &[u8]) -> usize {
     let mut after_call = false;
     let mut events = Vec::new();
     for word in text
@@ -359,7 +359,8 @@ fn check_partial_cast_objects_cover_the_object_matrix() {
         (AARCH64_IOS_SIM, BinaryFormat::MachO),
     ] {
         for size in [3, 12] {
-            let record = partial_record(triple, size).expect("partial cast generation succeeds");
+            let record = partial_record(triple, size, cast_mode(word_cast(size)))
+                .expect("partial cast generation succeeds");
             let bytes = object_bytes(&record);
             let object = object::File::parse(bytes.as_slice()).expect("the object parses");
             assert_eq!(
