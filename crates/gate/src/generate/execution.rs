@@ -19,6 +19,8 @@ use crate::manifest::Case;
 use crate::pin;
 use crate::run::{Lane, Outcome, OutcomeKind, Pair};
 
+mod pairing;
+
 const SOURCE: &str = "crates/gate/corpus/generated/";
 const CONTROL: [&str; 6] = [
     "CRABINARY_FORCE_LANE",
@@ -361,30 +363,6 @@ fn pair(
     })
 }
 
-fn create(results: Option<&Path>) -> Result<(), Failure> {
-    if let Some(directory) = results {
-        std::fs::create_dir_all(directory).map_err(|error| Failure::at(directory, error))?;
-    }
-    Ok(())
-}
-
-fn drain_queue(
-    tools: &Tools,
-    queue: &Mutex<VecDeque<&&Case>>,
-    tested: &Capability,
-    results: Option<&Path>,
-    found: &Mutex<Vec<Pair>>,
-    failed: &Mutex<Vec<Failure>>,
-) {
-    while let Some(case) = with(queue, VecDeque::pop_front) {
-        let seen = pair(tools, case, tested, results);
-        match seen {
-            Ok(seen) => with(found, |found| found.push(seen)),
-            Err(failure) => with(failed, |failed| failed.push(failure)),
-        }
-    }
-}
-
 /// Observes every generated `cases` in id order with at most `nproc` case
 /// children alive at one time. A difference never stops the other cases.
 pub(crate) fn pairs(
@@ -393,14 +371,14 @@ pub(crate) fn pairs(
     tested: &Capability,
     results: Option<&Path>,
 ) -> Result<Vec<Pair>, Failure> {
-    create(results)?;
+    pairing::create(results)?;
     let queue = Mutex::new(cases.iter().collect::<VecDeque<_>>());
     let found = Mutex::new(Vec::new());
     let failed = Mutex::new(Vec::new());
     let workers = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            scope.spawn(|| drain_queue(tools, &queue, tested, results, &found, &failed));
+            scope.spawn(|| pairing::drain_queue(tools, &queue, tested, results, &found, &failed));
         }
     });
     with(&failed, Vec::pop).map_or(Ok(()), Err)?;
