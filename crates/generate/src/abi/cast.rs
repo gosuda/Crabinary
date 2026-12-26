@@ -58,8 +58,9 @@ pub(super) fn cast_register(
     layouts: &LayoutTable,
     pad_i32: bool,
     cast: &CastTarget,
+    consecutive_float_casts: bool,
 ) -> Lowered<(Passing, Vec<AbiParam>)> {
-    if pad_i32 || cast.rest_consecutive {
+    if pad_i32 {
         return Err(unsupported());
     }
     let layout = layouts.get(arg.layout).ok_or_else(unsupported)?;
@@ -67,8 +68,36 @@ pub(super) fn cast_register(
         return Err(unsupported());
     }
     let plan = flatten_cast(arg.layout, cast, layout.size)?;
+    if cast.rest_consecutive && !valid_consecutive_float_cast(cast, plan, consecutive_float_casts) {
+        return Err(unsupported());
+    }
     let params = plan.pieces().map(|piece| AbiParam::new(piece.ty)).collect();
     Ok((Passing::Cast(plan), params))
+}
+
+fn valid_consecutive_float_cast(
+    cast: &CastTarget,
+    plan: CastPlan,
+    consecutive_float_casts: bool,
+) -> bool {
+    if !consecutive_float_casts
+        || !cast.prefix.is_empty()
+        || cast.rest.size == 0
+        || cast.rest_size == 0
+        || !cast.rest_size.is_multiple_of(cast.rest.size)
+    {
+        return false;
+    }
+    let expected = match cast.rest.size {
+        4 => types::F32,
+        8 => types::F64,
+        _ => return false,
+    };
+    let count = plan.piece_count();
+    (1..=4).contains(&count)
+        && plan.pieces().enumerate().all(|(index, piece)| {
+            piece.ty == expected && piece.offset == index as u64 * cast.rest.size
+        })
 }
 
 fn flatten_cast(layout: LayoutId, cast: &CastTarget, layout_size: u64) -> Lowered<CastPlan> {
