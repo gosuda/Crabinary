@@ -9,16 +9,45 @@ pub(super) const SYSV_X64_FLOAT_ARGUMENT_REGISTERS: u32 = 8;
 pub(super) const AARCH64_INTEGER_ARGUMENT_REGISTERS: u32 = 8;
 pub(super) const AARCH64_FLOAT_ARGUMENT_REGISTERS: u32 = 8;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum IntegerRegisterAbi {
+    X86_64SysV,
+    Aarch64Aligned,
+    Aarch64Unaligned,
+    Other,
+}
+
+impl IntegerRegisterAbi {
+    fn sysv_x86_64(self) -> bool {
+        self == Self::X86_64SysV
+    }
+
+    fn aarch64(self) -> bool {
+        matches!(self, Self::Aarch64Aligned | Self::Aarch64Unaligned)
+    }
+
+    fn align_wide_integer(self) -> bool {
+        self == Self::Aarch64Aligned
+    }
+}
+
+pub(super) struct ArgumentRegisterState {
+    pub integer_slots: u32,
+    pub float_slots: u32,
+    pub integer_capacity: u32,
+    pub float_capacity: u32,
+    pub integer_abi: IntegerRegisterAbi,
+    pub spilled_wide_boundary: bool,
+}
+
 /// Forces a multi-piece uniform-word cast wholly to the stack on `AArch64` by
 /// consuming the remaining integer argument registers explicitly.
 pub(super) fn force_uniform_word_cast_stack(
     passing: &mut Passing,
     params: &mut Vec<AbiParam>,
-    slots: &mut u32,
-    capacity: u32,
-    aarch64: bool,
+    state: &mut ArgumentRegisterState,
 ) -> bool {
-    if !aarch64 {
+    if !state.integer_abi.aarch64() {
         return false;
     }
     let Passing::Cast(plan) = *passing else {
@@ -34,7 +63,7 @@ pub(super) fn force_uniform_word_cast_stack(
     if pieces != 2 || !contiguous || !plan.pieces().all(|piece| piece.ty == types::I64) {
         return false;
     }
-    let remaining = capacity.saturating_sub(*slots);
+    let remaining = state.integer_capacity.saturating_sub(state.integer_slots);
     if pieces <= remaining {
         return false;
     }
@@ -45,33 +74,21 @@ pub(super) fn force_uniform_word_cast_stack(
         padded.append(params);
         *params = padded;
     }
-    *slots = capacity;
+    state.integer_slots = state.integer_capacity;
     true
 }
 
-pub(super) fn wide_integer_boundary(
-    passing: Passing,
-    slots: &mut u32,
-    float_slots: &mut u32,
-    capacity: u32,
-    float_capacity: u32,
-    sysv_x86_64: bool,
-    aarch64: bool,
-    align_wide_integer: bool,
-    spilled_wide_boundary: &mut bool,
-) -> bool {
-    let narrow_spilled = sysv_x86_64 && *spilled_wide_boundary;
+pub(super) fn wide_integer_boundary(passing: Passing, state: &mut ArgumentRegisterState) -> bool {
+    let sysv_x86_64 = state.integer_abi.sysv_x86_64();
+    let narrow_spilled = sysv_x86_64 && state.spilled_wide_boundary;
+    let slots = &mut state.integer_slots;
+    let float_slots = &mut state.float_slots;
+    let capacity = state.integer_capacity;
+    let float_capacity = state.float_capacity;
     match passing {
         Passing::Ignore => false,
         Passing::One(types::I128) => {
-            account_wide_integer(
-                slots,
-                capacity,
-                sysv_x86_64,
-                aarch64,
-                align_wide_integer,
-                spilled_wide_boundary,
-            );
+            account_wide_integer(state);
             false
         }
         Passing::One(ty) => account_scalar_boundary(
@@ -183,32 +200,25 @@ fn cast_non_sysv_boundary(
     false
 }
 
-fn account_wide_integer(
-    slots: &mut u32,
-    capacity: u32,
-    sysv_x86_64: bool,
-    aarch64: bool,
-    align_wide_integer: bool,
-    spilled_wide_boundary: &mut bool,
-) {
-    let available = capacity.saturating_sub(*slots);
-    if sysv_x86_64 && available == 1 {
-        *spilled_wide_boundary = true;
-    } else if aarch64 {
+fn account_wide_integer(state: &mut ArgumentRegisterState) {
+    let available = state.integer_capacity.saturating_sub(state.integer_slots);
+    if state.integer_abi.sysv_x86_64() && available == 1 {
+        state.spilled_wide_boundary = true;
+    } else if state.integer_abi.aarch64() {
         if available < 2 {
-            *slots = capacity;
+            state.integer_slots = state.integer_capacity;
             return;
         }
-        if align_wide_integer && *slots % 2 != 0 {
-            *slots += 1;
+        if state.integer_abi.align_wide_integer() && state.integer_slots % 2 != 0 {
+            state.integer_slots += 1;
         }
-        if capacity.saturating_sub(*slots) < 2 {
-            *slots = capacity;
+        if state.integer_capacity.saturating_sub(state.integer_slots) < 2 {
+            state.integer_slots = state.integer_capacity;
         } else {
-            *slots += 2;
+            state.integer_slots += 2;
         }
     } else if available >= 2 {
-        *slots += 2;
+        state.integer_slots += 2;
     }
 }
 
