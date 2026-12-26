@@ -78,7 +78,7 @@ fn cast_mode(cast: CastTarget) -> PassMode {
 fn partial_abi(mode: PassMode) -> AbiRecord {
     let arg = ArgAbi {
         layout: PARTIAL,
-        mode: mode.clone(),
+        mode,
     };
     AbiRecord {
         convention: Convention::Rust,
@@ -282,7 +282,7 @@ fn check_short_final_integer_piece_uses_full_physical_words() {
         let signature = lower_partial(size, cast_mode(word_cast(size))).unwrap_or_else(|_| {
             panic!("a short final integer piece for size {size} does not lower")
         });
-        let count = size.div_ceil(8) as usize;
+        let count = usize::try_from(size.div_ceil(8)).expect("the piece count fits");
         let expected = vec![types::I64; count];
         let params = signature
             .signature
@@ -336,6 +336,16 @@ fn check_only_integer_rests_may_end_short() {
     }
 }
 
+fn check_aarch64_copy_oracle(triple: &str, size: u64, bytes: &[u8]) {
+    if triple != AARCH64_LINUX || size != 3 {
+        return;
+    }
+    assert!(
+        aarch64_exact_copy_count_after_call(&text_bytes(bytes)) >= 3,
+        "the 3-byte result is not copied through bounded scratch memory"
+    );
+}
+
 fn check_partial_cast_objects_cover_the_object_matrix() {
     for (triple, format) in [
         (X86_64_LINUX, BinaryFormat::Elf),
@@ -357,12 +367,7 @@ fn check_partial_cast_objects_cover_the_object_matrix() {
                 format,
                 "wrong object format for {triple} size {size}"
             );
-            if triple == AARCH64_LINUX && size == 3 {
-                assert!(
-                    aarch64_exact_copy_count_after_call(&text_bytes(&bytes)) >= 3,
-                    "the 3-byte result is not copied through bounded scratch memory"
-                );
-            }
+            check_aarch64_copy_oracle(triple, size, &bytes);
         }
     }
 }
