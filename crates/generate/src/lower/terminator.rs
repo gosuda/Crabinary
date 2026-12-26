@@ -12,7 +12,7 @@ use instance::terminator::{Callee, SwitchCase, TerminatorKind, UnwindAction};
 use receipt::capability::capability_for_generate_construct;
 
 use super::value::mask_bits;
-use super::{Lowered, Lowerer, memory, place, unsupported};
+use super::{Lowered, Lowerer, create_stack_slot, memory, place, unsupported};
 use crate::abi::{CallSignature, Passing};
 
 /// The parts of one call terminator that do not name the callee.
@@ -101,6 +101,7 @@ impl Lowerer<'_> {
                 values.push(pair.0);
                 values.push(pair.1);
             }
+            Passing::Indirect { .. } => return Err(unsupported()),
         }
         self.builder.ins().return_(&values);
         Ok(())
@@ -253,6 +254,7 @@ impl Lowerer<'_> {
                     (first_ty, second_ty),
                 )?;
             }
+            Passing::Indirect { .. } => return Err(unsupported()),
         }
         self.goto(target)
     }
@@ -265,15 +267,33 @@ fn call_values(
 ) -> Lowered<Vec<Value>> {
     let mut values = Vec::with_capacity(site.args.len());
     for (operand, passing) in site.args.iter().zip(&signature.args) {
-        match *passing {
-            Passing::Ignore => {}
-            Passing::One(ty) => values.push(lowerer.typed_operand(operand, ty)?),
-            Passing::Pair(first_ty, second_ty) => {
-                let pair = memory::read_pair_operand(lowerer, operand, (first_ty, second_ty))?;
-                values.push(pair.0);
-                values.push(pair.1);
-            }
-        }
+        push_call_value(lowerer, &mut values, *passing, operand)?;
     }
     Ok(values)
+}
+
+fn push_call_value(
+    lowerer: &mut Lowerer<'_>,
+    values: &mut Vec<Value>,
+    passing: Passing,
+    operand: &Operand,
+) -> Lowered<()> {
+    match passing {
+        Passing::Ignore => {}
+        Passing::One(ty) => values.push(lowerer.typed_operand(operand, ty)?),
+        Passing::Pair(first_ty, second_ty) => {
+            let pair = memory::read_pair_operand(lowerer, operand, (first_ty, second_ty))?;
+            values.push(pair.0);
+            values.push(pair.1);
+        }
+        Passing::Indirect { layout } => {
+            let indirect_layout = lowerer.layout_of(layout)?;
+            let memory_spec = (indirect_layout.size, indirect_layout.align);
+            let slot = create_stack_slot(&mut lowerer.builder, memory_spec.0, memory_spec.1)?;
+            let address = lowerer.stack_slot_addr(slot);
+            memory::copy_operand_to_addr(lowerer, address, operand, layout)?;
+            values.push(address);
+        }
+    }
+    Ok(())
 }

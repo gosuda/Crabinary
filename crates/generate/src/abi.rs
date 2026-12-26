@@ -1,13 +1,13 @@
 //! Call ABI records lowered to Cranelift signatures (S1 task 14).
 //!
-//! Values that are ignored, passed in one scalar register or passed in two
-//! scalar registers have a lowering. Every other pass mode returns
-//! `generate.unknown`.
+//! Values that are ignored, passed in one scalar register, passed in two
+//! scalar registers or passed behind pointer-indirect sized memory have a
+//! lowering. Every other pass mode returns `generate.unknown`.
 
 use cranelift_codegen::ir::{AbiParam, Signature, Type, types};
 use cranelift_codegen::isa::CallConv;
 use instance::abi::{AbiRecord, ArgAbi, Convention, Extension, PassMode};
-use instance::layout::{LayoutTable, Repr};
+use instance::layout::{LayoutId, LayoutTable, Repr, Tail};
 use receipt::capability::capability_for_generate_construct;
 use target_lexicon::{Architecture, Triple};
 
@@ -24,6 +24,11 @@ pub(crate) enum Passing {
     One(Type),
     /// The value occupies two scalar registers in order.
     Pair(Type, Type),
+    /// The value is passed behind one pointer to caller-owned temporary memory.
+    Indirect {
+        /// The memory layout behind the pointer.
+        layout: LayoutId,
+    },
 }
 
 /// A call signature with the register passing shape of each record argument.
@@ -53,7 +58,7 @@ pub(crate) fn lower(
     let mut spilled_wide_boundary = false;
     let mut args = Vec::with_capacity(record.args.len());
     for arg in &record.args {
-        let (passing, params) = register(arg, layouts)?;
+        let (passing, params) = register(arg, layouts, RegisterRole::Argument)?;
         if wide_integer_boundary(
             passing,
             &mut integer_slots,
@@ -66,7 +71,7 @@ pub(crate) fn lower(
         signature.params.extend(params);
         args.push(passing);
     }
-    let (ret, returns) = register(&record.ret, layouts)?;
+    let (ret, returns) = register(&record.ret, layouts, RegisterRole::Return)?;
     signature.returns.extend(returns);
     Ok(CallSignature {
         signature,
@@ -94,6 +99,12 @@ fn wide_integer_boundary(
         Passing::Pair(first, second) => pair_integer_boundary(
             first,
             second,
+            slots,
+            capacity,
+            sysv_x86_64 && *spilled_wide_boundary,
+        ),
+        Passing::Indirect { .. } => account_narrow_integer(
+            types::I64,
             slots,
             capacity,
             sysv_x86_64 && *spilled_wide_boundary,
@@ -152,12 +163,28 @@ fn call_conv(convention: Convention, default: CallConv) -> Lowered<CallConv> {
     }
 }
 
-fn register(arg: &ArgAbi, layouts: &LayoutTable) -> Lowered<(Passing, Vec<AbiParam>)> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RegisterRole {
+    Argument,
+    Return,
+}
+
+fn register(
+    arg: &ArgAbi,
+    layouts: &LayoutTable,
+    role: RegisterRole,
+) -> Lowered<(Passing, Vec<AbiParam>)> {
     match arg.mode {
         PassMode::Ignore => Ok((Passing::Ignore, Vec::new())),
         PassMode::Direct(extension) => direct_register(arg, layouts, extension),
         PassMode::Pair(first_extension, second_extension) => {
             pair_register(arg, layouts, first_extension, second_extension)
+        }
+        PassMode::Indirect {
+            stack_align,
+            unsized_meta,
+        } if role == RegisterRole::Argument => {
+            indirect_register(arg, layouts, stack_align, unsized_meta)
         }
         PassMode::Cast { .. } | PassMode::Indirect { .. } => Err(unsupported()),
     }
@@ -194,6 +221,23 @@ fn pair_register(
         scalar_param(second_ty, second_extension),
     ];
     Ok((Passing::Pair(first_ty, second_ty), params))
+}
+
+fn indirect_register(
+    arg: &ArgAbi,
+    layouts: &LayoutTable,
+    stack_align: Option<u64>,
+    unsized_meta: bool,
+) -> Lowered<(Passing, Vec<AbiParam>)> {
+    if stack_align.is_some() || unsized_meta {
+        return Err(unsupported());
+    }
+    let layout = layouts.get(arg.layout).ok_or_else(unsupported)?;
+    if !matches!(layout.repr, Repr::Memory(Tail::Sized)) || layout.size == 0 {
+        return Err(unsupported());
+    }
+    let passing = Passing::Indirect { layout: arg.layout };
+    Ok((passing, vec![AbiParam::new(types::I64)]))
 }
 
 fn scalar_param(ty: Type, extension: Extension) -> AbiParam {

@@ -28,6 +28,7 @@ mod i128_cast;
 mod i128_div;
 mod i128_switch;
 mod indirect_and_memory;
+mod indirect_memory_arguments;
 mod object_formats;
 mod pair_abi;
 mod pointer_constants;
