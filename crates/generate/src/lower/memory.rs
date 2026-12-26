@@ -9,8 +9,8 @@ use receipt::capability::capability_for_generate_construct;
 use super::aggregate::AggregateSpec;
 use super::locals::is_wide_pointer;
 use super::{
-    Lowered, Lowerer, aggregate, bulk, create_stack_slot, discriminant, place, scalar_type,
-    scalar_value_type, unsupported,
+    Lowered, Lowerer, aggregate, bulk, discriminant, place, scalar_type, scalar_value_type,
+    temporary_memory_address, unsupported,
 };
 
 mod constant;
@@ -187,8 +187,7 @@ fn transmute_via_slot(
     dst_ty: Option<Type>,
 ) -> Lowered<()> {
     let (size, align) = slot_spec;
-    let slot = create_stack_slot(&mut lowerer.builder, size, align)?;
-    let slot_addr = lowerer.stack_slot_addr(slot);
+    let slot_addr = temporary_memory_address(lowerer, size, align)?;
     copy_operand_to_addr(lowerer, slot_addr, operand, src_id)?;
     if let Some(to_ty) = dst_ty {
         let loaded = lowerer.load_mem(to_ty, slot_addr, 0);
