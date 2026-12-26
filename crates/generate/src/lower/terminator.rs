@@ -12,7 +12,7 @@ use instance::terminator::{Callee, SwitchCase, TerminatorKind, UnwindAction};
 use receipt::capability::capability_for_generate_construct;
 
 use super::value::mask_bits;
-use super::{Lowered, Lowerer, memory, place, temporary_memory_address, unsupported};
+use super::{Lowered, Lowerer, cast_abi, memory, place, temporary_memory_address, unsupported};
 use crate::abi::{CallSignature, Passing};
 
 /// The parts of one call terminator that do not name the callee.
@@ -99,6 +99,10 @@ impl Lowerer<'_> {
                 )?;
                 values.push(pair.0);
                 values.push(pair.1);
+            }
+            Passing::Cast(plan) => {
+                let addr = place::expect_memory_place(self, &ret_place)?;
+                values.extend(cast_abi::load_piece_values(self, addr, plan)?);
             }
             Passing::Ignore | Passing::Indirect { .. } => {}
         }
@@ -226,6 +230,32 @@ impl Lowerer<'_> {
         }))
     }
 
+    fn write_pair_call_result(
+        &mut self,
+        inst: Inst,
+        destination: &instance::mir::Place,
+        first_ty: cranelift_codegen::ir::Type,
+        second_ty: cranelift_codegen::ir::Type,
+    ) -> Lowered<()> {
+        let results = self.builder.inst_results(inst);
+        let first = results.first().copied().ok_or_else(unsupported)?;
+        let second = results.get(1).copied().ok_or_else(unsupported)?;
+        memory::write_pair_place(self, destination, (first, second), (first_ty, second_ty))
+    }
+
+    fn write_memory_call_result(
+        &mut self,
+        inst: Inst,
+        passing: Passing,
+        destination: &instance::mir::Place,
+    ) -> Lowered<()> {
+        if let Passing::Cast(plan) = passing {
+            let results = self.builder.inst_results(inst).to_vec();
+            cast_abi::store_piece_place(self, destination, plan, &results)?;
+        }
+        Ok(())
+    }
+
     fn finish_call(
         &mut self,
         inst: Inst,
@@ -242,17 +272,12 @@ impl Lowerer<'_> {
                 place::write_scalar_place(self, site.destination, result)?;
             }
             Passing::Pair(first_ty, second_ty) => {
-                let results = self.builder.inst_results(inst);
-                let first = results.first().copied().ok_or_else(unsupported)?;
-                let second = results.get(1).copied().ok_or_else(unsupported)?;
-                memory::write_pair_place(
-                    self,
-                    site.destination,
-                    (first, second),
-                    (first_ty, second_ty),
-                )?;
+                self.write_pair_call_result(inst, site.destination, first_ty, second_ty)?;
             }
-            Passing::Ignore | Passing::Indirect { .. } => {}
+            Passing::Cast(..) | Passing::Indirect { .. } => {
+                self.write_memory_call_result(inst, signature.ret, site.destination)?;
+            }
+            Passing::Ignore => {}
         }
         self.goto(target)
     }
@@ -289,11 +314,32 @@ fn push_call_value(
             values.push(pair.0);
             values.push(pair.1);
         }
+        Passing::Cast(..) | Passing::Indirect { .. } => {
+            push_memory_call_value(lowerer, values, passing, operand)?;
+        }
+    }
+    Ok(())
+}
+
+fn push_memory_call_value(
+    lowerer: &mut Lowerer<'_>,
+    values: &mut Vec<Value>,
+    passing: Passing,
+    operand: &Operand,
+) -> Lowered<()> {
+    match passing {
+        Passing::Cast(plan) => {
+            for _ in 0..plan.register_padding() {
+                values.push(lowerer.builder.ins().iconst(types::I64, 0));
+            }
+            values.extend(cast_abi::operand_piece_values(lowerer, plan, operand)?);
+        }
         Passing::Indirect { layout } => {
             let address = indirect_temporary_address(lowerer, layout)?;
             memory::copy_operand_to_addr(lowerer, address, operand, layout)?;
             values.push(address);
         }
+        _ => return Err(unsupported()),
     }
     Ok(())
 }

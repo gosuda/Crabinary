@@ -72,6 +72,7 @@ pub(super) fn second_raw(triple: &str) -> RawInstance {
         constants: Vec::new(),
         allocations: Vec::new(),
         symbols: Vec::new(),
+        comp_dir: ".".to_owned(),
         files: vec!["src/lib.rs".to_owned()],
         target: TargetDescriptor {
             triple: triple.to_owned(),

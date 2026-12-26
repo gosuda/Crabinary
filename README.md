@@ -7,7 +7,7 @@ for unmodified Cargo projects. Its compilation-target contract covers
 Windows, macOS, Linux, Android and iOS on x86 and ARM, plus Wasm. Its
 host contract covers Windows, macOS and Linux on x86-64 and AArch64.
 Linux x86-64 is the bootstrap host and first compilation target; the
-present delivery stage implements only that host. The pinned rustc
+full verification gate requires that host. The pinned rustc
 1.101.0 is the test oracle and the fail-closed fallback, and the product
 generator is one library generator behind one seam (D1, D60, D61).
 [J.R.R. Tolkien]
@@ -72,9 +72,24 @@ stated. [Richard Feynman]
 The present bootstrap host is Linux x86-64. Prerequisites, with versions
 first: rustup with the pinned toolchain 1.101.0 (see
 `rust-toolchain.toml`), a `cc` driver, `readelf`, `timeout`, and `jq`
-1.8.2 or later on `PATH`. The cross-platform rows are the target contract
-of [SPEC.md](SPEC.md) decision D61, not a claim that the present S0 tree
-runs on those hosts or yet builds those targets. [Tony Hoare]
+1.8.2 or later on `PATH`. [Tony Hoare]
+
+### macOS development
+
+On Apple Silicon, use the pinned rustup toolchain, Xcode command line tools
+(including `cc` and `nm`), GNU `timeout` and `jq` 1.8.2 or later. From the
+repository root, build the adapter and executable, then run the product tests.
+
+```sh
+./scripts/check linkage
+export CRABINARY_ADAPTER_PATH="$PWD/target/adapter/reference_1_100.dylib"
+cargo test --workspace --exclude reference_1_100 --exclude gate --all-features --locked --offline
+target/debug/crab doctor
+```
+
+The linkage check runs the adapter tests before building `crab`. The default
+store is `$HOME/Library/Caches/crabinary/store`. The full gate uses Linux
+process supervision and `strace`. Host qualification follows [D61](SPEC.md).
 
 ## 6. Usage
 
