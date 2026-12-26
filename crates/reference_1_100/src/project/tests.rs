@@ -3,7 +3,7 @@
 use instance::abi::AbiRecords;
 use instance::body::BodyKind;
 use instance::record::{InstanceBody, RawInstance, decode, encode};
-use instance::terminator::{Callee, TerminatorKind};
+use instance::terminator::{ATOMIC_ORDERING_SEQ_CST, Callee, TerminatorKind};
 use receipt::capability::Owner;
 use receipt::digest::Digest;
 use receipt::keys::Pin;
@@ -315,13 +315,13 @@ fn check_atomic_seqcst_intrinsic_projection() {
     assert!(
         found
             .iter()
-            .any(|(name, args)| *name == "atomic_load" && *args == [4, 0]),
+            .any(|(name, args)| *name == "atomic_load" && *args == [ATOMIC_ORDERING_SEQ_CST, 0]),
         "SeqCst atomic load is not projected with exact ordering constants: {found:?}"
     );
     assert!(
         found
             .iter()
-            .any(|(name, args)| *name == "atomic_store" && *args == [4, 0]),
+            .any(|(name, args)| *name == "atomic_store" && *args == [ATOMIC_ORDERING_SEQ_CST, 0]),
         "SeqCst atomic store is not projected with exact ordering constants: {found:?}"
     );
 }

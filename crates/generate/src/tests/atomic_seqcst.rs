@@ -3,7 +3,7 @@ use instance::body::{Body, BodyKind, Code, Linkage, Symbol, TargetDescriptor, Vi
 use instance::layout::{Fields, Layout, LayoutId, LayoutTable, Repr, Scalar, Tail, Variants};
 use instance::mir::{BlockId, Operand};
 use instance::record::RawInstance;
-use instance::terminator::{Callee, TerminatorKind, UnwindAction};
+use instance::terminator::{ATOMIC_ORDERING_SEQ_CST, Callee, TerminatorKind, UnwindAction};
 use instance::verify::verify;
 use object::Object;
 use object::read::ObjectSection;
@@ -160,7 +160,12 @@ fn record(
     triple: &str,
     result_layout: LayoutId,
 ) -> Result<crate::CodeRecord, receipt::capability::Capability> {
-    record_with_consts(store, triple, result_layout, vec![4, 0])
+    record_with_consts(
+        store,
+        triple,
+        result_layout,
+        vec![ATOMIC_ORDERING_SEQ_CST, 0],
+    )
 }
 
 fn record_with_consts(
@@ -276,9 +281,12 @@ fn check_non_seqcst_and_i128_are_typed_refusals() {
         vec![1, 0],
         vec![2, 0],
         vec![3, 0],
-        vec![4, 1],
-        vec![4],
-        vec![4, 0, 0],
+        vec![4, 0],
+        vec![5, 0],
+        vec![6, 0],
+        vec![ATOMIC_ORDERING_SEQ_CST, 1],
+        vec![ATOMIC_ORDERING_SEQ_CST],
+        vec![ATOMIC_ORDERING_SEQ_CST, 0, 0],
     ] {
         assert_eq!(
             record_with_consts(false, X86_64_LINUX, U64, const_args)
