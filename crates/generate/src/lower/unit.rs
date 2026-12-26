@@ -12,7 +12,7 @@ use instance::constant::{AllocId, Allocation, RelocTarget as DataTarget};
 use instance::mir::SourceLoc;
 use receipt::capability::capability_for_generate_construct;
 
-use super::{Lowered, unsupported};
+use super::{Lowered, construct, unsupported};
 use crate::lines::CodeSection;
 use crate::object::ObjectBuilder;
 use crate::record::{
@@ -391,6 +391,6 @@ fn reloc_kind(reloc: Reloc) -> Lowered<RelocKind> {
         Reloc::X86CallPLTRel4 => RelocKind::CallPltPcRel4,
         Reloc::X86GOTPCRel4 => RelocKind::GotPcRel4,
         Reloc::ElfX86_64TlsGd => RelocKind::TlsGd,
-        _ => return Err(unsupported()),
+        _ => return Err(construct("global-access")),
     })
 }

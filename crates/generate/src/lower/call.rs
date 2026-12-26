@@ -154,7 +154,7 @@ impl Lowerer<'_> {
         let mut signature = Signature::new(CallConv::SystemV);
         signature.params.extend_from_slice(params);
         signature.returns.extend_from_slice(returns);
-        let index = u32::try_from(index).map_err(|_| unsupported())?;
+        let index = u32::try_from(index).map_err(|_| construct("call"))?;
         let function = self.import(2, index, signature);
         let call = self.builder.ins().call(function, args);
         Ok(self.builder.inst_results(call).to_vec())

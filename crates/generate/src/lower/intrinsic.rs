@@ -244,7 +244,7 @@ impl<'a> Lowerer<'a> {
             (Val::Memory(a), Val::Memory(b)) => {
                 Ok(Val::Memory(self.builder.ins().select(condition, a, b)))
             }
-            _ => Err(unsupported()),
+            _ => Err(capability_for_generate_construct("arithmetic")),
         }
     }
 

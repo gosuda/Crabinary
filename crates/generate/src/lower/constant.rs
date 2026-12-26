@@ -124,18 +124,26 @@ impl Lowerer<'_> {
     /// The constant of a register type with these raw bits.
     pub(super) fn int_const(&mut self, ty: Type, bits: u128) -> Lowered<Value> {
         if ty == types::F32 {
-            let raw = u32::try_from(bits).map_err(|_| unsupported())?;
+            let raw = u32::try_from(bits).map_err(|_| construct("scalar-constant"))?;
             return Ok(self.builder.ins().f32const(Ieee32::with_bits(raw)));
         }
         if ty == types::F64 {
-            let raw = u64::try_from(bits).map_err(|_| unsupported())?;
+            let raw = u64::try_from(bits).map_err(|_| construct("scalar-constant"))?;
             return Ok(self.builder.ins().f64const(Ieee64::with_bits(raw)));
         }
         ensure(ty.is_int())?;
         let bytes = bits.to_le_bytes();
-        let low = u64::from_le_bytes(bytes[..8].try_into().map_err(|_| unsupported())?);
+        let low = u64::from_le_bytes(
+            bytes[..8]
+                .try_into()
+                .map_err(|_| construct("scalar-constant"))?,
+        );
         if ty == types::I128 {
-            let high = u64::from_le_bytes(bytes[8..].try_into().map_err(|_| unsupported())?);
+            let high = u64::from_le_bytes(
+                bytes[8..]
+                    .try_into()
+                    .map_err(|_| construct("scalar-constant"))?,
+            );
             let low = self.iconst(types::I64, low);
             let high = self.iconst(types::I64, high);
             return Ok(self.builder.ins().iconcat(low, high));

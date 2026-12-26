@@ -5,7 +5,7 @@ use instance::layout::{LayoutId, Repr};
 use instance::mir::{Place, Rvalue, Statement, StatementKind};
 
 use super::memory::Val;
-use super::{Lowered, Lowerer, unsupported};
+use super::{Lowered, Lowerer, construct, unsupported};
 
 impl Lowerer<'_> {
     pub(super) fn statements(&mut self, statements: &[Statement]) -> Lowered<()> {
@@ -69,7 +69,7 @@ impl Lowerer<'_> {
             } => self.cast(*kind, operand, *layout),
             Rvalue::Binary { op, left, right } => self.binary(*op, left, right),
             Rvalue::Unary { op, operand } => self.unary(*op, operand),
-            _ => Err(unsupported()),
+            _ => Err(construct("arithmetic")),
         }
     }
 

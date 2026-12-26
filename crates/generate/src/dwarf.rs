@@ -5,7 +5,8 @@ use gimli::LittleEndian;
 use gimli::constants::DW_EH_PE_pcrel;
 use gimli::write::{EndianVec, RelocateWriter, Relocation};
 
-use crate::lower::{Lowered, unsupported};
+use crate::lower::Lowered;
+use crate::lower::construct;
 use crate::record::RelocKind;
 
 /// Section bytes and the relocations that patch them.
@@ -49,10 +50,10 @@ pub(crate) fn reloc_kind(relocation: &Relocation) -> Lowered<RelocKind> {
         (Some(true), 4) => Ok(RelocKind::PcRel4),
         (None | Some(false), 4) => Ok(RelocKind::Abs4),
         (None | Some(false), 8) => Ok(RelocKind::Abs8),
-        _ => Err(unsupported()),
+        _ => Err(construct("line-info")),
     }
 }
 
 pub(crate) fn offset(relocation: &Relocation) -> Lowered<u64> {
-    u64::try_from(relocation.offset).map_err(|_| unsupported())
+    u64::try_from(relocation.offset).map_err(|_| construct("line-info"))
 }

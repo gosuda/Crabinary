@@ -24,7 +24,7 @@ pub(super) enum PlaceRef {
 
 /// The offset of one field.
 pub(super) fn field_offset(fields: &Fields, index: u64) -> Lowered<u64> {
-    let position = usize::try_from(index).map_err(|_| unsupported())?;
+    let position = usize::try_from(index).map_err(|_| construct("memory-access"))?;
     match fields {
         Fields::Offsets(list) => list
             .get(position)
@@ -32,7 +32,7 @@ pub(super) fn field_offset(fields: &Fields, index: u64) -> Lowered<u64> {
             .ok_or_else(unsupported),
         Fields::Union(_) => Ok(0),
         Fields::Array { stride, .. } => stride.checked_mul(index).ok_or_else(unsupported),
-        Fields::Primitive => Err(unsupported()),
+        Fields::Primitive => Err(construct("memory-access")),
     }
 }
 

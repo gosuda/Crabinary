@@ -18,7 +18,7 @@ use gimli::write::{
 use gimli::{LittleEndian, SectionId};
 
 use crate::dwarf::{RelocWriter, offset, reloc_kind};
-use crate::lower::{CATCH_TAG, Lowered, unsupported};
+use crate::lower::{CATCH_TAG, Lowered, construct, unsupported};
 use crate::object::ObjectBuilder;
 use crate::record::{RelocKind, RelocationRecord, SectionKind, SymbolKind, SymbolLinkage};
 
@@ -57,12 +57,12 @@ fn handler(handlers: &[MachExceptionHandler]) -> Lowered<(u32, bool)> {
         [MachExceptionHandler::Tag(tag, target)] => {
             Ok((target.as_offset(), tag.as_u32() == CATCH_TAG))
         }
-        _ => Err(unsupported()),
+        _ => Err(construct("unwind")),
     }
 }
 
 fn uleb(out: &mut EndianVec<LittleEndian>, value: u64) -> Lowered<()> {
-    out.write_uleb128(value).map_err(|_| unsupported())
+    out.write_uleb128(value).map_err(|_| construct("unwind"))
 }
 
 fn call_site_table(sites: &[CallSite]) -> Lowered<Vec<u8>> {
@@ -115,9 +115,9 @@ fn frame_entries(
 ) -> Lowered<(CommonInformationEntry, FrameDescriptionEntry)> {
     let info = compiled
         .create_unwind_info(isa)
-        .map_err(|_| unsupported())?;
+        .map_err(|_| construct("unwind"))?;
     let Some(UnwindInfo::SystemV(info)) = info else {
-        return Err(unsupported());
+        return Err(construct("unwind"));
     };
     let mut cie = isa.create_systemv_cie().ok_or_else(unsupported)?;
     cie.fde_address_encoding = PCREL;
@@ -160,7 +160,7 @@ fn frames(object: &mut ObjectBuilder, table: &FrameTable, targets: &[usize]) -> 
     let mut frame = EhFrame::from(RelocWriter::new());
     table
         .write_eh_frame(&mut frame)
-        .map_err(|_| unsupported())?;
+        .map_err(|_| construct("unwind"))?;
     let writer: &RelocWriter = &frame.0;
     let section = object.section(
         SectionId::EhFrame.name().to_owned(),
@@ -170,7 +170,7 @@ fn frames(object: &mut ObjectBuilder, table: &FrameTable, targets: &[usize]) -> 
     );
     for relocation in &writer.relocations {
         let RelocationTarget::Symbol(index) = relocation.target else {
-            return Err(unsupported());
+            return Err(construct("unwind"));
         };
         object.relocate(RelocationRecord {
             section,

@@ -235,7 +235,7 @@ impl Lowerer<'_> {
     }
 
     pub(super) fn local_layout(&self, index: usize) -> Lowered<LayoutId> {
-        let index = u32::try_from(index).map_err(|_| unsupported())?;
+        let index = u32::try_from(index).map_err(|_| construct("memory-access"))?;
         self.code.local(LocalId(index)).ok_or_else(unsupported)
     }
 

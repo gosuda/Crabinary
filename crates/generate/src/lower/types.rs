@@ -3,7 +3,7 @@
 use cranelift_codegen::ir::{Type, types};
 use instance::layout::{Layout, Repr, Scalar};
 
-use super::{Lowered, ensure, unsupported};
+use super::{Lowered, construct, ensure, unsupported};
 
 /// The register type of a scalar. `f16` and `f128` have no lowering.
 pub(crate) fn scalar_type(scalar: Scalar) -> Lowered<Type> {
@@ -24,7 +24,7 @@ pub(crate) fn register_type(layout: &Layout) -> Lowered<Type> {
     match layout.repr {
         Repr::Scalar(scalar) => scalar_type(scalar),
         Repr::Vector { element, count } => vector_type(element, count),
-        Repr::ScalarPair(..) | Repr::Memory(_) => Err(unsupported()),
+        Repr::ScalarPair(..) | Repr::Memory(_) => Err(construct("aggregate")),
     }
 }
 
