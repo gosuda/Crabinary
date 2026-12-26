@@ -88,7 +88,10 @@ fn flatten_rest(
     pieces: &mut [Option<CastPiece>; CAST_PIECE_LIMIT],
     count: &mut usize,
 ) -> Lowered<u64> {
-    if cast.rest_size > 0 && cast.rest.size == 0 {
+    if cast.rest_size == 0 {
+        return Ok(prefix_end);
+    }
+    if cast.rest.size == 0 {
         return Err(unsupported());
     }
     let rest_start = match cast.rest_offset {
