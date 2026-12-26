@@ -1,5 +1,15 @@
 #!/bin/sh
 set -eu
+
+finish() {
+    case "$1" in
+        0) exit 0 ;;
+        1|101) echo failed; exit 1 ;;
+        *) echo infrastructure; exit 2 ;;
+    esac
+}
+trap 'finish "$?"' EXIT
+
 cd "$(dirname "$0")/.."
 export CARGO_TARGET_DIR="$PWD/target"
 unset CARGO_BUILD_TARGET CARGO_BUILD_BUILD_DIR RUSTFLAGS
