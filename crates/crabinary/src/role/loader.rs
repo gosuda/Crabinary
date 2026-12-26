@@ -162,13 +162,20 @@ impl CapturedStderr {
         let _ = fs::remove_file(&self.path);
     }
 
-    fn write_captured(&self) {
+    /// Returns the captured output, reading the whole file from the start.
+    pub fn captured_bytes(&self) -> Vec<u8> {
         let mut bytes = Vec::new();
         if (&self.file).seek(std::io::SeekFrom::Start(0)).is_ok()
             && (&self.file).read_to_end(&mut bytes).is_ok()
         {
-            let _ = write_descriptor(libc::STDERR_FILENO, &bytes);
+            bytes
+        } else {
+            Vec::new()
         }
+    }
+
+    fn write_captured(&self) {
+        let _ = write_descriptor(libc::STDERR_FILENO, &self.captured_bytes());
     }
 
     /// Discards the captured output and restores stderr.
