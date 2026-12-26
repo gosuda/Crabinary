@@ -330,8 +330,13 @@ fn indirect_pair_constant_reaches_call_arguments_in_order() {
 }
 
 #[test]
-fn relocated_indirect_pair_constant_is_a_typed_refusal() {
-    constant::check_relocated_indirect_pair_constant_is_a_typed_refusal();
+fn exact_relocation_in_indirect_pair_constant_reaches_call_arguments() {
+    constant::check_exact_relocation_in_indirect_pair_constant_reaches_call_arguments();
+}
+
+#[test]
+fn partial_relocation_in_indirect_pair_constant_is_a_typed_refusal() {
+    constant::check_partial_relocation_in_indirect_pair_constant_is_a_typed_refusal();
 }
 
 #[test]

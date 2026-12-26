@@ -107,7 +107,10 @@ fn constant_pair_raw(triple: &str) -> RawInstance {
 }
 
 fn constant_pair_record(triple: &str) -> Result<CodeRecord, receipt::capability::Capability> {
-    let raw = constant_pair_raw(triple);
+    generate_pair_raw(constant_pair_raw(triple))
+}
+
+fn generate_pair_raw(raw: RawInstance) -> Result<CodeRecord, receipt::capability::Capability> {
     let pin = raw.pin;
     let (body, abis) = verify(raw, &pin).expect("the indirect scalar-pair instance verifies");
     generate(body, abis, options())
@@ -123,17 +126,53 @@ pub(super) fn check_indirect_pair_constant_reaches_call_arguments_in_order() {
     );
 }
 
-pub(super) fn check_relocated_indirect_pair_constant_is_a_typed_refusal() {
+pub(super) fn check_exact_relocation_in_indirect_pair_constant_reaches_call_arguments() {
     let mut raw = constant_pair_raw(X86_64_LINUX);
+    raw.body.allocations[0].bytes = [0u64.to_le_bytes(), 9u64.to_le_bytes()].concat();
+    raw.body.allocations[0].relocations.push(Relocation {
+        offset: 0,
+        target: RelocTarget::Alloc(AllocId(1)),
+        addend: 3,
+    });
+    raw.body.allocations.push(Allocation {
+        bytes: b"leaf".to_vec(),
+        align: 1,
+        mutable: false,
+        relocations: Vec::new(),
+    });
+    let record = generate_pair_raw(raw).expect("an exact relocated scalar-pair constant lowers");
+    let relocation = record
+        .relocations()
+        .iter()
+        .find(|relocation| record.symbols()[relocation.symbol].name == "crab.alloc.1")
+        .expect("the exact allocation relocation exists");
+    assert_eq!(relocation.section, 0);
+    assert_eq!(relocation.addend, 3);
+    let target_section = record.symbols()[relocation.symbol]
+        .section
+        .expect("the target allocation is emitted");
+    assert_eq!(record.sections()[target_section].bytes, b"leaf");
+    let text = text_bytes(&object_bytes(&record));
+    assert!(
+        dataflow::x64_relocated_pair_constants_are_ordered(&text, relocation.offset, RDI, RSI),
+        "the relocated pointer and second word do not reach the oracle argument registers in order: {text:02x?}"
+    );
+}
+
+pub(super) fn check_partial_relocation_in_indirect_pair_constant_is_a_typed_refusal() {
+    let mut raw = constant_pair_raw(X86_64_LINUX);
+    raw.body.allocations[0].bytes = vec![0; 20];
     raw.body.allocations[0].relocations.push(Relocation {
         offset: 0,
         target: RelocTarget::Alloc(AllocId(0)),
         addend: 0,
     });
-    let pin = raw.pin;
-    let (body, abis) = verify(raw, &pin).expect("the relocated scalar-pair instance verifies");
-    let capability =
-        generate(body, abis, options()).expect_err("a relocated indirect pair constant is refused");
+    raw.body.constants[0].value = ConstValue::Indirect {
+        alloc: AllocId(0),
+        offset: 4,
+    };
+    let capability = generate_pair_raw(raw)
+        .expect_err("a partially overlapping indirect pair constant relocation is refused");
     assert_eq!(capability.name(), "core");
 }
 
