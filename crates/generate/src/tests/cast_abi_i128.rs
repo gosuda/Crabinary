@@ -294,24 +294,39 @@ fn check_i128_cast_pressure_consumes_a_wide_integer_pair() {
 }
 
 fn check_inexact_i128_cast_shapes_are_refused() {
-    for cast in [
-        CastTarget {
-            rest_size: 32,
-            ..i128_cast()
-        },
-        CastTarget {
-            rest_offset: Some(0),
-            ..i128_cast()
-        },
-        CastTarget {
-            prefix: vec![Reg {
-                kind: RegKind::Integer,
-                size: 8,
-            }],
-            rest_size: 8,
-            ..i128_cast()
-        },
+    for (cast, size, align) in [
+        (
+            CastTarget {
+                rest_size: 32,
+                ..i128_cast()
+            },
+            32,
+            16,
+        ),
+        (
+            CastTarget {
+                rest_offset: Some(0),
+                ..i128_cast()
+            },
+            16,
+            16,
+        ),
+        (
+            CastTarget {
+                prefix: vec![Reg {
+                    kind: RegKind::Integer,
+                    size: 8,
+                }],
+                rest_size: 8,
+                ..i128_cast()
+            },
+            24,
+            8,
+        ),
     ] {
+        let mut layouts = wide16_layouts();
+        layouts.0[0].size = size;
+        layouts.0[0].align = align;
         let mut abi = cast_abi(16);
         abi.args[0].mode = PassMode::Cast {
             pad_i32: false,
@@ -324,7 +339,7 @@ fn check_inexact_i128_cast_shapes_are_refused() {
         assert!(
             crate::abi::lower(
                 &abi,
-                &wide16_layouts(),
+                &layouts,
                 CallConv::SystemV,
                 &AARCH64_LINUX.parse().expect("the AArch64 triple parses"),
             )
