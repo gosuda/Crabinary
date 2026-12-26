@@ -75,7 +75,7 @@ fn apply_x64_mov(
             registers[usize::from(register)] = memory.get(&offset).copied().unwrap_or(UNKNOWN);
         }
         (opcode, MovOperand::Rip) if matches!(opcode, 0x8b | 0x8d) && rip_is_relocation => {
-            registers[usize::from(register)] = FIRST_CONSTANT;
+            registers[usize::from(register)] = 7;
         }
         (opcode, MovOperand::Rip) if matches!(opcode, 0x8b | 0x8d) => {
             registers[usize::from(register)] = UNKNOWN;
@@ -91,19 +91,12 @@ fn x64_stack_adjust_len(part: &[u8]) -> Option<usize> {
     None
 }
 
-fn x64_rip_load_len(part: &[u8]) -> Option<usize> {
-    if part.len() >= 7 && part[0] == 0x4c && part[1] == 0x8b && part[2] == 0x0d {
-        return Some(7);
-    }
-    None
-}
-
 fn x64_neutral_len(bytes: &[u8], index: usize) -> Option<usize> {
     if matches!(bytes.get(index), Some(0x55 | 0x5d)) {
         return Some(1);
     }
     let part = bytes.get(index..)?;
-    x64_stack_adjust_len(part).or_else(|| x64_rip_load_len(part))
+    x64_stack_adjust_len(part)
 }
 
 fn adjacent_words(memory: &std::collections::BTreeMap<u64, u8>, first: u8, second: u8) -> bool {
@@ -174,11 +167,29 @@ fn x64_apply_imm(registers: &mut [u8; 16], register: u8, imm: u64) {
     };
 }
 
+fn x64_add_imm(bytes: &[u8], index: usize) -> Option<(u8, u64, usize)> {
+    let part = bytes.get(index..)?;
+    if part.len() < 7
+        || !(0x48..=0x4f).contains(&part[0])
+        || part[1] != 0x81
+        || part[2] & 0xf8 != 0xc0
+    {
+        return None;
+    }
+    let rex = part[0];
+    let register = (part[2] & 7) + if rex & 1 == 0 { 0 } else { 8 };
+    let imm = u32::from_le_bytes([part[3], part[4], part[5], part[6]]);
+    Some((register, u64::from(imm), 7))
+}
+
 fn x64_instruction_len(bytes: &[u8], index: usize) -> Option<usize> {
     if let Some((_, _, _, len)) = x64_mov(bytes, index) {
         return Some(len);
     }
     if let Some((_, _, len)) = x64_mov_imm(bytes, index) {
+        return Some(len);
+    }
+    if let Some((_, _, len)) = x64_add_imm(bytes, index) {
         return Some(len);
     }
     x64_neutral_len(bytes, index)
@@ -255,7 +266,14 @@ fn x64_pair_constants_are_ordered_inner(
             return registers[usize::from(first_input)] == FIRST_CONSTANT
                 && registers[usize::from(second_input)] == SECOND_CONSTANT;
         }
-        if let Some((register, imm, _)) = x64_mov_imm(bytes, index) {
+        if let Some((register, imm, _)) = x64_add_imm(bytes, index) {
+            registers[usize::from(register)] = if imm == 3 && registers[usize::from(register)] == 7
+            {
+                FIRST_CONSTANT
+            } else {
+                UNKNOWN
+            };
+        } else if let Some((register, imm, _)) = x64_mov_imm(bytes, index) {
             x64_apply_imm(&mut registers, register, imm);
         } else if let Some((opcode, register, operand, _)) = x64_mov(bytes, index) {
             let rip_is_relocation = relocation_offset == Some((index + 3) as u64);

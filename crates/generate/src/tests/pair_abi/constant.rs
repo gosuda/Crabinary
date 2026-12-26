@@ -147,7 +147,7 @@ pub(super) fn check_exact_relocation_in_indirect_pair_constant_reaches_call_argu
         .find(|relocation| record.symbols()[relocation.symbol].name == "crab.alloc.1")
         .expect("the exact allocation relocation exists");
     assert_eq!(relocation.section, 0);
-    assert_eq!(relocation.addend, 3);
+    assert_eq!(relocation.addend, -4);
     let target_section = record.symbols()[relocation.symbol]
         .section
         .expect("the target allocation is emitted");
