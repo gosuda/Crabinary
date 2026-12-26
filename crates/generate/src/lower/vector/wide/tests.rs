@@ -60,6 +60,19 @@ fn main() {
 }
 "#;
 
+const SPLAT_HOST: &str = r#"
+unsafe extern "C" {
+    safe fn gen_narrow(x: u64) -> u64;
+}
+
+fn main() {
+    for x in [0, 1, 0x7f, 0x80, 0xff, 0x1234, u64::MAX] {
+        let expected = u64::from_le_bytes([x.to_le_bytes()[0]; 8]);
+        assert_eq!(gen_narrow(x), expected, "x = {x:#x}");
+    }
+}
+"#;
+
 const COPY: Case = Case {
     name: "narrow-copy",
     params: 1,
@@ -72,6 +85,13 @@ const SELECT: Case = Case {
     params: 3,
     build: select_and_or,
     host: SELECT_HOST,
+};
+
+const SPLAT: Case = Case {
+    name: "narrow-splat",
+    params: 1,
+    build: splat_byte,
+    host: SPLAT_HOST,
 };
 
 fn entry(builder: &mut FunctionBuilder<'_>) -> Vec<Value> {
@@ -134,8 +154,9 @@ fn combined(lowerer: &mut Lowerer<'_>, op: Lanewise, inputs: [Registers; 2]) -> 
     registers(value.scalar()?)
 }
 
-/// `bitselect(mask, x & y, x | y)` as the handlers lower it.
-fn selected(lowerer: &mut Lowerer<'_>, [x, y, mask]: [Value; 3]) -> Lowered<Value> {
+/// `bitselect(mask, x & y, x | y)` over `i8x8`, as the handlers lower it.
+fn selected(lowerer: &mut Lowerer<'_>, arguments: &[Value]) -> Lowered<Value> {
+    let [x, y, mask] = [0, 1, 2].map(|index| lowerer.retype(arguments[index], types::I8X8));
     let inputs = [registers(x)?, registers(y)?];
     let and = combined(lowerer, Lanewise::And, inputs)?;
     let or = combined(lowerer, Lanewise::Or, inputs)?;
@@ -146,10 +167,20 @@ fn selected(lowerer: &mut Lowerer<'_>, [x, y, mask]: [Value; 3]) -> Lowered<Valu
     value.scalar()
 }
 
-/// [`selected`] over `i8x8`.
-fn select_and_or(mut builder: FunctionBuilder<'_>, config: TargetFrontendConfig) -> Lowered<()> {
+/// The low byte of the argument in every lane of an `i8x8`.
+fn splatted(lowerer: &mut Lowerer<'_>, arguments: &[Value]) -> Lowered<Value> {
+    let byte = lowerer.builder.ins().ireduce(types::I8, arguments[0]);
+    lowerer.splat_register(types::I8X8, byte)
+}
+
+/// Builds a function that returns the bits of what `lower` makes of its
+/// arguments.
+fn lowered(
+    mut builder: FunctionBuilder<'_>,
+    config: TargetFrontendConfig,
+    lower: fn(&mut Lowerer<'_>, &[Value]) -> Lowered<Value>,
+) -> Lowered<()> {
     let arguments = entry(&mut builder);
-    let inputs = [0, 1, 2].map(|index| reinterpret(&mut builder, arguments[index], types::I8X8));
     let (body, code) = empty_body();
     let signature = CallSignature {
         signature: builder.func.signature.clone(),
@@ -171,11 +202,19 @@ fn select_and_or(mut builder: FunctionBuilder<'_>, config: TargetFrontendConfig)
         runtime: Vec::new(),
         srclocs: &[],
     };
-    let value = selected(&mut lowerer, inputs)?;
+    let value = lower(&mut lowerer, &arguments)?;
     let result = lowerer.retype(value, types::I64);
     lowerer.builder.ins().return_(&[result]);
     lowerer.builder.finalize(config);
     Ok(())
+}
+
+fn select_and_or(builder: FunctionBuilder<'_>, config: TargetFrontendConfig) -> Lowered<()> {
+    lowered(builder, config, selected)
+}
+
+fn splat_byte(builder: FunctionBuilder<'_>, config: TargetFrontendConfig) -> Lowered<()> {
+    lowered(builder, config, splatted)
 }
 
 fn object_module() -> io::Result<ObjectModule> {
@@ -256,4 +295,9 @@ fn narrow_lane_read_and_insert_run_like_rust() -> io::Result<()> {
 #[test]
 fn narrow_bitwise_and_select_run_like_rust() -> io::Result<()> {
     check(&SELECT)
+}
+
+#[test]
+fn narrow_splat_runs_like_rust() -> io::Result<()> {
+    check(&SPLAT)
 }

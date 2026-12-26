@@ -185,6 +185,20 @@ impl Lowerer<'_> {
         vector_value(&results[..count])
     }
 
+    /// A register of type `ty` with every lane set to `value`. The x64 backend
+    /// splats into 128-bit registers only, so a narrower one is written lane by
+    /// lane.
+    pub(super) fn splat_register(&mut self, ty: Type, value: Value) -> Lowered<Value> {
+        if ty.bits() == 128 {
+            return Ok(self.builder.ins().splat(ty, value));
+        }
+        let lanes = u8::try_from(ty.lane_count()).map_err(|_| unsupported())?;
+        let zero = self.zero_vector(ty.lane_type(), ty.lane_count())?;
+        (0..lanes).try_fold(zero, |vector, index| {
+            write_lane(&mut self.builder, vector, value, index)
+        })
+    }
+
     /// Applies `op` to the scalar lanes of registers narrower than 128 bits,
     /// for which the x64 backend selects few vector instructions. The result
     /// vector has the scalar type `op` returns as its lane type.

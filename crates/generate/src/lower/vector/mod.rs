@@ -378,7 +378,7 @@ impl Lowerer<'_> {
             None => (register_type(self.layout(call.dest)?)?, 1),
         };
         ensure(ty.is_vector() && ty.lane_type() == self.type_of(value))?;
-        let splat = self.builder.ins().splat(ty, value);
+        let splat = self.splat_register(ty, value)?;
         vector_value(&[splat; MAX_REGISTERS][..count])
     }
 }
