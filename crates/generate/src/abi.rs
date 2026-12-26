@@ -70,12 +70,26 @@ pub(crate) fn lower(
     } else {
         signature.returns.extend(returns);
     }
+    let aarch64 = matches!(triple.architecture, Architecture::Aarch64(_));
+    let (integer_capacity, float_capacity) = if aarch64 {
+        (
+            registers::AARCH64_INTEGER_ARGUMENT_REGISTERS,
+            registers::AARCH64_FLOAT_ARGUMENT_REGISTERS,
+        )
+    } else {
+        (
+            registers::SYSV_X64_INTEGER_ARGUMENT_REGISTERS,
+            registers::SYSV_X64_FLOAT_ARGUMENT_REGISTERS,
+        )
+    };
     let args = lower_arguments(
         record,
         layouts,
         &mut signature,
         &mut integer_slots,
         &mut float_slots,
+        integer_capacity,
+        float_capacity,
         sysv_x86_64,
         &mut spilled_wide_boundary,
     )?;
@@ -92,6 +106,8 @@ fn lower_arguments(
     signature: &mut Signature,
     integer_slots: &mut u32,
     float_slots: &mut u32,
+    integer_capacity: u32,
+    float_capacity: u32,
     sysv_x86_64: bool,
     spilled_wide_boundary: &mut bool,
 ) -> Lowered<Vec<Passing>> {
@@ -102,8 +118,8 @@ fn lower_arguments(
             passing,
             integer_slots,
             float_slots,
-            registers::SYSV_X64_INTEGER_ARGUMENT_REGISTERS,
-            registers::SYSV_X64_FLOAT_ARGUMENT_REGISTERS,
+            integer_capacity,
+            float_capacity,
             sysv_x86_64,
             spilled_wide_boundary,
         ) {

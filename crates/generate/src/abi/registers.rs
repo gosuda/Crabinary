@@ -6,6 +6,8 @@ use super::{CastPlan, Passing};
 
 pub(super) const SYSV_X64_INTEGER_ARGUMENT_REGISTERS: u32 = 6;
 pub(super) const SYSV_X64_FLOAT_ARGUMENT_REGISTERS: u32 = 8;
+pub(super) const AARCH64_INTEGER_ARGUMENT_REGISTERS: u32 = 8;
+pub(super) const AARCH64_FLOAT_ARGUMENT_REGISTERS: u32 = 8;
 
 pub(super) fn wide_integer_boundary(
     passing: Passing,
@@ -65,7 +67,7 @@ fn cast_integer_boundary(
     spilled_wide_boundary: bool,
 ) -> bool {
     if !sysv_x86_64 {
-        return cast_independent_boundary(
+        return cast_non_sysv_boundary(
             plan,
             slots,
             float_slots,
@@ -98,7 +100,7 @@ fn count_pieces(plan: CastPlan, integer: bool) -> u32 {
     })
 }
 
-fn cast_independent_boundary(
+fn cast_non_sysv_boundary(
     plan: CastPlan,
     slots: &mut u32,
     float_slots: &mut u32,
@@ -106,18 +108,30 @@ fn cast_independent_boundary(
     float_capacity: u32,
     spilled_wide_boundary: bool,
 ) -> bool {
-    let mut boundary = false;
-    for piece in plan.pieces() {
-        boundary |= account_scalar_boundary(
-            piece.ty,
-            slots,
-            float_slots,
-            capacity,
-            float_capacity,
-            spilled_wide_boundary,
-        );
+    if plan.piece_count() == 1 {
+        let mut boundary = false;
+        for piece in plan.pieces() {
+            boundary |= account_scalar_boundary(
+                piece.ty,
+                slots,
+                float_slots,
+                capacity,
+                float_capacity,
+                spilled_wide_boundary,
+            );
+        }
+        return boundary;
     }
-    boundary
+    let integer_pieces = count_pieces(plan, true);
+    let float_pieces = count_pieces(plan, false);
+    if integer_pieces > capacity.saturating_sub(*slots)
+        || float_pieces > float_capacity.saturating_sub(*float_slots)
+    {
+        return true;
+    }
+    *slots += integer_pieces;
+    *float_slots += float_pieces;
+    false
 }
 
 fn account_wide_integer(
