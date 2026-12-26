@@ -201,13 +201,27 @@ pub(super) fn aligns_indirect_temporary_to_32(text: &[u8]) -> bool {
         .any(|window| window == [0x48, 0x83, 0xe7, 0xe0])
 }
 
-/// Whether the x86-64 object contains a 128-byte qword copy loop.
+fn position(text: &[u8], needle: &[u8]) -> Option<usize> {
+    text.windows(needle.len())
+        .position(|window| window == needle)
+}
+
+/// Whether the x86-64 object copies 128 bytes into the outgoing stack argument memory.
 pub(super) fn copies_128_bytes_in_a_loop(text: &[u8]) -> bool {
+    let lea_rcx_rsp = [0x48, 0x8d, 0x0c, 0x24];
     let compare_limit = [0x48, 0x81, 0xfa, 0x80, 0x00, 0x00, 0x00];
     let copy_qword = [0x48, 0x8b, 0x34, 0x10, 0x48, 0x89, 0x34, 0x11];
-    text.windows(compare_limit.len())
-        .any(|window| window == compare_limit)
-        && text
-            .windows(copy_qword.len())
-            .any(|window| window == copy_qword)
+    let lea_rdi_rsp = [0x48, 0x8d, 0x3c, 0x24];
+    let call_rax = [0xff, 0xd0];
+    let positions = [
+        position(text, &lea_rcx_rsp),
+        position(text, &compare_limit),
+        position(text, &copy_qword),
+        position(text, &lea_rdi_rsp),
+        position(text, &call_rax),
+    ];
+    let [Some(rcx), Some(compare), Some(copy), Some(rdi), Some(call)] = positions else {
+        return false;
+    };
+    rcx < compare && compare < copy && copy < rdi && rdi < call
 }
