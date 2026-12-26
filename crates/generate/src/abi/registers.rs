@@ -105,6 +105,10 @@ fn consumes_integer_before_forced_cast(passing: Passing, state: &ArgumentRegiste
 }
 
 pub(super) fn wide_integer_boundary(passing: Passing, state: &mut ArgumentRegisterState) -> bool {
+    if single_i128_cast(passing) {
+        account_wide_integer(state);
+        return false;
+    }
     if consumes_integer_before_forced_cast(passing, state) {
         return true;
     }
@@ -150,6 +154,14 @@ pub(super) fn wide_integer_boundary(passing: Passing, state: &mut ArgumentRegist
         }
         Passing::Ignore | Passing::StackArgument { .. } => false,
     }
+}
+
+fn single_i128_cast(passing: Passing) -> bool {
+    let Passing::Cast(plan) = passing else {
+        return false;
+    };
+    let mut pieces = plan.pieces();
+    pieces.next().is_some_and(|piece| piece.ty == types::I128) && pieces.next().is_none()
 }
 
 fn cast_integer_boundary(
