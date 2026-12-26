@@ -336,7 +336,7 @@ fn push_memory_call_value(
         }
         Passing::Indirect { layout } => push_indirect_call_value(lowerer, values, layout, operand)?,
         Passing::StackArgument { layout, copy_size } => {
-            push_stack_call_value(lowerer, values, layout, copy_size, operand)?
+            push_stack_call_value(lowerer, values, layout, copy_size, operand)?;
         }
         _ => return Err(unsupported()),
     }
