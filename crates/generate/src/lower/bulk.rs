@@ -3,7 +3,7 @@
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{Block, InstBuilder, Type, Value, types};
 use cranelift_frontend::Variable;
-use instance::layout::{Fields, LayoutId};
+use instance::layout::{Fields, LayoutId, Repr, Tail};
 use instance::mir::Operand;
 
 use super::{Lowered, Lowerer, create_stack_slot, memory, place, unsupported};
@@ -94,7 +94,14 @@ fn unrolled_copy(
 fn pointee_element_size(lowerer: &Lowerer<'_>, ptr_operand: &Operand) -> Lowered<u64> {
     let src_id = lowerer.operand_layout(ptr_operand)?;
     let pointee_id = lowerer.layout_of(src_id)?.pointee.ok_or_else(unsupported)?;
-    Ok(lowerer.layout_of(pointee_id)?.size)
+    let pointee = lowerer.layout_of(pointee_id)?;
+    match pointee.repr {
+        Repr::Memory(Tail::Slice | Tail::TraitObject) => Err(unsupported()),
+        Repr::Scalar(_)
+        | Repr::ScalarPair(_, _)
+        | Repr::Memory(Tail::Sized)
+        | Repr::Vector { .. } => Ok(pointee.size),
+    }
 }
 
 fn count_as_i64(lowerer: &mut Lowerer<'_>, count: &Operand) -> Lowered<Value> {
@@ -123,6 +130,10 @@ pub(super) fn copy_non_overlapping(
     count: &Operand,
 ) -> Lowered<()> {
     let elem_size = pointee_element_size(lowerer, source)?;
+    let dest_size = pointee_element_size(lowerer, destination)?;
+    if elem_size != dest_size {
+        return Err(unsupported());
+    }
     let source_addr = lowerer.typed_operand(source, types::I64)?;
     let dest_addr = lowerer.typed_operand(destination, types::I64)?;
     let count_val = count_as_i64(lowerer, count)?;
