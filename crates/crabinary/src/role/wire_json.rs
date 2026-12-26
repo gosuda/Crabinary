@@ -194,10 +194,10 @@ pub(super) fn format_crash_line(
 }
 
 fn collect_output_digests(paths: &[PathBuf]) -> Option<Vec<PathDigestEntry>> {
-    let mut entries = Vec::new();
+    let mut entries = Vec::with_capacity(paths.len());
     for path in paths {
         if !path.is_file() {
-            continue;
+            return None;
         }
         let bytes = fs::read(path).ok()?;
         entries.push(PathDigestEntry {
@@ -206,4 +206,34 @@ fn collect_output_digests(paths: &[PathBuf]) -> Option<Vec<PathDigestEntry>> {
         });
     }
     Some(entries)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+
+    use receipt::digest::Digest;
+    use receipt::keys::UnitKey;
+
+    use super::format_done_line;
+
+    #[test]
+    fn missing_expected_output_rejects_done_report() {
+        check_missing_expected_output_rejects_done_report();
+    }
+
+    fn check_missing_expected_output_rejects_done_report() {
+        let dir = std::env::temp_dir().join(format!("crab-wire-json-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let existing = dir.join("present.rlib");
+        let missing = dir.join("absent.rmeta");
+        fs::write(&existing, b"artifact").unwrap();
+        let key = UnitKey::new(Digest::of(b"unit"));
+        let single = std::slice::from_ref(&existing);
+        let pair = [existing.clone(), missing];
+        assert!(format_done_line(0, key, &[], single).is_some());
+        assert!(format_done_line(0, key, &[], &pair).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

@@ -71,6 +71,8 @@ pub struct RoleState {
     store_root: Option<PathBuf>,
     used_grants: Vec<(Capability, Binding)>,
     expected_outputs: Vec<PathBuf>,
+    aborted_outputs: Vec<PathBuf>,
+    effective_lane: Option<u8>,
     active_capability: Option<Capability>,
     failure: Option<FailureKind>,
     reply_buf: Vec<u8>,
@@ -92,6 +94,8 @@ impl RoleState {
             store_root,
             used_grants: Vec::new(),
             expected_outputs: Vec::new(),
+            aborted_outputs: Vec::new(),
+            effective_lane: None,
             active_capability: None,
             failure: None,
             reply_buf: Vec::new(),
@@ -109,10 +113,22 @@ impl RoleState {
         self.failure.take()
     }
 
-    /// Expected output paths reported by the adapter session.
+    /// Expected final output paths reported by the adapter session.
     #[must_use]
     pub fn expected_outputs(&self) -> &[PathBuf] {
         &self.expected_outputs
+    }
+
+    /// Attempt-owned output paths written before codegen that must be cleaned up on abort.
+    #[must_use]
+    pub fn aborted_outputs(&self) -> &[PathBuf] {
+        &self.aborted_outputs
+    }
+
+    /// Resolved generation lane byte (`0` = `ProductCode`, `1` = `ReferenceCode`).
+    #[must_use]
+    pub fn effective_lane(&self, default_lane: u8) -> u8 {
+        self.effective_lane.unwrap_or(default_lane)
     }
 
     /// Sorted and deduplicated grants used during this attempt (D51).
@@ -161,7 +177,9 @@ impl RoleCallbacks for RoleState {
             VerifyRequest::UnitCapabilities {
                 capabilities,
                 outputs,
-            } => handle_unit_capabilities(self, &capabilities, &outputs),
+                created_outputs,
+            } => check_caps(self, &capabilities, &outputs, &created_outputs),
+            VerifyRequest::PreclassifyUnwind => handle_preclassify_unwind(self),
         }
     }
 
@@ -214,6 +232,7 @@ impl RoleCallbacks for RoleState {
         let Ok(packet) = ReportMissRequest::decode_bytes(request) else {
             return CallbackOutcome::Error;
         };
+        self.aborted_outputs = decode_paths(&packet.created_outputs);
         let capability = parse_capability_or_unknown(&packet.capability);
         let sources = packet
             .sources
@@ -256,6 +275,28 @@ impl RoleCallbacks for RoleState {
     }
 }
 
+fn authority_has_grant(authority: &AuthorityView, capability: &Capability) -> bool {
+    match authority {
+        AuthorityView::Candidate(views) => views.iter().any(|view| view.capability() == capability),
+        AuthorityView::Grants(grants) => grants.iter().any(|item| item.capability() == capability),
+    }
+}
+
+fn handle_preclassify_unwind(state: &mut RoleState) -> CallbackOutcome {
+    if authority_has_grant(&state.authority, &generate_named_capability("unwind")) {
+        return CallbackOutcome::Ok(VerifyReply::CapabilitiesAccepted.encode_bytes());
+    }
+    state.effective_lane = Some(1);
+    CallbackOutcome::Refuse(Vec::new())
+}
+
+fn decode_paths(encoded: &[Vec<u8>]) -> Vec<PathBuf> {
+    encoded
+        .iter()
+        .filter_map(|raw| HOST_PATH_CODEC.decode_path(raw))
+        .collect()
+}
+
 fn handle_verify_instance(
     state: &mut RoleState,
     body: instance::body::Body,
@@ -289,15 +330,14 @@ fn handle_verify_instance(
     CallbackOutcome::Ok(reply.encode_bytes())
 }
 
-fn handle_unit_capabilities(
+fn check_caps(
     state: &mut RoleState,
     capabilities: &[String],
     outputs: &[Vec<u8>],
+    created_outputs: &[Vec<u8>],
 ) -> CallbackOutcome {
-    state.expected_outputs = outputs
-        .iter()
-        .filter_map(|raw| HOST_PATH_CODEC.decode_path(raw))
-        .collect();
+    state.expected_outputs = decode_paths(outputs);
+    state.aborted_outputs = decode_paths(created_outputs);
     for text in capabilities {
         let cap = parse_capability_or_unknown(text);
         if let Err(missed) = state.check_grant(&cap) {

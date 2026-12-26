@@ -6,10 +6,13 @@ use std::fs::{self, File};
 use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::os::fd::AsRawFd as _;
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::abi::{CallbackOutcome, CallbackTable, Reply, RoleCallbacks};
 pub use super::adapter_io::{AdapterDamageKind, LoadError};
 use super::adapter_io::{digest_of, driver_library, open_adapter, read_file, write_replacement};
+
+static STDERR_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// The entry context of the adapter.
 #[repr(C)]
@@ -230,20 +233,36 @@ fn invoke_capturing_stderr(
     (code, captured)
 }
 
-fn redirect_stderr() -> Option<(File, c_int)> {
-    let root = platform::fs::temporary_root().ok()?;
-    let path = root.join(format!(
-        ".crab-stderr-{}.tmp",
-        platform::process::current_process_id()
-    ));
+fn try_open_private_temp(path: &Path) -> Option<File> {
     let file = File::options()
-        .create(true)
-        .truncate(true)
         .read(true)
         .write(true)
-        .open(&path)
+        .create_new(true)
+        .open(path)
         .ok()?;
-    let _ = fs::remove_file(&path);
+    // SAFETY: `file` is an open owned file descriptor; tightening its mode to 0600 has no aliasing risk.
+    unsafe {
+        libc::fchmod(file.as_raw_fd(), 0o600);
+    }
+    let _ = fs::remove_file(path);
+    Some(file)
+}
+
+fn create_private_temp_file(root: &Path) -> Option<File> {
+    let pid = platform::process::current_process_id();
+    for _ in 0..64 {
+        let seq = STDERR_NONCE.fetch_add(1, Ordering::Relaxed);
+        let path = root.join(format!(".crab-stderr-{pid}-{seq}.tmp"));
+        if let Some(file) = try_open_private_temp(&path) {
+            return Some(file);
+        }
+    }
+    None
+}
+
+fn redirect_stderr() -> Option<(File, c_int)> {
+    let root = platform::fs::temporary_root().ok()?;
+    let file = create_private_temp_file(&root)?;
     // SAFETY: duplicating STDERR_FILENO returns a new descriptor or -1 on error.
     let saved = unsafe { libc::dup(libc::STDERR_FILENO) };
     if saved < 0 {

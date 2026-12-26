@@ -70,19 +70,19 @@ pub fn finish(
 ) -> u8 {
     match state.take_failure() {
         Some(FailureKind::Miss(miss)) => {
-            cleanup_expected_outputs(state.expected_outputs());
+            cleanup_aborted_outputs(state.aborted_outputs());
             handle_miss(ctx, &miss)
         }
         Some(FailureKind::Crash { capability, grants }) => {
-            cleanup_expected_outputs(state.expected_outputs());
+            cleanup_aborted_outputs(state.aborted_outputs());
             handle_crash(ctx, state.unit_key(), &capability, &grants)
         }
         Some(FailureKind::StoreWriteFailed(path)) => {
-            cleanup_expected_outputs(state.expected_outputs());
+            cleanup_aborted_outputs(state.aborted_outputs());
             handle_store_write_failed(ctx.report_fd, state.unit_key(), &path)
         }
         Some(FailureKind::VerifyFailed) => {
-            cleanup_expected_outputs(state.expected_outputs());
+            cleanup_aborted_outputs(state.aborted_outputs());
             handle_verify_failed(ctx.report_fd, state.unit_key())
         }
         None => handle_normal_completion(ctx, state, exit_code, captured_stderr),
@@ -194,8 +194,9 @@ fn handle_normal_completion(
     let status = u8::try_from(exit_code).unwrap_or(101);
     if status == 0 && ctx.report_fd >= 0 {
         let used = state.sorted_used_grants();
+        let eff_lane = state.effective_lane(ctx.lane);
         let Some(line) =
-            format_done_line(ctx.lane, state.unit_key(), &used, state.expected_outputs())
+            format_done_line(eff_lane, state.unit_key(), &used, state.expected_outputs())
         else {
             return 101;
         };
@@ -237,7 +238,7 @@ fn spawn_restart_child(args: &[OsString], capability: &Capability) -> u8 {
     }
 }
 
-fn cleanup_expected_outputs(paths: &[PathBuf]) {
+fn cleanup_aborted_outputs(paths: &[PathBuf]) {
     for path in paths {
         let _ = fs::remove_file(path);
     }

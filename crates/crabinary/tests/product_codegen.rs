@@ -22,12 +22,45 @@ const CORE_CANDIDATE: &str = concat!(
     "\"lane\":\"ProductCode\"}\n",
 );
 
+const REFERENCE_CORE_CANDIDATE: &str = concat!(
+    "{\"capabilities\":[\"generate.core\"],",
+    "\"capability\":\"generate.core\",",
+    "\"front\":\"ReferenceFront\",",
+    "\"lane\":\"ReferenceCode\"}\n",
+);
+
 const EXECUTABLE_SOURCE: &[u8] = concat!(
     "#![no_main]\n",
     "#[inline(never)]\n",
     "fn twice(value: i32) -> i32 { value.wrapping_mul(2) }\n",
     "#[unsafe(no_mangle)]\n",
     "pub extern \"C\" fn main() -> i32 { twice(21) }\n",
+)
+.as_bytes();
+
+const TARGET_FEATURE_SOURCE: &[u8] = concat!(
+    "#![no_main]\n",
+    "#[unsafe(no_mangle)]\n",
+    "pub extern \"C\" fn main() -> i32 {\n",
+    "    if cfg!(target_feature = \"avx2\") { 42 } else { 7 }\n",
+    "}\n",
+)
+.as_bytes();
+
+const PROC_MACRO_SOURCE: &[u8] = concat!(
+    "extern crate proc_macro;\n",
+    "use proc_macro::TokenStream;\n",
+    "use std::fs::OpenOptions;\n",
+    "use std::io::Write;\n",
+    "#[proc_macro]\n",
+    "pub fn count_expand(_input: TokenStream) -> TokenStream {\n",
+    "    if let Ok(path) = std::env::var(\"CRAB_TEST_MACRO_LOG\") {\n",
+    "        if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(path) {\n",
+    "            let _ = writeln!(f, \"expanded\");\n",
+    "        }\n",
+    "    }\n",
+    "    \"pub fn value() -> u32 { 42 }\".parse().unwrap()\n",
+    "}\n",
 )
 .as_bytes();
 
@@ -97,6 +130,7 @@ fn compile_forced_bin(
     store: &Path,
     src: &Path,
     lane: &str,
+    extra_args: &[&str],
     candidate: Option<&[u8]>,
 ) -> io::Result<(PathBuf, Vec<PathBuf>)> {
     fs::create_dir_all(work_dir)?;
@@ -112,6 +146,7 @@ fn compile_forced_bin(
         "-C",
         "panic=abort",
     ])
+    .args(extra_args)
     .arg("-o")
     .arg(&bin)
     .arg(src)
@@ -136,14 +171,45 @@ fn check_forced_product_executable_runs_and_distinguishes_elf_comments() -> io::
         &store,
         &src,
         "ProductCode",
+        &[],
         Some(CORE_CANDIDATE.as_bytes()),
     )?;
-    let run_status = Command::new(&prod_bin).status()?;
-    assert_eq!(run_status.code(), Some(42));
+    assert_eq!(Command::new(&prod_bin).status()?.code(), Some(42));
     assert!(!has_rustc_comment(&prod_objs)?);
 
-    let (_, ref_objs) = compile_forced_bin(&root.join("ref"), &store, &src, "ReferenceCode", None)?;
+    let (_, ref_objs) = compile_forced_bin(
+        &root.join("ref"),
+        &store,
+        &src,
+        "ReferenceCode",
+        &[],
+        Some(REFERENCE_CORE_CANDIDATE.as_bytes()),
+    )?;
     assert!(has_rustc_comment(&ref_objs)?);
+
+    let mut unauth_ref = base_command(&root, &store);
+    unauth_ref
+        .args([
+            "--crate-name",
+            "app",
+            "--crate-type",
+            "bin",
+            "--edition",
+            "2024",
+            "-C",
+            "panic=abort",
+        ])
+        .arg("-o")
+        .arg(root.join("unauth"))
+        .arg(&src)
+        .env("CRABINARY_FORCE_LANE", "ReferenceCode");
+    let unauth_out = run_with_input(&mut unauth_ref, None)?;
+    assert_eq!(unauth_out.status.code(), Some(101), "{unauth_out:?}");
+    let stderr = String::from_utf8_lossy(&unauth_out.stderr);
+    assert!(
+        stderr.starts_with("{\"miss\":{\"capability\":\"generate.core\","),
+        "{stderr}"
+    );
     Ok(())
 }
 
@@ -154,6 +220,7 @@ fn check_forced_capability_miss_emits_canonical_json_and_removes_outputs() -> io
     let out_rlib = root.join("libsample.rlib");
     let out_dep = root.join("libsample.d");
     fs::write(&src, b"pub fn answer() -> u32 { 42 }\n")?;
+    fs::write(&out_rlib, b"previous-good-rlib")?;
 
     let mut cmd = base_command(&root, &store);
     cmd.args([
@@ -179,7 +246,7 @@ fn check_forced_capability_miss_emits_canonical_json_and_removes_outputs() -> io
         stderr.starts_with("{\"miss\":{\"capability\":\"generate.unwind\","),
         "{stderr}"
     );
-    assert!(!out_rlib.exists());
+    assert_eq!(fs::read(&out_rlib)?, b"previous-good-rlib");
     assert!(!out_dep.exists());
     Ok(())
 }
@@ -199,6 +266,8 @@ fn check_unforced_miss_records_restart_entry_and_completes_on_reference_lane() -
         "rlib",
         "--edition",
         "2024",
+        "-C",
+        "panic=abort",
     ])
     .arg("-o")
     .arg(&out_rlib)
@@ -215,6 +284,82 @@ fn check_unforced_miss_records_restart_entry_and_completes_on_reference_lane() -
     Ok(())
 }
 
+fn check_target_features_agree_across_product_and_reference_lanes() -> io::Result<()> {
+    let root = temp_dir("product-target-features")?;
+    let store = root.join("store");
+    let src = root.join("main.rs");
+    fs::write(&src, TARGET_FEATURE_SOURCE)?;
+    let flags = ["-C", "target-feature=+avx2"];
+    let (prod_bin, _) = compile_forced_bin(
+        &root.join("prod"),
+        &store,
+        &src,
+        "ProductCode",
+        &flags,
+        Some(CORE_CANDIDATE.as_bytes()),
+    )?;
+    let (ref_bin, _) = compile_forced_bin(
+        &root.join("ref"),
+        &store,
+        &src,
+        "ReferenceCode",
+        &flags,
+        Some(REFERENCE_CORE_CANDIDATE.as_bytes()),
+    )?;
+    assert_eq!(Command::new(&prod_bin).status()?.code(), Some(42));
+    assert_eq!(Command::new(&ref_bin).status()?.code(), Some(42));
+    Ok(())
+}
+
+fn check_unforced_unwind_preselects_reference_without_repeating_proc_macro() -> io::Result<()> {
+    let root = temp_dir("product-unwind-proc-macro")?;
+    let store = root.join("store");
+    let macro_src = root.join("pm.rs");
+    let macro_so = root.join("libpm.so");
+    fs::write(&macro_src, PROC_MACRO_SOURCE)?;
+    let mut pm_cmd = base_command(&root, &store);
+    pm_cmd
+        .args([
+            "--crate-name",
+            "pm",
+            "--crate-type",
+            "proc-macro",
+            "--edition",
+            "2024",
+        ])
+        .arg("-o")
+        .arg(&macro_so)
+        .arg(&macro_src);
+    let pm_out = run_with_input(&mut pm_cmd, None)?;
+    assert_eq!(pm_out.status.code(), Some(0), "{pm_out:?}");
+
+    let user_src = root.join("user.rs");
+    let user_rlib = root.join("libuser.rlib");
+    let log_file = root.join("macro.log");
+    fs::write(&user_src, b"extern crate pm;\npm::count_expand!();\n")?;
+    let mut user_cmd = base_command(&root, &store);
+    user_cmd
+        .args([
+            "--crate-name",
+            "user",
+            "--crate-type",
+            "rlib",
+            "--edition",
+            "2024",
+            "--extern",
+        ])
+        .arg(format!("pm={}", macro_so.display()))
+        .arg("-o")
+        .arg(&user_rlib)
+        .arg(&user_src)
+        .env("CRAB_TEST_MACRO_LOG", &log_file);
+    let user_out = run_with_input(&mut user_cmd, None)?;
+    assert_eq!(user_out.status.code(), Some(0), "{user_out:?}");
+    let lines = fs::read_to_string(&log_file)?;
+    assert_eq!(lines.lines().count(), 1, "{lines}");
+    Ok(())
+}
+
 #[test]
 fn forced_product_executable_runs_and_distinguishes_elf_comments() -> io::Result<()> {
     check_forced_product_executable_runs_and_distinguishes_elf_comments()
@@ -228,4 +373,14 @@ fn forced_capability_miss_emits_canonical_json_and_removes_outputs() -> io::Resu
 #[test]
 fn unforced_miss_records_restart_entry_and_completes_on_reference_lane() -> io::Result<()> {
     check_unforced_miss_records_restart_entry_and_completes_on_reference_lane()
+}
+
+#[test]
+fn target_features_agree_across_product_and_reference_lanes() -> io::Result<()> {
+    check_target_features_agree_across_product_and_reference_lanes()
+}
+
+#[test]
+fn unforced_unwind_preselects_reference_without_repeating_proc_macro() -> io::Result<()> {
+    check_unforced_unwind_preselects_reference_without_repeating_proc_macro()
 }
