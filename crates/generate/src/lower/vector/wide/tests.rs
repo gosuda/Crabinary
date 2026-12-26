@@ -19,6 +19,8 @@ use super::super::Lanewise;
 use super::{Lowered, Lowerer, Registers, Wide, read_lane, reinterpret, unsupported, write_lane};
 use crate::abi::{CallSignature, Passing};
 
+mod bytes;
+
 const SYMBOL: &str = "gen_narrow";
 
 /// One generated `extern "C"` function over `u64` and the host that checks it.

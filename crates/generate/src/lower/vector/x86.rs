@@ -1,18 +1,22 @@
-//! x86 intrinsics: `pause` and the SSSE3 byte shuffle.
+//! x86 intrinsics: `pause`, the SSSE3 byte shuffle and the SSE2 unsigned pack.
 
-use cranelift_codegen::ir::{ConstantData, InstBuilder, types};
+use cranelift_codegen::ir::{InstBuilder, Value, types};
 use instance::layout::{Repr, Scalar};
 use instance::mir::Operand;
 
 use super::super::intrinsic::{Handler, Intrinsic};
 use super::super::memory::Val;
 use super::shuffle::shuffle_mask;
+use super::wide::{permute_bytes, read_lane, write_lane};
 use super::{Lowered, Lowerer, ensure, register_type, unsupported};
 
 pub(crate) const HANDLERS: &[(&str, Handler)] = &[
     ("llvm.x86.sse2.pause", |_, _| Ok(Val::None)),
     ("llvm.x86.ssse3.pshuf.b.128", |lowerer, call| {
         lowerer.pshufb(call)
+    }),
+    ("llvm.x86.sse2.packuswb.128", |lowerer, call| {
+        lowerer.packuswb(call)
     }),
 ];
 
@@ -24,16 +28,10 @@ impl Lowerer<'_> {
         let bytes = self.pshuf_control_bytes(operand)?;
         let indices = pshuf_indices(&bytes);
         let mask = shuffle_mask(&indices, 1, 16);
-        let immediate = self
-            .builder
-            .func
-            .dfg
-            .immediates
-            .push(ConstantData::from(mask.to_le_bytes().as_ref()));
         let zero_lane = self.iconst(types::I8, 0);
         let zero = self.builder.ins().splat(types::I8X16, zero_lane);
         let data = self.retype(data, types::I8X16);
-        let shuffled = self.builder.ins().shuffle(data, zero, immediate);
+        let shuffled = permute_bytes(&mut self.builder, [data, zero], mask)?;
         let dest = register_type(self.layout(call.dest)?)?;
         ensure(dest.bits() == 128)?;
         Ok(Val::Scalar(self.retype(shuffled, dest)))
@@ -53,6 +51,38 @@ impl Lowerer<'_> {
             return Err(unsupported());
         };
         self.shuffle_index_bytes(constant, 16)
+    }
+
+    fn packuswb(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
+        let mut words = [
+            self.vector_argument(call, 0)?,
+            self.vector_argument(call, 1)?,
+        ];
+        for word in &mut words {
+            ensure(self.type_of(*word).bits() == 128)?;
+            *word = self.retype(*word, types::I16X8);
+        }
+        let packed = self.pack_unsigned(words)?;
+        let dest = register_type(self.layout(call.dest)?)?;
+        ensure(dest.bits() == 128)?;
+        Ok(Val::Scalar(self.retype(packed, dest)))
+    }
+
+    /// The lanes of two `i16x8` values, the first value's first, each as a byte
+    /// saturated to `0..=255`.
+    pub(super) fn pack_unsigned(&mut self, words: [Value; 2]) -> Lowered<Value> {
+        let zero_lane = self.iconst(types::I8, 0);
+        let zero = self.builder.ins().splat(types::I8X16, zero_lane);
+        let lowest = self.iconst(types::I16, 0);
+        let highest = self.iconst(types::I16, 255);
+        (0u8..16).try_fold(zero, |packed, to| {
+            let word = words[usize::from(to / 8)];
+            let lane = read_lane(&mut self.builder, word, to % 8)?;
+            let lane = self.builder.ins().smax(lane, lowest);
+            let lane = self.builder.ins().smin(lane, highest);
+            let byte = self.builder.ins().ireduce(types::I8, lane);
+            write_lane(&mut self.builder, packed, byte, to)
+        })
     }
 }
 

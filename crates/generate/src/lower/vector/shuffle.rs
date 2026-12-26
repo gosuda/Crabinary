@@ -1,13 +1,13 @@
 //! Lane shuffle construction.
 
-use cranelift_codegen::ir::{ConstantData, InstBuilder, Type, Value, types};
+use cranelift_codegen::ir::{Type, Value, types};
 use instance::constant::{Allocation, ConstScalar, ConstValue, Constant, Relocation};
 use instance::layout::{Repr, Scalar};
 use instance::mir::Operand;
 
 use super::super::intrinsic::Intrinsic;
 use super::super::memory::Val;
-use super::wide::Shape;
+use super::wide::{Shape, permute_bytes};
 use super::{
     Lowered, Lowerer, MAX_REGISTERS, ensure, first_register, register_type, unsupported,
     vector_value,
@@ -87,21 +87,10 @@ impl Lowerer<'_> {
         dest: Type,
     ) -> Lowered<Value> {
         let width = dest.lane_type().bits() / 8;
-        let shuffled = chained_shuffle(inputs, indices, width, |pair, mask| {
-            self.shuffle_pair(pair, mask)
-        });
+        let shuffled = chained_shuffle(inputs, indices, width, |(left, right), mask| {
+            permute_bytes(&mut self.builder, [left, right], mask)
+        })?;
         self.shuffle_result(shuffled, dest)
-    }
-
-    fn shuffle_pair(&mut self, (left, right): (Value, Value), mask: u128) -> Value {
-        let bytes = mask.to_le_bytes();
-        let immediate = self
-            .builder
-            .func
-            .dfg
-            .immediates
-            .push(ConstantData::from(bytes.as_ref()));
-        self.builder.ins().shuffle(left, right, immediate)
     }
 
     fn shuffle_result(&mut self, shuffled: Value, dest: Type) -> Lowered<Value> {
@@ -171,8 +160,8 @@ fn chained_shuffle<T: Copy>(
     inputs: &[T],
     indices: &[u32],
     width: u32,
-    mut shuffle: impl FnMut((T, T), u128) -> T,
-) -> T {
+    mut shuffle: impl FnMut((T, T), u128) -> Lowered<T>,
+) -> Lowered<T> {
     let source_lanes = 16 / width;
     let selected = relocated(
         indices,
@@ -181,7 +170,7 @@ fn chained_shuffle<T: Copy>(
         },
     );
     let mask = shuffle_mask(&selected[..indices.len()], width, source_lanes);
-    let mut shuffled = shuffle((inputs[0], inputs[1]), mask);
+    let mut shuffled = shuffle((inputs[0], inputs[1]), mask)?;
     for (position, &input) in (0u32..).zip(inputs).skip(2) {
         if indices.iter().all(|index| index / source_lanes != position) {
             continue;
@@ -190,9 +179,9 @@ fn chained_shuffle<T: Copy>(
             chained_lane(lane, index, position, source_lanes)
         });
         let mask = shuffle_mask(&selected[..indices.len()], width, source_lanes);
-        shuffled = shuffle((shuffled, input), mask);
+        shuffled = shuffle((shuffled, input), mask)?;
     }
-    shuffled
+    Ok(shuffled)
 }
 
 /// Where a further shuffle takes `lane` from: the new input, at `position`
@@ -358,7 +347,11 @@ mod tests {
     fn check_chain(indices: &[u32], width: u32) {
         let bytes: Vec<u8> = (0..128).collect();
         let (inputs, _) = bytes.as_chunks::<16>();
-        let register = chained_shuffle(inputs, indices, width, shuffle_bytes);
+        let Ok(register) = chained_shuffle(inputs, indices, width, |pair, mask| {
+            Ok(shuffle_bytes(pair, mask))
+        }) else {
+            unreachable!("shuffle_bytes always succeeds");
+        };
         let width = width as usize;
         for (lane, &index) in register.chunks(width).zip(indices) {
             let start = index as usize * width;

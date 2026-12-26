@@ -1,6 +1,6 @@
 //! Vectors held in one register or in the two to four 128-bit registers of a wide vector.
 
-use cranelift_codegen::ir::{Endianness, InstBuilder, MemFlagsData, Type, Value};
+use cranelift_codegen::ir::{Endianness, InstBuilder, MemFlagsData, Type, Value, types};
 use cranelift_frontend::FunctionBuilder;
 
 use super::super::intrinsic::Intrinsic;
@@ -114,6 +114,27 @@ pub(super) fn write_lane(
     let placed = builder.ins().ishl_imm_u(extended, bits.offset);
     let merged = builder.ins().bor(cleared, placed);
     Ok(reinterpret(builder, merged, ty))
+}
+
+/// What `shuffle` of two `i8x16` values by `mask` gives: byte `i` of the result
+/// is the byte that mask byte `i` names, counted through `left` and then
+/// `right`, so below 32. Moved lane by lane: without SSSE3, which the baseline
+/// target lacks, Cranelift lowers a general `shuffle` to a libcall that no
+/// object here provides.
+pub(super) fn permute_bytes(
+    builder: &mut FunctionBuilder<'_>,
+    [left, right]: [Value; 2],
+    mask: u128,
+) -> Lowered<Value> {
+    let zero_lane = builder.ins().iconst(types::I8, 0);
+    let zero = builder.ins().splat(types::I8X16, zero_lane);
+    (0u8..)
+        .zip(mask.to_le_bytes())
+        .try_fold(zero, |moved, (to, from)| {
+            let source = if from < 16 { left } else { right };
+            let byte = read_lane(builder, source, from % 16)?;
+            write_lane(builder, moved, byte, to)
+        })
 }
 
 impl Lowerer<'_> {
