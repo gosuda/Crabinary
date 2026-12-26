@@ -231,7 +231,7 @@ fn cast_non_sysv_boundary(
 
 fn record_wide_spill(state: &mut ArgumentRegisterState, physical_remaining: u32) {
     if state.integer_abi.windows_fastcall() {
-        state.windows_wide_spill_padding = physical_remaining;
+        state.windows_wide_spill_padding = state.windows_wide_spill_padding.max(physical_remaining);
     }
     state.integer_slots = state.integer_capacity;
 }
