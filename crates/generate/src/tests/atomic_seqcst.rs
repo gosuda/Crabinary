@@ -271,7 +271,15 @@ fn check_aarch64_seqcst_load_store_match_pinned_oracle() {
 }
 
 fn check_non_seqcst_and_i128_are_typed_refusals() {
-    for const_args in [vec![0, 0], vec![4, 1]] {
+    for const_args in [
+        vec![0, 0],
+        vec![1, 0],
+        vec![2, 0],
+        vec![3, 0],
+        vec![4, 1],
+        vec![4],
+        vec![4, 0, 0],
+    ] {
         assert_eq!(
             record_with_consts(false, X86_64_LINUX, U64, const_args)
                 .expect_err("a non-exact atomic load ordering or volatility is refused")
