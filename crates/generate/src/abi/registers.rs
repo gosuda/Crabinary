@@ -96,11 +96,11 @@ fn consumes_integer_before_forced_cast(passing: Passing, state: &ArgumentRegiste
         return false;
     }
     match passing {
-        Passing::Ignore => false,
         Passing::One(ty) => ty != types::I128 && ty.is_int(),
         Passing::Pair(first, second) => first.is_int() || second.is_int(),
         Passing::Cast(plan) => plan.pieces().any(|piece| piece.ty.is_int()),
         Passing::Indirect { .. } => true,
+        Passing::Ignore | Passing::StackArgument { .. } => false,
     }
 }
 
@@ -115,7 +115,6 @@ pub(super) fn wide_integer_boundary(passing: Passing, state: &mut ArgumentRegist
     let capacity = state.integer_capacity;
     let float_capacity = state.float_capacity;
     match passing {
-        Passing::Ignore => false,
         Passing::One(types::I128) => {
             account_wide_integer(state);
             false
@@ -149,6 +148,7 @@ pub(super) fn wide_integer_boundary(passing: Passing, state: &mut ArgumentRegist
         Passing::Indirect { .. } => {
             account_narrow_integer(types::I64, slots, capacity, narrow_spilled)
         }
+        Passing::Ignore | Passing::StackArgument { .. } => false,
     }
 }
 
