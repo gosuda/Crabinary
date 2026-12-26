@@ -24,7 +24,7 @@ use super::{
 use crate::{CodeRecord, generate};
 
 const TWO_WORDS: LayoutId = LayoutId(0);
-const U64: LayoutId = LayoutId(1);
+pub(super) const U64: LayoutId = LayoutId(1);
 const U32: LayoutId = LayoutId(2);
 const X86_64_MACOS: &str = "x86_64-apple-darwin";
 const AARCH64_MACOS: &str = "aarch64-apple-darwin";
@@ -51,7 +51,7 @@ fn single(size: u64, align: u64, repr: Repr, fields: Fields) -> Layout {
     }
 }
 
-fn cast_layouts() -> LayoutTable {
+pub(super) fn cast_layouts() -> LayoutTable {
     let two_words = single(
         16,
         8,
@@ -124,14 +124,14 @@ fn cast_mode(rest_size: u64) -> PassMode {
     }
 }
 
-fn cast_arg(rest_size: u64) -> ArgAbi {
+pub(super) fn cast_arg(rest_size: u64) -> ArgAbi {
     ArgAbi {
         layout: TWO_WORDS,
         mode: cast_mode(rest_size),
     }
 }
 
-fn cast_abi(rest_size: u64) -> AbiRecord {
+pub(super) fn cast_abi(rest_size: u64) -> AbiRecord {
     AbiRecord {
         convention: Convention::Rust,
         args: vec![cast_arg(rest_size)],
