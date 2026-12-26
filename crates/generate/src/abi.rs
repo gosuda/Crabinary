@@ -68,12 +68,12 @@ pub(crate) fn lower(
         signature.returns.extend(returns);
     }
     let (integer_capacity, float_capacity) = argument_capacities(triple);
-    let mut register_state = ArgumentRegisterState {
+    let mut register_state = registers::ArgumentRegisterState {
         integer_slots: u32::from(indirect_return && sysv_x86_64),
         float_slots: 0,
         integer_capacity,
         float_capacity,
-        sysv_x86_64,
+        integer_abi: integer_register_abi(triple, conv),
         spilled_wide_boundary: false,
     };
     let args = lower_arguments(record, layouts, &mut signature, &mut register_state)?;
@@ -82,6 +82,20 @@ pub(crate) fn lower(
         args,
         ret,
     })
+}
+
+fn integer_register_abi(triple: &Triple, conv: CallConv) -> registers::IntegerRegisterAbi {
+    if triple.architecture == Architecture::X86_64 && conv == CallConv::SystemV {
+        return registers::IntegerRegisterAbi::X86_64SysV;
+    }
+    if !matches!(triple.architecture, Architecture::Aarch64(_)) {
+        return registers::IntegerRegisterAbi::Other;
+    }
+    if conv == CallConv::AppleAarch64 {
+        registers::IntegerRegisterAbi::Aarch64Unaligned
+    } else {
+        registers::IntegerRegisterAbi::Aarch64Aligned
+    }
 }
 
 fn argument_capacities(triple: &Triple) -> (u32, u32) {
@@ -97,33 +111,18 @@ fn argument_capacities(triple: &Triple) -> (u32, u32) {
     )
 }
 
-struct ArgumentRegisterState {
-    integer_slots: u32,
-    float_slots: u32,
-    integer_capacity: u32,
-    float_capacity: u32,
-    sysv_x86_64: bool,
-    spilled_wide_boundary: bool,
-}
-
 fn lower_arguments(
     record: &AbiRecord,
     layouts: &LayoutTable,
     signature: &mut Signature,
-    state: &mut ArgumentRegisterState,
+    state: &mut registers::ArgumentRegisterState,
 ) -> Lowered<Vec<Passing>> {
     let mut args = Vec::with_capacity(record.args.len());
     for arg in &record.args {
-        let (passing, params) = register(arg, layouts, RegisterRole::Argument)?;
-        if registers::wide_integer_boundary(
-            passing,
-            &mut state.integer_slots,
-            &mut state.float_slots,
-            state.integer_capacity,
-            state.float_capacity,
-            state.sysv_x86_64,
-            &mut state.spilled_wide_boundary,
-        ) {
+        let (mut passing, mut params) = register(arg, layouts, RegisterRole::Argument)?;
+        let forced_stack =
+            registers::force_uniform_word_cast_stack(&mut passing, &mut params, state);
+        if !forced_stack && registers::wide_integer_boundary(passing, state) {
             return Err(unsupported());
         }
         signature.params.extend(params);

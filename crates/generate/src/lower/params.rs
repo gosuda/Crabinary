@@ -54,6 +54,11 @@ fn define_cast_param(
     index: usize,
     plan: crate::abi::CastPlan,
 ) -> Lowered<()> {
+    let padding = usize::try_from(plan.register_padding()).map_err(|_| unsupported())?;
+    let padding_values = params.by_ref().take(padding).count();
+    if padding_values != padding {
+        return Err(unsupported());
+    }
     let values: Vec<Value> = params.by_ref().take(plan.piece_count()).collect();
     let local = u32::try_from(index + 1).map_err(|_| unsupported())?;
     let target = Place {
