@@ -10,9 +10,21 @@ use super::indirect_memory_arguments::{
     BIG, U64, assign, compile, direct_u64, first_element, indirect, text_section,
 };
 use super::{AARCH64_LINUX, X86_64_LINUX, block, place};
+
+const X86_64_WINDOWS: &str = "x86_64-pc-windows-msvc";
+const AARCH64_MACOS: &str = "aarch64-apple-darwin";
+const AARCH64_WINDOWS: &str = "aarch64-pc-windows-msvc";
+const OBJECT_TRIPLES: [&str; 5] = [
+    X86_64_LINUX,
+    X86_64_WINDOWS,
+    AARCH64_LINUX,
+    AARCH64_MACOS,
+    AARCH64_WINDOWS,
+];
 use instance::body::Code;
 
 mod abi;
+mod machine;
 
 fn indirect_memory_return_callee_instance() -> (Code, Vec<Constant>, Vec<AbiRecord>) {
     let abi = AbiRecord {
@@ -88,20 +100,42 @@ fn indirect_memory_return_call_instance() -> (Code, Vec<Constant>, Vec<AbiRecord
 }
 
 fn check_indirect_memory_return_callee_lowers() {
-    for triple in [X86_64_LINUX, AARCH64_LINUX] {
+    for triple in OBJECT_TRIPLES {
         let (code, constants, abis) = indirect_memory_return_callee_instance();
         let record = compile(triple, code, constants, abis, Vec::new())
             .expect("a pointer-indirect memory return callee lowers");
-        assert_ne!(text_section(&record).len(), 0);
+        let text = text_section(&record);
+        assert_ne!(text.len(), 0);
+        if triple == X86_64_LINUX {
+            assert!(machine::x86_callee_uses_hidden_return_memory(&text, false));
+        } else if triple == X86_64_WINDOWS {
+            assert!(machine::x86_callee_uses_hidden_return_memory(&text, true));
+        } else {
+            assert!(machine::aarch64_callee_uses_hidden_return_memory(&text));
+        }
     }
 }
 
 fn check_indirect_memory_return_call_lowers() {
-    for triple in [X86_64_LINUX, AARCH64_LINUX] {
+    for triple in OBJECT_TRIPLES {
         let (code, constants, abis, symbols) = indirect_memory_return_call_instance();
         let record = compile(triple, code, constants, abis, symbols)
             .expect("a pointer-indirect memory return call lowers");
-        assert_ne!(text_section(&record).len(), 0);
+        let text = text_section(&record);
+        assert_ne!(text.len(), 0);
+        if triple == X86_64_LINUX {
+            assert!(machine::x86_call_passes_destination_and_reads_memory(
+                &text, false
+            ));
+        } else if triple == X86_64_WINDOWS {
+            assert!(machine::x86_call_passes_destination_and_reads_memory(
+                &text, true
+            ));
+        } else {
+            assert!(machine::aarch64_call_passes_destination_and_reads_memory(
+                &text
+            ));
+        }
     }
 }
 
