@@ -7,7 +7,9 @@ use instance::body::{
     Body, BodyKind, Code, Linkage, Symbol, SymbolId, SymbolKind, TargetDescriptor, Visibility,
 };
 use instance::constant::{ConstId, ConstScalar, ConstValue, Constant};
-use instance::mir::{BlockId, Operand, Rvalue, Statement, StatementKind};
+use instance::mir::{
+    BinaryOp, BlockId, LocalId, Operand, Place, Projection, ProjectionKind, Rvalue,
+};
 use instance::record::RawInstance;
 use instance::terminator::{Callee, TerminatorKind, UnwindAction};
 use instance::verify::verify;
@@ -17,7 +19,8 @@ use receipt::digest::Digest;
 use receipt::keys::Pin;
 
 use super::cast_abi::{U64, cast_arg, cast_layouts};
-use super::{AARCH64_LINUX, LOC, block, cpu_for_triple, object_bytes, options, place};
+use super::indirect_memory_arguments::assign;
+use super::{AARCH64_LINUX, block, cpu_for_triple, object_bytes, options, place};
 use crate::abi::Passing;
 use crate::{CodeRecord, generate};
 
@@ -84,13 +87,9 @@ fn pressure_caller_code(scalar_count: usize) -> Code {
         unwind: UnwindAction::Unreachable,
     });
     let mut return_block = block(TerminatorKind::Return);
-    return_block.statements.push(Statement {
-        loc: LOC,
-        kind: StatementKind::Assign {
-            place: place(0),
-            value: Rvalue::Use(Operand::Copy(place(2))),
-        },
-    });
+    return_block
+        .statements
+        .push(assign(place(0), Rvalue::Use(Operand::Copy(place(2)))));
     Code {
         abi: AbiId(0),
         locals: vec![U64, TWO_WORDS, U64],
@@ -99,16 +98,38 @@ fn pressure_caller_code(scalar_count: usize) -> Code {
     }
 }
 
+fn cast_field(local: u32, index: u32) -> Operand {
+    Operand::Copy(Place {
+        local: LocalId(local),
+        projection: vec![Projection {
+            kind: ProjectionKind::Field(index),
+            layout: U64,
+        }],
+    })
+}
+
 fn pressure_callee_code(scalar_count: usize) -> Code {
+    let aggregate = u32::try_from(scalar_count + 1).expect("the aggregate local fits u32");
     let trailing = u32::try_from(scalar_count + 2).expect("the trailing local fits u32");
     let mut return_block = block(TerminatorKind::Return);
-    return_block.statements.push(Statement {
-        loc: LOC,
-        kind: StatementKind::Assign {
-            place: place(0),
-            value: Rvalue::Use(Operand::Copy(place(trailing))),
-        },
-    });
+    return_block.statements.extend([
+        assign(
+            place(0),
+            Rvalue::Binary {
+                op: BinaryOp::Add,
+                left: cast_field(aggregate, 0),
+                right: cast_field(aggregate, 1),
+            },
+        ),
+        assign(
+            place(0),
+            Rvalue::Binary {
+                op: BinaryOp::Add,
+                left: Operand::Copy(place(0)),
+                right: Operand::Copy(place(trailing)),
+            },
+        ),
+    ]);
     let mut locals = vec![U64];
     locals.extend((0..scalar_count).map(|_| U64));
     locals.extend([TWO_WORDS, U64]);
@@ -275,27 +296,16 @@ fn caller_shape_matches(text: &[u8], scalar_count: usize) -> bool {
     false
 }
 
-fn note_incoming_load(incoming: &mut [bool; 32], word: u32) {
-    let Some(offset) = sp_load64(word) else {
-        return;
-    };
-    if offset < 0 || offset % 8 != 0 {
-        return;
-    }
-    let index = usize::try_from(offset / 8).expect("the slot index is positive");
-    if let Some(slot) = incoming.get_mut(index) {
-        *slot = true;
-    }
-}
-
 fn callee_shape_matches(text: &[u8]) -> bool {
-    let mut incoming = [false; 32];
-    for word in a64_words(text) {
-        note_incoming_load(&mut incoming, word);
-    }
-    incoming
-        .windows(3)
-        .any(|window| window.iter().all(|seen| *seen))
+    let words: Vec<u32> = a64_words(text).collect();
+    let fixed_frame = words.get(..3) == Some(&[0xa9bf_7bfd, 0x9100_03fd, 0xd100_43ff]);
+    let incoming: Vec<i32> = words
+        .iter()
+        .filter_map(|word| sp_load64(*word))
+        .filter(|offset| *offset >= 0)
+        .take(3)
+        .collect();
+    fixed_frame && incoming == [32, 40, 48]
 }
 
 fn check_pressure_object_case(triple: &str, callee: bool, scalar_count: usize) {
@@ -323,7 +333,6 @@ fn check_aarch64_pressure_object_shape() {
 }
 
 fn check_triple_word_pressure_is_fail_closed() {
-    let scalar = scalar_arg();
     let mut cast = cast_arg(24);
     cast.mode = PassMode::Cast {
         pad_i32: false,
@@ -340,7 +349,7 @@ fn check_triple_word_pressure_is_fail_closed() {
     };
     let mut abi = callee_abi(CALLER_SCALARS);
     abi.args[CALLER_SCALARS] = cast;
-    abi.ret = scalar;
+    abi.ret = scalar_arg();
     let mut layouts = cast_layouts();
     layouts.0[0].size = 24;
     let result = crate::abi::lower(
