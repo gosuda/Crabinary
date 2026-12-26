@@ -42,23 +42,23 @@ fn caller_abi() -> AbiRecord {
     }
 }
 
-fn callee_abi() -> AbiRecord {
+fn callee_abi(scalar_count: usize) -> AbiRecord {
     let scalar = scalar_arg();
     AbiRecord {
         convention: Convention::Rust,
-        args: (0..CALLER_SCALARS)
+        args: (0..scalar_count)
             .map(|_| scalar.clone())
             .chain([cast_arg(16), scalar.clone()])
             .collect(),
         ret: scalar_arg(),
         variadic: false,
-        fixed_count: u32::try_from(CALLER_SCALARS + 2).expect("the count fits u32"),
+        fixed_count: u32::try_from(scalar_count + 2).expect("the count fits u32"),
         can_unwind: false,
     }
 }
 
-fn pressure_caller_code() -> Code {
-    let constants = (0..CALLER_SCALARS)
+fn pressure_caller_code(scalar_count: usize) -> Code {
+    let constants = (0..scalar_count)
         .map(|index| {
             Operand::Constant(ConstId(
                 u32::try_from(index).expect("the scalar index fits u32"),
@@ -67,7 +67,7 @@ fn pressure_caller_code() -> Code {
         .chain([
             Operand::Copy(place(1)),
             Operand::Constant(ConstId(
-                u32::try_from(CALLER_SCALARS).expect("the scalar count fits u32"),
+                u32::try_from(scalar_count).expect("the scalar count fits u32"),
             )),
         ])
         .collect();
@@ -97,25 +97,29 @@ fn pressure_caller_code() -> Code {
     }
 }
 
-fn pressure_callee_code() -> Code {
+fn pressure_callee_code(scalar_count: usize) -> Code {
+    let trailing = u32::try_from(scalar_count + 2).expect("the trailing local fits u32");
     let mut return_block = block(TerminatorKind::Return);
     return_block.statements.push(Statement {
         loc: LOC,
         kind: StatementKind::Assign {
             place: place(0),
-            value: Rvalue::Use(Operand::Copy(place(9))),
+            value: Rvalue::Use(Operand::Copy(place(trailing))),
         },
     });
+    let mut locals = vec![U64];
+    locals.extend((0..scalar_count).map(|_| U64));
+    locals.extend([TWO_WORDS, U64]);
     Code {
         abi: AbiId(1),
-        locals: vec![U64, U64, U64, U64, U64, U64, U64, U64, TWO_WORDS, U64],
-        arg_count: 9,
+        locals,
+        arg_count: u32::try_from(scalar_count + 2).expect("the argument count fits u32"),
         blocks: vec![return_block],
     }
 }
 
-fn pressure_constants() -> Vec<Constant> {
-    (1..=CALLER_SCALARS as u128)
+fn pressure_constants(scalar_count: usize) -> Vec<Constant> {
+    (1..=scalar_count as u128)
         .chain([10])
         .map(|value| Constant {
             layout: U64,
@@ -124,12 +128,12 @@ fn pressure_constants() -> Vec<Constant> {
         .collect()
 }
 
-fn pressure_raw(triple: &str, callee: bool) -> RawInstance {
+fn pressure_raw(triple: &str, callee: bool, scalar_count: usize) -> RawInstance {
     let body = Body {
         kind: BodyKind::Function(if callee {
-            pressure_callee_code()
+            pressure_callee_code(scalar_count)
         } else {
-            pressure_caller_code()
+            pressure_caller_code(scalar_count)
         }),
         symbol: if callee {
             "pressurecallee".to_owned()
@@ -143,7 +147,7 @@ fn pressure_raw(triple: &str, callee: bool) -> RawInstance {
         constants: if callee {
             Vec::new()
         } else {
-            pressure_constants()
+            pressure_constants(scalar_count)
         },
         allocations: Vec::new(),
         symbols: if callee {
@@ -166,15 +170,16 @@ fn pressure_raw(triple: &str, callee: bool) -> RawInstance {
     RawInstance {
         pin: Pin::new(Digest::of(b"crab generate cast ABI pressure test")),
         body,
-        abis: AbiRecords(vec![caller_abi(), callee_abi()]),
+        abis: AbiRecords(vec![caller_abi(), callee_abi(scalar_count)]),
     }
 }
 
 fn pressure_record(
     triple: &str,
     callee: bool,
+    scalar_count: usize,
 ) -> Result<CodeRecord, receipt::capability::Capability> {
-    let raw = pressure_raw(triple, callee);
+    let raw = pressure_raw(triple, callee, scalar_count);
     let pin = raw.pin;
     let (body, abis) = verify(raw, &pin).expect("the cast pressure instance verifies");
     generate(body, abis, options())
@@ -228,13 +233,18 @@ fn is_blr(word: u32) -> bool {
     word & 0xffff_fc1f == 0xd63f_0000
 }
 
-fn caller_call_shape(immediates: &[Option<u64>; 32], outgoing: &[Option<usize>; 3]) -> bool {
-    let scalar_values = (0..7).all(|register| {
+fn caller_call_shape(
+    immediates: &[Option<u64>; 32],
+    outgoing: &[Option<usize>; 3],
+    scalar_count: usize,
+) -> bool {
+    let scalar_values = (0..scalar_count).all(|register| {
         immediates[register] == Some(u64::try_from(register).expect("small index") + 1)
     });
     let aggregate_slots = outgoing.iter().all(Option::is_some);
     let trailing_slot = outgoing[2].is_some_and(|source| immediates[source] == Some(10));
-    scalar_values && immediates[7] == Some(0) && aggregate_slots && trailing_slot
+    let padding = scalar_count != 7 || immediates[7] == Some(0);
+    scalar_values && padding && aggregate_slots && trailing_slot
 }
 
 fn note_possible_register_write(immediates: &mut [Option<u64>; 32], word: u32) {
@@ -245,12 +255,12 @@ fn note_possible_register_write(immediates: &mut [Option<u64>; 32], word: u32) {
     }
 }
 
-fn caller_shape_matches(text: &[u8]) -> bool {
+fn caller_shape_matches(text: &[u8], scalar_count: usize) -> bool {
     let mut immediates = [None; 32];
     let mut outgoing = [None; 3];
     for word in a64_words(text) {
         if is_blr(word) {
-            return caller_call_shape(&immediates, &outgoing);
+            return caller_call_shape(&immediates, &outgoing, scalar_count);
         }
         note_possible_register_write(&mut immediates, word);
         if let Some((offset, source)) = sp_store64(word)
@@ -263,40 +273,56 @@ fn caller_shape_matches(text: &[u8]) -> bool {
     false
 }
 
-fn callee_shape_matches(text: &[u8]) -> bool {
-    let mut incoming = [false; 3];
-    for word in a64_words(text) {
-        if let Some(offset) = sp_load64(word)
-            && (32..=48).contains(&offset)
-            && offset % 8 == 0
-        {
-            let index = usize::try_from((offset - 32) / 8).expect("the slot index is positive");
-            incoming[index] = true;
-        }
+fn note_incoming_load(incoming: &mut [bool; 32], word: u32) {
+    let Some(offset) = sp_load64(word) else {
+        return;
+    };
+    if offset < 0 || offset % 8 != 0 {
+        return;
     }
-    incoming.into_iter().all(|seen| seen)
+    let index = usize::try_from(offset / 8).expect("the slot index is positive");
+    if let Some(slot) = incoming.get_mut(index) {
+        *slot = true;
+    }
+}
+
+fn callee_shape_matches(text: &[u8]) -> bool {
+    let mut incoming = [false; 32];
+    for word in a64_words(text) {
+        note_incoming_load(&mut incoming, word);
+    }
+    incoming
+        .windows(3)
+        .any(|window| window.iter().all(|seen| *seen))
+}
+
+fn check_pressure_object_case(triple: &str, callee: bool, scalar_count: usize) {
+    let record = pressure_record(triple, callee, scalar_count)
+        .expect("AArch64 pressure generation succeeds");
+    let text = text_bytes(&object_bytes(&record));
+    let matches = if callee {
+        callee_shape_matches(&text)
+    } else {
+        caller_shape_matches(&text, scalar_count)
+    };
+    assert!(
+        matches,
+        "the {triple} pressure object has the wrong caller/callee stack shape"
+    );
 }
 
 fn check_aarch64_pressure_object_shape() {
     for triple in [AARCH64_LINUX, AARCH64_MACOS, AARCH64_WINDOWS] {
-        for (callee, matches) in [
-            (false, caller_shape_matches as fn(&[u8]) -> bool),
-            (true, callee_shape_matches as fn(&[u8]) -> bool),
-        ] {
-            let record =
-                pressure_record(triple, callee).expect("AArch64 pressure generation succeeds");
-            let text = text_bytes(&object_bytes(&record));
-            assert!(
-                matches(&text),
-                "the {triple} pressure object has the wrong caller/callee stack shape"
-            );
+        for scalar_count in [7, 8] {
+            check_pressure_object_case(triple, false, scalar_count);
+            check_pressure_object_case(triple, true, scalar_count);
         }
     }
 }
 
 fn check_pressure_signature_shape() {
     let lowered = crate::abi::lower(
-        &callee_abi(),
+        &callee_abi(CALLER_SCALARS),
         &cast_layouts(),
         CallConv::SystemV,
         &AARCH64_LINUX.parse().expect("the AArch64 triple parses"),
