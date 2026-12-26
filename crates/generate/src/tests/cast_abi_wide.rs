@@ -213,6 +213,36 @@ fn check_wide_pressure_object_shape() {
     assert_eq!(outgoing, [0, 8, 16]);
 }
 
+fn check_aarch64_spilled_wide_integer_exhausts_registers() {
+    let scalar = ArgAbi {
+        layout: U64,
+        mode: PassMode::Direct(Extension::None),
+    };
+    let wide = ArgAbi {
+        layout: U128,
+        mode: PassMode::Direct(Extension::None),
+    };
+    let mut abi = cast_abi(16);
+    abi.ret = scalar.clone();
+    abi.args = (0..7)
+        .map(|_| scalar.clone())
+        .chain([wide, cast_arg(16), scalar.clone()])
+        .collect();
+    abi.fixed_count = 10;
+    let lowered = crate::abi::lower(
+        &abi,
+        &wide_layouts(),
+        CallConv::SystemV,
+        &AARCH64_LINUX.parse().expect("the AArch64 triple parses"),
+    )
+    .expect("the spilled wide-integer pressure ABI lowers");
+    let Passing::Cast(plan) = lowered.args[8] else {
+        panic!("the pressure argument is not a cast")
+    };
+    assert_eq!(plan.register_padding(), 0);
+    assert_eq!(lowered.signature.params.len(), 11);
+}
+
 fn check_aarch64_wide_integer_odd_skip_pressures_cast() {
     let scalar = ArgAbi {
         layout: U64,
@@ -273,4 +303,9 @@ fn aarch64_wide_integer_odd_skip_pressures_cast() {
 #[test]
 fn aarch64_wide_pressure_object_shape() {
     check_wide_pressure_object_shape();
+}
+
+#[test]
+fn aarch64_spilled_wide_integer_exhausts_registers() {
+    check_aarch64_spilled_wide_integer_exhausts_registers();
 }
