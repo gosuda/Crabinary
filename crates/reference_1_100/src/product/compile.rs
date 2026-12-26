@@ -182,11 +182,11 @@ fn check_unit_grants_with_extra(
     session_options.needs_codegen = tcx.sess.opts.output_types.should_codegen();
     session_options.panic_unwind = tcx.sess.panic_strategy() == PanicStrategy::Unwind;
     let mut required = required_capabilities(&session_options, bodies, abis);
-    if session_options.needs_codegen && !required.iter().any(|cap| cap.owner() == Owner::Generate) {
-        required.push(generate_named_capability("core"));
-    }
     if let Some(capability) = extra {
         required.push(capability.clone());
+    }
+    if session_options.needs_codegen && !required.iter().any(|cap| cap.owner() == Owner::Generate) {
+        required.push(generate_named_capability("core"));
     }
     required.sort();
     required.dedup();
