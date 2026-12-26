@@ -78,6 +78,34 @@ fn check_cast_float_register_pressure_is_fail_closed() {
     }
 }
 
+fn check_single_piece_cast_register_pressure_is_fail_closed() {
+    let scalar = ArgAbi {
+        layout: U64,
+        mode: PassMode::Direct(Extension::None),
+    };
+    let mut layouts = cast_layouts();
+    layouts.0[0].size = 8;
+    for (scalar_count, expect_error) in [(5, false), (6, true)] {
+        let mut abi = cast_abi(8);
+        abi.args = (0..scalar_count)
+            .map(|_| scalar.clone())
+            .chain([cast_arg(8)])
+            .collect();
+        abi.fixed_count = scalar_count + 1;
+        let result = crate::abi::lower(
+            &abi,
+            &layouts,
+            CallConv::SystemV,
+            &X86_64_LINUX.parse().expect("the x86-64 triple parses"),
+        );
+        assert_eq!(
+            result.is_err(),
+            expect_error,
+            "single-piece register-pressure shape {scalar_count} has the wrong outcome"
+        );
+    }
+}
+
 #[test]
 fn cast_register_pressure_is_fail_closed() {
     check_cast_register_pressure_is_fail_closed();
@@ -86,4 +114,9 @@ fn cast_register_pressure_is_fail_closed() {
 #[test]
 fn cast_float_register_pressure_is_fail_closed() {
     check_cast_float_register_pressure_is_fail_closed();
+}
+
+#[test]
+fn single_piece_cast_register_pressure_is_fail_closed() {
+    check_single_piece_cast_register_pressure_is_fail_closed();
 }
