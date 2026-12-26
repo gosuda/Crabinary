@@ -309,13 +309,12 @@ fn check_relocation_target_weak(bytes: &[u8], section_name: &str) {
         .find(|section| section.name() == Ok(section_name))
         .expect("the weak relocation section exists");
     let relocations = section.relocations().collect::<Vec<_>>();
-    assert_eq!(
-        relocations
-            .iter()
-            .map(|(offset, _)| *offset)
-            .collect::<Vec<_>>(),
-        [0, 8]
-    );
+    let mut offsets = relocations
+        .iter()
+        .map(|(offset, _)| *offset)
+        .collect::<Vec<_>>();
+    offsets.sort_unstable();
+    assert_eq!(offsets, [0, 8]);
     let targets = relocations
         .iter()
         .map(|(_, relocation)| match relocation.target() {
