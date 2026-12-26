@@ -71,17 +71,18 @@ fn cast_layouts() -> LayoutTable {
     LayoutTable(vec![two_words, word])
 }
 
-fn word_cast(rest_size: u64) -> CastTarget {
+fn uniform_cast(kind: RegKind, size: u64, rest_size: u64) -> CastTarget {
     CastTarget {
         prefix: Vec::new(),
         rest_offset: None,
-        rest: Reg {
-            kind: RegKind::Integer,
-            size: 8,
-        },
+        rest: Reg { kind, size },
         rest_size,
         rest_consecutive: false,
     }
+}
+
+fn word_cast(rest_size: u64) -> CastTarget {
+    uniform_cast(RegKind::Integer, 8, rest_size)
 }
 
 fn float_then_word_cast() -> CastTarget {
@@ -304,26 +305,11 @@ fn check_rounded_final_piece_can_cover_trailing_padding() {
 }
 
 fn check_unsupported_cast_boundaries_are_typed_refusals() {
-    let vector = CastTarget {
-        prefix: Vec::new(),
-        rest_offset: None,
-        rest: Reg {
-            kind: RegKind::Vector,
-            size: 16,
-        },
-        rest_size: 16,
-        rest_consecutive: false,
-    };
-    let nonpower = CastTarget {
-        prefix: Vec::new(),
-        rest_offset: None,
-        rest: Reg {
-            kind: RegKind::Integer,
-            size: 5,
-        },
-        rest_size: 5,
-        rest_consecutive: false,
-    };
+    let vector = uniform_cast(RegKind::Vector, 16, 16);
+    let nonpower = uniform_cast(RegKind::Integer, 5, 5);
+    let mut empty_rest_gap = float_then_word_cast();
+    empty_rest_gap.rest_size = 0;
+    empty_rest_gap.rest_offset = Some(16);
     let zero_unit = CastTarget {
         rest: Reg {
             kind: RegKind::Integer,
@@ -346,6 +332,7 @@ fn check_unsupported_cast_boundaries_are_typed_refusals() {
         (word_cast(16), 16, 8, true),
         (nonpower, 5, 1, false),
         (zero_unit, 16, 8, false),
+        (empty_rest_gap, 16, 8, false),
         (word_cast(8), 16, 8, false),
         (word_cast(24), 16, 8, false),
         (word_cast(72), 72, 8, false),
