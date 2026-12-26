@@ -178,6 +178,7 @@ fn compile_with_allocations(
         constants,
         allocations,
         symbols,
+        comp_dir: ".".to_owned(),
         files: vec!["src/lib.rs".to_owned()],
         target: TargetDescriptor {
             triple: triple.to_owned(),

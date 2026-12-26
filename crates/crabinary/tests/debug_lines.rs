@@ -56,8 +56,8 @@ const BACKTRACE_SOURCE: &[u8] = concat!(
 
 struct TestEnv {
     root: PathBuf,
+    outside_dir: PathBuf,
     store: PathBuf,
-    src: PathBuf,
     probe_rlib: PathBuf,
 }
 
@@ -122,9 +122,11 @@ fn compile_lane(
     lane: &str,
     debuginfo: &str,
     candidate: &[u8],
-) -> io::Result<(PathBuf, Vec<PathBuf>)> {
+) -> io::Result<(PathBuf, PathBuf, Vec<PathBuf>)> {
     let work_dir = env.root.join(subdir);
-    fs::create_dir_all(&work_dir)?;
+    let src_dir = work_dir.join("src");
+    fs::create_dir_all(&src_dir)?;
+    fs::write(src_dir.join("sample_bt.rs"), BACKTRACE_SOURCE)?;
     let bin = work_dir.join("app");
     let extern_arg = format!("bt_probe={}", env.probe_rlib.display());
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_crab"));
@@ -150,14 +152,14 @@ fn compile_lane(
     ])
     .arg("-o")
     .arg(&bin)
-    .arg(&env.src)
+    .arg("src/sample_bt.rs")
     .env("CRABINARY_FORCE_LANE", lane)
     .env("CRABINARY_CANDIDATE_FD", "0");
     let output = run_with_input(&mut cmd, Some(candidate))?;
     assert_eq!(output.status.code(), Some(0), "{output:?}");
     let objs = collect_object_files(&work_dir)?;
     assert_ne!(objs, [] as [PathBuf; 0]);
-    Ok((bin, objs))
+    Ok((work_dir, bin, objs))
 }
 
 fn collect_object_files(work_dir: &Path) -> io::Result<Vec<PathBuf>> {
@@ -179,10 +181,15 @@ fn has_debug_section(path: &Path) -> io::Result<bool> {
     Ok(text.contains(" .debug_line ") || text.contains(" .debug_info "))
 }
 
-fn decoded_source_lines(objects: &[PathBuf], file_name: &str) -> io::Result<BTreeSet<u32>> {
+fn decoded_source_lines(
+    cwd: &Path,
+    objects: &[PathBuf],
+    file_name: &str,
+) -> io::Result<BTreeSet<u32>> {
     let mut lines = BTreeSet::new();
     for obj in objects {
         let output = Command::new("readelf")
+            .current_dir(cwd)
             .arg("--debug-dump=decodedline")
             .arg(obj)
             .output()?;
@@ -210,8 +217,61 @@ fn collect_decoded_lines(text: &str, file_name: &str, out: &mut BTreeSet<u32>) {
     }
 }
 
+fn symbol_address(bin: &Path, name: &str) -> io::Result<String> {
+    let output = Command::new("nm").arg("-n").arg(bin).output()?;
+    assert!(output.status.success());
+    let text = String::from_utf8_lossy(&output.stdout);
+    for line in text.lines() {
+        let parts: Vec<&str> = line.split_whitespace().collect();
+        if parts.len() == 3 && parts[2] == name {
+            return Ok(format!("0x{}", parts[0]));
+        }
+    }
+    Err(io::Error::other(format!("symbol {name} not found")))
+}
+
+fn verify_out_of_dir_resolution(
+    outside_dir: &Path,
+    work_dir: &Path,
+    prod_bin: &Path,
+    prod_objs: &[PathBuf],
+) -> io::Result<()> {
+    let canonical_work = fs::canonicalize(work_dir)?;
+    let work_str = canonical_work.to_string_lossy();
+    let mut found_comp_dir = false;
+    for obj in prod_objs {
+        let info = Command::new("readelf")
+            .current_dir(outside_dir)
+            .arg("--debug-dump=info")
+            .arg(obj)
+            .output()?;
+        assert!(info.status.success());
+        let text = String::from_utf8_lossy(&info.stdout);
+        if text.contains("DW_AT_comp_dir") && text.contains(work_str.as_ref()) {
+            found_comp_dir = true;
+        }
+    }
+    assert!(found_comp_dir, "missing DW_AT_comp_dir={work_str}");
+    let main_addr = symbol_address(prod_bin, "main")?;
+    let resolved = Command::new("addr2line")
+        .current_dir(outside_dir)
+        .arg("-e")
+        .arg(prod_bin)
+        .arg(&main_addr)
+        .output()?;
+    assert!(resolved.status.success());
+    let line_text = String::from_utf8_lossy(&resolved.stdout);
+    let expected_src = canonical_work.join("src/sample_bt.rs");
+    let expected_prefix = format!("{}:10", expected_src.display());
+    assert!(
+        line_text.trim().ends_with(&expected_prefix),
+        "got {line_text:?}, expected {expected_prefix:?}"
+    );
+    Ok(())
+}
+
 fn verify_level_zero(env: &TestEnv) -> io::Result<()> {
-    let (prod0_bin, prod0_objs) = compile_lane(
+    let (_, prod0_bin, prod0_objs) = compile_lane(
         env,
         "prod0",
         "ProductCode",
@@ -221,49 +281,58 @@ fn verify_level_zero(env: &TestEnv) -> io::Result<()> {
     for obj in &prod0_objs {
         assert!(!has_debug_section(obj)?, "{}", obj.display());
     }
-    let status = Command::new(&prod0_bin).status()?;
+    let status = Command::new(&prod0_bin)
+        .current_dir(&env.outside_dir)
+        .status()?;
     assert_eq!(status.code(), Some(6));
     Ok(())
 }
 
 fn verify_positive_level(env: &TestEnv, level: &str) -> io::Result<()> {
-    let (prod_bin, prod_objs) = compile_lane(
+    let (prod_dir, prod_bin, prod_objs) = compile_lane(
         env,
         &format!("prod-{level}"),
         "ProductCode",
         level,
         CORE_CANDIDATE.as_bytes(),
     )?;
-    let (_, ref_objs) = compile_lane(
+    let (_, _, ref_objs) = compile_lane(
         env,
         &format!("ref-{level}"),
         "ReferenceCode",
         level,
         REFERENCE_CORE_CANDIDATE.as_bytes(),
     )?;
-    let prod_lines = decoded_source_lines(&prod_objs, "sample_bt.rs")?;
-    let bin_lines = decoded_source_lines(std::slice::from_ref(&prod_bin), "sample_bt.rs")?;
-    let ref_lines = decoded_source_lines(&ref_objs, "sample_bt.rs")?;
+    let prod_lines = decoded_source_lines(&env.outside_dir, &prod_objs, "sample_bt.rs")?;
+    let bin_lines = decoded_source_lines(
+        &env.outside_dir,
+        std::slice::from_ref(&prod_bin),
+        "sample_bt.rs",
+    )?;
+    let ref_lines = decoded_source_lines(&env.outside_dir, &ref_objs, "sample_bt.rs")?;
     for expected_line in [5_u32, 7, 10] {
         assert!(ref_lines.contains(&expected_line), "{ref_lines:?}");
         assert!(prod_lines.contains(&expected_line), "{prod_lines:?}");
         assert!(bin_lines.contains(&expected_line), "{bin_lines:?}");
     }
-    let status = Command::new(&prod_bin).status()?;
+    verify_out_of_dir_resolution(&env.outside_dir, &prod_dir, &prod_bin, &prod_objs)?;
+    let status = Command::new(&prod_bin)
+        .current_dir(&env.outside_dir)
+        .status()?;
     assert_eq!(status.code(), Some(42));
     Ok(())
 }
 
 fn check_debug_lines_match_reference_and_resolve_backtraces() -> io::Result<()> {
     let root = temp_dir("product-debug-lines")?;
+    let outside_dir = root.join("outside");
+    fs::create_dir_all(&outside_dir)?;
     let store = root.join("store");
-    let src = root.join("sample_bt.rs");
-    fs::write(&src, BACKTRACE_SOURCE)?;
     let probe_rlib = build_probe_rlib(&root, &store)?;
     let env = TestEnv {
         root,
+        outside_dir,
         store,
-        src,
         probe_rlib,
     };
     verify_level_zero(&env)?;

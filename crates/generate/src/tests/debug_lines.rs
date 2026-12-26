@@ -43,7 +43,7 @@ fn multiline_raw(triple: &str, symbol: &str, base_line: u32) -> RawInstance {
         column: 9,
     };
     let loc_ret = SourceLoc {
-        file: 0,
+        file: 2,
         line: base_line + 2,
         column: 2,
     };
@@ -106,9 +106,11 @@ fn multiline_raw(triple: &str, symbol: &str, base_line: u32) -> RawInstance {
         constants: Vec::new(),
         allocations: Vec::new(),
         symbols: Vec::new(),
+        comp_dir: "/workspace".to_owned(),
         files: vec![
-            "/workspace/src/main.rs".to_owned(),
+            "/abs/main.rs".to_owned(),
             "src/helper.rs".to_owned(),
+            "root.rs".to_owned(),
         ],
         target: TargetDescriptor {
             triple: triple.to_owned(),
@@ -205,6 +207,11 @@ fn parse_unit_lines(bytes: &[u8]) -> Vec<Vec<(String, u64)>> {
     let mut iter = dwarf.units();
     while let Some(header) = iter.next().expect("unit header reads") {
         let unit = dwarf.unit(header).expect("unit parses");
+        let comp = unit
+            .comp_dir
+            .as_ref()
+            .map(|dir| dir.to_string_lossy().into_owned());
+        assert_eq!(comp.as_deref(), Some("/workspace"));
         units_out.push(decode_unit_rows(&dwarf, &unit));
     }
     units_out
@@ -253,13 +260,17 @@ fn directory_prefix(
     };
     let dir_str = dwarf.attr_string(unit, dir).expect("dir string reads");
     let text = dir_str.to_string_lossy();
-    if text == "." {
-        return String::new();
-    }
-    if text.ends_with('/') {
+    let resolved = if text.starts_with('/') {
         text.into_owned()
+    } else if let Some(comp) = unit.comp_dir.as_ref() {
+        format!("{}/{text}", comp.to_string_lossy())
     } else {
-        format!("{text}/")
+        text.into_owned()
+    };
+    if resolved.ends_with('/') {
+        resolved
+    } else {
+        format!("{resolved}/")
     }
 }
 
@@ -305,15 +316,15 @@ fn check_debug_lines_emit_valid_dwarf_across_all_supported_formats() {
         assert_eq!(units.len(), 1, "{triple}");
         let rows = &units[0];
         assert!(
-            rows.contains(&("/workspace/src/main.rs".to_owned(), 10)),
+            rows.contains(&("/abs/main.rs".to_owned(), 10)),
             "{triple}: {rows:?}"
         );
         assert!(
-            rows.contains(&("src/helper.rs".to_owned(), 20)),
+            rows.contains(&("/workspace/src/helper.rs".to_owned(), 20)),
             "{triple}: {rows:?}"
         );
         assert!(
-            rows.contains(&("/workspace/src/main.rs".to_owned(), 12)),
+            rows.contains(&("/workspace/root.rs".to_owned(), 12)),
             "{triple}: {rows:?}"
         );
     }
@@ -327,10 +338,10 @@ fn check_merged_records_preserve_distinct_unit_line_tables() {
         let bytes = merged.emit().expect("merged debug object emits");
         let units = parse_unit_lines(&bytes);
         assert_eq!(units.len(), 2, "{triple}");
-        assert!(units[0].contains(&("/workspace/src/main.rs".to_owned(), 10)));
-        assert!(units[0].contains(&("src/helper.rs".to_owned(), 20)));
-        assert!(units[1].contains(&("/workspace/src/main.rs".to_owned(), 50)));
-        assert!(units[1].contains(&("src/helper.rs".to_owned(), 60)));
+        assert!(units[0].contains(&("/abs/main.rs".to_owned(), 10)));
+        assert!(units[0].contains(&("/workspace/src/helper.rs".to_owned(), 20)));
+        assert!(units[1].contains(&("/abs/main.rs".to_owned(), 50)));
+        assert!(units[1].contains(&("/workspace/src/helper.rs".to_owned(), 60)));
     }
 }
 
@@ -353,6 +364,12 @@ fn check_nul_bytes_in_dwarf_paths_return_capability_error_without_panic() {
     raw.body.files[0] = "bad\0path.rs".to_owned();
     let pin = raw.pin;
     let (body, abis) = verify(raw, &pin).expect("instance verifies");
+    assert!(generate(body, abis, debug_options(true)).is_err());
+
+    let mut bad_dir = multiline_raw(X86_64_LINUX, "bad_dir", 1);
+    bad_dir.body.comp_dir = "/bad\0dir".to_owned();
+    let pin = bad_dir.pin;
+    let (body, abis) = verify(bad_dir, &pin).expect("instance verifies");
     assert!(generate(body, abis, debug_options(true)).is_err());
 }
 

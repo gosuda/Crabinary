@@ -156,6 +156,7 @@ fn raw(triple: &str, pic: bool) -> RawInstance {
             kind: SymbolKind::Function,
             weak: false,
         }],
+        comp_dir: ".".to_owned(),
         files: vec!["src/lib.rs".to_owned()],
         target: TargetDescriptor {
             triple: triple.to_owned(),
@@ -190,6 +191,7 @@ fn static_raw(triple: &str) -> RawInstance {
             relocations: Vec::new(),
         }],
         symbols: Vec::new(),
+        comp_dir: ".".to_owned(),
         files: Vec::new(),
         target: TargetDescriptor {
             triple: triple.to_owned(),

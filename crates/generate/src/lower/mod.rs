@@ -13,6 +13,7 @@ mod bulk;
 mod cast;
 mod compiler_rt;
 mod debug;
+mod debug_emit;
 mod discriminant;
 mod index;
 mod locals;
