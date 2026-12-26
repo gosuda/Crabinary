@@ -27,6 +27,7 @@ mod cast_abi_nonpower;
 mod cast_abi_padded;
 mod cast_abi_partial;
 mod cast_abi_pressure;
+mod cast_abi_vector;
 mod cast_abi_wide;
 mod cast_abi_x86;
 mod cmp_ordering;
