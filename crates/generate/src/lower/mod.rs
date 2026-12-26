@@ -99,6 +99,7 @@ struct Lowerer<'a> {
     blocks: Vec<Block>,
     ret: Passing,
     default_call_conv: CallConv,
+    target_triple: target_lexicon::Triple,
     windows_x86_64_compiler_rt: bool,
 }
 
@@ -131,7 +132,7 @@ fn compile(
 ) -> Lowered<CodeRecord> {
     let record = abis.get(code.abi).ok_or_else(unsupported)?;
     let default_call_conv = isa.default_call_conv();
-    let signature = crate::abi::lower(record, &body.layouts, default_call_conv)?;
+    let signature = crate::abi::lower(record, &body.layouts, default_call_conv, &target.triple)?;
     let func_name = UserFuncName::user(1, 0);
     let mut func = Function::with_name_signature(func_name, signature.signature.clone());
     let mut frontend = FunctionBuilderContext::new();
@@ -144,6 +145,7 @@ fn compile(
         blocks: Vec::new(),
         ret: signature.ret,
         default_call_conv,
+        target_triple: target.triple.clone(),
         windows_x86_64_compiler_rt: target.is_windows_x86_64(),
     };
     lowerer.declare_locals()?;

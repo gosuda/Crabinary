@@ -164,7 +164,12 @@ impl Lowerer<'_> {
         if record.can_unwind || unwind != UnwindAction::Unreachable {
             return Err(capability_for_generate_construct("unwind"));
         }
-        let signature = crate::abi::lower(record, &self.body.layouts, self.default_call_conv)?;
+        let signature = crate::abi::lower(
+            record,
+            &self.body.layouts,
+            self.default_call_conv,
+            &self.target_triple,
+        )?;
         if site.args.len() != signature.args.len() {
             return Err(unsupported());
         }
@@ -186,7 +191,12 @@ impl Lowerer<'_> {
         if record.can_unwind {
             return Err(capability_for_generate_construct("unwind"));
         }
-        let signature = crate::abi::lower(record, &self.body.layouts, self.default_call_conv)?;
+        let signature = crate::abi::lower(
+            record,
+            &self.body.layouts,
+            self.default_call_conv,
+            &self.target_triple,
+        )?;
         let function = self.import_symbol(symbol, &signature)?;
         Ok((function, signature))
     }

@@ -14,6 +14,8 @@ use super::{
     scalar_value_type, unsupported,
 };
 
+mod constant;
+
 const INDIRECT_CONST_LIMIT: u64 = 64;
 
 fn is_unsupported_dest(repr: &Repr) -> bool {
@@ -244,7 +246,7 @@ pub(super) fn read_pair_operand(
 ) -> Lowered<(Value, Value)> {
     match operand {
         Operand::Copy(place) | Operand::Move(place) => read_pair_place(lowerer, place, types),
-        Operand::Constant(id) => read_pair_constant(lowerer, *id, types),
+        Operand::Constant(id) => constant::read_pair_constant(lowerer, *id, types),
     }
 }
 
@@ -257,20 +259,6 @@ fn read_pair_place(
     let first = lowerer.load_mem(types.0, addr, 0);
     let second_offset = pair_offset_i32(types.0, types.1)?;
     let second = lowerer.load_mem(types.1, addr, second_offset);
-    Ok((first, second))
-}
-
-fn read_pair_constant(
-    lowerer: &mut Lowerer<'_>,
-    id: ConstId,
-    types: (Type, Type),
-) -> Lowered<(Value, Value)> {
-    let constant = lowerer.body.constant(id).ok_or_else(unsupported)?;
-    let ConstValue::Pair(first, second) = &constant.value else {
-        return Err(capability_for_generate_construct("scalar-constant"));
-    };
-    let first = lowerer.const_scalar_value(first, types.0)?;
-    let second = lowerer.const_scalar_value(second, types.1)?;
     Ok((first, second))
 }
 
