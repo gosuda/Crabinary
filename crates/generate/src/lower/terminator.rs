@@ -12,7 +12,9 @@ use instance::terminator::{Callee, SwitchCase, TerminatorKind, UnwindAction};
 use receipt::capability::capability_for_generate_construct;
 
 use super::value::mask_bits;
-use super::{Lowered, Lowerer, create_stack_slot, memory, place, unsupported};
+use super::{
+    Lowered, Lowerer, align_runtime_address, create_stack_slot, memory, place, unsupported,
+};
 use crate::abi::{CallSignature, Passing};
 
 /// The parts of one call terminator that do not name the callee.
@@ -88,7 +90,6 @@ impl Lowerer<'_> {
             projection: Vec::new(),
         };
         match self.ret {
-            Passing::Ignore => {}
             Passing::One(ty) => {
                 values.push(self.typed_operand(&Operand::Copy(ret_place.clone()), ty)?);
             }
@@ -101,7 +102,7 @@ impl Lowerer<'_> {
                 values.push(pair.0);
                 values.push(pair.1);
             }
-            Passing::Indirect { .. } => return Err(unsupported()),
+            Passing::Ignore | Passing::Indirect { .. } => {}
         }
         self.builder.ins().return_(&values);
         Ok(())
@@ -237,7 +238,6 @@ impl Lowerer<'_> {
             return self.trap();
         };
         match signature.ret {
-            Passing::Ignore => {}
             Passing::One(_) => {
                 let result = self.builder.inst_results(inst).first().copied();
                 let result = result.ok_or_else(unsupported)?;
@@ -254,7 +254,7 @@ impl Lowerer<'_> {
                     (first_ty, second_ty),
                 )?;
             }
-            Passing::Indirect { .. } => return Err(unsupported()),
+            Passing::Ignore | Passing::Indirect { .. } => {}
         }
         self.goto(target)
     }
@@ -265,7 +265,12 @@ fn call_values(
     signature: &CallSignature,
     site: &CallSite<'_>,
 ) -> Lowered<Vec<Value>> {
-    let mut values = Vec::with_capacity(site.args.len());
+    let hidden_return = usize::from(matches!(signature.ret, Passing::Indirect { .. }));
+    let mut values = Vec::with_capacity(site.args.len() + hidden_return);
+    if hidden_return == 1 {
+        let destination = place::expect_memory_place(lowerer, site.destination)?;
+        values.push(destination);
+    }
     for (operand, passing) in site.args.iter().zip(&signature.args) {
         push_call_value(lowerer, &mut values, *passing, operand)?;
     }
@@ -313,11 +318,4 @@ fn indirect_temporary_address(
     let slot = create_stack_slot(&mut lowerer.builder, padded_size, 16)?;
     let raw = lowerer.stack_slot_addr(slot);
     align_runtime_address(lowerer, raw, align)
-}
-
-fn align_runtime_address(lowerer: &mut Lowerer<'_>, raw: Value, align: u64) -> Lowered<Value> {
-    let padding = place::iconst_u64(lowerer, align - 1)?;
-    let padded = lowerer.builder.ins().iadd(raw, padding);
-    let mask = place::iconst_u64(lowerer, !(align - 1))?;
-    Ok(lowerer.builder.ins().band(padded, mask))
 }
