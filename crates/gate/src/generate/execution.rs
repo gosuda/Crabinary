@@ -11,7 +11,7 @@ use serde::Serialize;
 use receipt::canonical;
 use receipt::capability::Capability;
 
-use crate::corpus::{Forced, crate_pair};
+use crate::corpus::{Forced, compile_text, crate_pair};
 use crate::failure::Failure;
 use crate::generate::comment::{Comment, comment};
 use crate::generate::process::{Scratch, bounded, outcome, run_within};
@@ -161,11 +161,7 @@ fn compile(build: &Build, seed: u64, out: &Path, limit: Duration) -> Result<Outc
             .env("CRABINARY_FORCE_LANE", "ProductCode")
             .env("CRABINARY_CANDIDATE_FD", "0");
         let output = run_within(&mut command, Some(line), limit)?;
-        return Ok(outcome(
-            output.status,
-            build.lane,
-            String::from_utf8_lossy(&output.stdout).into_owned(),
-        ));
+        return Ok(outcome(output.status, build.lane, compile_text(&output)));
     }
     let output = run_within(&mut command, None, limit)?;
     let text = if output.status.success() {

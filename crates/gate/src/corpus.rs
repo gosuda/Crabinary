@@ -12,6 +12,7 @@ mod run;
 pub(crate) use detect::{update_capabilities, verify_capabilities};
 #[cfg(test)]
 pub(crate) use record::write_script;
+pub(crate) use recording::compile_text;
 pub(crate) use replay::{Forced, crate_pair};
 #[cfg(test)]
 mod tests;

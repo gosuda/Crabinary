@@ -65,6 +65,23 @@ pub(super) fn refused(unit: &str, output: &Output) -> Outcome {
     )
 }
 
+/// The text recorded for a candidate compile: its standard output, or the line
+/// of standard error that names the cause of a failure whose output holds no
+/// error diagnostic.
+pub(crate) fn compile_text(output: &Output) -> String {
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    if !output.status.success()
+        && !stdout.contains(ERROR_LEVEL)
+        && let Some(line) = failure_line(&output.stderr)
+    {
+        return line;
+    }
+    stdout.into_owned()
+}
+
+/// The first error diagnostic on `stderr`, else its last non-empty line that is
+/// not a compiler notification: rustc reports artifacts there too, and they
+/// never name a cause.
 fn failure_line(stderr: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(stderr);
     let truncated = |line: &str| -> String {
@@ -75,21 +92,21 @@ fn failure_line(stderr: &[u8]) -> Option<String> {
             .collect()
     };
     for line in text.lines() {
-        if line.contains("\"level\":\"error\"") && !line.contains("aborting due to") {
+        if line.contains(ERROR_LEVEL) && !line.contains("aborting due to") {
             return rendered(line)
                 .or_else(|| json_message(line))
                 .or_else(|| Some(truncated(line)));
         }
     }
-    for line in text.lines().rev() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        return Some(truncated(line));
-    }
-    None
+    text.lines()
+        .rev()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with(NOTIFICATION))
+        .map(one_line)
 }
+
+const ERROR_LEVEL: &str = r#""level":"error""#;
+const NOTIFICATION: &str = r#"{"$message_type":"#;
 
 const HEAD: usize = 300;
 const TAIL: usize = 900;
@@ -103,6 +120,11 @@ struct Diagnostic {
 /// The compiler's human text as one line, without its colour sequences.
 fn rendered(line: &str) -> Option<String> {
     let text = sonic_rs::from_str::<Diagnostic>(line).ok()?.rendered?;
+    Some(one_line(&text))
+}
+
+/// `text` as one bounded line, without its colour sequences.
+fn one_line(text: &str) -> String {
     let mut parts = text.split('\u{1b}');
     let first = parts.next().unwrap_or_default().to_owned();
     let plain = parts.fold(first, |mut plain, part| {
@@ -110,7 +132,7 @@ fn rendered(line: &str) -> Option<String> {
         plain
     });
     let escaped = plain.trim_end().replace('\r', "\\r").replace('\n', "\\n");
-    Some(bounded(escaped))
+    bounded(escaped)
 }
 
 /// Elides the middle of a long text: the head holds the summary, and the linker's
@@ -138,7 +160,10 @@ fn json_message(line: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{HEAD, TAIL, failure_line};
+    use std::process::Command;
+
+    use super::{HEAD, TAIL, compile_text, failure_line, refused};
+    use crate::generate::process::run;
 
     #[test]
     fn a_link_failure_keeps_the_undefined_symbol_on_one_line() {
@@ -166,5 +191,28 @@ mod tests {
     fn assert_a_diagnostic_without_rendered_text_keeps_its_message() {
         let stderr = br#"{"message":"mismatched types","level":"error","rendered":null}"#;
         assert_eq!(failure_line(stderr).as_deref(), Some("mismatched types"));
+    }
+
+    #[test]
+    fn a_failed_run_records_the_stderr_line_that_names_its_cause() {
+        assert_a_failed_run_records_the_stderr_line_that_names_its_cause();
+    }
+
+    fn assert_a_failed_run_records_the_stderr_line_that_names_its_cause() {
+        const ARTIFACT: &str =
+            r#"{"$message_type":"artifact","artifact":"libx.rmeta","emit":"metadata"}"#;
+        let ran = |status: u8| {
+            let script = format!(
+                "echo '{ARTIFACT}'; printf '%s\\n' 'crab: backend failed' '{ARTIFACT}' '' >&2; exit {status}"
+            );
+            run(Command::new("sh").args(["-c", &script]), None).unwrap()
+        };
+        let failed = ran(1);
+        assert_eq!(compile_text(&failed), "crab: backend failed");
+        assert_eq!(
+            refused("jobserver", &failed).stdout,
+            "jobserver: crab: backend failed"
+        );
+        assert_eq!(compile_text(&ran(0)), format!("{ARTIFACT}\n"));
     }
 }
