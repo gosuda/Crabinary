@@ -12,6 +12,7 @@ mod arithmetic;
 mod bulk;
 mod cast;
 mod compiler_rt;
+mod debug;
 mod discriminant;
 mod index;
 mod locals;
@@ -35,11 +36,12 @@ use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
 use instance::abi::AbiRecords;
 use instance::body::{Body, BodyKind, Code};
 use instance::key::Options;
-use instance::layout::{Layout, LayoutId, Repr, Scalar, Tail};
-use instance::mir::{Operand, Place, Statement, StatementKind};
+use instance::layout::{Layout, LayoutId, Repr, Scalar};
+use instance::mir::{Operand, Place, SourceLoc, Statement, StatementKind};
 use instance::record::InstanceBody;
 use receipt::capability::{Capability, capability_for_generate_construct};
 
+use self::debug::DebugLocs;
 use self::target_format::CompilationTarget;
 pub(crate) use self::target_format::format_for_triple;
 use crate::abi::{CallSignature, Passing};
@@ -105,6 +107,7 @@ struct Lowerer<'a> {
     default_call_conv: CallConv,
     target_triple: target_lexicon::Triple,
     windows_x86_64_compiler_rt: bool,
+    debug_locs: Option<DebugLocs>,
 }
 
 /// Lowers one instance to its code record.
@@ -114,15 +117,12 @@ pub(crate) fn generate(
     options: Options,
 ) -> Lowered<CodeRecord> {
     let body = body.into_body();
-    if options.debug_lines {
-        return Err(capability_for_generate_construct("line-info"));
-    }
     let target = target_format::compilation_target(&body)?;
     match &body.kind {
         BodyKind::Static(data) => unit::static_record(&body, *data, target.format),
         BodyKind::Function(code) | BodyKind::Shim(code) => {
             let isa = target_isa::build(&body, &target.triple, options)?;
-            compile(&body, code, abis, &*isa, &target)
+            compile(&body, code, abis, &*isa, &target, options.debug_lines)
         }
     }
 }
@@ -133,10 +133,36 @@ fn compile(
     abis: AbiRecords,
     isa: &dyn TargetIsa,
     target: &CompilationTarget,
+    debug_lines: bool,
 ) -> Lowered<CodeRecord> {
     let record = abis.get(code.abi).ok_or_else(unsupported)?;
     let default_call_conv = isa.default_call_conv();
     let signature = crate::abi::lower(record, &body.layouts, default_call_conv, &target.triple)?;
+    let (func, debug_locs) =
+        lower_ir_function(body, code, abis, isa, target, &signature, debug_lines)?;
+    let mut context = Context::for_function(func);
+    context
+        .compile(isa, &mut ControlPlane::default())
+        .map_err(|_| unsupported())?;
+    let compiled = context.compiled_code().ok_or_else(unsupported)?;
+    unit::function_record(
+        body,
+        &context.func,
+        compiled,
+        target.format,
+        debug_locs.as_ref(),
+    )
+}
+
+fn lower_ir_function(
+    body: &Body,
+    code: &Code,
+    abis: AbiRecords,
+    isa: &dyn TargetIsa,
+    target: &CompilationTarget,
+    signature: &CallSignature,
+    debug_lines: bool,
+) -> Lowered<(Function, Option<DebugLocs>)> {
     let func_name = UserFuncName::user(1, 0);
     let mut func = Function::with_name_signature(func_name, signature.signature.clone());
     let mut frontend = FunctionBuilderContext::new();
@@ -148,21 +174,19 @@ fn compile(
         locals: Vec::new(),
         blocks: Vec::new(),
         ret: signature.ret,
-        default_call_conv,
+        default_call_conv: isa.default_call_conv(),
         target_triple: target.triple.clone(),
         windows_x86_64_compiler_rt: target.is_windows_x86_64(),
+        debug_locs: debug_lines.then(DebugLocs::new),
     };
-    lowerer.declare_locals(&signature)?;
-    lowerer.entry(&signature)?;
+    lowerer.init_entry_source_loc()?;
+    lowerer.declare_locals(signature)?;
+    lowerer.entry(signature)?;
     lowerer.blocks()?;
     lowerer.builder.seal_all_blocks();
     lowerer.builder.finalize(isa.frontend_config());
-    let mut context = Context::for_function(func);
-    context
-        .compile(isa, &mut ControlPlane::default())
-        .map_err(|_| unsupported())?;
-    let compiled = context.compiled_code().ok_or_else(unsupported)?;
-    unit::function_record(body, &context.func, compiled, target.format)
+    let debug_locs = lowerer.debug_locs;
+    Ok((func, debug_locs))
 }
 
 pub(super) fn create_stack_slot(
@@ -179,66 +203,23 @@ pub(super) fn create_stack_slot(
     Ok(builder.create_sized_stack_slot(data))
 }
 
-fn checked_local_layout(body: &Body, id: LayoutId) -> Lowered<&Layout> {
-    let layout = body.layouts.get(id).ok_or_else(unsupported)?;
-    match layout.repr {
-        Repr::Vector { .. } | Repr::Memory(Tail::Slice | Tail::TraitObject) => Err(unsupported()),
-        Repr::Scalar(_) | Repr::ScalarPair(_, _) | Repr::Memory(Tail::Sized) => Ok(layout),
-    }
-}
-
-fn declare_one_local(
-    builder: &mut FunctionBuilder<'_>,
-    body: &Body,
-    id: LayoutId,
-    force_stack: bool,
-) -> Lowered<LocalStorage> {
-    let layout = checked_local_layout(body, id)?;
-    let scalar = scalar_type(layout)?;
-    if !force_stack {
-        if layout.size == 0 {
-            return Ok(LocalStorage::ZeroSized);
-        }
-        if let Some(ty) = scalar {
-            return Ok(LocalStorage::Var(builder.declare_var(ty)));
-        }
-    }
-    declare_memory_local(builder, layout)
-}
-
-fn declare_memory_local(
-    builder: &mut FunctionBuilder<'_>,
-    layout: &instance::layout::Layout,
-) -> Lowered<LocalStorage> {
-    if layout.align <= 16 {
-        let slot = create_stack_slot(builder, layout.size, layout.align)?;
-        return Ok(LocalStorage::Slot(slot));
-    }
-    let padded_size = layout
-        .size
-        .checked_add(layout.align - 1)
-        .ok_or_else(unsupported)?;
-    let slot = create_stack_slot(builder, padded_size, 16)?;
-    Ok(LocalStorage::AlignedSlot {
-        slot,
-        align: layout.align,
-    })
-}
-
-fn declare_argument_local(
-    builder: &mut FunctionBuilder<'_>,
-    body: &Body,
-    id: LayoutId,
-    force_stack: bool,
-    indirect: bool,
-) -> Lowered<LocalStorage> {
-    if indirect {
-        return Ok(LocalStorage::ZeroSized);
-    }
-    declare_one_local(builder, body, id, force_stack)
-}
-
 impl Lowerer<'_> {
+    fn init_entry_source_loc(&mut self) -> Lowered<()> {
+        if self.debug_locs.is_some() {
+            let loc = debug::entry_loc(self.code)?;
+            self.set_source_loc(loc)?;
+        }
+        Ok(())
+    }
+
+    fn set_source_loc(&mut self, loc: SourceLoc) -> Lowered<()> {
+        if let Some(table) = &mut self.debug_locs {
+            let ir_loc = table.record(loc)?;
+            self.builder.set_srcloc(ir_loc);
+        }
+        Ok(())
+    }
+
     pub(super) fn place_layout(&self, place: &Place) -> Lowered<LayoutId> {
         self.code.place_layout(place).ok_or_else(unsupported)
     }
@@ -273,7 +254,7 @@ impl Lowerer<'_> {
             let force = on_stack.get(index).copied().unwrap_or(false);
             let indirect = params::indirect_memory_local(signature, index);
             let storage =
-                declare_argument_local(&mut self.builder, self.body, id, force, indirect)?;
+                locals::declare_argument_local(&mut self.builder, self.body, id, force, indirect)?;
             self.locals.push(storage);
         }
         Ok(())
@@ -329,6 +310,7 @@ impl Lowerer<'_> {
             let target = *self.blocks.get(index).ok_or_else(unsupported)?;
             self.builder.switch_to_block(target);
             lower_statements(self, &block.statements)?;
+            self.set_source_loc(block.terminator.loc)?;
             self.terminator(&block.terminator.kind)?;
         }
         Ok(())
@@ -378,6 +360,7 @@ fn align_runtime_address(lowerer: &mut Lowerer<'_>, raw: Value, align: u64) -> L
 
 fn lower_statements(lowerer: &mut Lowerer<'_>, statements: &[Statement]) -> Lowered<()> {
     for statement in statements {
+        lowerer.set_source_loc(statement.loc)?;
         lowerer.statement(statement)?;
     }
     Ok(())
