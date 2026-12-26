@@ -330,6 +330,29 @@ fn check_relocation_target_weak(bytes: &[u8], section_name: &str) {
     assert!(symbol.is_weak());
 }
 
+fn check_coff_weak_external_auxiliary(bytes: &[u8]) {
+    let coff: object::read::coff::CoffFile<'_, &[u8], object::pe::ImageFileHeader> =
+        object::read::coff::CoffFile::parse(bytes).expect("the COFF object parses");
+    let weak = coff
+        .symbols()
+        .find(|symbol| symbol.name() == Ok("callee"))
+        .expect("the weak COFF symbol exists");
+    assert!(weak.is_weak());
+    let auxiliary = coff
+        .coff_symbol_table()
+        .aux_weak_external(weak.index())
+        .expect("the weak COFF auxiliary record exists");
+    let default = coff
+        .symbol_by_index(auxiliary.default_symbol())
+        .expect("the weak COFF default symbol exists");
+    assert!(
+        default
+            .name()
+            .is_ok_and(|name| name.starts_with(".weak.callee."))
+    );
+    assert!(!default.is_weak());
+}
+
 fn check_weak_relocation_targets_stay_weak() {
     for (triple, section) in [
         (X86_64_LINUX, ".data.rel.ro"),
@@ -340,7 +363,11 @@ fn check_weak_relocation_targets_stay_weak() {
         (AARCH64_WINDOWS, ".rdata"),
     ] {
         let record = weak_symbol_relocation_record(triple).expect("a weak-relocated static lowers");
-        check_relocation_target_weak(&object_bytes(&record), section);
+        let bytes = object_bytes(&record);
+        check_relocation_target_weak(&bytes, section);
+        if matches!(triple, X86_64_WINDOWS | AARCH64_WINDOWS) {
+            check_coff_weak_external_auxiliary(&bytes);
+        }
     }
 }
 
