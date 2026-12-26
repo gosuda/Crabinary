@@ -8,7 +8,6 @@ use std::process::{Command, Output};
 
 use receipt::digest::Digest;
 
-const TOOLCHAIN: &str = "toolchains/1.101.0-x86_64-unknown-linux-gnu";
 const FIRST_VERSION: &[u8] = b"rustc 1.101.0 (0000000000000000000000000000000000000001 2026-12-22)\nbinary: rustc\ncommit-hash: 0000000000000000000000000000000000000001\ncommit-date: 2026-12-22\nhost: x86_64-unknown-linux-gnu\nrelease: 1.101.0\nLLVM version: 23.1.8\n";
 const SECOND_VERSION: &[u8] = b"rustc 1.101.0 (0000000000000000000000000000000000000002 2026-12-22)\nbinary: rustc\ncommit-hash: 0000000000000000000000000000000000000002\ncommit-date: 2026-12-22\nhost: x86_64-unknown-linux-gnu\nrelease: 1.101.0\nLLVM version: 23.1.8\n";
 
@@ -34,12 +33,12 @@ fn real_rustc() -> io::Result<PathBuf> {
         let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is unset"))?;
         PathBuf::from(home).join(".rustup")
     };
-    Ok(rustup.join(TOOLCHAIN).join("bin/rustc"))
+    Ok(platform::host::pin_in(rustup).join("bin/rustc"))
 }
 
 fn fake_home(root: &Path, name: &str, output: &[u8]) -> io::Result<PathBuf> {
     let home = root.join(name);
-    let rustc = home.join(".rustup").join(TOOLCHAIN).join("bin/rustc");
+    let rustc = platform::host::pin_in(home.join(".rustup")).join("bin/rustc");
     fs::create_dir_all(
         rustc
             .parent()

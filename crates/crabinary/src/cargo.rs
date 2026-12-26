@@ -152,6 +152,22 @@ pub fn run(args: &[OsString], policy: Option<&str>) -> std::io::Result<u8> {
 mod tests {
     use std::ffi::OsString;
 
+    pub(super) fn fixture_root() -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let root =
+                std::env::temp_dir().join(format!("crabinary-cargo-{}-{id}", std::process::id()));
+            match std::fs::create_dir(&root) {
+                Ok(()) => return root,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
+                Err(error) => panic!("cannot create Cargo fixture: {error}"),
+            }
+        }
+    }
+
     fn words(words: &[&str]) -> Vec<OsString> {
         words.iter().map(OsString::from).collect()
     }
@@ -165,14 +181,8 @@ mod tests {
         environment: Option<&std::ffi::OsStr>,
         config: Option<&str>,
     ) -> Vec<String> {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let root = std::env::temp_dir().join(format!(
-            "crabinary-target-test-{}-{nanos}",
-            std::process::id()
-        ));
+        let root = fixture_root();
+
         let cwd = root.join("cwd");
         let home = root.join("home");
         std::fs::create_dir_all(&cwd).unwrap();

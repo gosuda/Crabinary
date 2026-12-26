@@ -157,7 +157,8 @@ row_test() {
 row_linkage() {
     need_jq
     sysroot=$(rustc --print sysroot) || die 2 infrastructure
-    readobj=$sysroot/lib/rustlib/x86_64-unknown-linux-gnu/bin/llvm-readobj
+    triple=$(rustc --print host-tuple) || die 2 infrastructure
+    readobj=$sysroot/lib/rustlib/$triple/bin/llvm-readobj
     [ -x "$readobj" ] || die 2 infrastructure "missing $readobj"
     run_cargo cargo build -p crabinary --locked --offline \
         --message-format=json-render-diagnostics >"$CHECK_WORK/build.json"
@@ -453,7 +454,11 @@ limit() {
 kill_session() {
     [ -z "$1" ] || {
         kill -KILL "$1" 2>/dev/null
-        pkill -KILL -s "$1" 2>/dev/null
+        if [ "$host" = Darwin ]; then
+            kill -KILL -- "-$1" 2>/dev/null
+        else
+            pkill -KILL -s "$1" 2>/dev/null
+        fi
     }
 }
 
@@ -461,15 +466,32 @@ kill_session() {
 run_row() {
     started=$(date +%s)
     rm -f "$CHECK_WORK/cause" "$CHECK_WORK/timeout"
-    # A background job ignores INT and QUIT; env restores them.
-    setsid env --default-signal=INT,QUIT sh "$self" --row "$1" &
-    row_pid=$!
-    setsid sh -c 'sleep "$1" && : >"$2" && pkill -KILL -s "$3"' watch \
-        "$(limit "$1")" "$CHECK_WORK/timeout" "$row_pid" >/dev/null 2>&1 &
+    # A background job ignores INT and QUIT. Restore them before exec.
+    if [ "$host" = Darwin ]; then
+        /usr/bin/perl -MPOSIX -e '
+            POSIX::setsid() or die "setsid: $!";
+            $SIG{INT} = $SIG{QUIT} = "DEFAULT";
+            exec @ARGV or die "exec: $!";
+        ' sh "$self" --row "$1" &
+        row_pid=$!
+        /usr/bin/perl -e '
+            my ($seconds, $marker, $group) = @ARGV;
+            sleep $seconds;
+            open my $file, ">", $marker or warn "timeout marker: $!";
+            kill "KILL", -$group;
+        ' "$(limit "$1")" "$CHECK_WORK/timeout" "$row_pid" &
+    else
+        setsid env --default-signal=INT,QUIT sh "$self" --row "$1" &
+        row_pid=$!
+        setsid sh -c 'sleep "$1" && : >"$2" && pkill -KILL -s "$3"' watch \
+            "$(limit "$1")" "$CHECK_WORK/timeout" "$row_pid" >/dev/null 2>&1 &
+    fi
     watch_pid=$!
     wait "$row_pid"
     status=$?
     kill_session "$watch_pid"
+    wait "$watch_pid" 2>/dev/null || :
+    watch_pid=
     elapsed=$(($(date +%s) - started))
     if [ -e "$CHECK_WORK/timeout" ]; then
         status=1
@@ -506,6 +528,7 @@ fi
 
 cd "$(dirname "$0")/.." || abort 'cannot enter the repository root'
 self=$PWD/scripts/check
+host=$(uname -s) || abort 'cannot identify host'
 
 unset RUSTUP_TOOLCHAIN CARGO_BUILD_TARGET_DIR CARGO_BUILD_TARGET CARGO_BUILD_BUILD_DIR RUSTFLAGS
 for name in $(env | sed -n 's/^\(GIT_[^=]*\)=.*/\1/p'); do unset "$name"; done

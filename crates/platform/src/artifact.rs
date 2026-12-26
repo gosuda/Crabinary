@@ -11,6 +11,13 @@ pub use search_path::{
     dynamic_library_search_path, executable_search_path_with_first, search_path_entries,
 };
 
+/// The host tool used to inspect object symbols.
+#[cfg(target_os = "macos")]
+pub const OBJECT_INSPECTOR: &str = "nm";
+/// The host tool used to inspect object symbols.
+#[cfg(not(target_os = "macos"))]
+pub const OBJECT_INSPECTOR: &str = "readelf";
+
 /// The prefix of a dynamic library file stem on this host.
 #[cfg(unix)]
 pub const DYNAMIC_LIBRARY_PREFIX: &str = "lib";
