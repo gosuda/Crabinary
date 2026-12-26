@@ -14,6 +14,7 @@ pub(super) enum IntegerRegisterAbi {
     X86_64SysV,
     Aarch64Aligned,
     Aarch64Unaligned,
+    Aarch64Windows,
     Other,
 }
 
@@ -23,11 +24,18 @@ impl IntegerRegisterAbi {
     }
 
     fn aarch64(self) -> bool {
-        matches!(self, Self::Aarch64Aligned | Self::Aarch64Unaligned)
+        matches!(
+            self,
+            Self::Aarch64Aligned | Self::Aarch64Unaligned | Self::Aarch64Windows
+        )
     }
 
     fn align_wide_integer(self) -> bool {
-        self == Self::Aarch64Aligned
+        matches!(self, Self::Aarch64Aligned | Self::Aarch64Windows)
+    }
+
+    fn windows_fastcall(self) -> bool {
+        self == Self::Aarch64Windows
     }
 }
 
@@ -38,6 +46,7 @@ pub(super) struct ArgumentRegisterState {
     pub float_capacity: u32,
     pub integer_abi: IntegerRegisterAbi,
     pub spilled_wide_boundary: bool,
+    pub windows_wide_spill_padding: u32,
 }
 
 /// Forces a multi-piece uniform-word cast wholly to the stack on `AArch64` by
@@ -63,7 +72,10 @@ pub(super) fn force_uniform_word_cast_stack(
     if pieces != 2 || !contiguous || !plan.pieces().all(|piece| piece.ty == types::I64) {
         return false;
     }
-    let remaining = state.integer_capacity.saturating_sub(state.integer_slots);
+    let remaining = state
+        .integer_capacity
+        .saturating_sub(state.integer_slots)
+        .saturating_add(state.windows_wide_spill_padding);
     if pieces <= remaining {
         return false;
     }
@@ -75,10 +87,27 @@ pub(super) fn force_uniform_word_cast_stack(
         *params = padded;
     }
     state.integer_slots = state.integer_capacity;
+    state.windows_wide_spill_padding = 0;
     true
 }
 
+fn consumes_integer_before_forced_cast(passing: Passing, state: &ArgumentRegisterState) -> bool {
+    if state.windows_wide_spill_padding == 0 {
+        return false;
+    }
+    match passing {
+        Passing::Ignore => false,
+        Passing::One(ty) => ty != types::I128 && ty.is_int(),
+        Passing::Pair(first, second) => first.is_int() || second.is_int(),
+        Passing::Cast(plan) => plan.pieces().any(|piece| piece.ty.is_int()),
+        Passing::Indirect { .. } => true,
+    }
+}
+
 pub(super) fn wide_integer_boundary(passing: Passing, state: &mut ArgumentRegisterState) -> bool {
+    if consumes_integer_before_forced_cast(passing, state) {
+        return true;
+    }
     let sysv_x86_64 = state.integer_abi.sysv_x86_64();
     let narrow_spilled = sysv_x86_64 && state.spilled_wide_boundary;
     let slots = &mut state.integer_slots;
@@ -200,20 +229,28 @@ fn cast_non_sysv_boundary(
     false
 }
 
+fn record_wide_spill(state: &mut ArgumentRegisterState, physical_remaining: u32) {
+    if state.integer_abi.windows_fastcall() {
+        state.windows_wide_spill_padding = state.windows_wide_spill_padding.max(physical_remaining);
+    }
+    state.integer_slots = state.integer_capacity;
+}
+
 fn account_wide_integer(state: &mut ArgumentRegisterState) {
     let available = state.integer_capacity.saturating_sub(state.integer_slots);
     if state.integer_abi.sysv_x86_64() && available == 1 {
         state.spilled_wide_boundary = true;
     } else if state.integer_abi.aarch64() {
         if available < 2 {
-            state.integer_slots = state.integer_capacity;
+            record_wide_spill(state, available);
             return;
         }
         if state.integer_abi.align_wide_integer() && state.integer_slots % 2 != 0 {
             state.integer_slots += 1;
         }
-        if state.integer_capacity.saturating_sub(state.integer_slots) < 2 {
-            state.integer_slots = state.integer_capacity;
+        let remaining = state.integer_capacity.saturating_sub(state.integer_slots);
+        if remaining < 2 {
+            record_wide_spill(state, remaining);
         } else {
             state.integer_slots += 2;
         }
