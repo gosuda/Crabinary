@@ -26,103 +26,92 @@ const PTR_PAIR: LayoutId = LayoutId(3);
 const UNIT: LayoutId = LayoutId(4);
 const SYMBOL_NAME: &str = "mul_overflow_128";
 
-struct TargetCase {
-    triple: &'static str,
-    format: BinaryFormat,
-    arch: Architecture,
-}
-
-const TARGETS: [TargetCase; 5] = [
-    TargetCase {
-        triple: "x86_64-unknown-linux-gnu",
-        format: BinaryFormat::Elf,
-        arch: Architecture::X86_64,
-    },
-    TargetCase {
-        triple: "x86_64-pc-windows-msvc",
-        format: BinaryFormat::Coff,
-        arch: Architecture::X86_64,
-    },
-    TargetCase {
-        triple: "aarch64-unknown-linux-gnu",
-        format: BinaryFormat::Elf,
-        arch: Architecture::Aarch64,
-    },
-    TargetCase {
-        triple: "aarch64-apple-darwin",
-        format: BinaryFormat::MachO,
-        arch: Architecture::Aarch64,
-    },
-    TargetCase {
-        triple: "aarch64-pc-windows-msvc",
-        format: BinaryFormat::Coff,
-        arch: Architecture::Aarch64,
-    },
+const TARGETS: [(&str, BinaryFormat, Architecture); 5] = [
+    (
+        "x86_64-unknown-linux-gnu",
+        BinaryFormat::Elf,
+        Architecture::X86_64,
+    ),
+    (
+        "x86_64-pc-windows-msvc",
+        BinaryFormat::Coff,
+        Architecture::X86_64,
+    ),
+    (
+        "aarch64-unknown-linux-gnu",
+        BinaryFormat::Elf,
+        Architecture::Aarch64,
+    ),
+    (
+        "aarch64-apple-darwin",
+        BinaryFormat::MachO,
+        Architecture::Aarch64,
+    ),
+    (
+        "aarch64-pc-windows-msvc",
+        BinaryFormat::Coff,
+        Architecture::Aarch64,
+    ),
 ];
-
 const PROFILES: [(&str, OptLevel, bool); 2] = [
     ("none", OptLevel::None, false),
     ("speed-regalloc", OptLevel::Speed, true),
 ];
 
-fn scalar_layout(size: u64, repr: Scalar, pointee: Option<LayoutId>) -> Layout {
+fn single(size: u64, align: u64, repr: Repr, fields: Fields, pointee: Option<LayoutId>) -> Layout {
+    let variants = Variants::Single {
+        index: 0,
+        discriminant: 0,
+    };
     Layout {
         size,
-        align: size,
-        repr: Repr::Scalar(repr),
-        fields: Fields::Primitive,
-        variants: Variants::Single {
-            index: 0,
-            discriminant: 0,
-        },
+        align,
+        repr,
+        fields,
+        variants,
         pointee,
     }
 }
 
+fn scalar(size: u64, repr: Scalar, pointee: Option<LayoutId>) -> Layout {
+    single(size, size, Repr::Scalar(repr), Fields::Primitive, pointee)
+}
+
 fn layouts(signed: bool) -> LayoutTable {
-    let pair = Layout {
-        size: 32,
-        align: 16,
-        repr: Repr::Memory(Tail::Sized),
-        fields: Fields::Offsets(vec![
-            Field {
-                offset: 0,
-                layout: INT128,
-            },
-            Field {
-                offset: 16,
-                layout: BOOL,
-            },
-        ]),
-        variants: Variants::Single {
-            index: 0,
-            discriminant: 0,
+    let fields = vec![
+        Field {
+            offset: 0,
+            layout: INT128,
         },
-        pointee: None,
-    };
-    let unit = Layout {
-        size: 0,
-        align: 1,
-        repr: Repr::Memory(Tail::Sized),
-        fields: Fields::Offsets(Vec::new()),
-        variants: Variants::Single {
-            index: 0,
-            discriminant: 0,
+        Field {
+            offset: 16,
+            layout: BOOL,
         },
-        pointee: None,
+    ];
+    let pair = single(
+        32,
+        16,
+        Repr::Memory(Tail::Sized),
+        Fields::Offsets(fields),
+        None,
+    );
+    let unit = single(
+        0,
+        1,
+        Repr::Memory(Tail::Sized),
+        Fields::Offsets(Vec::new()),
+        None,
+    );
+    let bool_repr = Scalar::Int {
+        bits: 8,
+        signed: false,
     };
+    let int_repr = Scalar::Int { bits: 128, signed };
     LayoutTable(vec![
-        scalar_layout(16, Scalar::Int { bits: 128, signed }, None),
-        scalar_layout(
-            1,
-            Scalar::Int {
-                bits: 8,
-                signed: false,
-            },
-            None,
-        ),
+        scalar(16, int_repr, None),
+        scalar(1, bool_repr, None),
         pair,
-        scalar_layout(8, Scalar::Pointer, Some(PAIR)),
+        scalar(8, Scalar::Pointer, Some(PAIR)),
         unit,
     ])
 }
@@ -255,28 +244,20 @@ fn assert_record_invariants<'a>(record: &'a CodeRecord, triple: &str, profile: &
     assert_eq!(symbol.linkage, SymbolLinkage::Hidden);
     assert_eq!(symbol.section, Some(0));
     assert_eq!(symbol.offset, 0);
-    assert_eq!(symbol.size, u64::try_from(section.bytes.len()).unwrap());
+    assert_eq!(Ok(symbol.size), u64::try_from(section.bytes.len()));
     &section.bytes
 }
 
 fn assert_object_invariants(
     bytes: &[u8],
-    target: &TargetCase,
+    (triple, format, arch): (&str, BinaryFormat, Architecture),
     expected_text: &[u8],
     profile: &str,
 ) {
-    let label = format!("{} ({profile})", target.triple);
+    let label = format!("{triple} ({profile})");
     let parsed = object::File::parse(bytes).expect("the emitted bytes parse as an object");
-    assert_eq!(
-        parsed.format(),
-        target.format,
-        "{label} object format mismatch"
-    );
-    assert_eq!(
-        parsed.architecture(),
-        target.arch,
-        "{label} architecture mismatch"
-    );
+    assert_eq!(parsed.format(), format, "{label} object format mismatch");
+    assert_eq!(parsed.architecture(), arch, "{label} architecture mismatch");
     let reloc_count = parsed
         .sections()
         .flat_map(|section| section.relocations())
@@ -298,7 +279,7 @@ fn assert_object_invariants(
         parsed.symbols().all(|symbol| !symbol.is_undefined()),
         "{label} must not reference undefined symbols"
     );
-    let expected_name = if target.format == BinaryFormat::MachO {
+    let expected_name = if format == BinaryFormat::MachO {
         "_mul_overflow_128"
     } else {
         SYMBOL_NAME
@@ -360,31 +341,30 @@ fn assert_aarch64_mul_invariants(text: &[u8], signed: bool, label: &str) {
 }
 
 fn check_overflow_case(
-    target: &TargetCase,
+    target: (&str, BinaryFormat, Architecture),
     profile: (&str, OptLevel, bool),
     signed: bool,
     op: BinaryOp,
 ) {
+    let (triple, _, arch) = target;
     let (profile_name, opt_level, regalloc_checker) = profile;
-    let record = compile_overflow(target.triple, signed, op, opt_level, regalloc_checker)
+    let record = compile_overflow(triple, signed, op, opt_level, regalloc_checker)
         .expect("i128 overflow generation succeeds");
-    let text = assert_record_invariants(&record, target.triple, profile_name);
-    let bytes = object_bytes(&record);
-    assert_object_invariants(&bytes, target, text, profile_name);
+    let text = assert_record_invariants(&record, triple, profile_name);
+    assert_object_invariants(&object_bytes(&record), target, text, profile_name);
     if op != BinaryOp::MulWithOverflow {
         return;
     }
-    let label = format!("{} ({profile_name}, signed={signed})", target.triple);
-    match target.arch {
+    let label = format!("{triple} ({profile_name}, signed={signed})");
+    match arch {
         Architecture::X86_64 => assert_x86_mul_invariants(text, signed, &label),
         Architecture::Aarch64 => assert_aarch64_mul_invariants(text, signed, &label),
         other => panic!("unexpected target architecture {other:?}"),
     }
 }
 
-#[test]
-fn i128_mul_with_overflow_lowers_across_targets_and_profiles() {
-    for target in &TARGETS {
+fn check_i128_mul_with_overflow() {
+    for target in TARGETS {
         for profile in PROFILES {
             check_overflow_case(target, profile, false, BinaryOp::MulWithOverflow);
             check_overflow_case(target, profile, true, BinaryOp::MulWithOverflow);
@@ -392,9 +372,8 @@ fn i128_mul_with_overflow_lowers_across_targets_and_profiles() {
     }
 }
 
-#[test]
-fn i128_add_and_sub_with_overflow_lower_across_targets_and_profiles() {
-    for target in &TARGETS {
+fn check_i128_add_and_sub_with_overflow() {
+    for target in TARGETS {
         for profile in PROFILES {
             check_overflow_case(target, profile, false, BinaryOp::AddWithOverflow);
             check_overflow_case(target, profile, true, BinaryOp::AddWithOverflow);
@@ -402,4 +381,14 @@ fn i128_add_and_sub_with_overflow_lower_across_targets_and_profiles() {
             check_overflow_case(target, profile, true, BinaryOp::SubWithOverflow);
         }
     }
+}
+
+#[test]
+fn i128_mul_with_overflow_lowers_across_targets_and_profiles() {
+    check_i128_mul_with_overflow();
+}
+
+#[test]
+fn i128_add_and_sub_with_overflow_lower_across_targets_and_profiles() {
+    check_i128_add_and_sub_with_overflow();
 }
