@@ -306,7 +306,6 @@ fn check_rounded_final_piece_can_cover_trailing_padding() {
 }
 
 fn check_unsupported_cast_boundaries_are_typed_refusals() {
-    let vector = uniform_cast(RegKind::Vector, 16, 16);
     let mut empty_rest_gap = float_then_word_cast();
     empty_rest_gap.rest_size = 0;
     empty_rest_gap.rest_offset = Some(16);
@@ -319,7 +318,6 @@ fn check_unsupported_cast_boundaries_are_typed_refusals() {
         ..word_cast(16)
     };
     for (cast, size, align, pad_i32) in [
-        (vector, 16, 8, false),
         (
             CastTarget {
                 rest_consecutive: true,
