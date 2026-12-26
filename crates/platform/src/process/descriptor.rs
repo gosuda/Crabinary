@@ -4,7 +4,7 @@ use std::fs::File;
 use std::io;
 use std::path::PathBuf;
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 /// The host path of the open file description behind `file`.
 ///
 /// The path stays bound to that open file description while `file` remains
@@ -16,10 +16,14 @@ use std::path::PathBuf;
 pub fn descriptor_path(file: &File) -> io::Result<PathBuf> {
     use std::os::fd::AsRawFd as _;
 
-    Ok(PathBuf::from(format!("/proc/self/fd/{}", file.as_raw_fd())))
+    #[cfg(target_os = "linux")]
+    let directory = "/proc/self/fd";
+    #[cfg(target_os = "macos")]
+    let directory = "/dev/fd";
+    Ok(PathBuf::from(directory).join(file.as_raw_fd().to_string()))
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 /// The host path of the open file description behind `file`.
 ///
 /// The path stays bound to that open file description while `file` remains
@@ -34,13 +38,11 @@ pub fn descriptor_path(file: &File) -> io::Result<PathBuf> {
 }
 
 #[cfg(test)]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod tests {
-    #[cfg(target_os = "linux")]
     use super::*;
-    #[cfg(target_os = "linux")]
     use std::time::{SystemTime, UNIX_EPOCH};
 
-    #[cfg(target_os = "linux")]
     fn unique_path(name: &str) -> PathBuf {
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -53,12 +55,10 @@ mod tests {
     }
 
     #[test]
-    #[cfg(target_os = "linux")]
     fn a_descriptor_path_survives_replacement_of_its_name() {
         check_a_descriptor_path_survives_replacement_of_its_name();
     }
 
-    #[cfg(target_os = "linux")]
     fn check_a_descriptor_path_survives_replacement_of_its_name() {
         let path = unique_path("original");
         let replacement = unique_path("replacement");

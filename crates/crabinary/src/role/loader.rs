@@ -68,7 +68,7 @@ fn load_from_file(file: &File) -> Result<Entry, LoadError> {
     let path = platform::process::descriptor_path(file)
         .map_err(|_| LoadError::AdapterDamaged(AdapterDamageKind::Load))?;
     let name = cstring(&path)?;
-    // SAFETY: the path is a valid nul-terminated procfs descriptor path and keeps the verified descriptor open.
+    // SAFETY: the path is a valid nul-terminated descriptor path and keeps the verified descriptor open.
     let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
     if handle.is_null() {
         return Err(LoadError::AdapterDamaged(AdapterDamageKind::Load));
@@ -85,7 +85,7 @@ fn load_from_file(file: &File) -> Result<Entry, LoadError> {
 }
 
 impl Adapter {
-    /// Loads the adapter from `<store>/adapter/<digest>.so` or repairs it once.
+    /// Loads the adapter from `<store>/adapter/<digest>.<host extension>` or repairs it once.
     ///
     /// # Errors
     ///

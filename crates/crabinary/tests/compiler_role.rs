@@ -21,7 +21,7 @@ const MISMATCHED_CANDIDATE: &str = concat!(
     "\"lane\":\"ReferenceCode\"}\n",
 );
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 const VALID_PRODUCT_CANDIDATE: &str = concat!(
     "{\"capabilities\":[\"generate.core\"],",
     "\"capability\":\"generate.core\",",
@@ -154,7 +154,7 @@ fn check_forced_role_rejects_invalid_candidate_authority() -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn first_file(directory: &Path) -> io::Result<PathBuf> {
     for entry in fs::read_dir(directory)? {
         let path = entry?.path();
@@ -165,7 +165,7 @@ fn first_file(directory: &Path) -> io::Result<PathBuf> {
     Err(io::Error::other("expected a materialized adapter file"))
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn check_forced_candidate_and_no_store_adapter_copy() -> io::Result<()> {
     let cwd = role_temp_dir("role-forced-and-copy")?;
     let source_path = cwd.join("lib.rs");
@@ -183,7 +183,10 @@ fn check_forced_candidate_and_no_store_adapter_copy() -> io::Result<()> {
     assert!(forced_out.is_file());
 
     let materialized = first_file(&store_dir.join("adapter"))?;
-    let copy = cwd.join("adapter-copy.so");
+    let copy = cwd.join(format!(
+        "adapter-copy{}",
+        platform::artifact::DYNAMIC_LIBRARY_EXTENSION
+    ));
     fs::copy(&materialized, &copy)?;
     let blocked_store = cwd.join("blocked-store");
     fs::write(&blocked_store, b"not-a-directory")?;
@@ -200,13 +203,16 @@ fn check_forced_candidate_and_no_store_adapter_copy() -> io::Result<()> {
     check_damaged_adapter_copy_is_not_repaired(&cwd, &source_path, &blocked_store)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn check_damaged_adapter_copy_is_not_repaired(
     cwd: &Path,
     source_path: &Path,
     blocked_store: &Path,
 ) -> io::Result<()> {
-    let damaged = cwd.join("damaged-copy.so");
+    let damaged = cwd.join(format!(
+        "damaged-copy{}",
+        platform::artifact::DYNAMIC_LIBRARY_EXTENSION
+    ));
     fs::write(&damaged, b"tampered")?;
     let damaged_out = cwd.join("libdamaged.rlib");
     let mut bad = role_command(cwd, source_path, &damaged_out);
@@ -221,7 +227,7 @@ fn check_damaged_adapter_copy_is_not_repaired(
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn non_empty_env(name: &str) -> Option<PathBuf> {
     let value = std::env::var_os(name)?;
     if value.is_empty() {
@@ -231,7 +237,7 @@ fn non_empty_env(name: &str) -> Option<PathBuf> {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn resolved_rustup_home() -> io::Result<PathBuf> {
     if let Some(rustup) = non_empty_env("RUSTUP_HOME") {
         return Ok(rustup);
@@ -282,7 +288,7 @@ fn check_forced_reference_projection_failure_still_checks_session_grants() -> io
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn check_forced_product_rejects_reference_only_emit() -> io::Result<()> {
     let cwd = role_temp_dir("role-forced-product-llvm-ir")?;
     let source_path = cwd.join("main.rs");
@@ -318,7 +324,7 @@ fn check_forced_product_rejects_reference_only_emit() -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn check_missing_store_reports_store_write_failed() -> io::Result<()> {
     let rustup = resolved_rustup_home()?;
     let cwd = role_temp_dir("role-missing-store")?;
@@ -349,13 +355,13 @@ fn forced_role_rejects_missing_or_invalid_candidate_authority() -> io::Result<()
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn forced_candidate_and_no_store_adapter_copy_execute_cleanly() -> io::Result<()> {
     check_forced_candidate_and_no_store_adapter_copy()
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn missing_store_without_adapter_copy_reports_store_write_failed() -> io::Result<()> {
     check_missing_store_reports_store_write_failed()
 }
@@ -373,7 +379,7 @@ fn forced_reference_projection_failure_still_checks_session_grants() -> io::Resu
 }
 
 #[test]
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn forced_product_rejects_reference_only_emit() -> io::Result<()> {
     check_forced_product_rejects_reference_only_emit()
 }

@@ -8,7 +8,7 @@ use std::path::PathBuf;
 /// A nonempty `CRABINARY_STORE` is the product override on every host. On the
 /// qualified Linux bootstrap host the fallback is `$XDG_CACHE_HOME/crabinary/store`,
 /// else `$HOME/.cache/crabinary/store`, with an empty variable counting as
-/// unset. Other hosts have no qualified default cache fallback yet.
+/// unset. On macOS the fallback is `$HOME/Library/Caches/crabinary/store`.
 #[must_use]
 pub fn store_directory() -> Option<PathBuf> {
     let store = std::env::var_os("CRABINARY_STORE");
@@ -41,7 +41,12 @@ fn cache_directory_from(xdg_cache_home: Option<&OsStr>, home: Option<&OsStr>) ->
     })
 }
 
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn cache_directory_from(_: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
+    present(home).map(|home| PathBuf::from(home).join("Library/Caches/crabinary/store"))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn cache_directory_from(xdg_cache_home: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
     let _ = (xdg_cache_home, home);
     None
@@ -71,6 +76,25 @@ mod tests {
             store_directory_from(Some(store), Some(cache), Some(home)),
             Some(PathBuf::from("/store"))
         );
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn macos_uses_the_user_cache_when_the_override_is_empty() {
+        check_macos_cache_fallback();
+    }
+
+    #[cfg(target_os = "macos")]
+    fn check_macos_cache_fallback() {
+        let home = OsStr::new("/Users/example");
+        let empty = OsStr::new("");
+        assert_eq!(
+            store_directory_from(Some(empty), None, Some(home)),
+            Some(PathBuf::from(
+                "/Users/example/Library/Caches/crabinary/store"
+            ))
+        );
+        assert_eq!(store_directory_from(None, None, Some(empty)), None);
     }
 
     #[test]
