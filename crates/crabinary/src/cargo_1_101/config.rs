@@ -13,7 +13,7 @@ mod target_dir;
 mod toml;
 
 pub(super) use includes::include_paths;
-pub(super) use target_dir::configured_target_dir;
+pub(crate) use target_dir::configured_target_dir;
 
 enum TargetEntry {
     One(String, bool),
@@ -176,7 +176,7 @@ fn append_file(
 
 fn cli_config_arguments(args: &[OsString]) -> io::Result<Vec<String>> {
     let mut configs = Vec::new();
-    let scan_len = crate::cargo_1_101::cargo_option_scan_len(args);
+    let scan_len = super::cargo_option_scan_len(args);
     let mut index = 0;
     while index < scan_len {
         let word = args[index].to_str();
@@ -243,7 +243,7 @@ fn environment_runner_present() -> bool {
 }
 
 /// Whether Cargo configuration supplies a target runner that must remain in control of execution.
-pub(super) fn configured_runner_present(
+pub(crate) fn configured_runner_present(
     args: &[OsString],
     cwd: &Path,
     cargo_home: &Path,
@@ -335,7 +335,7 @@ fn apply_environment_to_one(target: String, cli: bool, environment: Option<Strin
     environment.map_or(vec![target], |environment| vec![environment])
 }
 
-pub(super) fn configured_targets(
+pub(crate) fn configured_targets(
     args: &[OsString],
     environment_target: Option<&OsStr>,
     cwd: &Path,

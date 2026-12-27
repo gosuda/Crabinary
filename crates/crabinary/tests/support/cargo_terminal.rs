@@ -189,6 +189,7 @@ pub(crate) fn write_doctest_project(root: &Path) -> io::Result<PathBuf> {
         concat!(
             "/// ```\n",
             "/// assert_eq!(doctest_run::answer(), 42);\n",
+            "/// std::fs::write(\"doc-marker.txt\", \"ran\").unwrap();\n",
             "/// ```\n",
             "pub fn answer() -> i32 { 42 }\n",
         ),

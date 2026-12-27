@@ -19,6 +19,7 @@ use super::wire_json::{
     format_named_error_line,
 };
 use crate::authority_host::PLATFORM_AUTHORITY_HOST;
+use crate::compiler_1_101;
 
 /// Invocation context driving post-adapter reporting and restart handling.
 pub struct ReportContext<'a> {
@@ -196,18 +197,13 @@ fn handle_normal_completion(
 ) -> u8 {
     let status = u8::try_from(exit_code).unwrap_or(101);
     let eff_lane = state.effective_lane(ctx.lane);
-    if status == 0 && !ctx.forced && ctx.report_fd < 0 {
-        let attempt = UnitAttempt {
-            args: ctx.args,
-            pin: ctx.pin,
-            eff_lane,
-            origin: &ctx.origin,
-            state,
-            elapsed_us: ctx.elapsed_us,
-        };
-        if let Err(failed_path) = unit_receipt::persist_if_needed(&attempt) {
-            return handle_store_write_failed(ctx.report_fd, state.unit_key(), &failed_path);
-        }
+    if status == 0
+        && !ctx.forced
+        && ctx.report_fd < 0
+        && let Err(failed_path) =
+            persist_unit_receipt_if_needed(ctx, state, eff_lane, captured_stderr)
+    {
+        return handle_store_write_failed(ctx.report_fd, state.unit_key(), &failed_path);
     }
     if !captured_stderr.is_empty() {
         let _ = std::io::stderr().write_all(captured_stderr);
@@ -225,6 +221,34 @@ fn handle_normal_completion(
         }
     }
     status
+}
+
+fn persist_unit_receipt_if_needed(
+    ctx: &ReportContext<'_>,
+    state: &RoleState,
+    eff_lane: u8,
+    captured_stderr: &[u8],
+) -> Result<(), PathBuf> {
+    if !unit_receipt::should_persist(ctx.args) {
+        return Ok(());
+    }
+    let cwd = platform::process::working_directory().unwrap_or_else(|_| PathBuf::from("."));
+    let facts = compiler_1_101::collect_unit_facts(
+        ctx.args,
+        &cwd,
+        state.expected_outputs(),
+        captured_stderr,
+    );
+    let attempt = UnitAttempt {
+        args: ctx.args,
+        pin: ctx.pin,
+        eff_lane,
+        origin: &ctx.origin,
+        state,
+        facts: &facts,
+        elapsed_us: ctx.elapsed_us,
+    };
+    unit_receipt::persist(&attempt)
 }
 
 fn emit_line(report_fd: c_int, line: Option<Vec<u8>>) {

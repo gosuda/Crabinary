@@ -7,17 +7,7 @@ use std::path::{Component, Path, PathBuf};
 use receipt::keys::Pin;
 use receipt::request::{CommandRequest, RequestDigest};
 
-use super::config;
 use crate::cargo_1_101;
-
-/// Whether a Cargo command only builds/checks artifacts or also executes compiled runtime code.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ExecutionKind {
-    /// Builds or checks artifacts without executing user code (`build`, `check`, `--no-run`).
-    BuildOnly,
-    /// Executes compiled runtime code (`run`, or `test`/`bench` without `--no-run`).
-    RunsCode,
-}
 
 /// Whether the selected runtime artifact targets this host.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,18 +22,16 @@ pub enum RuntimeTarget {
 pub struct CargoRequest {
     /// Arguments passed to the pinned Cargo child (with `--no-store` removed and JSON format injected).
     pub cargo_args: Vec<OsString>,
-    /// Cargo subcommand selected by the caller.
-    pub command: String,
     /// Whether the selected runtime artifact targets this host.
     pub runtime_target: RuntimeTarget,
+    /// Whether this command only builds artifacts or executes compiled runtime code.
+    pub execution: cargo_1_101::ExecutionKind,
     /// Whether `--no-store` was requested before `--`.
     pub no_store: bool,
     /// Whether `--message-format=json...` is active on Cargo's stdout.
     pub json_stream: bool,
     /// Whether the caller explicitly asked for JSON on stdout.
     pub user_wants_json_stdout: bool,
-    /// Whether this command only builds artifacts or executes compiled runtime code.
-    pub execution: ExecutionKind,
     /// Selected Cargo profile name (`dev`, `release`, `test`, `bench`, or `--profile`).
     pub profile: String,
     /// Canonicalized/normalized target directory.
@@ -76,8 +64,8 @@ impl CargoRequest {
         let scan_len = cargo_option_len(&command, before_dash);
         let scan = &before_dash[..scan_len];
         let no_store = scan.iter().any(|arg| arg.to_str() == Some("--no-store"));
-        let profile = selected_profile(&command, scan);
-        let execution = execution_kind(&command, scan);
+        let profile = cargo_1_101::selected_profile(&command, scan);
+        let execution = cargo_1_101::execution_kind(&command, scan);
         let (cargo_args, json_stream, user_wants_json_stdout) =
             build_cargo_args(&command, before_dash, dash_tail);
         let (workspace, target_dir) = resolve_workspace_and_target_dir(scan, &cwd, json_stream);
@@ -93,12 +81,11 @@ impl CargoRequest {
         let receipts_dir = target_dir.join("crabinary").join("receipts");
         Ok(CargoRequest {
             cargo_args,
-            command,
             runtime_target,
+            execution,
             no_store,
             json_stream,
             user_wants_json_stdout,
-            execution,
             profile,
             target_dir,
             receipts_dir,
@@ -140,12 +127,12 @@ struct FilteredBeforeDash {
 }
 
 fn filter_before_dash(command: &str, before_dash: &[OsString]) -> FilteredBeforeDash {
+    let cargo_end = cargo_option_len(command, before_dash);
     let mut out = FilteredBeforeDash {
         args: Vec::with_capacity(before_dash.len()),
-        help_or_version: false,
+        help_or_version: cargo_1_101::has_help_or_version(&before_dash[..cargo_end]),
         user_format: None,
     };
-    let cargo_end = cargo_option_len(command, before_dash);
     let mut idx = 0;
     while idx < before_dash.len() {
         if idx >= cargo_end {
@@ -165,9 +152,6 @@ fn consume_one_before_dash(
     let text = before_dash[idx].to_str();
     if text == Some("--no-store") {
         return 1;
-    }
-    if matches!(text, Some("-h" | "--help" | "-V" | "--version")) {
-        out.help_or_version = true;
     }
     if text == Some("--message-format")
         && let Some(val) = before_dash.get(idx + 1).and_then(|v| v.to_str())
@@ -204,49 +188,14 @@ fn build_cargo_args(
     (out, true, user_json)
 }
 
-fn selected_profile(command: &str, before_dash: &[OsString]) -> String {
-    if let Some(explicit) = explicit_flag_string(before_dash, "--profile", "--profile=") {
-        return explicit;
-    }
-    let release = cargo_1_101::has_release_flag(command, before_dash);
-    default_profile(command, release)
-}
-
-fn execution_kind(command: &str, before_dash: &[OsString]) -> ExecutionKind {
-    let runs = command == "run"
-        || ((command == "test" || command == "bench")
-            && !cargo_1_101::has_no_run_flag(before_dash));
-    if runs {
-        ExecutionKind::RunsCode
-    } else {
-        ExecutionKind::BuildOnly
-    }
-}
-
-fn default_profile(command: &str, release: bool) -> String {
-    if command == "bench" {
-        return String::from("bench");
-    }
-    if release {
-        return String::from("release");
-    }
-    if command == "test" {
-        return String::from("test");
-    }
-    String::from("dev")
-}
-
-fn explicit_flag_string(before_dash: &[OsString], flag: &str, prefix: &str) -> Option<String> {
-    explicit_flag_path(before_dash, flag, prefix).map(|p| p.to_string_lossy().into_owned())
-}
-
 fn resolve_workspace_and_target_dir(
     before_dash: &[OsString],
     cwd: &Path,
     query_metadata: bool,
 ) -> (PathBuf, PathBuf) {
-    let explicit_target = explicit_flag_path(before_dash, "--target-dir", "--target-dir=")
-        .map(|p| resolve_path(cwd, &p));
+    let explicit_target =
+        cargo_1_101::explicit_flag_path(before_dash, "--target-dir", "--target-dir=", None)
+            .map(|p| resolve_path(cwd, &p));
     let probed = query_metadata
         .then(|| cargo_1_101::query_workspace_and_target_dir(before_dash, cwd))
         .flatten();
@@ -259,7 +208,7 @@ fn resolve_workspace_and_target_dir(
     }
     let fallback_ws = fallback_workspace_dir(before_dash, cwd);
     let raw_target = explicit_target
-        .or_else(|| config::configured_target_dir(before_dash, cwd))
+        .or_else(|| cargo_1_101::configured_target_dir(before_dash, cwd))
         .unwrap_or_else(|| fallback_ws.join("target"));
     (
         normalize_absolute(&fallback_ws),
@@ -268,28 +217,15 @@ fn resolve_workspace_and_target_dir(
 }
 
 fn fallback_workspace_dir(before_dash: &[OsString], cwd: &Path) -> PathBuf {
-    cargo_1_101::manifest_path(before_dash)
-        .map(|path| resolve_path(cwd, Path::new(&path)))
-        .and_then(|manifest| manifest.parent().map(Path::to_path_buf))
-        .unwrap_or_else(|| cwd.to_path_buf())
-}
-
-fn explicit_flag_path(before_dash: &[OsString], flag: &str, prefix: &str) -> Option<PathBuf> {
-    let mut found = None;
-    let mut idx = 0;
-    while idx < before_dash.len() {
-        let text = before_dash[idx].to_str();
-        if text == Some(flag) {
-            found = before_dash.get(idx + 1).map(PathBuf::from).or(found);
-            idx += 2;
-            continue;
-        }
-        if let Some(rest) = text.and_then(|word| word.strip_prefix(prefix)) {
-            found = Some(PathBuf::from(rest));
-        }
-        idx += 1;
-    }
-    found
+    cargo_1_101::explicit_flag_path(
+        before_dash,
+        "--manifest-path",
+        "--manifest-path=",
+        Some('m'),
+    )
+    .map(|path| resolve_path(cwd, &path))
+    .and_then(|manifest| manifest.parent().map(Path::to_path_buf))
+    .unwrap_or_else(|| cwd.to_path_buf())
 }
 
 fn resolve_path(cwd: &Path, path: &Path) -> PathBuf {

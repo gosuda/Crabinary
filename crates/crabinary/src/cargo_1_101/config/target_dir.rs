@@ -15,7 +15,7 @@ struct TargetDirEntry {
     cli: bool,
 }
 
-pub(in crate::cargo) fn configured_target_dir(args: &[OsString], cwd: &Path) -> Option<PathBuf> {
+pub(crate) fn configured_target_dir(args: &[OsString], cwd: &Path) -> Option<PathBuf> {
     let cargo_home = platform::artifact::cargo_home().ok()?;
     resolve_configured_target_dir(args, cwd, &cargo_home).ok()?
 }

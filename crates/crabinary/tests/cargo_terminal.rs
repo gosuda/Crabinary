@@ -14,7 +14,7 @@ use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 
 fn check_short_manifest_flag_uses_the_selected_workspace() -> io::Result<()> {
     let root = fixture_dir("short-manifest")?;
@@ -239,6 +239,67 @@ fn check_terminal_run_validates_before_execution() -> io::Result<()> {
 #[test]
 fn terminal_run_validates_before_execution() -> io::Result<()> {
     check_terminal_run_validates_before_execution()
+}
+
+fn run_direct(pkg: &Path, state: &Path, store: &Path, args: &[&str]) -> io::Result<Output> {
+    Command::new(env!("CARGO_BIN_EXE_crab"))
+        .args(args)
+        .current_dir(pkg)
+        .env("XDG_STATE_HOME", state)
+        .env("CRABINARY_STORE", store)
+        .env_remove("CARGO")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .output()
+}
+
+fn prepare_missing_receipt_run(pkg: &Path, state: &Path, store: &Path) -> io::Result<()> {
+    assert_ok_exit(&run_direct(pkg, state, store, &["build", "--offline"])?);
+    remove_unit_receipts(pkg)
+}
+
+fn check_piped_run_validates_before_execution() -> io::Result<()> {
+    let root = fixture_dir("piped-run-validation")?;
+    let pkg = write_marker_project(&root)?;
+    let (state, store) = create_state_and_store(&root)?;
+    prepare_missing_receipt_run(&pkg, &state, &store)?;
+    let out = run_direct(&pkg, &state, &store, &["run", "--offline"])?;
+    assert_eq!(
+        out.status.code(),
+        Some(101),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!pkg.join("marker.txt").exists());
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn piped_run_validates_before_execution() -> io::Result<()> {
+    check_piped_run_validates_before_execution()
+}
+
+fn check_doctest_validates_before_execution() -> io::Result<()> {
+    let root = fixture_dir("doctest-validation")?;
+    let pkg = write_doctest_project(&root)?;
+    let (state, store) = create_state_and_store(&root)?;
+    prepare_missing_receipt_run(&pkg, &state, &store)?;
+    let out = run_direct(&pkg, &state, &store, &["test", "--doc", "--offline"])?;
+    assert_eq!(
+        out.status.code(),
+        Some(101),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(!pkg.join("doc-marker.txt").exists());
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn doctest_validates_before_execution() -> io::Result<()> {
+    check_doctest_validates_before_execution()
 }
 
 fn check_test_doc_runs_doctests() -> io::Result<()> {

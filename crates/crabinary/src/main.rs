@@ -7,6 +7,7 @@ mod binding_inputs;
 mod cargo;
 mod cargo_1_101;
 mod cli;
+mod compiler_1_101;
 mod policy;
 mod receipt_io;
 mod role;
@@ -43,11 +44,8 @@ fn main() -> ExitCode {
 }
 
 fn run(args: &[OsString]) -> io::Result<u8> {
-    if args.first().and_then(|arg| arg.to_str()) == Some(cargo::CAPTURE_INVOCATION) {
-        return cargo::capture_runner(&args[1..]);
-    }
-    if std::env::var_os("CRABINARY_ROLE") == Some(OsString::from("compiler")) {
-        return Ok(role::run(args));
+    if let Some(status) = internal_role(args)? {
+        return Ok(status);
     }
     let pin = Pin::new(Digest::from_hex(PIN_DIGEST).map_err(io::Error::other)?);
     match cli::parse(args) {
@@ -64,6 +62,30 @@ fn run(args: &[OsString]) -> io::Result<u8> {
             })
         }
     }
+}
+
+fn internal_role(args: &[OsString]) -> io::Result<Option<u8>> {
+    if args.first().and_then(|arg| arg.to_str()) == Some(cargo::CAPTURE_INVOCATION) {
+        return cargo::capture_runner(&args[1..]).map(Some);
+    }
+    if std::env::var_os("CRABINARY_ROLE") == Some(OsString::from("compiler")) {
+        return compiler_role(args).map(Some);
+    }
+    if std::env::var_os("CRABINARY_RUSTDOC_REAL").is_some() {
+        return cargo::rustdoc_proxy(args).map(Some);
+    }
+    Ok(None)
+}
+
+fn compiler_role(args: &[OsString]) -> io::Result<u8> {
+    if std::env::var_os("CRABINARY_RUSTDOC_REAL").is_some()
+        && args
+            .iter()
+            .any(|arg| arg.to_str() == Some("--test-run-directory"))
+    {
+        return cargo::rustdoc_proxy(args);
+    }
+    Ok(role::run(args))
 }
 
 fn cargo_invocation(pin: Pin, args: &[OsString]) -> io::Result<u8> {

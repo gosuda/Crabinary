@@ -1,4 +1,4 @@
-//! End-to-end regressions for harness-free Cargo test/bench units (`harness = false`) and broken-pipe stdout forwarding termination.
+//! End-to-end regressions for harness-free Cargo targets, broken-pipe termination, clustered short options, and linked stdlib archives.
 #![cfg(unix)]
 
 use std::fs;
@@ -15,17 +15,17 @@ use receipt::request::{CommandRequest, RequestDigest};
 use receipt::snapshot::Saved;
 
 fn fixture_dir(name: &str) -> io::Result<PathBuf> {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("adapter-stream-{name}-{}", std::process::id()));
+    let pid = platform::process::current_process_id();
+    let dir =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("adapter-stream-{name}-{pid}"));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir)?;
     dir.canonicalize()
 }
 
 fn current_pin() -> io::Result<Pin> {
-    let rustup =
-        platform::host::rustup_home().ok_or_else(|| io::Error::other("rustup unavailable"))?;
-    let compiler = platform::host::pin_in(rustup).join("bin/rustc");
+    let compiler =
+        platform::artifact::toolchain_executable(&platform::host::pin_directory(), "rustc");
     let out = Command::new(compiler).arg("-vV").output()?;
     Ok(Pin::new(Digest::of(&out.stdout)))
 }
@@ -189,7 +189,7 @@ fn spawn_piped_crab_run(pkg: &Path, state: &Path, store: &Path) -> io::Result<Ch
         .env_remove("CARGO_BUILD_TARGET_DIR")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
 }
 

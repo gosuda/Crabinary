@@ -1,55 +1,56 @@
-//! Internal Cargo runner handoff used after terminal compile validation.
+//! Internal Cargo runner handoff used after compile validation.
 
 use std::ffi::OsString;
-use std::fs::OpenOptions;
-use std::io::{self, Read as _, Write as _};
+use std::io;
 use std::process::{Command, Stdio};
 
 use super::REMOVED_VARIABLES;
 
 pub(crate) const CAPTURE_INVOCATION: &str = "__crabinary_capture_runner";
-pub(crate) const CAPTURE_READY_LINE: &[u8] = b"crabinary-runner-ready\n";
 
-/// Executes the program Cargo selected, after the coordinator releases stdin.
+/// Executes the program Cargo selected after the coordinator releases its control socket.
 ///
 /// # Errors
 ///
 /// Returns an I/O error when the control handshake, terminal, spawn, or wait fails.
 pub(crate) fn capture_runner(args: &[OsString]) -> io::Result<u8> {
-    let Some(program) = args.first() else {
-        return Ok(101);
-    };
-    write_ready()?;
-    if !read_release()? {
-        return Ok(101);
-    }
-    execute_on_terminal(program, &args[1..])
-}
-
-fn write_ready() -> io::Result<()> {
-    let mut stdout = io::stdout().lock();
-    stdout.write_all(CAPTURE_READY_LINE)?;
-    stdout.flush()
-}
-
-fn read_release() -> io::Result<bool> {
-    let mut byte = [0_u8; 1];
-    match io::stdin().read_exact(&mut byte) {
-        Ok(()) => Ok(true),
-        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => Ok(false),
-        Err(error) => Err(error),
-    }
+    capture_runner_unix(args)
 }
 
 #[cfg(unix)]
-fn execute_on_terminal(program: &OsString, args: &[OsString]) -> io::Result<u8> {
-    let tty_in = OpenOptions::new().read(true).write(true).open("/dev/tty")?;
-    let tty_out = tty_in.try_clone()?;
+fn capture_runner_unix(args: &[OsString]) -> io::Result<u8> {
+    use std::io::{Read as _, Write as _};
+    use std::os::unix::net::UnixStream;
+    use std::path::PathBuf;
+
+    if args.len() < 3 {
+        return Ok(101);
+    }
+    let mut control = UnixStream::connect(PathBuf::from(&args[0]))?;
+    control.write_all(b"ready\n")?;
+    let mut byte = [0_u8; 1];
+    if control.read_exact(&mut byte).is_err() {
+        return Ok(101);
+    }
+    execute_captured(&args[2], &args[3..], args[1].to_str() == Some("terminal"))
+}
+
+#[cfg(not(unix))]
+fn capture_runner_unix(args: &[OsString]) -> io::Result<u8> {
+    let _ = args;
+    Ok(101)
+}
+
+fn execute_captured(
+    program: &OsString,
+    args: &[OsString],
+    terminal_stdout: bool,
+) -> io::Result<u8> {
     let mut command = Command::new(program);
-    command
-        .args(args)
-        .stdin(Stdio::from(tty_in))
-        .stdout(Stdio::from(tty_out));
+    command.args(args);
+    if terminal_stdout {
+        command.stdout(terminal_stdout_stdio()?);
+    }
     for name in REMOVED_VARIABLES {
         command.env_remove(name);
     }
@@ -57,8 +58,16 @@ fn execute_on_terminal(program: &OsString, args: &[OsString]) -> io::Result<u8> 
     Ok(u8::try_from(status.code().unwrap_or(101)).unwrap_or(101))
 }
 
+#[cfg(unix)]
+fn terminal_stdout_stdio() -> io::Result<Stdio> {
+    use std::fs::OpenOptions;
+
+    Ok(Stdio::from(
+        OpenOptions::new().write(true).open("/dev/tty")?,
+    ))
+}
+
 #[cfg(not(unix))]
-fn execute_on_terminal(program: &OsString, args: &[OsString]) -> io::Result<u8> {
-    let _ = (program, args);
-    Ok(101)
+fn terminal_stdout_stdio() -> io::Result<Stdio> {
+    Ok(Stdio::inherit())
 }

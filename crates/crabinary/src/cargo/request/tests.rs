@@ -1,6 +1,7 @@
 use std::ffi::OsString;
 
-use super::{ExecutionKind, build_cargo_args, execution_kind, selected_profile};
+use super::build_cargo_args;
+use crate::cargo_1_101::{ExecutionKind, execution_kind, selected_profile};
 
 fn os_args(items: &[&str]) -> Vec<OsString> {
     items.iter().map(OsString::from).collect()

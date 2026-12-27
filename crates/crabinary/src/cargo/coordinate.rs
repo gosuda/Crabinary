@@ -1,10 +1,11 @@
 //! S1 Cargo coordinator: policy freshness, `--no-store`, unit receipt validation, and live revocation retry (D20, D21, D46, D51).
 
+mod capture;
 mod outcome;
 mod terminal;
 
 use std::ffi::OsString;
-use std::io::{self, BufReader, Write as _};
+use std::io::{self, BufReader, IsTerminal as _, Write as _};
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::time::{Instant, SystemTime};
@@ -16,9 +17,10 @@ use receipt::keys::Pin;
 use super::REMOVED_VARIABLES;
 use super::messages::{read_build_phase, stream_remaining_stdout};
 use super::no_store::{NoStoreError, NoStoreGuard};
-use super::request::{CargoRequest, ExecutionKind, RuntimeTarget};
+use super::request::{CargoRequest, RuntimeTarget};
 use super::verify::{VerifiedUnits, verify_artifacts};
 use crate::authority_host::PLATFORM_AUTHORITY_HOST;
+use crate::cargo_1_101::ExecutionKind;
 use crate::policy;
 use crate::receipt_io::write_atomic_bytes;
 use outcome::{
@@ -169,15 +171,11 @@ fn build_cargo_command(
     policy_hex: &str,
     store_dir: Option<&Path>,
     adapter_copy: Option<&Path>,
-    pipe_stdout: bool,
 ) -> Command {
     let mut cmd = Command::new(resolve_cargo_executable());
-    cmd.args(cargo_args).stderr(Stdio::inherit());
-    if pipe_stdout {
-        cmd.stdout(Stdio::piped());
-    } else {
-        cmd.stdout(Stdio::inherit());
-    }
+    cmd.args(cargo_args)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit());
     for name in REMOVED_VARIABLES {
         cmd.env_remove(name);
     }
@@ -212,28 +210,25 @@ fn no_store_run_nonce() -> &'static str {
 
 fn spawn_cargo_with_stdout(
     req: &CargoRequest,
-    cargo_args: &[OsString],
     policy_hex: &str,
     store_dir: Option<&Path>,
     adapter_copy: Option<&Path>,
-) -> Result<(Child, BufReader<ChildStdout>), CoordinatorFailure> {
+) -> Result<(Child, BufReader<ChildStdout>, bool), CoordinatorFailure> {
     let crab = platform::process::current_executable()
         .map_err(|err| CoordinatorFailure::StdoutForwardFailed(err.to_string()))?;
     let mut cmd = build_cargo_command(
         req,
-        cargo_args,
+        &req.cargo_args,
         &crab,
         policy_hex,
         store_dir,
         adapter_copy,
-        true,
     );
     #[cfg(unix)]
-    if platform::process::isolate_child(&mut cmd).is_err() {
-        return Err(CoordinatorFailure::StoreWriteFailed(
-            req.receipts_dir.clone(),
-        ));
-    }
+    let isolated = !(io::stdin().is_terminal() || io::stdout().is_terminal())
+        && platform::process::isolate_child(&mut cmd).is_ok();
+    #[cfg(not(unix))]
+    let isolated = false;
     let mut child = cmd
         .spawn()
         .map_err(|_| CoordinatorFailure::StoreWriteFailed(req.receipts_dir.clone()))?;
@@ -243,7 +238,7 @@ fn spawn_cargo_with_stdout(
             req.receipts_dir.clone(),
         ));
     };
-    Ok((child, BufReader::new(stdout)))
+    Ok((child, BufReader::new(stdout), isolated))
 }
 
 fn read_and_verify_build(
@@ -278,11 +273,11 @@ fn spawn_verify_and_stream(
     store_dir: Option<&Path>,
     adapter_copy: Option<&Path>,
 ) -> Result<Option<(u8, VerifiedUnits)>, CoordinatorFailure> {
-    if terminal::use_direct_terminal_runtime(req) {
-        return terminal::spawn_direct_terminal_runtime(req, policy_hex, store_dir, adapter_copy);
+    if terminal::use_capture_runtime(req) {
+        return terminal::spawn_capture_runtime(req, policy_hex, store_dir, adapter_copy);
     }
-    let (mut child, mut reader) =
-        spawn_cargo_with_stdout(req, &req.cargo_args, policy_hex, store_dir, adapter_copy)?;
+    let (mut child, mut reader, isolated) =
+        spawn_cargo_with_stdout(req, policy_hex, store_dir, adapter_copy)?;
     let (buffered_stdout, verified, _) =
         read_and_verify_build(req, policy_hex, &mut child, &mut reader)?;
     if used_grants_revoked(&verified.grants) {
@@ -291,7 +286,11 @@ fn spawn_verify_and_stream(
         return Ok(None);
     }
     if let Err(error) = forward_live_runtime_stdout(reader, &buffered_stdout) {
-        kill_and_reap(&mut child);
+        if isolated {
+            kill_process_group_and_reap(&mut child);
+        } else {
+            kill_and_reap(&mut child);
+        }
         return Err(CoordinatorFailure::StdoutForwardFailed(error.to_string()));
     }
     let status = child
@@ -324,10 +323,9 @@ fn forward_live_runtime_stdout(
     stream_remaining_stdout(&mut reader, &mut stdout)
 }
 
-fn kill_and_reap(child: &mut Child) {
+fn kill_process_group_and_reap(child: &mut Child) {
     terminate_process_group(child);
-    let _ = child.kill();
-    let _ = child.wait();
+    kill_and_reap(child);
 }
 
 #[cfg(unix)]
@@ -341,4 +339,9 @@ fn terminate_process_group(child: &Child) {
 #[cfg(not(unix))]
 fn terminate_process_group(child: &Child) {
     let _ = child;
+}
+
+fn kill_and_reap(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
 }

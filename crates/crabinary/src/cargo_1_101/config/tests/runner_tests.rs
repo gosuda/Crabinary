@@ -1,7 +1,7 @@
 use std::ffi::OsString;
 
 use super::Fixture;
-use crate::cargo::config::configured_runner_present;
+use crate::cargo_1_101::configured_runner_present;
 
 fn args(words: &[&str]) -> Vec<OsString> {
     words.iter().map(OsString::from).collect()

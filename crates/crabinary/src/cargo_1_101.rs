@@ -1,6 +1,7 @@
-//! Adapter for pinned Cargo 1.101.0 wire messages, metadata queries, and unit profile argv layout (D21, D51, D53).
+//! Adapter for pinned Cargo 1.101.0 wire messages, CLI options, metadata queries, and unit profile argv layout (D21, D51, D53).
 
-mod cli_options;
+mod cli_flags;
+mod config;
 mod run_scan;
 mod unit_profile;
 
@@ -12,7 +13,10 @@ use serde::Deserialize;
 
 use crate::cargo::REMOVED_VARIABLES;
 
-pub(crate) use cli_options::{has_no_run_flag, has_release_flag, manifest_path, metadata_args};
+pub(crate) use cli_flags::{
+    ExecutionKind, execution_kind, explicit_flag_path, has_help_or_version, selected_profile,
+};
+pub(crate) use config::{configured_runner_present, configured_target_dir, configured_targets};
 pub(crate) use run_scan::{cargo_option_scan_len, run_cargo_option_len, run_double_dash_position};
 pub(crate) use unit_profile::extract_unit_profile;
 
@@ -213,7 +217,7 @@ pub(crate) fn query_workspace_and_target_dir(
             "--no-deps",
             "--offline",
         ])
-        .args(metadata_args(before_dash))
+        .args(forwarded_metadata_args(before_dash))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -244,6 +248,52 @@ fn pinned_cargo_executable() -> PathBuf {
     } else {
         PathBuf::from("cargo")
     }
+}
+
+fn forwarded_metadata_args(before_dash: &[OsString]) -> Vec<OsString> {
+    let mut out = Vec::new();
+    let mut idx = 0;
+    while idx < before_dash.len() {
+        idx += forward_one_arg(before_dash, idx, &mut out);
+    }
+    out
+}
+
+fn forward_one_arg(before_dash: &[OsString], idx: usize, out: &mut Vec<OsString>) -> usize {
+    let Some(text) = before_dash[idx].to_str() else {
+        return 1;
+    };
+    if matches!(text, "--manifest-path" | "-m" | "--config" | "-Z") {
+        return forward_separate_metadata_arg(before_dash, idx, out);
+    }
+    if inline_metadata_arg(text) {
+        out.push(before_dash[idx].clone());
+    }
+    1
+}
+
+fn forward_separate_metadata_arg(
+    before_dash: &[OsString],
+    idx: usize,
+    out: &mut Vec<OsString>,
+) -> usize {
+    let Some(val) = before_dash.get(idx + 1) else {
+        return 1;
+    };
+    out.push(before_dash[idx].clone());
+    out.push(val.clone());
+    2
+}
+
+fn inline_metadata_arg(text: &str) -> bool {
+    text.starts_with("--manifest-path=")
+        || text.starts_with("--config=")
+        || inline_short_metadata_arg(text, "-Z")
+        || inline_short_metadata_arg(text, "-m")
+}
+
+fn inline_short_metadata_arg(text: &str, flag: &str) -> bool {
+    text.starts_with(flag) && !text.starts_with("--") && text.len() > flag.len()
 }
 
 #[cfg(test)]

@@ -17,10 +17,9 @@ use super::env::request_policy;
 use super::state::RoleState;
 use super::unit_args;
 use crate::cargo_1_101;
+use crate::compiler_1_101::CompilerUnitFacts;
 use crate::receipt_io::{OutputIndexEntry, index_entry_name, write_canonical_json};
-use discover::{
-    IndexedOutput, collect_input_snapshots, discover_unit_outputs, hash_and_stat_outputs,
-};
+use discover::{IndexedOutput, hash_and_stat_outputs, snapshot_source_inputs};
 
 /// Why an unforced S1 compiler role selected `ReferenceCode` before or during analysis.
 #[derive(Clone, Debug, Default)]
@@ -50,32 +49,36 @@ pub struct UnitAttempt<'a> {
     pub origin: &'a ReferenceOrigin,
     /// Final role callback state.
     pub state: &'a RoleState,
+    /// Normalized output, input, and linked standard-library facts from the compiler adapter.
+    pub facts: &'a CompilerUnitFacts,
     /// Wall-clock compile duration in microseconds.
     pub elapsed_us: u64,
 }
 
-/// Persists the unit receipt and output index entries when running under pinned Cargo (`CRABINARY_RECEIPTS` set).
+/// Whether this compiler invocation should persist a coordinated unit receipt.
+#[must_use]
+pub fn should_persist(args: &[OsString]) -> bool {
+    if std::env::var_os("CRABINARY_REPORT_FD").is_some() {
+        return false;
+    }
+    let has_receipts_dir = std::env::var_os("CRABINARY_RECEIPTS").is_some_and(|v| !v.is_empty());
+    has_receipts_dir && !unit_args::is_query_invocation(args)
+}
+
+/// Persists the unit receipt and output index entries under `CRABINARY_RECEIPTS`.
 ///
 /// # Errors
 ///
 /// Returns the failed destination path if writing or syncing any receipt or index entry fails.
-pub fn persist_if_needed(attempt: &UnitAttempt<'_>) -> Result<(), PathBuf> {
-    if std::env::var_os("CRABINARY_REPORT_FD").is_some() {
-        return Ok(());
-    }
+pub fn persist(attempt: &UnitAttempt<'_>) -> Result<(), PathBuf> {
     let Some(receipts_os) = std::env::var_os("CRABINARY_RECEIPTS").filter(|val| !val.is_empty())
     else {
         return Ok(());
     };
-    if unit_args::is_query_invocation(attempt.args) {
-        return Ok(());
-    }
     let receipts_dir = PathBuf::from(receipts_os);
     let target_dir = receipts_dir.parent().and_then(Path::parent);
-    let cwd = platform::process::working_directory().unwrap_or_else(|_| PathBuf::from("."));
-    let output_paths = discover_unit_outputs(&cwd, attempt.state.expected_outputs());
-    let indexed = hash_and_stat_outputs(&output_paths, target_dir, &receipts_dir)?;
-    let inputs = collect_input_snapshots(attempt.args, &cwd, &output_paths);
+    let indexed = hash_and_stat_outputs(&attempt.facts.output_paths, target_dir, &receipts_dir)?;
+    let inputs = snapshot_source_inputs(&attempt.facts.source_paths);
     let receipt =
         build_unit_receipt(attempt, inputs, &indexed).ok_or_else(|| receipts_dir.clone())?;
     let receipt_path = receipts_dir.join(format!(
@@ -95,12 +98,8 @@ fn build_unit_receipt(
         reason: LaneReason::new("s1")?,
     };
     let generation = resolve_generation_lane(attempt.eff_lane, attempt.origin)?;
-    let meta = build_unit_metadata(
-        attempt.args,
-        &generation,
-        indexed,
-        attempt.state.standard_library(),
-    );
+    let linked_stdlib = attempt.state.standard_library().map(<[String]>::to_vec);
+    let meta = build_unit_metadata(attempt.args, &generation, indexed, linked_stdlib);
     let grants = Uses::new(attempt.state.sorted_used_grants());
     let mut store_hits = attempt.state.store_hits().to_vec();
     store_hits.sort();
@@ -145,7 +144,7 @@ fn build_unit_metadata(
     args: &[OsString],
     generation: &GenerationLane,
     indexed: &[IndexedOutput],
-    standard_library: Option<&[String]>,
+    standard_library: Option<Vec<String>>,
 ) -> UnitMetadata {
     let (lto_req, lto_perf) = compute_lto_pair(args, generation);
     let effective_debuginfo = unit_args::unit_debuginfo(args);
@@ -171,7 +170,7 @@ fn build_unit_metadata(
         package: cargo_package_pair(),
         policy: request_policy(),
         profile,
-        standard_library: standard_library.map(<[String]>::to_vec),
+        standard_library,
         target: unit_args::crate_name(args),
     }
 }

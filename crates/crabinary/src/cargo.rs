@@ -5,16 +5,19 @@ use std::ffi::{OsStr, OsString};
 use receipt::grant::Grant;
 use receipt::keys::Pin;
 
-mod config;
 pub mod coordinate;
 pub mod messages;
 mod no_store;
 mod request;
 mod runner;
+mod rustdoc_proxy;
 mod verify;
 
-pub(crate) const REMOVED_VARIABLES: [&str; 13] = [
+pub(crate) const REMOVED_VARIABLES: [&str; 16] = [
+    "CRABINARY_CAPTURE_MODE",
     "CRABINARY_CAPTURE_RUNNER",
+    "CRABINARY_CAPTURE_SOCKET",
+    "CRABINARY_RUSTDOC_REAL",
     "CRABINARY_FORCE_LANE",
     "CRABINARY_PROFILE",
     "CRABINARY_RECEIPTS",
@@ -29,7 +32,8 @@ pub(crate) const REMOVED_VARIABLES: [&str; 13] = [
     "CRABINARY_NO_STORE_RUN",
 ];
 
-pub(crate) use runner::{CAPTURE_INVOCATION, CAPTURE_READY_LINE, capture_runner};
+pub(crate) use runner::{CAPTURE_INVOCATION, capture_runner};
+pub(crate) use rustdoc_proxy::rustdoc_proxy;
 
 /// Cargo's exact `CARGO_BUILD_TARGET` environment value.
 ///
@@ -72,7 +76,8 @@ fn requested_compilation_targets_in(
     if !targets.is_empty() {
         return Ok(normalize_targets(targets));
     }
-    config::configured_targets(args, environment_target, cwd, cargo_home).map(normalize_targets)
+    crate::cargo_1_101::configured_targets(args, environment_target, cwd, cargo_home)
+        .map(normalize_targets)
 }
 
 fn normalize_targets(targets: Vec<String>) -> Vec<String> {

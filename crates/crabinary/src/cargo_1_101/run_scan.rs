@@ -2,7 +2,7 @@
 
 use std::ffi::OsString;
 
-use super::cli_options::option_step;
+use super::cli_flags::cargo_option_step;
 
 /// Returns the position of an explicit `--` in `cargo run` before its first positional program argument.
 #[must_use]
@@ -16,7 +16,7 @@ pub(crate) fn run_double_dash_position(args: &[OsString]) -> Option<usize> {
         if !text.starts_with('-') || text == "-" {
             return None;
         }
-        idx += option_step(text);
+        idx += cargo_option_step(args, idx);
     }
     None
 }
@@ -32,7 +32,7 @@ pub(crate) fn run_cargo_option_len(args: &[OsString]) -> usize {
         if text == "--" || !text.starts_with('-') || text == "-" {
             return idx;
         }
-        idx += option_step(text);
+        idx += cargo_option_step(args, idx);
     }
     idx
 }
