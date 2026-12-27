@@ -32,6 +32,7 @@ mod cast_abi_vector;
 mod cast_abi_wide;
 mod cast_abi_x86;
 mod cmp_ordering;
+mod copy_nonoverlapping;
 mod debug_lines;
 mod float_narrow;
 mod float_remainder;
