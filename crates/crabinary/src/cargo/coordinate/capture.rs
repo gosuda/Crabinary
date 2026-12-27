@@ -8,15 +8,20 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::super::runner::normalize_lexical_path;
+use super::super::verify::VerifiedArtifactFile;
 use crate::cargo_1_101::ResolvedRunner;
 
 static CAPTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-const LAUNCHER_NAME: &str = if cfg!(windows) {
-    "crab-capture-gate.exe"
-} else {
-    "crab-capture-gate"
-};
+#[cfg(not(unix))]
+const WINDOWS_LAUNCHER_NAME: &str = "crab-capture-gate.exe";
+
+#[derive(Default)]
+pub(super) struct RunnerEnvPatch {
+    pub(super) capture_bin: Option<String>,
+    pub(super) prepended_path_dir: Option<PathBuf>,
+}
 
 pub(super) struct CaptureControl {
     dir: PathBuf,
@@ -38,14 +43,6 @@ impl CaptureControl {
         &self.dir
     }
 
-    pub(super) fn prepare_launcher(&self, crab: &Path) -> io::Result<&'static str> {
-        let dst = self.dir.join(LAUNCHER_NAME);
-        if !dst.exists() {
-            fs::hard_link(crab, &dst).or_else(|_| fs::copy(crab, &dst).map(|_| ()))?;
-        }
-        Ok(LAUNCHER_NAME)
-    }
-
     pub(super) fn write_chain_spec(
         &self,
         slot: usize,
@@ -56,6 +53,16 @@ impl CaptureControl {
         write_chain_payload(&mut file, runner)?;
         file.flush()?;
         Ok(name)
+    }
+
+    pub(super) fn write_verified_executables(
+        &self,
+        files: &[VerifiedArtifactFile],
+    ) -> io::Result<()> {
+        let Some(hold) = self.hold.as_ref() else {
+            return Ok(());
+        };
+        publish_verified_executables(&self.dir, hold, files)
     }
 
     pub(super) fn release(&mut self) -> io::Result<()> {
@@ -82,6 +89,138 @@ impl Drop for CaptureControl {
         drop(self.hold.take());
         let _ = fs::remove_dir_all(&self.dir);
     }
+}
+
+pub(super) fn string_runner_command(
+    control: &CaptureControl,
+    crab: &Path,
+    mode: &str,
+    chain_id: &str,
+    patch: &mut RunnerEnvPatch,
+) -> io::Result<String> {
+    let crab_str = crab.to_string_lossy();
+    if !crab_str.chars().any(char::is_whitespace) {
+        return Ok([
+            crab_str.as_ref(),
+            crate::cargo::CAPTURE_INVOCATION,
+            "__crabinary_env_dir",
+            mode,
+            chain_id,
+        ]
+        .join(" "));
+    }
+    spaced_string_runner_command(control, crab, &crab_str, mode, chain_id, patch)
+}
+
+#[cfg(unix)]
+fn spaced_string_runner_command(
+    control: &CaptureControl,
+    crab: &Path,
+    crab_str: &str,
+    mode: &str,
+    chain_id: &str,
+    patch: &mut RunnerEnvPatch,
+) -> io::Result<String> {
+    let _ = (control, crab);
+    let delim = [':', ',', '@', '%', '+', '=', '~', '\x1f']
+        .into_iter()
+        .find(|&ch| !crab_str.contains(ch))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "crab path contains all shell field delimiters",
+            )
+        })?;
+    patch.capture_bin = Some(format!("exec{delim}{crab_str}{delim}"));
+    Ok(format!(
+        "/bin/sh -fc IFS={delim};$CRABINARY_CAPTURE_BIN\"$@\" sh {} __crabinary_env_dir {mode} {chain_id}",
+        crate::cargo::CAPTURE_INVOCATION
+    ))
+}
+
+#[cfg(not(unix))]
+fn spaced_string_runner_command(
+    control: &CaptureControl,
+    crab: &Path,
+    crab_str: &str,
+    mode: &str,
+    chain_id: &str,
+    patch: &mut RunnerEnvPatch,
+) -> io::Result<String> {
+    let _ = crab_str;
+    let dst = control.dir_path().join(WINDOWS_LAUNCHER_NAME);
+    if !dst.exists() {
+        fs::hard_link(crab, &dst).or_else(|_| fs::copy(crab, &dst).map(|_| ()))?;
+    }
+    let dst_str = dst.to_string_lossy();
+    let head = if dst_str.chars().any(char::is_whitespace) {
+        patch.prepended_path_dir = Some(control.dir_path().to_path_buf());
+        WINDOWS_LAUNCHER_NAME
+    } else {
+        dst_str.as_ref()
+    };
+    Ok([
+        head,
+        crate::cargo::CAPTURE_INVOCATION,
+        "__crabinary_env_dir",
+        mode,
+        chain_id,
+    ]
+    .join(" "))
+}
+
+fn publish_verified_executables(
+    control_dir: &Path,
+    hold: &File,
+    files: &[VerifiedArtifactFile],
+) -> io::Result<()> {
+    let pid = platform::process::current_process_id();
+    if let Err(err) = platform::process::process_descriptor_path(pid, hold) {
+        if err.kind() == io::ErrorKind::Unsupported {
+            return Ok(());
+        }
+        return Err(err);
+    }
+    let cwd = platform::process::working_directory()?;
+    let mut out = open_control_file(&control_dir.join("verified-execs"))?;
+    out.write_all(b"VEXEC1\0")?;
+    for item in files {
+        let fd_path = platform::process::process_descriptor_path(pid, &item.file)?;
+        write_verified_aliases(&mut out, &cwd, &item.path, &fd_path)?;
+    }
+    out.flush()
+}
+
+fn write_verified_aliases(
+    out: &mut File,
+    cwd: &Path,
+    artifact_path: &Path,
+    fd_path: &Path,
+) -> io::Result<()> {
+    let lexical = normalize_lexical_path(&cwd.join(artifact_path));
+    write_path_pair(out, &lexical, fd_path)?;
+    if let (Some(parent), Some(name)) = (lexical.parent(), lexical.file_name())
+        && let Ok(canon_parent) = parent.canonicalize()
+    {
+        let canon = canon_parent.join(name);
+        if canon != lexical {
+            write_path_pair(out, &canon, fd_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn write_path_pair(out: &mut File, key: &Path, value: &Path) -> io::Result<()> {
+    write_length_prefixed_path(out, key)?;
+    write_length_prefixed_path(out, value)
+}
+
+fn write_length_prefixed_path(out: &mut File, path: &Path) -> io::Result<()> {
+    let encoded = platform::fs::encode_path(path);
+    let len = u32::try_from(encoded.len())
+        .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "encoded path exceeds u32"))?;
+    out.write_all(&len.to_le_bytes())?;
+    out.write_all(&encoded)
 }
 
 fn write_chain_payload(file: &mut File, runner: &ResolvedRunner) -> io::Result<()> {

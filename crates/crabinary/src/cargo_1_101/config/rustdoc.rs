@@ -49,7 +49,7 @@ fn collect_cli_rustdoc(
     entries: &mut Vec<RustdocEntry>,
     seen: &mut HashSet<PathBuf>,
 ) -> io::Result<()> {
-    let candidate = cwd.join(argument);
+    let candidate = paths::normalize(&cwd.join(argument));
     if candidate.exists() {
         return collect_file_rustdoc(&candidate, cwd, true, entries, seen);
     }
@@ -70,7 +70,7 @@ fn collect_file_rustdoc(
     let text = std::fs::read_to_string(path)?;
     let doc = parse_document(&text, path)?;
     let include_base = path.parent().unwrap_or_else(|| Path::new(""));
-    let value_base = config_definition_root(path, cwd, cli);
+    let value_base = config_definition_root(path, cwd);
     collect_doc_rustdoc(&doc, include_base, value_base, cli, entries, seen)
 }
 
@@ -101,11 +101,9 @@ fn collect_doc_rustdoc(
     Ok(())
 }
 
-pub(super) fn config_definition_root<'a>(path: &'a Path, cwd: &'a Path, cli: bool) -> &'a Path {
-    if cli {
-        return cwd;
-    }
-    path.parent().and_then(Path::parent).unwrap_or(cwd)
+pub(super) fn config_definition_root<'a>(path: &'a Path, cwd: &'a Path) -> &'a Path {
+    let parent = path.parent().unwrap_or(cwd);
+    parent.parent().unwrap_or(parent)
 }
 
 pub(super) fn resolve_executable_str(raw: &str, base: &Path) -> String {

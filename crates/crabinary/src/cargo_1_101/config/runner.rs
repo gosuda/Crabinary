@@ -137,7 +137,7 @@ fn collect_cli_runners(
     layers: &mut Vec<RawRunnerLayer>,
     seen: &mut HashSet<PathBuf>,
 ) -> io::Result<()> {
-    let candidate = cwd.join(argument);
+    let candidate = paths::normalize(&cwd.join(argument));
     if candidate.exists() {
         return collect_file_runners(&candidate, cwd, true, layers, seen);
     }
@@ -158,7 +158,7 @@ fn collect_file_runners(
     let text = std::fs::read_to_string(path)?;
     let doc = parse_document(&text, path)?;
     let include_base = path.parent().unwrap_or_else(|| Path::new(""));
-    let value_base = config_definition_root(path, cwd, cli);
+    let value_base = config_definition_root(path, cwd);
     collect_doc_runners(&doc, include_base, value_base, cli, layers, seen)
 }
 

@@ -1,8 +1,9 @@
 //! D21 / D51 unit receipt and `(st_dev, st_ino)` output index verification over normalized artifact facts.
 
 use std::collections::BTreeSet;
-use std::fs;
-use std::path::Path;
+use std::fs::{self, File, Metadata};
+use std::io::Read as _;
+use std::path::{Path, PathBuf};
 
 use platform::artifact::file_identity;
 use receipt::canonical;
@@ -19,6 +20,14 @@ use crate::receipt_io::{OutputIndexEntry, index_entry_name};
 
 type FileDigestPair<'a> = (&'a str, Digest);
 
+/// Open read-only handle to a verified build output retained across runtime execution.
+pub(crate) struct VerifiedArtifactFile {
+    /// Reported artifact path from Cargo's build stream.
+    pub(crate) path: PathBuf,
+    /// Verified open file description pinned for runtime execution.
+    pub(crate) file: File,
+}
+
 /// Aggregated unit facts verified across all reported artifacts of one Cargo run.
 pub(crate) struct VerifiedUnits {
     /// Ordered distinct `UnitKey`s of all units in the request.
@@ -31,6 +40,8 @@ pub(crate) struct VerifiedUnits {
     pub(crate) grants: Uses,
     /// Sorted distinct store hit digests across all units.
     pub(crate) store_hits: Vec<Digest>,
+    /// Retained open handles for verified runtime artifacts.
+    pub(crate) executable_files: Vec<VerifiedArtifactFile>,
 }
 
 #[derive(Default)]
@@ -41,10 +52,16 @@ struct VerifyAccumulator {
     raw_grants: Vec<(Capability, Binding)>,
     all_hits: BTreeSet<Digest>,
     fallback_generation: Option<GenerationLane>,
+    executable_files: Vec<VerifiedArtifactFile>,
 }
 
 impl VerifyAccumulator {
-    fn push(&mut self, unit_key: UnitKey, receipt: &Receipt<Saved>) {
+    fn push(
+        &mut self,
+        unit_key: UnitKey,
+        receipt: &Receipt<Saved>,
+        files: Vec<VerifiedArtifactFile>,
+    ) {
         if self.seen_keys.insert(unit_key) {
             self.unit_keys.push(unit_key);
         }
@@ -60,6 +77,7 @@ impl VerifyAccumulator {
         {
             self.fallback_generation = Some(gen_lane.clone());
         }
+        self.executable_files.extend(files);
     }
 
     fn finish(self, receipts_dir: &Path) -> Result<VerifiedUnits, String> {
@@ -83,6 +101,7 @@ impl VerifyAccumulator {
             lanes,
             grants: Uses::new(self.raw_grants),
             store_hits: self.all_hits.into_iter().collect(),
+            executable_files: self.executable_files,
         })
     }
 }
@@ -108,9 +127,9 @@ pub(crate) fn verify_artifacts(
 ) -> Result<VerifiedUnits, String> {
     let mut acc = VerifyAccumulator::default();
     for artifact in artifacts {
-        let (unit_key, receipt) =
+        let (unit_key, receipt, files) =
             verify_single_artifact(artifact, receipts_dir, expected_policy, request_profile)?;
-        acc.push(unit_key, &receipt);
+        acc.push(unit_key, &receipt, files);
     }
     acc.finish(receipts_dir)
 }
@@ -120,7 +139,7 @@ fn verify_single_artifact(
     receipts_dir: &Path,
     expected_policy: &str,
     request_profile: &str,
-) -> Result<(UnitKey, Receipt<Saved>), String> {
+) -> Result<(UnitKey, Receipt<Saved>, Vec<VerifiedArtifactFile>), String> {
     let first = artifact
         .filenames
         .first()
@@ -135,30 +154,33 @@ fn verify_single_artifact(
         policy: expected_policy,
         profile: request_profile,
     };
-    let (unit_key, file_digests) = resolve_artifact_files(artifact, receipts_dir, &expected)?;
+    let (unit_key, file_digests, files) =
+        resolve_artifact_files(artifact, receipts_dir, &expected)?;
     let receipt = load_canonical_unit_receipt(receipts_dir, unit_key, first)?;
     validate_receipt_metadata(&receipt, artifact, &expected, &file_digests)?;
-    Ok((unit_key, receipt))
+    Ok((unit_key, receipt, files))
 }
 
 fn resolve_artifact_files<'a>(
     artifact: &'a ReportedArtifact,
     receipts_dir: &Path,
     expected: &ExpectedArtifact<'_>,
-) -> Result<(UnitKey, Vec<FileDigestPair<'a>>), String> {
+) -> Result<(UnitKey, Vec<FileDigestPair<'a>>, Vec<VerifiedArtifactFile>), String> {
     let mut resolved_key: Option<UnitKey> = None;
     let mut file_digests = Vec::with_capacity(artifact.filenames.len());
+    let mut retained_files = Vec::new();
     for file_str in &artifact.filenames {
-        let (key, digest) =
+        let (key, digest, retained) =
             resolve_output_unit_key(Path::new(file_str), file_str, receipts_dir, expected)?;
         if resolved_key.is_some_and(|prev| prev != key) {
             return Err(file_str.clone());
         }
         resolved_key = Some(key);
         file_digests.push((file_str.as_str(), digest));
+        retained_files.extend(retained);
     }
     let unit_key = resolved_key.ok_or_else(|| artifact.manifest_path.clone())?;
-    Ok((unit_key, file_digests))
+    Ok((unit_key, file_digests, retained_files))
 }
 
 fn resolve_output_unit_key(
@@ -166,28 +188,53 @@ fn resolve_output_unit_key(
     display_name: &str,
     receipts_dir: &Path,
     expected: &ExpectedArtifact<'_>,
-) -> Result<(UnitKey, Digest), String> {
-    let bytes = fs::read(file_path).map_err(|_| display_name.to_owned())?;
-    let meta = fs::metadata(file_path).map_err(|_| display_name.to_owned())?;
+) -> Result<(UnitKey, Digest, Option<VerifiedArtifactFile>), String> {
+    let mut file = platform::fs::open_library(file_path).map_err(|_| display_name.to_owned())?;
+    let meta = file.metadata().map_err(|_| display_name.to_owned())?;
+    platform::fs::ensure_trusted_artifact(&meta).map_err(|_| display_name.to_owned())?;
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes)
+        .map_err(|_| display_name.to_owned())?;
     let actual_digest = Digest::of(&bytes);
+    let key = match_output_key(&meta, receipts_dir, actual_digest, expected, display_name)?;
+    let retained = retain_runtime_handle(file_path).then(|| VerifiedArtifactFile {
+        path: file_path.to_path_buf(),
+        file,
+    });
+    Ok((key, actual_digest, retained))
+}
+
+fn retain_runtime_handle(file_path: &Path) -> bool {
+    !matches!(
+        file_path.extension().and_then(|ext| ext.to_str()),
+        Some("rlib" | "rmeta" | "d" | "pdb")
+    )
+}
+
+fn match_output_key(
+    meta: &Metadata,
+    receipts_dir: &Path,
+    actual_digest: Digest,
+    expected: &ExpectedArtifact<'_>,
+    display_name: &str,
+) -> Result<UnitKey, String> {
     let outputs_dir = receipts_dir.join("outputs");
-    if let Ok(identity) = file_identity(&meta) {
+    if let Ok(identity) = file_identity(meta) {
         let direct_path = outputs_dir.join(index_entry_name(identity));
         if direct_path.exists() {
             let entry = read_index_entry(&direct_path).ok_or_else(|| display_name.to_owned())?;
             return (entry.digest == actual_digest)
-                .then_some((entry.unit_key, actual_digest))
+                .then_some(entry.unit_key)
                 .ok_or_else(|| display_name.to_owned());
         }
     }
-    let key = lookup_copied_output(
+    lookup_copied_output(
         receipts_dir,
         &outputs_dir,
         actual_digest,
         expected,
         display_name,
-    )?;
-    Ok((key, actual_digest))
+    )
 }
 
 fn lookup_copied_output(

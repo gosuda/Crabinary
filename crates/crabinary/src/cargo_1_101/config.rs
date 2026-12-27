@@ -218,7 +218,7 @@ fn append_cli_config(
     if argument.is_empty() {
         return Err(invalid("cargo --config argument is empty"));
     }
-    let path = cwd.join(argument);
+    let path = paths::normalize(&cwd.join(argument));
     if path.exists() {
         return append_file(&path, true, entries, seen);
     }

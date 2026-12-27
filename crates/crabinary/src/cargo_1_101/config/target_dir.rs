@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
+use super::rustdoc::config_definition_root;
 use super::toml::{self, Value};
 use super::{
     cli_config_arguments, configuration_files, include_paths, parse_document, paths, single_value,
@@ -27,7 +28,7 @@ fn resolve_configured_target_dir(
 ) -> io::Result<Option<PathBuf>> {
     let mut entries = Vec::new();
     for file in configuration_files(cwd, cargo_home) {
-        collect_file_target_dir(&file, false, &mut entries, &mut HashSet::new())?;
+        collect_file_target_dir(&file, cwd, false, &mut entries, &mut HashSet::new())?;
     }
     let mut seen = HashSet::new();
     for argument in cli_config_arguments(args)? {
@@ -57,9 +58,9 @@ fn collect_cli_target_dir(
     entries: &mut Vec<TargetDirEntry>,
     seen: &mut HashSet<PathBuf>,
 ) -> io::Result<()> {
-    let candidate = cwd.join(argument);
+    let candidate = paths::normalize(&cwd.join(argument));
     if candidate.exists() {
-        return collect_file_target_dir(&candidate, true, entries, seen);
+        return collect_file_target_dir(&candidate, cwd, true, entries, seen);
     }
     let doc = parse_document(argument, Path::new("--config"))?;
     collect_doc_target_dir(&doc, cwd, cwd, true, entries, &mut HashSet::new())
@@ -67,6 +68,7 @@ fn collect_cli_target_dir(
 
 fn collect_file_target_dir(
     path: &Path,
+    cwd: &Path,
     cli: bool,
     entries: &mut Vec<TargetDirEntry>,
     seen: &mut HashSet<PathBuf>,
@@ -77,7 +79,7 @@ fn collect_file_target_dir(
     let text = std::fs::read_to_string(path)?;
     let doc = parse_document(&text, path)?;
     let include_base = path.parent().unwrap_or_else(|| Path::new(""));
-    let target_base = config_root_dir(include_base);
+    let target_base = config_definition_root(path, cwd);
     collect_doc_target_dir(&doc, include_base, target_base, cli, entries, seen)
 }
 
@@ -95,7 +97,7 @@ fn collect_doc_target_dir(
         if include.optional && !next.exists() {
             continue;
         }
-        collect_file_target_dir(&next, cli, entries, seen)?;
+        collect_file_target_dir(&next, target_base, cli, entries, seen)?;
     }
     if let Some(Value::String(raw)) = single_value(&flattened, &["build", "target-dir"])? {
         entries.push(TargetDirEntry {
@@ -104,14 +106,6 @@ fn collect_doc_target_dir(
         });
     }
     Ok(())
-}
-
-fn config_root_dir(parent: &Path) -> &Path {
-    if parent.file_name().and_then(|n| n.to_str()) == Some(".cargo") {
-        parent.parent().unwrap_or(parent)
-    } else {
-        parent
-    }
 }
 
 fn resolve_against(base: &Path, path: &Path) -> PathBuf {

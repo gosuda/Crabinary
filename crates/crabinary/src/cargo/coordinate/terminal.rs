@@ -7,8 +7,10 @@ use std::path::Path;
 use std::process::{Child, ChildStdout, Command};
 
 use super::super::request::CargoRequest;
-use super::super::verify::VerifiedUnits;
-use super::capture::{CaptureControl, terminate_descendants_of};
+use super::super::verify::{VerifiedArtifactFile, VerifiedUnits};
+use super::capture::{
+    CaptureControl, RunnerEnvPatch, string_runner_command, terminate_descendants_of,
+};
 use super::outcome::CoordinatorFailure;
 use crate::cargo_1_101::{self, ExecutionKind, ResolvedRunner};
 
@@ -77,7 +79,7 @@ fn prepare_capture_command(
     adapter_copy: Option<&Path>,
 ) -> Result<(Command, bool), CoordinatorFailure> {
     let terminal_mode = io::stdout().is_terminal() && !req.user_wants_json_stdout;
-    let capture_args = capture_cargo_args(req, crab, control, terminal_mode)
+    let (capture_args, env_patch) = capture_cargo_args(req, crab, control, terminal_mode)
         .map_err(|err| CoordinatorFailure::StdoutForwardFailed(err.to_string()))?;
     let mut command = super::build_cargo_command(
         req,
@@ -87,7 +89,7 @@ fn prepare_capture_command(
         store_dir,
         adapter_copy,
     );
-    apply_capture_env(&mut command, req, crab, control, terminal_mode);
+    apply_capture_env(&mut command, req, crab, control, terminal_mode, env_patch);
     let isolated = isolate_unless_terminal(&mut command);
     Ok((command, isolated))
 }
@@ -98,17 +100,14 @@ fn apply_capture_env(
     crab: &Path,
     control: &CaptureControl,
     terminal_mode: bool,
+    env_patch: RunnerEnvPatch,
 ) {
     let orig_rustc = std::env::var_os("RUSTC");
     let orig_rustdoc = std::env::var_os("RUSTDOC");
-    let orig_path = std::env::var_os("PATH");
     let real_rustdoc = resolve_rustdoc_executable(req, orig_rustdoc.as_ref());
     set_or_remove_env(command, "CRABINARY_ORIG_RUSTC", orig_rustc);
     set_or_remove_env(command, "CRABINARY_ORIG_RUSTDOC", orig_rustdoc);
-    set_or_remove_env(command, "CRABINARY_ORIG_PATH", orig_path.clone());
-    if let Some(joined_path) = prepend_path_dir(control.dir_path(), orig_path.as_deref()) {
-        command.env("PATH", joined_path);
-    }
+    apply_runner_env_patch(command, env_patch);
     command
         .env("RUSTDOC", crab)
         .env("CRABINARY_RUSTDOC_REAL", real_rustdoc)
@@ -118,6 +117,18 @@ fn apply_capture_env(
         if !tty.is_empty() {
             command.env("CRABINARY_CAPTURE_TTY", tty);
         }
+    }
+}
+
+fn apply_runner_env_patch(command: &mut Command, env_patch: RunnerEnvPatch) {
+    if let Some(bin_spec) = env_patch.capture_bin {
+        command.env("CRABINARY_CAPTURE_BIN", bin_spec);
+    }
+    if let Some(added_dir) = env_patch.prepended_path_dir
+        && let Some(joined_path) = prepend_path_dir(&added_dir, std::env::var_os("PATH").as_deref())
+    {
+        command.env("PATH", joined_path);
+        command.env("CRABINARY_CAPTURE_PATH_ENTRY", added_dir);
     }
 }
 
@@ -190,7 +201,12 @@ fn run_capture(
         child,
         reader,
         control,
-        (&buffered_stdout, build_succeeded, isolated),
+        (
+            &buffered_stdout,
+            &verified.executable_files,
+            build_succeeded,
+            isolated,
+        ),
     )?;
     let status = child
         .wait()
@@ -203,14 +219,19 @@ fn release_and_forward(
     child: &mut Child,
     reader: &mut BufReader<ChildStdout>,
     control: &mut CaptureControl,
-    options: (&[u8], bool, bool),
+    options: (&[u8], &[VerifiedArtifactFile], bool, bool),
 ) -> Result<(), CoordinatorFailure> {
-    let (buffered_stdout, build_succeeded, isolated) = options;
+    let (buffered_stdout, executable_files, build_succeeded, isolated) = options;
     if let Err(error) = super::flush_stdout(buffered_stdout) {
         stop_capture(child, control, isolated);
         return Err(CoordinatorFailure::StdoutForwardFailed(error.to_string()));
     }
-    if build_succeeded && control.release().is_err() {
+    if build_succeeded
+        && (control
+            .write_verified_executables(executable_files)
+            .is_err()
+            || control.release().is_err())
+    {
         stop_capture(child, control, isolated);
         return Err(CoordinatorFailure::StoreWriteFailed(
             req.receipts_dir.clone(),
@@ -239,13 +260,13 @@ fn capture_cargo_args(
     crab: &Path,
     control: &CaptureControl,
     terminal_mode: bool,
-) -> io::Result<Vec<OsString>> {
+) -> io::Result<(Vec<OsString>, RunnerEnvPatch)> {
     let mut out = req.cargo_args.clone();
     let mode = if terminal_mode { "terminal" } else { "pipe" };
-    let injected = build_runner_overrides(req, crab, control, mode)?;
+    let (injected, patch) = build_runner_overrides(req, crab, control, mode)?;
     let insert_at = cargo_1_101::cargo_option_scan_len(&out);
     out.splice(insert_at..insert_at, injected);
-    Ok(out)
+    Ok((out, patch))
 }
 
 fn build_runner_overrides(
@@ -253,12 +274,12 @@ fn build_runner_overrides(
     crab: &Path,
     control: &CaptureControl,
     mode: &str,
-) -> io::Result<Vec<OsString>> {
-    let launcher = control.prepare_launcher(crab)?;
+) -> io::Result<(Vec<OsString>, RunnerEnvPatch)> {
     let cwd = platform::process::working_directory().ok();
     let cargo_home = platform::artifact::cargo_home().ok();
     let triples = deduplicated_targets(&req.targets);
     let mut out = Vec::with_capacity(triples.len() * 2);
+    let mut patch = RunnerEnvPatch::default();
     for (slot, triple) in triples.iter().enumerate() {
         let resolved = lookup_user_runner(
             &req.cargo_args,
@@ -274,11 +295,19 @@ fn build_runner_overrides(
             }
         );
         let chain_id = control.write_chain_spec(slot, &resolved)?;
-        let assignment = format_runner_config(triple, crab, launcher, mode, &chain_id, string_toml);
+        let assignment = format_runner_config(
+            triple,
+            crab,
+            control,
+            mode,
+            &chain_id,
+            string_toml,
+            &mut patch,
+        )?;
         out.push(OsString::from("--config"));
         out.push(OsString::from(assignment));
     }
-    Ok(out)
+    Ok((out, patch))
 }
 
 fn lookup_user_runner(
@@ -318,21 +347,15 @@ fn deduplicated_targets(targets: &[String]) -> Vec<String> {
 fn format_runner_config(
     triple: &str,
     crab: &Path,
-    launcher: &str,
+    control: &CaptureControl,
     mode: &str,
     chain_id: &str,
     string_toml: bool,
-) -> String {
+    patch: &mut RunnerEnvPatch,
+) -> io::Result<String> {
     if string_toml {
-        let joined = [
-            launcher,
-            crate::cargo::CAPTURE_INVOCATION,
-            "__crabinary_env_dir",
-            mode,
-            chain_id,
-        ]
-        .join(" ");
-        return format!("target.{triple}.runner={}", toml_string(&joined));
+        let joined = string_runner_command(control, crab, mode, chain_id, patch)?;
+        return Ok(format!("target.{triple}.runner={}", toml_string(&joined)));
     }
     let crab_str = crab.to_string_lossy();
     let items = [
@@ -342,7 +365,7 @@ fn format_runner_config(
         toml_string(mode),
         toml_string(chain_id),
     ];
-    format!("target.{triple}.runner=[{}]", items.join(","))
+    Ok(format!("target.{triple}.runner=[{}]", items.join(",")))
 }
 
 fn toml_string(text: &str) -> String {
