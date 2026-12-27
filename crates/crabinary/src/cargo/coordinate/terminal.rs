@@ -72,8 +72,14 @@ fn prepare_capture_command(
     let capture_args = capture_cargo_args(req, crab, terminal_mode);
     let orig_rustc = std::env::var_os("RUSTC");
     let orig_rustdoc = std::env::var_os("RUSTDOC");
-    let mut command =
-        super::build_cargo_command(req, &capture_args, crab, policy_hex, store_dir, adapter_copy);
+    let mut command = super::build_cargo_command(
+        req,
+        &capture_args,
+        crab,
+        policy_hex,
+        store_dir,
+        adapter_copy,
+    );
     apply_capture_env(
         &mut command,
         crab,
