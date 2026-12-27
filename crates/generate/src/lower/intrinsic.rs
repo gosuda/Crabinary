@@ -74,7 +74,7 @@ pub(super) fn call(
             site.destination,
             site.target,
         ),
-        "atomic_cxchg" => cas::atomic_cxchg(
+        "atomic_cxchg" | "atomic_cxchgweak" => cas::atomic_cxchg(
             lowerer,
             type_args,
             const_args,
