@@ -1,13 +1,12 @@
 //! Call terminator lowering (direct, indirect, virtual, intrinsic, `rust-call`, `track_caller`).
 
-use instance::layout::LayoutId;
 use instance::mir::{
     LocalId, Operand, Place, Projection, ProjectionKind, Rvalue, SourceLoc, Statement,
 };
 use instance::terminator::{Callee, TerminatorKind};
 use rustc_abi::{BackendRepr, ExternAbi};
 use rustc_middle::mir;
-use rustc_middle::ty::{self, GenericArgKind, Instance, InstanceKind, Ty};
+use rustc_middle::ty::{self, Instance, InstanceKind, Ty};
 use rustc_span::Spanned;
 
 use super::ProjectionError;
@@ -17,6 +16,8 @@ use super::function::FnLowerer;
 use super::layout::{intern_layout, layout_of};
 use super::mir::{bind_temp, lower_operand, lower_place};
 use super::terminator::{block_id, lower_unwind};
+
+mod intrinsic;
 
 pub(super) struct CallInput<'a, 'tcx> {
     pub(super) loc: SourceLoc,
@@ -123,7 +124,7 @@ fn lower_intrinsic_call<'tcx>(
     out: &mut Vec<Statement>,
 ) -> Result<TerminatorKind, ProjectionError> {
     let name = intrinsic_callee_name(cx, inst);
-    let (type_args, const_args) = intrinsic_generic_args(cx, inst)?;
+    let (type_args, const_args) = intrinsic::generic_args(cx, inst, &name)?;
     let abi = cx.operand_ty(input.func).fn_sig(cx.tables.tcx).abi();
     let call_args = prepare_call_arguments(cx, input, abi, Some(inst), out)?;
     let callee = Callee::Intrinsic {
@@ -140,40 +141,6 @@ fn intrinsic_callee_name<'tcx>(cx: &FnLowerer<'_, 'tcx>, inst: Instance<'tcx>) -
         InstanceKind::LlvmIntrinsic(_) => cx.tables.tcx.symbol_name(inst).name.to_owned(),
         _ => String::new(),
     }
-}
-
-fn intrinsic_generic_args<'tcx>(
-    cx: &mut FnLowerer<'_, 'tcx>,
-    inst: Instance<'tcx>,
-) -> Result<(Vec<LayoutId>, Vec<u128>), ProjectionError> {
-    let mut type_args = Vec::new();
-    let mut const_args = Vec::new();
-    for arg in inst.args {
-        push_intrinsic_generic_arg(cx, arg, &mut type_args, &mut const_args)?;
-    }
-    Ok((type_args, const_args))
-}
-
-fn push_intrinsic_generic_arg<'tcx>(
-    cx: &mut FnLowerer<'_, 'tcx>,
-    arg: ty::GenericArg<'tcx>,
-    type_args: &mut Vec<LayoutId>,
-    const_args: &mut Vec<u128>,
-) -> Result<(), ProjectionError> {
-    match arg.kind() {
-        GenericArgKind::Type(ty) => {
-            type_args.push(intern_layout(cx.tables, cx.mono_ty(ty))?);
-        }
-        GenericArgKind::Const(ct) => {
-            let mono = cx.tables.monomorphize(cx.instance, ct);
-            let scalar = mono
-                .try_to_leaf()
-                .ok_or_else(|| ProjectionError::unknown("non-scalar intrinsic const generic"))?;
-            const_args.push(scalar.to_bits(scalar.size()));
-        }
-        GenericArgKind::Lifetime(_) => {}
-    }
-    Ok(())
 }
 
 fn variadic_extra_args<'tcx>(

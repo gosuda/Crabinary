@@ -6,6 +6,18 @@ use crate::layout::LayoutId;
 use crate::mir::{BlockId, Operand, Place, SourceLoc};
 use crate::wire::{wire_enum, wire_struct};
 
+/// Boundary bits for atomic memory orderings, independent of compiler enum
+/// layout: release is 1, acquire is 2 and sequential consistency is 4.
+pub const ATOMIC_ORDERING_RELAXED: u128 = 0;
+/// Release ordering.
+pub const ATOMIC_ORDERING_RELEASE: u128 = 1;
+/// Acquire ordering.
+pub const ATOMIC_ORDERING_ACQUIRE: u128 = 2;
+/// Acquire-release ordering.
+pub const ATOMIC_ORDERING_ACQ_REL: u128 = 3;
+/// Sequentially consistent ordering.
+pub const ATOMIC_ORDERING_SEQ_CST: u128 = 7;
+
 /// The final operation of a block and its source position.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Terminator {

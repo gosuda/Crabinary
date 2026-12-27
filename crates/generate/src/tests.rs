@@ -18,6 +18,7 @@ use receipt::keys::Pin;
 mod abort_terminators;
 mod aggregates_and_enums;
 mod apple_deployment;
+mod atomic_seqcst;
 mod calling_conventions;
 mod cast_abi;
 mod cast_abi_aarch64;
