@@ -5,7 +5,10 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 
+use receipt::canonical;
 use receipt::digest::Digest;
+use receipt::receipt::{Receipt, ReceiptId};
+use receipt::snapshot::Saved;
 
 fn empty_directory(name: &str) -> io::Result<PathBuf> {
     let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
@@ -151,4 +154,114 @@ fn check_the_receipt_pin_is_the_digest_of_the_pinned_rustc_version() -> io::Resu
 #[test]
 fn the_receipt_pin_is_the_digest_of_the_pinned_rustc_version() -> io::Result<()> {
     check_the_receipt_pin_is_the_digest_of_the_pinned_rustc_version()
+}
+
+fn offline_project(name: &str) -> io::Result<PathBuf> {
+    let project = empty_directory(name)?;
+    fs::create_dir_all(project.join("src"))?;
+    fs::write(
+        project.join("Cargo.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
+    )?;
+    fs::write(project.join("src/main.rs"), "fn main() {}\n")?;
+    Ok(project)
+}
+
+fn blocked_destination(path: &Path) -> io::Result<PathBuf> {
+    fs::create_dir_all(path)?;
+    let sentinel = path.join("sentinel");
+    fs::write(&sentinel, b"sentinel\n")?;
+    Ok(sentinel)
+}
+
+fn failure_receipt(output: Output, destination: &Path) -> io::Result<ReceiptId> {
+    assert_eq!(output.status.code(), Some(101));
+    assert_eq!(output.stdout, b"");
+    let stderr = String::from_utf8(output.stderr).map_err(io::Error::other)?;
+    let expected_path = destination.display().to_string();
+    let diagnostic = format!(
+        "crab: StoreWriteFailed: store write failed at {expected_path}: check free space and write access"
+    );
+    assert!(stderr.ends_with('\n'), "{stderr}");
+    let mut lines = stderr.lines().rev();
+    let receipt = lines
+        .next()
+        .ok_or_else(|| io::Error::other("missing receipt"))?;
+    assert_eq!(lines.next(), Some(diagnostic.as_str()), "{stderr}");
+    assert!(
+        !lines.any(|line| line.starts_with('{') || line.starts_with("crab:")),
+        "{stderr}"
+    );
+    assert_eq!(canonical_by_jq(receipt)?, receipt, "{stderr}");
+    let parsed: Receipt<Saved> =
+        canonical::from_slice(receipt.as_bytes()).map_err(io::Error::other)?;
+    assert!(matches!(parsed.id(), ReceiptId::Command { .. }));
+    assert_eq!(parsed.store_failure(), Some(expected_path.as_str()));
+    Ok(parsed.id())
+}
+
+fn check_unwritable_policy_destination_names_the_policy_in_the_receipt() -> io::Result<()> {
+    let project = offline_project("policy_destination_project")?;
+    let target = project.join("target");
+    let policy = target.join("crabinary/policy");
+    let sentinel = blocked_destination(&policy)?;
+    fs::create_dir_all(target.join("crabinary/receipts"))?;
+    let output = crab(&["build", "--offline", "--target-dir", "target"], &project)?;
+    assert!(output.stderr.starts_with(b"crab: StoreWriteFailed:"));
+    failure_receipt(output, &policy)?;
+    assert_eq!(fs::read(&sentinel)?, b"sentinel\n");
+    assert!(!target.join("debug/app").exists());
+    Ok(())
+}
+
+#[test]
+fn unwritable_policy_destination_names_the_policy_in_the_receipt() -> io::Result<()> {
+    check_unwritable_policy_destination_names_the_policy_in_the_receipt()
+}
+
+fn block_command_receipt(receipts: &Path) -> io::Result<(PathBuf, ReceiptId)> {
+    let entries = fs::read_dir(receipts)?.collect::<Result<Vec<_>, _>>()?;
+    assert_eq!(entries.len(), 1);
+    let path = entries[0].path();
+    let parsed: Receipt<Saved> =
+        canonical::from_slice(&fs::read(&path)?).map_err(io::Error::other)?;
+    let ReceiptId::Command { request_digest } = parsed.id() else {
+        return Err(io::Error::other("expected command receipt"));
+    };
+    assert_eq!(
+        path,
+        receipts.join(format!("{}.json", request_digest.digest().to_hex()))
+    );
+    fs::remove_file(&path)?;
+    blocked_destination(&path)?;
+    Ok((path, parsed.id()))
+}
+
+fn check_receipt_rename_preserves_the_destination() -> io::Result<()> {
+    let project = offline_project("receipt_destination_project")?;
+    let args = [
+        "build",
+        "--offline",
+        "--bin",
+        "absent",
+        "--target-dir",
+        "target",
+    ];
+    let receipts = project.join("target/crabinary/receipts");
+    let first = crab(&args, &project)?;
+    assert_eq!(first.status.code(), Some(101));
+    assert_eq!(first.stdout, b"");
+    assert!(!String::from_utf8_lossy(&first.stderr).contains("StoreWriteFailed"));
+    let (path, id) = block_command_receipt(&receipts)?;
+    let output = crab(&args, &project)?;
+    assert_eq!(failure_receipt(output, &path)?, id);
+    assert_eq!(fs::read(path.join("sentinel"))?, b"sentinel\n");
+    assert!(project.join("target/crabinary/policy").is_file());
+    assert_eq!(fs::read_dir(receipts)?.count(), 1);
+    Ok(())
+}
+
+#[test]
+fn receipt_rename_preserves_the_destination() -> io::Result<()> {
+    check_receipt_rename_preserves_the_destination()
 }

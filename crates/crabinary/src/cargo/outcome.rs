@@ -37,10 +37,12 @@ fn command_receipt(context: &Context, elapsed: u64) -> Receipt<Saved> {
     }
 }
 
-fn receipt_line(context: &Context, elapsed: u64) -> Option<String> {
-    let receipt = command_receipt(context, elapsed);
-    let line = canonical::to_line(&receipt).ok()?;
-    String::from_utf8(line).ok()
+fn print_failure(diagnostic: &str, receipt: &Receipt<Saved>) -> u8 {
+    eprintln!("{diagnostic}");
+    if let Ok(line) = canonical::to_line(receipt) {
+        eprint!("{}", String::from_utf8_lossy(&line));
+    }
+    101
 }
 
 fn write_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -83,22 +85,15 @@ fn store_write_line(path: &Path) -> String {
 }
 
 pub(super) fn store_write_failure(context: &Context, elapsed: u64, path: &Path) -> u8 {
-    eprintln!("{}", store_write_line(path));
-    if let Some(line) = receipt_line(context, elapsed) {
-        eprint!("{line}");
-    }
-    101
+    let receipt = command_receipt(context, elapsed).with_store_failure(path.display().to_string());
+    print_failure(&store_write_line(path), &receipt)
 }
 
 pub(super) fn typed_failure(context: &Context, elapsed: u64, diagnostic: &str) -> u8 {
     if let Err(path) = write_command_receipt(context, elapsed) {
         return store_write_failure(context, elapsed, &path);
     }
-    eprintln!("{diagnostic}");
-    if let Some(line) = receipt_line(context, elapsed) {
-        eprint!("{line}");
-    }
-    101
+    print_failure(diagnostic, &command_receipt(context, elapsed))
 }
 
 pub(super) fn invalid_stream(context: &Context, elapsed: u64) -> u8 {
