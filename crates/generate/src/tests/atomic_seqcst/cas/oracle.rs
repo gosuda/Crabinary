@@ -1,0 +1,271 @@
+use super::super::*;
+use super::harness::{self, exact_cas, exact_signed_cas};
+
+struct X86Shape {
+    compare: &'static [u8],
+    first_store: &'static [u8],
+    bool_store: &'static [u8],
+    first_return: &'static [u8],
+    second_return: &'static [u8],
+}
+
+struct Aarch64OutputShape {
+    extension: Option<u32>,
+    compare: u32,
+    first_store: u32,
+    bool_store: u32,
+    first_load: u32,
+    second_load: u32,
+}
+
+fn x86_shape(width: u64) -> X86Shape {
+    match width {
+        8 => X86Shape {
+            compare: &[0x40, 0x3a, 0xc6],
+            first_store: &[0x88, 0x04, 0x24],
+            bool_store: &[0x44, 0x88, 0x4c, 0x24, 0x01],
+            first_return: &[0x48, 0x0f, 0xb6, 0x04, 0x24],
+            second_return: &[0x48, 0x0f, 0xb6, 0x54, 0x24, 0x01],
+        },
+        16 => X86Shape {
+            compare: &[0x66, 0x3b, 0xc6],
+            first_store: &[0x66, 0x89, 0x04, 0x24],
+            bool_store: &[0x44, 0x88, 0x4c, 0x24, 0x02],
+            first_return: &[0x48, 0x0f, 0xb7, 0x04, 0x24],
+            second_return: &[0x48, 0x0f, 0xb6, 0x54, 0x24, 0x02],
+        },
+        32 => X86Shape {
+            compare: &[0x3b, 0xc6],
+            first_store: &[0x89, 0x04, 0x24],
+            bool_store: &[0x44, 0x88, 0x4c, 0x24, 0x04],
+            first_return: &[0x8b, 0x04, 0x24],
+            second_return: &[0x48, 0x0f, 0xb6, 0x54, 0x24, 0x04],
+        },
+        64 => X86Shape {
+            compare: &[0x48, 0x3b, 0xc6],
+            first_store: &[0x48, 0x89, 0x04, 0x24],
+            bool_store: &[0x44, 0x88, 0x4c, 0x24, 0x08],
+            first_return: &[0x48, 0x8b, 0x04, 0x24],
+            second_return: &[0x48, 0x0f, 0xb6, 0x54, 0x24, 0x08],
+        },
+        _ => panic!("unsupported x86 cas proof width"),
+    }
+}
+
+fn aarch64_output_shape(width: u64) -> Aarch64OutputShape {
+    match width {
+        8 => Aarch64OutputShape {
+            extension: Some(0x5300_1f68),
+            compare: 0x6b3a_011f,
+            first_store: 0x3800_03fb,
+            bool_store: 0x3800_13eb,
+            first_load: 0x3840_03e0,
+            second_load: 0x3840_13e1,
+        },
+        16 => Aarch64OutputShape {
+            extension: Some(0x5300_3f68),
+            compare: 0x6b3a_211f,
+            first_store: 0x7800_03fb,
+            bool_store: 0x3800_23eb,
+            first_load: 0x7840_03e0,
+            second_load: 0x3840_23e1,
+        },
+        32 => Aarch64OutputShape {
+            extension: None,
+            compare: 0x6b1a_037f,
+            first_store: 0xb800_03fb,
+            bool_store: 0x3800_43e9,
+            first_load: 0xb840_03e0,
+            second_load: 0x3840_43e1,
+        },
+        64 => Aarch64OutputShape {
+            extension: None,
+            compare: 0xeb1a_037f,
+            first_store: 0xf800_03fb,
+            bool_store: 0x3800_83e9,
+            first_load: 0xf840_03e0,
+            second_load: 0x3840_83e1,
+        },
+        _ => panic!("unsupported aarch64 cas proof width"),
+    }
+}
+
+fn sequence_position(text: &[u8], sequence: &[u8], start: usize) -> Option<usize> {
+    text.get(start..)?
+        .windows(sequence.len())
+        .position(|window| window == sequence)
+        .map(|position| position + start)
+}
+
+fn assert_aarch64_cas_loop(text: &[u8], load_base: u32, store_base: u32, compare: u32, width: u64) {
+    let words = harness::aarch64_words(text);
+    let word_position = |expected: u32| words.iter().position(|word| *word == expected);
+    let address_move = word_position(0xaa00_03f9);
+    let expected_move = word_position(0xaa01_03fa);
+    let replacement_move = word_position(0xaa02_03fc);
+    let load = words
+        .iter()
+        .position(|word| word & 0xffff_fc00 == load_base);
+    let compare_position = words.iter().position(|word| *word == compare);
+    let mismatch_branch = word_position(0x5400_0061);
+    let store = words
+        .iter()
+        .position(|word| word & 0xffff_fc00 == store_base);
+    let retry = word_position(0xb5ff_ff98);
+    let inputs_ordered = match (address_move, expected_move, replacement_move, load) {
+        (Some(address), Some(expected), Some(replacement), Some(load)) => {
+            address < expected && expected < replacement && replacement < load
+        }
+        _ => false,
+    };
+    let loop_ordered = match (load, compare_position, mismatch_branch, store, retry) {
+        (Some(load), Some(compare), Some(branch), Some(store), Some(retry)) => {
+            load < compare && compare < branch && branch < store && store < retry
+        }
+        _ => false,
+    };
+    let output = aarch64_output_shape(width);
+    let output_compare = retry.and_then(|retry| {
+        words
+            .iter()
+            .skip(retry + 1)
+            .position(|word| *word == output.compare)
+            .map(|position| retry + 1 + position)
+    });
+    let output_ordered = output_compare.is_some_and(|compare_position| {
+        let extension_ordered = match output.extension {
+            Some(extension) => compare_position > 0 && words[compare_position - 1] == extension,
+            None => true,
+        };
+        let mut cursor = compare_position + 1;
+        let ordered_word = |expected: u32, cursor: &mut usize| {
+            let matched = words.get(*cursor) == Some(&expected);
+            *cursor += 1;
+            matched
+        };
+        extension_ordered
+            && words
+                .get(cursor)
+                .is_some_and(|word| word & 0xffff_ffe0 == 0x9a9f_17e0)
+            && {
+                cursor += 1;
+                ordered_word(output.first_store, &mut cursor)
+                    && ordered_word(output.bool_store, &mut cursor)
+                    && ordered_word(output.first_load, &mut cursor)
+                    && ordered_word(output.second_load, &mut cursor)
+            }
+    });
+    assert!(
+        inputs_ordered && loop_ordered && output_ordered,
+        "AArch64 {width}-bit strong SeqCst CAS does not pin operand dataflow, the ordered exclusive compare-exchange loop, equality materialization, or pair output bytes: {text:02x?}"
+    );
+}
+
+fn x86_cmpxchg_positions(text: &[u8], width: u64) -> Vec<usize> {
+    (0..text.len().saturating_sub(2))
+        .filter(|index| {
+            text[*index] == 0x0f && super::super::x86::cmpxchg_width_matches(text, *index, width)
+        })
+        .collect()
+}
+
+fn assert_x86_cas_shape(text: &[u8], width: u64) {
+    let shape = x86_shape(width);
+    let positions = x86_cmpxchg_positions(text, width);
+    let cmpxchg = positions.first().copied();
+    let expected_move = sequence_position(text, &[0x48, 0x89, 0xf0], 0);
+    let compare_start = cmpxchg.map(|position| position + 3);
+    let compare_and_setcc = compare_start.is_some_and(|start| {
+        text.get(start..).is_some_and(|tail| {
+            tail.starts_with(shape.compare)
+                && tail[shape.compare.len()..].starts_with(&[0x41, 0x0f, 0x94, 0xc1])
+        })
+    });
+    let first_store =
+        compare_start.and_then(|start| sequence_position(text, shape.first_store, start));
+    let bool_store = first_store.and_then(|start| sequence_position(text, shape.bool_store, start));
+    let first_return =
+        bool_store.and_then(|start| sequence_position(text, shape.first_return, start));
+    let second_return =
+        first_return.and_then(|start| sequence_position(text, shape.second_return, start));
+    let outputs_ordered = match (first_store, bool_store, first_return, second_return) {
+        (Some(first), Some(boolean), Some(first_load), Some(second_load)) => {
+            first < boolean && boolean < first_load && first_load < second_load
+        }
+        _ => false,
+    };
+    let operand_order = match (expected_move, cmpxchg) {
+        (Some(expected), Some(cmpxchg)) => expected < cmpxchg,
+        _ => false,
+    };
+    let single = positions.len() == 1;
+    let no_retry = cmpxchg.is_some_and(|position| !super::super::x86::retry_after(text, position));
+    assert!(
+        single && no_retry && operand_order && compare_and_setcc && outputs_ordered,
+        "x86 {width}-bit strong SeqCst CAS does not pin expected/replacement dataflow, one lock cmpxchg, equality materialization, or pair output bytes: {text:02x?}"
+    );
+}
+
+fn width_shapes() -> [(LayoutId, LayoutId, LayoutId, u32, u32, u32, u64); 4] {
+    [
+        (
+            U8,
+            I8,
+            harness::U8_PAIR,
+            0x085f_fc00,
+            0x0818_fc00,
+            0xeb3a_037f,
+            8,
+        ),
+        (
+            U16,
+            I16,
+            harness::U16_PAIR,
+            0x485f_fc00,
+            0x4818_fc00,
+            0xeb3a_237f,
+            16,
+        ),
+        (
+            U32,
+            I32,
+            harness::U32_PAIR,
+            0x885f_fc00,
+            0x8818_fc00,
+            0x6b1a_037f,
+            32,
+        ),
+        (
+            U64,
+            I64,
+            harness::U64_PAIR,
+            0xc85f_fc00,
+            0xc818_fc00,
+            0xeb1a_037f,
+            64,
+        ),
+    ]
+}
+
+fn check_width_shapes(signed: bool) {
+    for (unsigned, signed_layout, pair_layout, load_base, store_base, compare, width) in
+        width_shapes()
+    {
+        let value_layout = if signed { signed_layout } else { unsigned };
+        let generate = if signed { exact_signed_cas } else { exact_cas };
+        let x86 = generate(X86_64_LINUX, value_layout, pair_layout)
+            .expect("x86 strong SeqCst CAS generation succeeds");
+        assert_x86_cas_shape(&text(&x86), width);
+        let aarch64 = generate(AARCH64_LINUX, value_layout, pair_layout)
+            .expect("AArch64 strong SeqCst CAS generation succeeds");
+        assert_aarch64_cas_loop(&text(&aarch64), load_base, store_base, compare, width);
+    }
+}
+
+pub(super) fn check_exact_cas_widths_match_object_oracles() {
+    check_width_shapes(false);
+}
+
+pub(super) fn check_exact_signed_cas_widths_match_object_oracles() {
+    check_width_shapes(true);
+}
