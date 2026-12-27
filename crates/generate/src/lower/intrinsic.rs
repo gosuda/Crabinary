@@ -33,6 +33,17 @@ pub(super) fn call(
     if unwind != UnwindAction::Unreachable {
         return Err(capability_for_generate_construct("unwind"));
     }
+    if let Some(operation) = integer_rmw_operation(name) {
+        return atomic_integer_rmw(
+            lowerer,
+            type_args,
+            const_args,
+            site.args,
+            site.destination,
+            site.target,
+            operation,
+        );
+    }
     match name.as_str() {
         "atomic_load" => atomic_load(
             lowerer,
@@ -59,34 +70,16 @@ pub(super) fn call(
             site.destination,
             site.target,
         ),
-        "atomic_xadd" => atomic_integer_rmw(
-            lowerer,
-            type_args,
-            const_args,
-            site.args,
-            site.destination,
-            site.target,
-            AtomicRmwOp::Add,
-        ),
-        "atomic_xsub" => atomic_integer_rmw(
-            lowerer,
-            type_args,
-            const_args,
-            site.args,
-            site.destination,
-            site.target,
-            AtomicRmwOp::Sub,
-        ),
-        "atomic_and" => atomic_integer_rmw(
-            lowerer,
-            type_args,
-            const_args,
-            site.args,
-            site.destination,
-            site.target,
-            AtomicRmwOp::And,
-        ),
         _ => Err(atomic()),
+    }
+}
+
+fn integer_rmw_operation(name: &str) -> Option<AtomicRmwOp> {
+    match name {
+        "atomic_xadd" => Some(AtomicRmwOp::Add),
+        "atomic_xsub" => Some(AtomicRmwOp::Sub),
+        "atomic_and" => Some(AtomicRmwOp::And),
+        _ => None,
     }
 }
 
