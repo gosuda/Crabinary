@@ -129,6 +129,13 @@ fn cas_address_compatible(
         .is_some_and(|pointee| lowerer.body.layouts.compatible(pointee, type_layout)))
 }
 
+fn operand_unprojected(operand: &Operand) -> bool {
+    match operand {
+        Operand::Copy(place) | Operand::Move(place) => place.projection.is_empty(),
+        Operand::Constant(_) => true,
+    }
+}
+
 fn cas_shapes_compatible(
     lowerer: &Lowerer<'_>,
     type_layout: LayoutId,
@@ -137,6 +144,9 @@ fn cas_shapes_compatible(
     destination: &Place,
 ) -> Lowered<bool> {
     if !destination.projection.is_empty() {
+        return Ok(false);
+    }
+    if !args.iter().all(operand_unprojected) {
         return Ok(false);
     }
     if !cas_address_compatible(lowerer, &args[0], type_layout)? {
