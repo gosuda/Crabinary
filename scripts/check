@@ -180,6 +180,16 @@ row_linkage() {
     done <"$CHECK_WORK/executables"
 }
 
+set_difference() {
+    : >"$CHECK_WORK/set-left"
+    for id in $1; do printf '%s\n' "$id" >>"$CHECK_WORK/set-left"; done
+    : >"$CHECK_WORK/set-right"
+    for id in $2; do printf '%s\n' "$id" >>"$CHECK_WORK/set-right"; done
+    LC_ALL=C sort -o "$CHECK_WORK/set-left" "$CHECK_WORK/set-left"
+    LC_ALL=C sort -o "$CHECK_WORK/set-right" "$CHECK_WORK/set-right"
+    comm -3 "$CHECK_WORK/set-left" "$CHECK_WORK/set-right" | tr -d '\t' | sed -n '1p'
+}
+
 row_models() {
     if [ "$CHECK_STAGE" -eq 0 ]; then
         echo 'models: count 0'
@@ -246,10 +256,10 @@ lane_units.p4.meta1.fault2'
             *) die 2 infrastructure ;;
         esac
     done
-    [ "$(printf '%s\n' $expected | LC_ALL=C sort)" = "$(printf '%s\n' $scheduled | LC_ALL=C sort)" ] ||
-        die 2 infrastructure "configuration set differs: expected"
-    [ "$(printf '%s\n' $scheduled | LC_ALL=C sort)" = "$(printf '%s\n' $completed | LC_ALL=C sort)" ] ||
-        die 2 infrastructure "configuration set differs: completed"
+    id=$(set_difference "$expected" "$scheduled")
+    [ -z "$id" ] || die 2 infrastructure "configuration set differs: $id"
+    id=$(set_difference "$scheduled" "$completed")
+    [ -z "$id" ] || die 2 infrastructure "configuration set differs: $id"
     echo "models: count $(printf '%s\n' $expected | wc -l)"
 }
 
