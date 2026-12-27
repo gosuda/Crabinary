@@ -181,14 +181,14 @@ mod tests {
 
     impl std::io::Read for Fragmented<'_> {
         fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
-            if std::mem::take(&mut self.interrupt) {
-                return Err(std::io::ErrorKind::Interrupted.into());
-            }
-            if self.bytes.is_empty() && self.fail_at_end {
-                return Err(std::io::ErrorKind::UnexpectedEof.into());
-            }
+            let interrupt = std::mem::take(&mut self.interrupt);
+            let fail = self.bytes.is_empty() && self.fail_at_end;
             let limit = buffer.len().min(113);
-            std::io::Read::read(&mut self.bytes, &mut buffer[..limit])
+            match (interrupt, fail) {
+                (true, _) => Err(std::io::ErrorKind::Interrupted.into()),
+                (false, true) => Err(std::io::ErrorKind::UnexpectedEof.into()),
+                (false, false) => std::io::Read::read(&mut self.bytes, &mut buffer[..limit]),
+            }
         }
     }
 
