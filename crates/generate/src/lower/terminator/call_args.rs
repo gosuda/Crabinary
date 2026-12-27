@@ -4,10 +4,10 @@ use cranelift_codegen::ir::{InstBuilder, Value, types};
 use instance::layout::LayoutId;
 use instance::mir::Operand;
 
-use super::CallSite;
 use super::super::{
     Lowered, Lowerer, cast_abi, memory, place, temporary_memory_address, unsupported,
 };
+use super::CallSite;
 use crate::abi::{CallSignature, Passing};
 
 pub(super) fn checked_call_values(
