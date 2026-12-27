@@ -5,20 +5,9 @@ use instance::layout::{Fields, LayoutId, LayoutTable, Repr, Scalar};
 use instance::mir::{BlockId, Operand, Place};
 
 use super::super::{Lowered, Lowerer, memory, scalar_value_type};
-use super::{atomic, exact_seqcst_cas};
+use super::{atomic, exact_seqcst_cas, scalar_width};
 
 const MAX_CONSTANT_ATOMIC_ALIGNMENT: u64 = 4096;
-
-fn scalar_width(scalar: Scalar) -> Option<u64> {
-    match scalar {
-        Scalar::Int {
-            bits: bits @ 8..=64,
-            ..
-        } => Some(u64::from(bits) / 8),
-        Scalar::Pointer => Some(u64::from(types::I64.bytes())),
-        _ => None,
-    }
-}
 
 fn cas_type(lowerer: &Lowerer<'_>, type_args: &[LayoutId]) -> Lowered<(Type, LayoutId, Scalar)> {
     let [layout_id] = type_args else {
