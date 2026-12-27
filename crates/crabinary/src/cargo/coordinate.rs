@@ -1,18 +1,16 @@
-//! S1 Cargo coordinator: policy freshness, `--no-store`, unit receipt validation, live revocation retry, and command receipt persistence (D20, D21, D46, D51).
+//! S1 Cargo coordinator: policy freshness, `--no-store`, unit receipt validation, and live revocation retry (D20, D21, D46, D51).
 
-use std::collections::BTreeMap;
+mod outcome;
+
 use std::ffi::OsString;
 use std::io::{self, BufReader, Write as _};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::path::Path;
+use std::process::{Child, ChildStdout, Command, Stdio};
 use std::time::Instant;
 
-use receipt::canonical;
 use receipt::capability::Uses;
 use receipt::grant::Grant;
 use receipt::keys::Pin;
-use receipt::receipt::{Receipt, ReceiptId};
-use receipt::snapshot::Saved;
 
 use super::REMOVED_VARIABLES;
 use super::messages::{read_build_phase, stream_remaining_stdout};
@@ -21,45 +19,11 @@ use super::request::CargoRequest;
 use super::verify::{VerifiedUnits, verify_artifacts};
 use crate::authority_host::PLATFORM_AUTHORITY_HOST;
 use crate::policy;
-use crate::receipt_io::{write_atomic_bytes, write_canonical_json};
-
-struct AttemptOutcome {
-    exit_status: u8,
-    policy_hex: String,
-    revocations_label: String,
-    verified: VerifiedUnits,
-}
-
-enum CoordinatorFailure {
-    StoreMissing,
-    StoreWriteFailed(PathBuf),
-    AdapterDamaged,
-    ReceiptMissing(String),
-    RevokedAfterRetry,
-}
-
-impl CoordinatorFailure {
-    fn diagnostic(&self) -> String {
-        match self {
-            CoordinatorFailure::StoreMissing => String::from(
-                "crab: StoreWriteFailed: store directory is unavailable: set CRABINARY_STORE or HOME",
-            ),
-            CoordinatorFailure::StoreWriteFailed(path) => format!(
-                "crab: StoreWriteFailed: store write failed: {}: check store permissions",
-                path.display()
-            ),
-            CoordinatorFailure::AdapterDamaged => String::from(
-                "crab: AdapterDamaged: adapter digest or load failure: check the pinned toolchain",
-            ),
-            CoordinatorFailure::ReceiptMissing(file) => format!(
-                "crab: ReceiptMissing: missing or invalid unit receipt for {file}: rebuild the workspace"
-            ),
-            CoordinatorFailure::RevokedAfterRetry => String::from(
-                "crab: EffectFailed: used grant was revoked on retry: rerun the command",
-            ),
-        }
-    }
-}
+use crate::receipt_io::write_atomic_bytes;
+use outcome::{
+    AttemptOutcome, CoordinatorFailure, build_command_receipt, finish_with_error,
+    persist_command_receipt,
+};
 
 /// Runs a coordinated S1 Cargo command end-to-end.
 ///
@@ -204,45 +168,75 @@ fn build_cargo_command(
     cmd
 }
 
+fn spawn_cargo_with_stdout(
+    req: &CargoRequest,
+    policy_hex: &str,
+    store_dir: Option<&Path>,
+    adapter_copy: Option<&Path>,
+) -> Result<(Child, BufReader<ChildStdout>), CoordinatorFailure> {
+    let crab = platform::process::current_executable()
+        .map_err(|err| CoordinatorFailure::StdoutForwardFailed(err.to_string()))?;
+    let mut cmd = build_cargo_command(req, &crab, policy_hex, store_dir, adapter_copy);
+    let mut child = cmd
+        .spawn()
+        .map_err(|_| CoordinatorFailure::StoreWriteFailed(req.receipts_dir.clone()))?;
+    let Some(stdout) = child.stdout.take() else {
+        kill_and_reap(&mut child);
+        return Err(CoordinatorFailure::StoreWriteFailed(
+            req.receipts_dir.clone(),
+        ));
+    };
+    Ok((child, BufReader::new(stdout)))
+}
+
+fn read_and_verify_build(
+    req: &CargoRequest,
+    policy_hex: &str,
+    child: &mut Child,
+    reader: &mut BufReader<ChildStdout>,
+) -> Result<(Vec<u8>, VerifiedUnits), CoordinatorFailure> {
+    let Ok(build) = read_build_phase(reader, req.json_stream, req.user_wants_json_stdout) else {
+        kill_and_reap(child);
+        return Err(CoordinatorFailure::StoreWriteFailed(
+            req.receipts_dir.clone(),
+        ));
+    };
+    match verify_artifacts(
+        &build.artifacts,
+        &req.receipts_dir,
+        policy_hex,
+        &req.profile,
+    ) {
+        Ok(units) => Ok((build.buffered_stdout, units)),
+        Err(missing) => {
+            kill_and_reap(child);
+            Err(CoordinatorFailure::ReceiptMissing(missing))
+        }
+    }
+}
+
 fn spawn_verify_and_stream(
     req: &CargoRequest,
     policy_hex: &str,
     store_dir: Option<&Path>,
     adapter_copy: Option<&Path>,
 ) -> Result<Option<(u8, VerifiedUnits)>, CoordinatorFailure> {
-    let crab = platform::process::current_executable()
-        .map_err(|_| CoordinatorFailure::RevokedAfterRetry)?;
-    let mut cmd = build_cargo_command(req, &crab, policy_hex, store_dir, adapter_copy);
-    let fail = || CoordinatorFailure::StoreWriteFailed(req.receipts_dir.clone());
-    let mut child = cmd.spawn().map_err(|_| fail())?;
-    let Some(stdout) = child.stdout.take() else {
-        kill_and_reap(&mut child);
-        return Err(fail());
-    };
-    let mut reader = BufReader::new(stdout);
-    let Ok(build) = read_build_phase(&mut reader, req.json_stream, req.user_wants_json_stdout)
-    else {
-        kill_and_reap(&mut child);
-        return Err(fail());
-    };
-    let verified = match verify_artifacts(
-        &build.artifacts,
-        &req.receipts_dir,
-        policy_hex,
-        &req.profile,
-    ) {
-        Ok(units) => units,
-        Err(missing) => {
-            kill_and_reap(&mut child);
-            return Err(CoordinatorFailure::ReceiptMissing(missing));
-        }
-    };
+    let (mut child, mut reader) =
+        spawn_cargo_with_stdout(req, policy_hex, store_dir, adapter_copy)?;
+    let (buffered_stdout, verified) =
+        read_and_verify_build(req, policy_hex, &mut child, &mut reader)?;
     if used_grants_revoked(&verified.grants) {
+        drop(reader);
         kill_and_reap(&mut child);
         return Ok(None);
     }
-    forward_live_runtime_stdout(&mut reader, &build.buffered_stdout);
-    let status = child.wait().map_err(|_| fail())?;
+    if let Err(error) = forward_live_runtime_stdout(reader, &buffered_stdout) {
+        kill_and_reap(&mut child);
+        return Err(CoordinatorFailure::StdoutForwardFailed(error.to_string()));
+    }
+    let status = child
+        .wait()
+        .map_err(|_| CoordinatorFailure::StoreWriteFailed(req.receipts_dir.clone()))?;
     if used_grants_revoked(&verified.grants) {
         return Ok(None);
     }
@@ -250,119 +244,16 @@ fn spawn_verify_and_stream(
     Ok(Some((code, verified)))
 }
 
-fn forward_live_runtime_stdout<R: io::Read>(reader: &mut R, buffered_stdout: &[u8]) {
-    if flush_stdout(buffered_stdout).is_ok() {
-        let mut stdout = io::stdout();
-        let _ = stream_remaining_stdout(reader, &mut stdout);
-    }
+fn forward_live_runtime_stdout(
+    mut reader: BufReader<ChildStdout>,
+    buffered_stdout: &[u8],
+) -> io::Result<()> {
+    flush_stdout(buffered_stdout)?;
+    let mut stdout = io::stdout();
+    stream_remaining_stdout(&mut reader, &mut stdout)
 }
 
 fn kill_and_reap(child: &mut Child) {
     let _ = child.kill();
     let _ = child.wait();
-}
-
-fn build_command_receipt(
-    req: &CargoRequest,
-    outcome: &AttemptOutcome,
-    started: Instant,
-) -> Receipt<Saved> {
-    let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-    let timings = BTreeMap::from([(String::from("total_us"), elapsed_us)]);
-    Receipt::new(
-        ReceiptId::Command {
-            request_digest: req.request_digest,
-        },
-        outcome.verified.inputs.clone(),
-        outcome.verified.lanes.clone(),
-        outcome.verified.grants.clone(),
-        req.pin,
-        outcome.verified.store_hits.clone(),
-        timings,
-    )
-    .with_policy(outcome.policy_hex.clone())
-    .with_revocations(outcome.revocations_label.clone())
-    .with_units(outcome.verified.unit_keys.clone())
-    .with_exit_status(outcome.exit_status)
-}
-
-fn persist_command_receipt(
-    req: &CargoRequest,
-    receipt: Receipt<Saved>,
-    status: u8,
-) -> io::Result<u8> {
-    let destination = req
-        .receipts_dir
-        .join(format!("{}.json", req.request_digest.digest().to_hex()));
-    match write_canonical_json(&destination, &receipt) {
-        Ok(()) => Ok(status),
-        Err(failed_path) => emit_receipt_write_failure(&failed_path, receipt),
-    }
-}
-
-fn finish_with_error(
-    req: &CargoRequest,
-    grants: &[Grant],
-    started: Instant,
-    failure: &CoordinatorFailure,
-) -> io::Result<u8> {
-    let authority = platform::fs::authority_directory();
-    let (policy_hex, revocations_label) =
-        policy::compute_with_revocations(authority.as_deref(), grants)
-            .unwrap_or_else(|_| (String::new(), String::from("unresolved")));
-    let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-    let timings = BTreeMap::from([(String::from("total_us"), elapsed_us)]);
-    let mut receipt = Receipt::new(
-        ReceiptId::Command {
-            request_digest: req.request_digest,
-        },
-        Vec::new(),
-        None,
-        Uses::default(),
-        req.pin,
-        Vec::new(),
-        timings,
-    )
-    .with_revocations(revocations_label)
-    .with_units(Vec::new())
-    .with_exit_status(101);
-    if !policy_hex.is_empty() {
-        receipt = receipt.with_policy(policy_hex);
-    }
-    let destination = req
-        .receipts_dir
-        .join(format!("{}.json", req.request_digest.digest().to_hex()));
-    match write_canonical_json(&destination, &receipt) {
-        Ok(()) => {
-            eprintln!("{}", failure.diagnostic());
-            Ok(101)
-        }
-        Err(failed_path) => emit_error_with_receipt_fallback(failure, &failed_path, receipt),
-    }
-}
-
-fn emit_error_with_receipt_fallback(
-    failure: &CoordinatorFailure,
-    failed_path: &Path,
-    receipt: Receipt<Saved>,
-) -> io::Result<u8> {
-    if matches!(failure, CoordinatorFailure::StoreWriteFailed(_)) {
-        return emit_receipt_write_failure(failed_path, receipt);
-    }
-    eprintln!("{}", failure.diagnostic());
-    let fallback = receipt.with_receipt_write_failed(failed_path.to_string_lossy().into_owned());
-    let line = canonical::to_line(&fallback).map_err(io::Error::other)?;
-    io::stderr().write_all(&line)?;
-    Ok(101)
-}
-
-fn emit_receipt_write_failure(failed_path: &Path, receipt: Receipt<Saved>) -> io::Result<u8> {
-    eprintln!(
-        "crab: StoreWriteFailed: store write failed: {}: check store permissions",
-        failed_path.display()
-    );
-    let fallback = receipt.with_receipt_write_failed(failed_path.to_string_lossy().into_owned());
-    let line = canonical::to_line(&fallback).map_err(io::Error::other)?;
-    io::stderr().write_all(&line)?;
-    Ok(101)
 }

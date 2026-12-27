@@ -5,6 +5,7 @@ mod authority_host;
 #[cfg(test)]
 mod binding_inputs;
 mod cargo;
+mod cargo_1_101;
 mod cli;
 mod policy;
 mod receipt_io;

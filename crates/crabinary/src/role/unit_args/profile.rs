@@ -1,31 +1,11 @@
-//! Profile vs. effective codegen flag extraction for S1 unit receipts (D19, D45, D51).
+//! Effective compiler codegen flag extraction for S1 unit receipts (D3, D9, D19, D26).
 
 use std::ffi::OsString;
 use std::path::Path;
 
 use super::{codegen_options, links_artifact, step_codegen_arg};
 
-/// Effective optimization level across all `rustc` arguments (including trailing `RUSTFLAGS`).
-#[must_use]
-fn unit_opt_level(args: &[OsString]) -> String {
-    let mut level = String::from("0");
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        let Some(text) = arg.to_str() else {
-            continue;
-        };
-        if text == "-O" {
-            level = String::from("2");
-        } else if let Some(opt) = step_codegen_arg(text, &mut iter)
-            && let Some(val) = opt.strip_prefix("opt-level=")
-        {
-            val.clone_into(&mut level);
-        }
-    }
-    level
-}
-
-/// Effective debuginfo setting across all `rustc` arguments (including trailing `RUSTFLAGS`).
+/// Effective debuginfo setting across all compiler arguments (including trailing `RUSTFLAGS`).
 #[must_use]
 pub fn unit_debuginfo(args: &[OsString]) -> String {
     let mut debug = String::from("0");
@@ -39,47 +19,6 @@ pub fn unit_debuginfo(args: &[OsString]) -> String {
         }
     }
     debug
-}
-
-/// Cargo-configured profile optimization level (before `-C metadata=`, preceding `RUSTFLAGS`).
-#[must_use]
-pub fn cargo_profile_opt_level(args: &[OsString]) -> String {
-    unit_opt_level(profile_args_prefix(args))
-}
-
-/// Cargo-configured profile debuginfo setting (before `-C metadata=`, preceding `RUSTFLAGS`).
-#[must_use]
-pub fn cargo_profile_debuginfo(args: &[OsString]) -> String {
-    unit_debuginfo(profile_args_prefix(args))
-}
-
-fn profile_args_prefix(args: &[OsString]) -> &[OsString] {
-    let mut idx = 0;
-    while idx < args.len() {
-        if is_metadata_codegen_at(args, idx) {
-            return &args[..idx];
-        }
-        idx += 1;
-    }
-    args
-}
-
-fn is_metadata_codegen_at(args: &[OsString], idx: usize) -> bool {
-    let Some(text) = args[idx].to_str() else {
-        return false;
-    };
-    if matches!(text, "-C" | "--codegen") {
-        return args
-            .get(idx + 1)
-            .and_then(|val| val.to_str())
-            .is_some_and(|val| val.starts_with("metadata="));
-    }
-    text.strip_prefix("--codegen=")
-        .or_else(|| text.strip_prefix("-C"))
-        .is_some_and(|rest| {
-            !text.starts_with("--") && rest.trim_start_matches('=').starts_with("metadata=")
-                || text.starts_with("--codegen=") && rest.starts_with("metadata=")
-        })
 }
 
 fn step_debuginfo<'a>(text: &str, iter: &mut impl Iterator<Item = &'a OsString>) -> Option<String> {
@@ -106,12 +45,6 @@ fn normalize_debuginfo(raw: &str) -> String {
 #[must_use]
 pub fn asks_more_than_line_tables(debuginfo: &str) -> bool {
     matches!(debuginfo, "1" | "2")
-}
-
-/// Whether `--test` is active in `args`.
-#[must_use]
-pub fn is_test_harness(args: &[OsString]) -> bool {
-    args.iter().any(|arg| arg.to_str() == Some("--test"))
 }
 
 /// Configured linker name (`-C linker=...` or `-fuse-ld=...`), or `"default"` (D3, D26).
@@ -164,37 +97,20 @@ pub fn linked_stdlib_rlibs(args: &[OsString], target: &str) -> Option<Vec<String
 mod tests {
     use std::ffi::OsString;
 
-    use super::{cargo_profile_debuginfo, cargo_profile_opt_level, unit_debuginfo, unit_opt_level};
+    use super::{asks_more_than_line_tables, unit_debuginfo};
 
-    fn os_words(words: &[&str]) -> Vec<OsString> {
-        words.iter().map(OsString::from).collect()
-    }
-
-    fn check_profile_prefix_distinguishes_cargo_profile_from_rustflags() {
-        let args = os_words(&[
-            "--crate-name",
-            "sample",
-            "-C",
-            "embed-bitcode=no",
-            "-C",
-            "debuginfo=2",
-            "-C",
-            "metadata=abc123",
-            "--out-dir",
-            "/tmp/out",
-            "-C",
-            "opt-level=1",
-            "-C",
-            "debuginfo=0",
-        ]);
-        assert_eq!(cargo_profile_opt_level(&args), "0");
-        assert_eq!(cargo_profile_debuginfo(&args), "2");
-        assert_eq!(unit_opt_level(&args), "1");
-        assert_eq!(unit_debuginfo(&args), "0");
+    fn check_effective_unit_debuginfo_honors_trailing_overrides() {
+        let args: Vec<OsString> = ["-C", "debuginfo=2", "-C", "debuginfo=line-tables-only"]
+            .into_iter()
+            .map(OsString::from)
+            .collect();
+        let effective = unit_debuginfo(&args);
+        assert_eq!(effective, "line-tables-only");
+        assert!(!asks_more_than_line_tables(&effective));
     }
 
     #[test]
-    fn profile_prefix_distinguishes_cargo_profile_from_rustflags() {
-        check_profile_prefix_distinguishes_cargo_profile_from_rustflags();
+    fn effective_unit_debuginfo_honors_trailing_overrides() {
+        check_effective_unit_debuginfo_honors_trailing_overrides();
     }
 }

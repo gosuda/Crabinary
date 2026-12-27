@@ -8,7 +8,6 @@ use receipt::keys::Pin;
 mod config;
 pub mod coordinate;
 pub mod messages;
-mod metadata;
 mod no_store;
 mod request;
 mod verify;

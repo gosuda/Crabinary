@@ -5,7 +5,7 @@ mod adapter_io;
 mod env;
 mod report;
 mod state;
-mod unit_args;
+pub(crate) mod unit_args;
 mod unit_receipt;
 mod wire_json;
 

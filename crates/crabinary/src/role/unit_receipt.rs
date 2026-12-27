@@ -10,12 +10,13 @@ use receipt::capability::lto::lto_requested;
 use receipt::capability::{Capability, Uses, generate_named_capability};
 use receipt::keys::Pin;
 use receipt::lane::{FrontLane, GenerationLane, LaneReason};
-use receipt::receipt::{Receipt, ReceiptId, ReceiptOutput, UnitMetadata, UnitProfile};
+use receipt::receipt::{Receipt, ReceiptId, ReceiptOutput, UnitMetadata};
 use receipt::snapshot::{Saved, Snapshot};
 
 use super::env::{request_policy, target_of};
 use super::state::RoleState;
 use super::unit_args;
+use crate::cargo_1_101;
 use crate::receipt_io::{OutputIndexEntry, index_entry_name, write_canonical_json};
 use discover::{
     IndexedOutput, collect_input_snapshots, discover_unit_outputs, hash_and_stat_outputs,
@@ -123,35 +124,37 @@ fn build_unit_receipt(
     )
 }
 
+fn compute_lto_pair(
+    args: &[OsString],
+    generation: &GenerationLane,
+) -> (Option<String>, Option<String>) {
+    if !unit_args::needs_codegen(args) {
+        return (None, None);
+    }
+    let string_args: Vec<String> = args
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    let req = lto_requested(&string_args);
+    let perf = req.performed(generation);
+    (
+        Some(req.as_str().to_owned()),
+        Some(perf.as_str().to_owned()),
+    )
+}
+
 fn build_unit_metadata(
     args: &[OsString],
     generation: &GenerationLane,
     indexed: &[IndexedOutput],
 ) -> UnitMetadata {
-    let string_args: Vec<String> = args
-        .iter()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
-    let (lto_req, lto_perf) = if unit_args::needs_codegen(args) {
-        let req = lto_requested(&string_args);
-        let perf = req.performed(generation);
-        (
-            Some(req.as_str().to_owned()),
-            Some(perf.as_str().to_owned()),
-        )
-    } else {
-        (None, None)
-    };
+    let (lto_req, lto_perf) = compute_lto_pair(args, generation);
     let effective_debuginfo = unit_args::unit_debuginfo(args);
     let debug = (matches!(generation, GenerationLane::ProductCode)
         && unit_args::asks_more_than_line_tables(&effective_debuginfo))
     .then(|| String::from("lines"));
-    let profile = Some(UnitProfile {
-        debuginfo: unit_args::cargo_profile_debuginfo(args),
-        name: std::env::var("CRABINARY_PROFILE").unwrap_or_default(),
-        opt_level: unit_args::cargo_profile_opt_level(args),
-        test: unit_args::is_test_harness(args),
-    });
+    let profile_name = std::env::var("CRABINARY_PROFILE").unwrap_or_default();
+    let profile = Some(cargo_1_101::extract_unit_profile(profile_name, args));
     let outputs = indexed
         .iter()
         .map(|item| ReceiptOutput {

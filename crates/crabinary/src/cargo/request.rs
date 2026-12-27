@@ -7,7 +7,8 @@ use std::path::{Component, Path, PathBuf};
 use receipt::keys::Pin;
 use receipt::request::{CommandRequest, RequestDigest};
 
-use super::{config, metadata};
+use super::config;
+use crate::cargo_1_101;
 
 /// Resolved parameters for one `crab` Cargo command request.
 pub struct CargoRequest {
@@ -142,31 +143,12 @@ fn build_cargo_args(
         out.extend_from_slice(dash_tail);
         return (out, false, false);
     }
-    let (format_flag, user_json) = effective_message_format(filtered.user_format.as_deref());
+    let (format_flag, user_json) =
+        cargo_1_101::effective_message_format(filtered.user_format.as_deref());
     out.push(OsString::from(format_flag));
     out.extend(filtered.args);
     out.extend_from_slice(dash_tail);
     (out, true, user_json)
-}
-
-fn effective_message_format(user_format: Option<&str>) -> (String, bool) {
-    match user_format {
-        None | Some("human") => (
-            String::from("--message-format=json-render-diagnostics"),
-            false,
-        ),
-        Some("short") => (
-            String::from("--message-format=json-diagnostic-short,json-render-diagnostics"),
-            false,
-        ),
-        Some(other) if other.split(',').any(|part| part.starts_with("json")) => {
-            (format!("--message-format={other}"), true)
-        }
-        Some(other) => (
-            format!("--message-format=json-render-diagnostics,{other}"),
-            false,
-        ),
-    }
 }
 
 fn selected_profile(command: &str, before_dash: &[OsString]) -> String {
@@ -204,7 +186,7 @@ fn resolve_workspace_and_target_dir(
     let explicit_target = explicit_flag_path(before_dash, "--target-dir", "--target-dir=")
         .map(|p| resolve_path(cwd, &p));
     let probed = query_metadata
-        .then(|| metadata::query_workspace_and_target_dir(before_dash, cwd))
+        .then(|| cargo_1_101::query_workspace_and_target_dir(before_dash, cwd))
         .flatten();
     if let Some((workspace, meta_target)) = probed {
         let raw_target = explicit_target.unwrap_or(meta_target);

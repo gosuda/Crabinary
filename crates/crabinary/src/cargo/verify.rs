@@ -1,4 +1,4 @@
-//! D21 / D51 unit receipt and `(st_dev, st_ino)` output index verification after pinned Cargo completes.
+//! D21 / D51 unit receipt and `(st_dev, st_ino)` output index verification over normalized artifact facts.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -14,23 +14,23 @@ use receipt::lane::{FrontLane, GenerationLane, LaneReason};
 use receipt::receipt::{Receipt, ReceiptId, UnitProfile};
 use receipt::snapshot::{Saved, Snapshot};
 
-use super::messages::{CargoArtifactMessage, parse_package_id_pair};
+use crate::cargo_1_101::ReportedArtifact;
 use crate::receipt_io::{OutputIndexEntry, index_entry_name};
 
 type FileDigestPair<'a> = (&'a str, Digest);
 
-/// Aggregated unit facts verified across all `compiler-artifact` messages of one Cargo run.
-pub struct VerifiedUnits {
+/// Aggregated unit facts verified across all reported artifacts of one Cargo run.
+pub(crate) struct VerifiedUnits {
     /// Ordered distinct `UnitKey`s of all units in the request.
-    pub unit_keys: Vec<UnitKey>,
+    pub(crate) unit_keys: Vec<UnitKey>,
     /// Sorted distinct non-secret input snapshots across all units.
-    pub inputs: Vec<Snapshot<Saved>>,
+    pub(crate) inputs: Vec<Snapshot<Saved>>,
     /// Representative front and generation lanes (`None` when zero units ran).
-    pub lanes: Option<(FrontLane, GenerationLane)>,
+    pub(crate) lanes: Option<(FrontLane, GenerationLane)>,
     /// Union of used grants across all units (including `fresh` units, D51).
-    pub grants: Uses,
+    pub(crate) grants: Uses,
     /// Sorted distinct store hit digests across all units.
-    pub store_hits: Vec<Digest>,
+    pub(crate) store_hits: Vec<Digest>,
 }
 
 #[derive(Default)]
@@ -88,66 +88,67 @@ impl VerifyAccumulator {
 }
 
 struct ExpectedArtifact<'a> {
-    pkg: String,
+    pkg: &'a str,
     manifest_dir: &'a Path,
-    target: String,
+    target: &'a str,
     policy: &'a str,
     profile: &'a str,
 }
 
-/// Validates every `compiler-artifact` message against `<receipts_dir>/outputs/` and `<unit_key>.json`.
+/// Validates every normalized unit artifact against `<receipts_dir>/outputs/` and `<unit_key>.json`.
 ///
 /// # Errors
 ///
 /// Returns the offending file path string on any `ReceiptMissing` condition (D21, D51).
-pub fn verify_artifacts(
-    artifacts: &[CargoArtifactMessage],
+pub(crate) fn verify_artifacts(
+    artifacts: &[ReportedArtifact],
     receipts_dir: &Path,
     expected_policy: &str,
     request_profile: &str,
 ) -> Result<VerifiedUnits, String> {
     let mut acc = VerifyAccumulator::default();
-    for msg in artifacts {
+    for artifact in artifacts {
         let (unit_key, receipt) =
-            verify_single_artifact(msg, receipts_dir, expected_policy, request_profile)?;
+            verify_single_artifact(artifact, receipts_dir, expected_policy, request_profile)?;
         acc.push(unit_key, &receipt);
     }
     acc.finish(receipts_dir)
 }
 
 fn verify_single_artifact(
-    msg: &CargoArtifactMessage,
+    artifact: &ReportedArtifact,
     receipts_dir: &Path,
     expected_policy: &str,
     request_profile: &str,
 ) -> Result<(UnitKey, Receipt<Saved>), String> {
-    let first = msg
+    let first = artifact
         .filenames
         .first()
-        .ok_or_else(|| msg.manifest_path.clone())?;
+        .ok_or_else(|| artifact.manifest_path.clone())?;
     let expected = ExpectedArtifact {
-        pkg: parse_package_id_pair(&msg.package_id).ok_or_else(|| first.clone())?,
-        manifest_dir: Path::new(&msg.manifest_path)
-            .parent()
+        pkg: artifact.package.as_deref().ok_or_else(|| first.clone())?,
+        manifest_dir: artifact
+            .manifest_dir
+            .as_deref()
             .ok_or_else(|| first.clone())?,
-        target: msg.target.name.replace('-', "_"),
+        target: artifact.target_name.as_str(),
         policy: expected_policy,
         profile: request_profile,
     };
-    let (unit_key, file_digests) = resolve_artifact_files(msg, receipts_dir, &expected)?;
+    let (unit_key, file_digests) = resolve_artifact_files(artifact, receipts_dir, &expected)?;
     let receipt = load_canonical_unit_receipt(receipts_dir, unit_key, first)?;
-    validate_receipt_metadata(&receipt, msg, &expected, &file_digests)?;
+    validate_receipt_metadata(&receipt, artifact, &expected, &file_digests)?;
     Ok((unit_key, receipt))
 }
 
 fn resolve_artifact_files<'a>(
-    msg: &'a CargoArtifactMessage,
+    artifact: &'a ReportedArtifact,
     receipts_dir: &Path,
     expected: &ExpectedArtifact<'_>,
 ) -> Result<(UnitKey, Vec<FileDigestPair<'a>>), String> {
     let mut resolved_key: Option<UnitKey> = None;
-    let mut file_digests = Vec::with_capacity(msg.filenames.len());
-    for file_str in &msg.filenames {
+    let mut file_digests = Vec::with_capacity(artifact.filenames.len());
+    for file_str in &artifact.filenames {
         let (key, digest) =
             resolve_output_unit_key(Path::new(file_str), file_str, receipts_dir, expected)?;
         if resolved_key.is_some_and(|prev| prev != key) {
@@ -156,7 +157,7 @@ fn resolve_artifact_files<'a>(
         resolved_key = Some(key);
         file_digests.push((file_str.as_str(), digest));
     }
-    let unit_key = resolved_key.ok_or_else(|| msg.manifest_path.clone())?;
+    let unit_key = resolved_key.ok_or_else(|| artifact.manifest_path.clone())?;
     Ok((unit_key, file_digests))
 }
 
@@ -273,7 +274,7 @@ fn load_canonical_unit_receipt(
 
 fn validate_receipt_metadata(
     receipt: &Receipt<Saved>,
-    msg: &CargoArtifactMessage,
+    artifact: &ReportedArtifact,
     expected: &ExpectedArtifact<'_>,
     file_digests: &[FileDigestPair<'_>],
 ) -> Result<(), String> {
@@ -284,7 +285,7 @@ fn validate_receipt_metadata(
     let Some(profile) = receipt.profile() else {
         return Err(first_file.to_owned());
     };
-    if !profile_matches(profile, expected.profile, msg) {
+    if !profile_matches(profile, expected.profile, artifact) {
         return Err(first_file.to_owned());
     }
     validate_output_digests(receipt, file_digests, first_file)
@@ -292,8 +293,8 @@ fn validate_receipt_metadata(
 
 fn identity_fields_match(receipt: &Receipt<Saved>, expected: &ExpectedArtifact<'_>) -> bool {
     receipt.policy() == Some(expected.policy)
-        && receipt.package() == Some(expected.pkg.as_str())
-        && receipt.target() == Some(expected.target.as_str())
+        && receipt.package() == Some(expected.pkg)
+        && receipt.target() == Some(expected.target)
         && receipt
             .manifest_dir()
             .is_some_and(|dir| paths_equivalent(Path::new(dir), expected.manifest_dir))
@@ -318,12 +319,12 @@ fn validate_output_digests(
 fn profile_matches(
     unit_profile: &UnitProfile,
     request_profile: &str,
-    msg: &CargoArtifactMessage,
+    artifact: &ReportedArtifact,
 ) -> bool {
     profile_family(&unit_profile.name) == profile_family(request_profile)
-        && unit_profile.opt_level == msg.profile.opt_level
-        && unit_profile.debuginfo == msg.profile.debuginfo.normalized()
-        && unit_profile.test == msg.profile.test
+        && unit_profile.opt_level == artifact.opt_level
+        && unit_profile.debuginfo == artifact.debuginfo
+        && unit_profile.test == artifact.test
 }
 
 fn profile_family(name: &str) -> &str {

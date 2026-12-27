@@ -5,10 +5,8 @@ mod profile;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-pub use profile::{
-    asks_more_than_line_tables, cargo_profile_debuginfo, cargo_profile_opt_level, is_test_harness,
-    linked_stdlib_rlibs, selected_linker, unit_debuginfo,
-};
+pub use profile::{asks_more_than_line_tables, linked_stdlib_rlibs};
+pub use profile::{selected_linker, unit_debuginfo};
 
 /// Returns `true` when `args` asks `rustc` for printed information rather than compiling a unit.
 #[must_use]
@@ -251,7 +249,7 @@ pub(super) fn codegen_options(args: &[OsString]) -> Vec<String> {
     opts
 }
 
-pub(super) fn step_codegen_arg<'a>(
+pub(crate) fn step_codegen_arg<'a>(
     text: &str,
     iter: &mut impl Iterator<Item = &'a OsString>,
 ) -> Option<String> {
