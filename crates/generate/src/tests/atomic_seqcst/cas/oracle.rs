@@ -268,13 +268,7 @@ pub(super) fn check_exact_pointer_cas_matches_object_oracles() {
     assert_x86_cas_shape(&text(&x86), 64);
     let aarch64 = harness::exact_pointer_cas(AARCH64_LINUX)
         .expect("AArch64 strong SeqCst pointer CAS generation succeeds");
-    assert_aarch64_cas_loop(
-        &text(&aarch64),
-        0xc85f_fc00,
-        0xc818_fc00,
-        0xeb1a_037f,
-        64,
-    );
+    assert_aarch64_cas_loop(&text(&aarch64), 0xc85f_fc00, 0xc818_fc00, 0xeb1a_037f, 64);
 }
 
 pub(super) fn check_exact_cas_widths_match_object_oracles() {
