@@ -1,5 +1,5 @@
 use super::super::*;
-use super::harness;
+use super::harness::{self, PTR_PTR};
 
 fn mismatched_cas_type_arg() -> RawInstance {
     let mut raw = harness::exact_raw();
@@ -34,6 +34,11 @@ fn undersized_cas_value_layout() -> RawInstance {
 fn underaligned_cas_value_layout() -> RawInstance {
     let mut raw = harness::exact_raw();
     raw.body.layouts.0[U64.0 as usize].align = 1;
+    raw
+}
+
+fn misaligned_cas_address(mut raw: RawInstance, layout: LayoutId, align: u64) -> RawInstance {
+    raw.body.layouts.0[layout.0 as usize].align = align;
     raw
 }
 
@@ -329,6 +334,10 @@ pub(super) fn check_malformed_cas_shapes_are_typed_refusals() {
         integer_cas_address(),
         undersized_cas_value_layout(),
         underaligned_cas_value_layout(),
+        misaligned_cas_address(harness::exact_raw(), PTR, 1),
+        misaligned_cas_address(harness::exact_raw(), PTR, 16),
+        misaligned_cas_address(harness::exact_pointer_raw(X86_64_LINUX), PTR_PTR, 1),
+        misaligned_cas_address(harness::exact_pointer_raw(X86_64_LINUX), PTR_PTR, 16),
         mismatched_cas_expected(),
         mismatched_cas_replacement(),
         mismatched_cas_destination(),
