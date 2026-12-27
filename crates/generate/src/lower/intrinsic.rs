@@ -59,13 +59,23 @@ pub(super) fn call(
             site.destination,
             site.target,
         ),
-        "atomic_xadd" => atomic_xadd(
+        "atomic_xadd" => atomic_integer_rmw(
             lowerer,
             type_args,
             const_args,
             site.args,
             site.destination,
             site.target,
+            AtomicRmwOp::Add,
+        ),
+        "atomic_xsub" => atomic_integer_rmw(
+            lowerer,
+            type_args,
+            const_args,
+            site.args,
+            site.destination,
+            site.target,
+            AtomicRmwOp::Sub,
         ),
         _ => Err(atomic()),
     }
@@ -176,7 +186,7 @@ fn scalar_pointer_operand(lowerer: &Lowerer<'_>, operand: &Operand) -> Lowered<b
     ))
 }
 
-fn xadd_type_layouts(
+fn integer_rmw_type_layouts(
     lowerer: &Lowerer<'_>,
     type_args: &[LayoutId],
 ) -> Lowered<(Type, LayoutId, LayoutId)> {
@@ -241,7 +251,7 @@ fn atomic_xchg(
     lowerer.goto(target)
 }
 
-fn xadd_shapes_compatible(
+fn integer_rmw_shapes_compatible(
     lowerer: &Lowerer<'_>,
     type_layout: LayoutId,
     amount_layout: LayoutId,
@@ -257,29 +267,29 @@ fn xadd_shapes_compatible(
         && lowerer.body.layouts.compatible(type_layout, destination))
 }
 
-fn atomic_xadd(
+fn atomic_integer_rmw(
     lowerer: &mut Lowerer<'_>,
     type_args: &[LayoutId],
     const_args: &[u128],
     args: &[Operand],
     destination: &Place,
     target: Option<BlockId>,
+    operation: AtomicRmwOp,
 ) -> Lowered<()> {
     let target = target.ok_or_else(atomic)?;
     if !exact_binary_rmw_shape(const_args, args) {
         return Err(atomic());
     }
-    let (ty, type_layout, amount_layout) = xadd_type_layouts(lowerer, type_args)?;
-    if !xadd_shapes_compatible(lowerer, type_layout, amount_layout, args, destination)? {
+    let (ty, type_layout, amount_layout) = integer_rmw_type_layouts(lowerer, type_args)?;
+    if !integer_rmw_shapes_compatible(lowerer, type_layout, amount_layout, args, destination)? {
         return Err(atomic());
     }
     let address = lowerer.typed_operand(&args[0], types::I64)?;
     let value = lowerer.typed_operand(&args[1], ty)?;
-    let old =
-        lowerer
-            .builder
-            .ins()
-            .atomic_rmw(ty, MemFlagsData::new(), AtomicRmwOp::Add, address, value);
+    let old = lowerer
+        .builder
+        .ins()
+        .atomic_rmw(ty, MemFlagsData::new(), operation, address, value);
     place::write_scalar_place(lowerer, destination, old)?;
     lowerer.goto(target)
 }
