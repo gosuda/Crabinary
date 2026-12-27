@@ -7,6 +7,8 @@ use instance::terminator::{ATOMIC_ORDERING_SEQ_CST, Callee, UnwindAction};
 use receipt::capability::{Capability, capability_for_generate_construct};
 
 use super::terminator::CallSite;
+
+mod cas;
 use super::{Lowered, Lowerer, place, scalar_value_type, unsupported};
 
 fn atomic() -> Capability {
@@ -70,6 +72,14 @@ pub(super) fn call(
             site.destination,
             site.target,
         ),
+        "atomic_cxchg" => cas::atomic_cxchg(
+            lowerer,
+            type_args,
+            const_args,
+            site.args,
+            site.destination,
+            site.target,
+        ),
         _ => Err(atomic()),
     }
 }
@@ -103,6 +113,10 @@ fn exact_seqcst_fence(const_args: &[u128]) -> bool {
 
 fn exact_seqcst_rmw(const_args: &[u128]) -> bool {
     const_args == [ATOMIC_ORDERING_SEQ_CST]
+}
+
+fn exact_seqcst_cas(const_args: &[u128]) -> bool {
+    const_args == [ATOMIC_ORDERING_SEQ_CST, ATOMIC_ORDERING_SEQ_CST]
 }
 
 fn atomic_type(lowerer: &Lowerer<'_>, type_args: &[LayoutId]) -> Lowered<(Type, LayoutId)> {

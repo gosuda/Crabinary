@@ -359,6 +359,10 @@ fn check_atomic_seqcst_intrinsic_projection() {
         rmw!(umin_atomic, fetch_min, AtomicU64, u64);
         rmw!(smax_atomic, fetch_max, AtomicI64, i64);
         rmw!(smin_atomic, fetch_min, AtomicI64, i64);
+        #[unsafe(no_mangle)]
+        pub fn cas_atomic(value: &AtomicU64, old: u64, next: u64) -> Result<u64, u64> {
+            value.compare_exchange(old, next, Ordering::SeqCst, Ordering::SeqCst)
+        }
     ";
     let projected =
         compile_and_project(source, &["-Copt-level=3"]).expect("atomic projection succeeds");
@@ -371,6 +375,7 @@ fn check_atomic_seqcst_intrinsic_projection() {
         .flat_map(|code| &code.blocks)
         .filter_map(intrinsic_shape)
         .collect();
+    let seq = ATOMIC_ORDERING_SEQ_CST;
     assert_projected_ordering(&found, "atomic_load", &[ATOMIC_ORDERING_SEQ_CST, 0]);
     assert_projected_ordering(&found, "atomic_store", &[ATOMIC_ORDERING_SEQ_CST, 0]);
     assert_projected_ordering(&found, "atomic_fence", &[ATOMIC_ORDERING_SEQ_CST]);
@@ -385,6 +390,7 @@ fn check_atomic_seqcst_intrinsic_projection() {
     assert_projected_ordering(&found, "atomic_umin", &[ATOMIC_ORDERING_SEQ_CST]);
     assert_projected_ordering(&found, "atomic_max", &[ATOMIC_ORDERING_SEQ_CST]);
     assert_projected_ordering(&found, "atomic_min", &[ATOMIC_ORDERING_SEQ_CST]);
+    assert_projected_ordering(&found, "atomic_cxchg", &[seq, seq]);
 }
 
 #[test]
