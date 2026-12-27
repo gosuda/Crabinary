@@ -25,6 +25,12 @@ fn integer_cas_address() -> RawInstance {
     raw
 }
 
+fn undersized_cas_value_layout() -> RawInstance {
+    let mut raw = harness::exact_raw();
+    raw.body.layouts.0[U64.0 as usize].size = 1;
+    raw
+}
+
 fn mismatched_cas_expected() -> RawInstance {
     let mut raw = harness::exact_raw();
     let instance::body::BodyKind::Function(code) = &mut raw.body.kind else {
@@ -250,6 +256,7 @@ pub(super) fn check_malformed_cas_shapes_are_typed_refusals() {
     for raw in [
         mismatched_cas_type_arg(),
         integer_cas_address(),
+        undersized_cas_value_layout(),
         mismatched_cas_expected(),
         mismatched_cas_replacement(),
         mismatched_cas_destination(),
