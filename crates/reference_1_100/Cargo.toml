@@ -9,6 +9,10 @@ rust-version.workspace = true
 [lib]
 crate-type = ["cdylib"]
 
+# Builds the adapter against the compiler-private crates; needs the scoped bootstrap variable.
+[features]
+reference = []
+
 [lints]
 workspace = true
 

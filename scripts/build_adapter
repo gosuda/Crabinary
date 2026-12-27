@@ -6,9 +6,9 @@ export RUSTC_WRAPPER='' RUSTC_WORKSPACE_WRAPPER=''
 unset CARGO_BUILD_BUILD_DIR RUSTFLAGS
 export CARGO_TARGET_DIR="$PWD/target/adapter-target"
 
-RUSTC_BOOTSTRAP=reference_1_100 CARGO_TARGET_DIR="$PWD/target/adapter-target" cargo build -p reference_1_100 --locked --offline
-RUSTC_BOOTSTRAP=reference_1_100 CARGO_TARGET_DIR="$PWD/target/adapter-target" cargo clippy -p reference_1_100 --all-targets --locked --offline -- -D warnings
-RUSTC_BOOTSTRAP=reference_1_100 CARGO_TARGET_DIR="$PWD/target/adapter-target" cargo test -p reference_1_100 --locked --offline
+RUSTC_BOOTSTRAP=reference_1_100 CARGO_TARGET_DIR="$PWD/target/adapter-target" cargo build -p reference_1_100 --features reference --locked --offline
+RUSTC_BOOTSTRAP=reference_1_100 CARGO_TARGET_DIR="$PWD/target/adapter-target" cargo clippy -p reference_1_100 --features reference --all-targets --locked --offline -- -D warnings
+RUSTC_BOOTSTRAP=reference_1_100 CARGO_TARGET_DIR="$PWD/target/adapter-target" cargo test -p reference_1_100 --features reference --locked --offline
 cargo --offline fmt --check -p reference_1_100
 
 target=target/adapter/reference_1_100.so
