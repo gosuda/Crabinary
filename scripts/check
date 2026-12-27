@@ -3,6 +3,14 @@
 # Exit status 0 pass, 1 finding, 2 tool error; one cause line follows 1 or 2.
 set -u
 
+# The Linux row runner requires POSIX process groups. Git for Windows runs
+# the native MSVC checks for a default invocation.
+if [ "$#" -eq 0 ]; then
+    case "$(uname -s)" in
+        MINGW*|MSYS*) exec sh "$(dirname "$0")/check_windows" ;;
+    esac
+fi
+
 rows='format gate-build manifests floor lint sloplint test linkage models adapter gate-slice audit gate-full cost'
 planted='exit-status kind-crash kind-fallback kind-removed kind-skip kind-timeout lane panic stdout'
 

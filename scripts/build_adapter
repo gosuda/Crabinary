@@ -3,7 +3,7 @@ set -eu
 
 cd "$(dirname "$0")/.."
 export RUSTC_WRAPPER='' RUSTC_WORKSPACE_WRAPPER=''
-unset CARGO_BUILD_BUILD_DIR RUSTFLAGS
+unset CARGO_BUILD_TARGET CARGO_BUILD_BUILD_DIR RUSTFLAGS
 export CARGO_TARGET_DIR="$PWD/target/adapter-target"
 
 RUSTC_BOOTSTRAP=reference_1_100 CARGO_TARGET_DIR="$PWD/target/adapter-target" cargo build -p reference_1_100 --locked --offline
@@ -12,21 +12,32 @@ RUSTC_BOOTSTRAP=reference_1_100 CARGO_TARGET_DIR="$PWD/target/adapter-target" ca
 cargo --offline fmt --check -p reference_1_100
 
 mkdir -p target/adapter
-case $(uname -s) in
-    Darwin)
+host=$(rustc --print host-tuple)
+case "$host" in
+    *-windows-msvc)
+        extension=dll
+        adapter=target/adapter/reference_1_100.dll
+        cp target/adapter-target/debug/reference_1_100.dll "$adapter"
+        sysroot=$(rustc --print sysroot)
+        exports=$("$sysroot/lib/rustlib/$host/bin/llvm-readobj.exe" --coff-exports "$adapter")
+        symbols=$(printf '%s\n' "$exports" | tr -d '\r' | awk '$1 == "Name:" {print $2}')
+        expected=crabinary_adapter_v1
+        ;;
+    *-apple-darwin)
         extension=dylib
+        adapter=target/adapter/reference_1_100.dylib
+        cp target/adapter-target/debug/libreference_1_100.dylib "$adapter"
+        symbols=$(nm -gUj "$adapter")
         expected=_crabinary_adapter_v1
-        set -- nm -gUj
         ;;
     *)
         extension=so
+        adapter=target/adapter/reference_1_100.so
+        cp target/adapter-target/debug/libreference_1_100.so "$adapter"
+        symbols=$(nm -D --defined-only --extern-only --format=just-symbols "$adapter")
         expected=crabinary_adapter_v1
-        set -- nm -D --defined-only --extern-only --format=just-symbols
         ;;
 esac
-adapter="target/adapter/reference_1_100.$extension"
-cp "target/adapter-target/debug/libreference_1_100.$extension" "$adapter"
-symbols=$("$@" "$adapter")
 if [ "$symbols" != "$expected" ]; then
     echo "adapter export check failed: $symbols" >&2
     exit 1
