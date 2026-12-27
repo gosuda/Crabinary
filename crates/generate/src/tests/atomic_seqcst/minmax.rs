@@ -81,8 +81,20 @@ fn assert_aarch64_minmax_loop(
             load < compare && compare < select && select < store
         });
     let retry = words.iter().any(|word| word & 0x7f00_0000 == 0x3500_0000);
+    let extension = match (operation.signed(), width) {
+        (true, 8) => Some(0x1300_1f7b),
+        (true, 16) => Some(0x1300_3f7b),
+        _ => None,
+    };
+    let extension_ordered = match (extension, load, compare_position) {
+        (Some(encoding), Some(load), Some(compare)) => words
+            .iter()
+            .position(|word| *word == encoding)
+            .is_some_and(|position| load < position && position < compare),
+        _ => true,
+    };
     assert!(
-        ordered && retry,
+        ordered && retry && extension_ordered,
         "AArch64 {width}-bit SeqCst atomic-{label} is not a load-acquire/compare-select/store-release exclusive retry loop: {text:02x?}"
     );
 }
