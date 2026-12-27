@@ -4,6 +4,7 @@ mod harness;
 mod oracle;
 mod pointer_refusal;
 mod refusal;
+mod weak;
 
 #[test]
 fn exact_cas_widths_match_object_oracles() {
@@ -18,6 +19,11 @@ fn exact_signed_cas_widths_match_object_oracles() {
 #[test]
 fn exact_pointer_cas_matches_object_oracles() {
     oracle::check_exact_pointer_cas_matches_object_oracles();
+}
+
+#[test]
+fn weak_cas_uses_the_strong_refinement() {
+    weak::check_weak_cas();
 }
 
 #[test]

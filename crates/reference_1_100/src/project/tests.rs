@@ -364,6 +364,10 @@ fn check_atomic_seqcst_intrinsic_projection() {
         pub fn cas_atomic(value: &AtomicU64, old: u64, next: u64) -> Result<u64, u64> {
             value.compare_exchange(old, next, Ordering::SeqCst, Ordering::SeqCst)
         }
+        #[unsafe(no_mangle)]
+        pub fn weak_cas_atomic(value: &AtomicU64, old: u64, next: u64) -> Result<u64, u64> {
+            value.compare_exchange_weak(old, next, Ordering::SeqCst, Ordering::SeqCst)
+        }
     ";
     let projected =
         compile_and_project(source, &["-Copt-level=3"]).expect("atomic projection succeeds");
@@ -392,6 +396,7 @@ fn check_atomic_seqcst_intrinsic_projection() {
     assert_projected_ordering(&found, "atomic_max", &[ATOMIC_ORDERING_SEQ_CST]);
     assert_projected_ordering(&found, "atomic_min", &[ATOMIC_ORDERING_SEQ_CST]);
     assert_projected_ordering(&found, "atomic_cxchg", &[seq, seq]);
+    assert_projected_ordering(&found, "atomic_cxchgweak", &[seq, seq]);
 }
 
 #[test]

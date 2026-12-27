@@ -3,7 +3,7 @@ use instance::layout::{LayoutId, Repr, Scalar};
 
 use super::*;
 
-fn exact_cas_type_arg(block: &instance::mir::Block) -> Option<LayoutId> {
+fn exact_cas_type_arg(expected_name: &str, block: &instance::mir::Block) -> Option<LayoutId> {
     let TerminatorKind::Call {
         callee:
             Callee::Intrinsic {
@@ -16,7 +16,7 @@ fn exact_cas_type_arg(block: &instance::mir::Block) -> Option<LayoutId> {
     else {
         return None;
     };
-    if name != "atomic_cxchg"
+    if name != expected_name
         || const_args.as_slice() != [ATOMIC_ORDERING_SEQ_CST, ATOMIC_ORDERING_SEQ_CST]
     {
         return None;
@@ -60,12 +60,16 @@ fn check_pointer_cas_layout(item: &RawInstance, value_layout: LayoutId) {
     );
 }
 
-fn exact_pointer_cas_count(item: &RawInstance) -> usize {
+fn exact_pointer_cas_count(expected_name: &str, item: &RawInstance) -> usize {
     let BodyKind::Function(code) = &item.body.kind else {
         return 0;
     };
     let mut count = 0;
-    for value_layout in code.blocks.iter().filter_map(exact_cas_type_arg) {
+    for value_layout in code
+        .blocks
+        .iter()
+        .filter_map(|block| exact_cas_type_arg(expected_name, block))
+    {
         check_pointer_cas_layout(item, value_layout);
         count += 1;
     }
@@ -100,7 +104,7 @@ fn check_direct_atomic_pointer_cas_projection() {
         .find(|item| item.body.symbol == "cas_pointer")
         .expect("the direct pointer CAS body is projected");
     assert_eq!(
-        exact_pointer_cas_count(body),
+        exact_pointer_cas_count("atomic_cxchg", body),
         1,
         "the direct pointer CAS body does not contain exactly one exact intrinsic"
     );
@@ -121,10 +125,47 @@ fn check_atomic_pointer_cas_projection() {
     ";
     let projected = compile_and_project(source, &["-Copt-level=3"])
         .expect("atomic pointer projection succeeds");
-    let matched = projected.iter().map(exact_pointer_cas_count).sum::<usize>();
+    let matched = projected
+        .iter()
+        .map(|item| exact_pointer_cas_count("atomic_cxchg", item))
+        .sum::<usize>();
     assert!(
         matched > 0,
         "no atomic_cxchg intrinsic was projected for AtomicPtr"
+    );
+}
+
+fn check_direct_atomic_weak_pointer_cas_projection() {
+    let source = r"
+        #![feature(core_intrinsics)]
+        use core::intrinsics::{AtomicOrdering, atomic_cxchgweak};
+
+        #[unsafe(no_mangle)]
+        pub unsafe fn weak_cas_pointer(
+            value: *mut *mut u64,
+            old: *mut u64,
+            next: *mut u64,
+        ) -> (*mut u64, bool) {
+            unsafe {
+                atomic_cxchgweak::<*mut u64, { AtomicOrdering::SeqCst }, { AtomicOrdering::SeqCst }>(
+                    value, old, next,
+                )
+            }
+        }
+    ";
+    let projected = compile_and_project(
+        source,
+        &["-Copt-level=3", "--crate-name", "reference_1_100"],
+    )
+    .expect("direct atomic weak pointer projection succeeds");
+    let body = projected
+        .iter()
+        .find(|item| item.body.symbol == "weak_cas_pointer")
+        .expect("the direct weak pointer CAS body is projected");
+    assert_eq!(
+        exact_pointer_cas_count("atomic_cxchgweak", body),
+        1,
+        "the direct weak pointer CAS body does not contain exactly one exact intrinsic"
     );
 }
 
@@ -136,4 +177,9 @@ fn atomic_pointer_cas_projection() {
 #[test]
 fn direct_atomic_pointer_cas_projection() {
     check_direct_atomic_pointer_cas_projection();
+}
+
+#[test]
+fn direct_atomic_weak_pointer_cas_projection() {
+    check_direct_atomic_weak_pointer_cas_projection();
 }
