@@ -1,4 +1,5 @@
 //! Cargo rebuild inputs of the pin-binding build script.
+#![cfg(unix)]
 
 use std::fs;
 use std::io;
