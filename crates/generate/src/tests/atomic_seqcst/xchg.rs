@@ -115,6 +115,24 @@ fn integer_xchg_address() -> RawInstance {
     raw
 }
 
+fn missing_xchg_value() -> RawInstance {
+    let mut raw = xchg_raw(X86_64_LINUX, U64, vec![ATOMIC_ORDERING_SEQ_CST]);
+    let TerminatorKind::Call { args, .. } = mutate_xchg_call(&mut raw) else {
+        panic!("the xchg test starts with a call")
+    };
+    args.pop();
+    raw
+}
+
+fn extra_xchg_argument() -> RawInstance {
+    let mut raw = xchg_raw(X86_64_LINUX, U64, vec![ATOMIC_ORDERING_SEQ_CST]);
+    let TerminatorKind::Call { args, .. } = mutate_xchg_call(&mut raw) else {
+        panic!("the xchg test starts with a call")
+    };
+    args.push(Operand::Copy(place(2)));
+    raw
+}
+
 fn missing_xchg_target() -> RawInstance {
     let mut raw = xchg_raw(X86_64_LINUX, U64, vec![ATOMIC_ORDERING_SEQ_CST]);
     let TerminatorKind::Call { target, .. } = mutate_xchg_call(&mut raw) else {
@@ -203,6 +221,8 @@ fn check_malformed_xchg_shapes_are_typed_refusals() {
         mismatched_xchg_destination(),
         mismatched_xchg_value(),
         integer_xchg_address(),
+        missing_xchg_value(),
+        extra_xchg_argument(),
         missing_xchg_target(),
     ]
     .into_iter()
