@@ -74,6 +74,8 @@ fn mutated_pointer_rmw(intrinsic: &str, mutate: impl FnOnce(&mut RawInstance)) -
 fn malformed_pointer_rmw_shapes(intrinsic: &str) -> Vec<RawInstance> {
     let wrong_amount_type = mutated_pointer_rmw(intrinsic, |raw| {
         call_type_args(raw)[1] = I64;
+        function_code(raw).locals[2] = I64;
+        raw.abis.0[0].args[1].layout = I64;
     });
     let pointer_amount = mutated_pointer_rmw(intrinsic, |raw| {
         call_type_args(raw)[1] = PTR;
@@ -93,6 +95,9 @@ fn malformed_pointer_rmw_shapes(intrinsic: &str) -> Vec<RawInstance> {
         call_type_args(raw)[0] = I64;
         function_code(raw).locals[0] = I64;
         raw.abis.0[0].ret.layout = I64;
+        function_code(raw).locals[1] = PTR;
+        raw.abis.0[0].args[0].layout = PTR;
+        raw.body.layouts.0[PTR.0 as usize].pointee = Some(I64);
     });
     let narrow_pointer_layout = mutated_pointer_rmw(intrinsic, |raw| {
         raw.body.layouts.0[PTR.0 as usize].size = 4;
