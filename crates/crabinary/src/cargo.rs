@@ -61,13 +61,13 @@ fn live_authority_holds(
 ) -> Result<bool, receipts::ReceiptError> {
     let unit_keys = receipts::verify(
         artifacts,
-        &context.receipts,
+        &context.unit_receipts,
         &context.profile,
         &context.policy,
     )?;
     Ok(receipts::used_grants_effective(
         context.pin,
-        &context.receipts,
+        &context.unit_receipts,
         &unit_keys,
     ))
 }

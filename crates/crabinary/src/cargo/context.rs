@@ -3,11 +3,13 @@
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Write as _};
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 
 use receipt::keys::Pin;
 use receipt::request::{CommandRequest, RequestDigest};
+use serde::Deserialize;
 
 use super::message;
 
@@ -33,6 +35,8 @@ pub(super) struct Context {
     pub(super) prepared: message::Prepared,
     pub(super) target_dir: PathBuf,
     pub(super) receipts: PathBuf,
+    /// Unit receipts and output index, kept beside the fingerprints that call a unit fresh.
+    pub(super) unit_receipts: PathBuf,
     pub(super) profile: String,
     pub(super) policy: String,
     pub(super) pin: Pin,
@@ -84,6 +88,36 @@ fn target_dir(args: &[OsString], cwd: &Path) -> PathBuf {
         return absolute(Path::new(&path), cwd);
     }
     cwd.join("target")
+}
+
+fn forward_location_args(args: &[OsString], command: &mut Command) {
+    let mut rest = args.iter().take_while(|arg| *arg != "--");
+    while let Some(arg) = rest.next() {
+        if arg == "--config" || arg == "--manifest-path" {
+            command.arg(arg).args(rest.next());
+        } else if arg.as_bytes().starts_with(b"--config=")
+            || arg.as_bytes().starts_with(b"--manifest-path=")
+        {
+            command.arg(arg);
+        }
+    }
+}
+
+/// Cargo's build directory for this request; `None` when Cargo rejects the project.
+fn build_dir(args: &[OsString]) -> Option<PathBuf> {
+    #[derive(Deserialize)]
+    struct Metadata {
+        build_directory: PathBuf,
+    }
+    let mut command = Command::new(pinned_cargo().ok()?);
+    command.args(["metadata", "--format-version=1", "--no-deps", "--offline"]);
+    if let Some(dir) = flag_value(args, "--target-dir") {
+        command.env("CARGO_TARGET_DIR", dir);
+    }
+    forward_location_args(args, &mut command);
+    let output = command.output().ok()?;
+    let metadata: Metadata = sonic_rs::from_slice(&output.stdout).ok()?;
+    Some(metadata.build_directory)
 }
 
 fn profile_name(args: &[OsString]) -> String {
@@ -140,6 +174,8 @@ pub(super) fn build_context(
     let cwd = std::env::current_dir()?;
     let target_dir = target_dir(args, &cwd);
     let receipts = target_dir.join("crabinary").join("receipts");
+    let build_dir = build_dir(args).unwrap_or_else(|| target_dir.clone());
+    let unit_receipts = build_dir.join("crabinary").join("receipts");
     let profile = profile_name(args);
     let command = args
         .first()
@@ -157,6 +193,7 @@ pub(super) fn build_context(
         prepared,
         target_dir,
         receipts,
+        unit_receipts,
         profile,
         policy,
         pin,
@@ -190,11 +227,17 @@ pub(super) fn pinned_cargo() -> io::Result<PathBuf> {
     ))
 }
 
+fn pinned_rustdoc(cargo: &Path) -> PathBuf {
+    cargo.with_file_name("rustdoc")
+}
+
 pub(super) fn spawn_cargo(context: &Context) -> io::Result<Child> {
     let crab = std::env::current_exe()?;
-    let mut command = Command::new(pinned_cargo()?);
+    let cargo = pinned_cargo()?;
+    let mut command = Command::new(&cargo);
     command.args(&context.prepared.args);
     command.env("RUSTC", crab);
+    command.env("RUSTDOC", pinned_rustdoc(&cargo));
     command.env("CRABINARY_ROLE", "compiler");
     command.env("CARGO_CACHE_RUSTC_INFO", "0");
     command.env("RUSTC_WRAPPER", "");
@@ -205,7 +248,7 @@ pub(super) fn spawn_cargo(context: &Context) -> io::Result<Child> {
         command.env_remove(name);
     }
     command.env("CRABINARY_REQUEST_POLICY", &context.policy);
-    command.env("CRABINARY_RECEIPTS", &context.receipts);
+    command.env("CRABINARY_RECEIPTS", &context.unit_receipts);
     command.env("CRABINARY_PROFILE", &context.profile);
     if let Some(store) = store::Store::resolve_dir() {
         command.env("CRABINARY_STORE", store);

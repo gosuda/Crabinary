@@ -147,6 +147,7 @@ fn output_files(args: &[OsString], cwd: &Path) -> Result<Vec<PathBuf>, RecordErr
     Ok(outputs.into_iter().collect())
 }
 
+/// The directory above `crabinary/receipts`: the coordinator passes Cargo's build directory.
 pub(super) fn target_dir(receipts: &Path, cwd: &Path) -> PathBuf {
     absolute(receipts, cwd)
         .parent()
