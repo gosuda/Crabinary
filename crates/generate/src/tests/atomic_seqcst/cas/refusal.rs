@@ -66,6 +66,28 @@ fn wrong_pair_cas_destination() -> RawInstance {
     )
 }
 
+fn undersized_cas_destination() -> RawInstance {
+    let mut raw = harness::exact_raw();
+    raw.body.layouts.0[harness::U64_PAIR.0 as usize].size = 8;
+    raw
+}
+
+fn misplaced_cas_destination() -> RawInstance {
+    let mut raw = harness::exact_raw();
+    let Fields::Offsets(fields) = &mut raw.body.layouts.0[harness::U64_PAIR.0 as usize].fields
+    else {
+        panic!("the cas destination layout has field offsets")
+    };
+    fields[1].offset = 0;
+    raw
+}
+
+fn primitive_pair_cas_destination() -> RawInstance {
+    let mut raw = harness::exact_raw();
+    raw.body.layouts.0[harness::U64_PAIR.0 as usize].fields = Fields::Primitive;
+    raw
+}
+
 fn missing_cas_target() -> RawInstance {
     let mut raw = harness::exact_raw();
     let TerminatorKind::Call { target, .. } = harness::mutate_cas_call(&mut raw) else {
@@ -183,6 +205,9 @@ pub(super) fn check_malformed_cas_shapes_are_typed_refusals() {
         mismatched_cas_replacement(),
         mismatched_cas_destination(),
         wrong_pair_cas_destination(),
+        undersized_cas_destination(),
+        misplaced_cas_destination(),
+        primitive_pair_cas_destination(),
         missing_cas_target(),
         missing_cas_argument(),
         extra_cas_argument(),
