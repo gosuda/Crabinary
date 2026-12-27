@@ -6,10 +6,12 @@ use std::path::{Path, PathBuf};
 
 use instance::callback::{SourceDigest, VerifyRequest};
 use receipt::digest::Digest;
-use rustc_hir::def_id::LOCAL_CRATE;
+use rustc_hir::def_id::{CrateNum, LOCAL_CRATE};
+use rustc_middle::middle::dependency_format::{DependencyList, Linkage};
 use rustc_middle::ty::TyCtxt;
 use rustc_session::Session;
 use rustc_session::config::{OutFileName, OutputFilenames, OutputType};
+use rustc_session::filesearch;
 use rustc_session::output::{filename_for_metadata, out_filename};
 use rustc_span::{FileName, Symbol};
 
@@ -29,6 +31,7 @@ pub fn register_unit_outputs_only(
         capabilities: Vec::new(),
         outputs: encoded_output_paths(tcx),
         created_outputs: encoded_created_output_paths(tcx),
+        standard_library: linked_standard_library_rlibs(tcx),
     };
     match host.verify(&req.encode_bytes()) {
         CallbackReply::Ok(_) => Ok(()),
@@ -41,6 +44,87 @@ pub fn remove_aborted_outputs(tcx: TyCtxt<'_>) {
     for path in aborted_output_paths(tcx) {
         let _ = fs::remove_file(path);
     }
+}
+
+/// Sorted prebuilt standard-library `.rlib` names actually linked by this unit, when linking runs.
+pub(super) fn linked_standard_library_rlibs(tcx: TyCtxt<'_>) -> Option<Vec<String>> {
+    if !tcx.sess.opts.output_types.should_link() {
+        return None;
+    }
+    let sysroot_lib = filesearch::make_target_lib_path(
+        tcx.sess.opts.sysroot.path(),
+        tcx.sess.opts.target_triple.tuple(),
+    );
+    let sysroot_lib = sysroot_lib.canonicalize().unwrap_or(sysroot_lib);
+    let (used_crates, compiler_builtins) = linked_crate_order(tcx);
+    let profiler_runtime = tcx
+        .crates(())
+        .iter()
+        .copied()
+        .find(|&cnum| tcx.is_profiler_runtime(cnum));
+    let formats = tcx.dependency_formats(());
+    let mut names = BTreeSet::new();
+    for &crate_type in tcx.crate_types() {
+        let Some(format) = formats.get(&crate_type) else {
+            continue;
+        };
+        names.extend(used_crates.iter().filter_map(|&cnum| {
+            linked_stdlib_archive_name(
+                tcx,
+                format,
+                cnum,
+                compiler_builtins == Some(cnum) || profiler_runtime == Some(cnum),
+                &sysroot_lib,
+            )
+        }));
+    }
+    Some(names.into_iter().collect())
+}
+
+fn linked_stdlib_archive_name(
+    tcx: TyCtxt<'_>,
+    format: &DependencyList,
+    cnum: CrateNum,
+    forced_runtime: bool,
+    sysroot_lib: &Path,
+) -> Option<String> {
+    let linkage = format.get(cnum).copied().unwrap_or(Linkage::NotLinked);
+    let linked_static = linkage == Linkage::Static
+        || (matches!(linkage, Linkage::IncludedFromDylib | Linkage::NotLinked) && forced_runtime);
+    if !linked_static {
+        return None;
+    }
+    let path = tcx.used_crate_source(cnum).rlib.as_ref()?;
+    let canonical = path.canonicalize().unwrap_or_else(|_| path.clone());
+    if !canonical.starts_with(sysroot_lib) {
+        return None;
+    }
+    path.file_name()?.to_str().map(str::to_owned)
+}
+
+fn linked_crate_order(
+    tcx: TyCtxt<'_>,
+) -> (
+    Vec<rustc_hir::def_id::CrateNum>,
+    Option<rustc_hir::def_id::CrateNum>,
+) {
+    let mut compiler_builtins = None;
+    let mut used_crates: Vec<_> = tcx
+        .postorder_cnums(())
+        .iter()
+        .rev()
+        .copied()
+        .filter(|&cnum| {
+            let linked = !tcx.crate_dep_kind(cnum).macros_only();
+            if linked && tcx.is_compiler_builtins(cnum) {
+                compiler_builtins = Some(cnum);
+                return false;
+            }
+            linked
+        })
+        .collect();
+    used_crates.extend(compiler_builtins);
+    (used_crates, compiler_builtins)
 }
 
 pub(super) fn session_sources(sess: &Session) -> Vec<SourceDigest> {

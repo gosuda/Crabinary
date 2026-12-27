@@ -1,9 +1,7 @@
 //! Effective compiler codegen flag extraction for S1 unit receipts (D3, D9, D19, D26).
 
+use super::{codegen_options, step_codegen_arg};
 use std::ffi::OsString;
-use std::path::Path;
-
-use super::{codegen_options, links_artifact, step_codegen_arg};
 
 /// Effective debuginfo setting across all compiler arguments (including trailing `RUSTFLAGS`).
 #[must_use]
@@ -70,27 +68,6 @@ fn extract_fuse_ld(opt: &str) -> Option<&str> {
     args.split_whitespace()
         .filter_map(|word| word.strip_prefix("-fuse-ld="))
         .next_back()
-}
-
-/// Lists prebuilt standard-library `.rlib` names in the pinned target sysroot when linking (D3, D9).
-#[must_use]
-pub fn linked_stdlib_rlibs(args: &[OsString], target: &str) -> Option<Vec<String>> {
-    if !links_artifact(args) {
-        return None;
-    }
-    let lib_dir = platform::artifact::target_library_dir(&platform::host::pin_directory(), target);
-    let entries = std::fs::read_dir(lib_dir).ok()?;
-    let mut rlibs: Vec<String> = entries
-        .flatten()
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| {
-            Path::new(name)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("rlib"))
-        })
-        .collect();
-    rlibs.sort();
-    (!rlibs.is_empty()).then_some(rlibs)
 }
 
 #[cfg(test)]

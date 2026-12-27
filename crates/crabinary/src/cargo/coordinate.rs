@@ -237,9 +237,6 @@ fn spawn_verify_and_stream(
     let status = child
         .wait()
         .map_err(|_| CoordinatorFailure::StoreWriteFailed(req.receipts_dir.clone()))?;
-    if used_grants_revoked(&verified.grants) {
-        return Ok(None);
-    }
     let code = u8::try_from(status.code().unwrap_or(101)).unwrap_or(101);
     Ok(Some((code, verified)))
 }

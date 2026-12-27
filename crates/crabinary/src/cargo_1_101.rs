@@ -193,6 +193,27 @@ fn split_fragment_or_url<'a>(before_fragment: &'a str, fragment: &'a str) -> (&'
     (last_segment, fragment)
 }
 
+/// Whether one pinned Cargo 1.101.0 clustered short-option token enables release mode.
+///
+/// Value-taking short options consume the rest of their cluster, so any later `r` is a value byte.
+#[must_use]
+pub(crate) fn short_cluster_requests_release(text: &str) -> bool {
+    let Some(cluster) = text.strip_prefix('-') else {
+        return false;
+    };
+    if cluster.is_empty() || cluster.starts_with('-') {
+        return false;
+    }
+    for byte in cluster.bytes() {
+        match byte {
+            b'r' => return true,
+            b'F' | b'Z' | b'j' | b'm' | b'p' => return false,
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Queries pinned Cargo 1.101.0 `metadata --format-version 1 --no-deps --offline` for workspace and target directories.
 #[must_use]
 pub(crate) fn query_workspace_and_target_dir(
@@ -273,7 +294,7 @@ fn forward_one_arg(before_dash: &[OsString], idx: usize, out: &mut Vec<OsString>
 
 #[cfg(test)]
 mod tests {
-    use super::{DecodedCargoLine, decode_stdout_line};
+    use super::{DecodedCargoLine, decode_stdout_line, short_cluster_requests_release};
 
     fn check_decode_normalizes_int_and_named_debuginfo_and_targets() {
         let line = br#"{"reason":"compiler-artifact","package_id":"path+file:///ws/my-pkg#0.2.0","manifest_path":"/ws/my-pkg/Cargo.toml","target":{"name":"my-target"},"profile":{"opt_level":"1","debuginfo":"line-tables-only","test":true},"filenames":["/ws/target/debug/my-target"],"fresh":false}"#;
@@ -290,5 +311,28 @@ mod tests {
     #[test]
     fn decode_normalizes_int_and_named_debuginfo_and_targets() {
         check_decode_normalizes_int_and_named_debuginfo_and_targets();
+    }
+
+    fn check_clustered_short_release_is_recognized() {
+        assert!(short_cluster_requests_release("-r"));
+        assert!(short_cluster_requests_release("-qr"));
+        assert!(short_cluster_requests_release("-rq"));
+    }
+
+    #[test]
+    fn clustered_short_release_is_recognized() {
+        check_clustered_short_release_is_recognized();
+    }
+
+    fn check_short_option_values_do_not_enable_release() {
+        assert!(!short_cluster_requests_release("--release"));
+        assert!(!short_cluster_requests_release("-mrelease"));
+        assert!(!short_cluster_requests_release("-qZmirrored"));
+        assert!(!short_cluster_requests_release("-q"));
+    }
+
+    #[test]
+    fn short_option_values_do_not_enable_release() {
+        check_short_option_values_do_not_enable_release();
     }
 }

@@ -5,7 +5,7 @@ mod profile;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-pub use profile::{asks_more_than_line_tables, linked_stdlib_rlibs};
+pub use profile::asks_more_than_line_tables;
 pub use profile::{selected_linker, unit_debuginfo};
 
 /// Returns `true` when `args` asks `rustc` for printed information rather than compiling a unit.
@@ -61,88 +61,10 @@ pub fn needs_codegen(args: &[OsString]) -> bool {
     })
 }
 
-/// Whether the invocation links an artifact (`link` output kind).
-#[must_use]
-pub fn links_artifact(args: &[OsString]) -> bool {
-    let specs = emit_specs(args);
-    if specs.is_empty() {
-        return true;
-    }
-    specs.iter().any(|spec| {
-        spec.split(',')
-            .any(|entry| entry.split('=').next() == Some("link"))
-    })
-}
-
 /// Extracts the last `--crate-name` argument value.
 #[must_use]
 pub fn crate_name(args: &[OsString]) -> Option<String> {
     last_flag_value(args, "--crate-name", "--crate-name=")
-}
-
-/// Extracts the last `--out-dir` path.
-#[must_use]
-pub fn out_dir(args: &[OsString]) -> Option<PathBuf> {
-    last_flag_value(args, "--out-dir", "--out-dir=").map(PathBuf::from)
-}
-
-/// Extracts the last `-C extra-filename=...` suffix, or an empty string.
-#[must_use]
-pub fn extra_filename(args: &[OsString]) -> String {
-    let mut suffix = String::new();
-    for opt in codegen_options(args) {
-        if let Some(val) = opt.strip_prefix("extra-filename=") {
-            val.clone_into(&mut suffix);
-        }
-    }
-    suffix
-}
-
-/// Collects explicit output paths from `-o <path>` and `--emit=<kind>=<path>`.
-#[must_use]
-pub fn explicit_output_paths(args: &[OsString]) -> Vec<PathBuf> {
-    let mut paths = dash_o_paths(args);
-    paths.extend(emit_equal_paths(args));
-    paths
-}
-
-fn dash_o_paths(args: &[OsString]) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        if let Some(path) = step_dash_o(arg, &mut iter) {
-            paths.push(path);
-        }
-    }
-    paths
-}
-
-fn step_dash_o<'a>(
-    arg: &OsString,
-    iter: &mut impl Iterator<Item = &'a OsString>,
-) -> Option<PathBuf> {
-    let text = arg.to_str()?;
-    if text == "-o" {
-        return iter.next().map(PathBuf::from);
-    }
-    let rest = text.strip_prefix("-o")?;
-    (!rest.is_empty() && !text.starts_with("--")).then(|| PathBuf::from(rest))
-}
-
-fn emit_equal_paths(args: &[OsString]) -> Vec<PathBuf> {
-    emit_specs(args)
-        .into_iter()
-        .flat_map(|spec| emit_paths_in_spec(&spec))
-        .collect()
-}
-
-fn emit_paths_in_spec(spec: &str) -> Vec<PathBuf> {
-    spec.split(',')
-        .filter_map(|entry| {
-            let (_, path) = entry.split_once('=')?;
-            (!path.is_empty()).then(|| PathBuf::from(path))
-        })
-        .collect()
 }
 
 /// Finds the primary `.rs` input path argument when `--emit=dep-info` was not used.

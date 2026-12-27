@@ -39,7 +39,7 @@ fn write_sample_project(root: &Path) -> io::Result<PathBuf> {
     fs::create_dir_all(pkg.join("src"))?;
     fs::write(
         pkg.join("Cargo.toml"),
-        "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        "[package]\nname = \"sample\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
     )?;
     fs::write(
         pkg.join("src/lib.rs"),
@@ -165,6 +165,7 @@ fn verify_unit_receipts_and_hard_link(
     policy_hex: &str,
 ) -> io::Result<()> {
     let receipts_dir = pkg.join("target/crabinary/receipts");
+    let mut executable_units = 0;
     for key in units {
         let unit_path = receipts_dir.join(format!("{}.json", key.digest().to_hex()));
         let unit = read_canonical_receipt(&unit_path)?;
@@ -173,7 +174,17 @@ fn verify_unit_receipts_and_hard_link(
         assert_eq!(unit.package(), Some("sample@0.1.0"));
         assert_eq!(unit.target(), Some("sample"));
         assert_ne!(unit.outputs().unwrap_or(&[]), []);
+        if unit
+            .outputs()
+            .unwrap_or(&[])
+            .iter()
+            .any(|out| out.path.ends_with("/out/sample"))
+        {
+            executable_units += 1;
+            verify_linked_standard_library(&unit);
+        }
     }
+    assert_eq!(executable_units, 1);
     let meta = fs::metadata(pkg.join("target/debug/sample"))?;
     let id = file_identity(&meta)?;
     let index_path = receipts_dir
@@ -183,6 +194,21 @@ fn verify_unit_receipts_and_hard_link(
     Ok(())
 }
 
+fn verify_linked_standard_library(unit: &Receipt<Saved>) {
+    let libraries = unit.standard_library().unwrap_or(&[]);
+    assert!(
+        libraries.iter().any(|name| name.starts_with("libstd-")),
+        "missing libstd in {libraries:?}"
+    );
+    for inventory_only in ["libtest-", "libproc_macro-", "libprofiler_builtins-"] {
+        assert!(
+            !libraries
+                .iter()
+                .any(|name| name.starts_with(inventory_only)),
+            "unlinked sysroot inventory archive {inventory_only} recorded in {libraries:?}"
+        );
+    }
+}
 #[test]
 fn crab_build_and_test_persist_unit_and_command_receipts_and_reuse_fresh_units() -> io::Result<()> {
     check_build_and_test_persist_receipts_and_reuse_fresh_units()

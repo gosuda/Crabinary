@@ -16,7 +16,10 @@ use rustc_session::config::{DebugInfo, OptLevel};
 use rustc_target::spec::PanicStrategy;
 
 use super::PreparedUnit;
-use super::io::{encoded_created_output_paths, encoded_output_paths, session_sources};
+use super::io::{
+    encoded_created_output_paths, encoded_output_paths, linked_standard_library_rlibs,
+    session_sources,
+};
 use crate::detect::{SessionOptions, required_capabilities};
 use crate::entry::{CallbackReply, HostCallbacks};
 use crate::project::{
@@ -194,6 +197,7 @@ fn check_unit_grants_with_extra(
         capabilities: required.iter().cloned().map(String::from).collect(),
         outputs: encoded_output_paths(tcx),
         created_outputs: encoded_created_output_paths(tcx),
+        standard_library: linked_standard_library_rlibs(tcx),
     };
     match host.verify(&req.encode_bytes()) {
         CallbackReply::Ok(_) => Ok(required),

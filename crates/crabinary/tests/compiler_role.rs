@@ -2,7 +2,12 @@
 
 use std::fs;
 use std::io;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+use receipt::canonical;
+use receipt::receipt::Receipt;
+use receipt::snapshot::Saved;
 
 #[path = "compiler_role/support.rs"]
 mod compiler_role_support;
@@ -88,6 +93,75 @@ fn check_forced_role_rejects_invalid_candidate_authority() -> io::Result<()> {
     let stderr = String::from_utf8_lossy(&invalid.stderr);
     assert!(stderr.starts_with("crab: EffectFailed: "), "{stderr}");
     assert!(!output_rlib.exists());
+    Ok(())
+}
+
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn write_adapter_output_fixture(cwd: &Path) -> io::Result<(PathBuf, PathBuf, PathBuf)> {
+    let source_path = cwd.join("lib.rs");
+    let out_dir = cwd.join("target/debug/out");
+    let receipts_dir = cwd.join("target/crabinary/receipts");
+    fs::create_dir_all(&out_dir)?;
+    fs::create_dir_all(&receipts_dir)?;
+    fs::write(&source_path, b"pub fn answer() -> u32 { 42 }\n")?;
+    fs::write(out_dir.join("libsample-current.rmeta"), b"stale metadata")?;
+    Ok((source_path, out_dir, receipts_dir))
+}
+
+fn adapter_output_command(
+    cwd: &Path,
+    source_path: &Path,
+    out_dir: &Path,
+    receipts_dir: &Path,
+) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_crab"));
+    command
+        .args([
+            "--crate-name",
+            "sample",
+            "--crate-type",
+            "rlib",
+            "--edition",
+            "2024",
+            "-C",
+            "panic=abort",
+            "-C",
+            "embed-bitcode=no",
+            "-C",
+            "extra-filename=-current",
+            "--out-dir",
+        ])
+        .arg(out_dir)
+        .arg(source_path)
+        .current_dir(cwd)
+        .env("CRABINARY_ROLE", "compiler")
+        .env("CRABINARY_RECEIPTS", receipts_dir);
+    for variable in CONTROL_VARIABLES {
+        command.env_remove(variable);
+    }
+    command
+}
+
+fn read_first_receipt_paths(receipts_dir: &Path) -> io::Result<Vec<String>> {
+    let receipt_path = first_file(receipts_dir)?;
+    let bytes = fs::read(&receipt_path)?;
+    let receipt: Receipt<Saved> = canonical::from_slice(&bytes).map_err(io::Error::other)?;
+    Ok(receipt
+        .outputs()
+        .unwrap_or(&[])
+        .iter()
+        .map(|output| output.path.clone())
+        .collect())
+}
+
+fn check_unit_receipt_records_only_adapter_reported_outputs() -> io::Result<()> {
+    let cwd = role_temp_dir("role-adapter-reported-outputs")?;
+    let (source_path, out_dir, receipts_dir) = write_adapter_output_fixture(&cwd)?;
+    let mut command = adapter_output_command(&cwd, &source_path, &out_dir, &receipts_dir);
+    let output = run_with_stdin(&mut command, None)?;
+    assert_eq!(output.status.code(), Some(0), "{output:?}");
+    let paths = read_first_receipt_paths(&receipts_dir)?;
+    assert_eq!(paths, ["debug/out/libsample-current.rlib"]);
     Ok(())
 }
 
@@ -235,6 +309,12 @@ fn unforced_role_rejects_candidate_descriptor_before_analysis() -> io::Result<()
 #[test]
 fn forced_role_rejects_missing_or_invalid_candidate_authority() -> io::Result<()> {
     check_forced_role_rejects_invalid_candidate_authority()
+}
+
+#[test]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn unit_receipt_records_only_adapter_reported_outputs() -> io::Result<()> {
+    check_unit_receipt_records_only_adapter_reported_outputs()
 }
 
 #[test]

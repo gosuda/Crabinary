@@ -297,6 +297,12 @@ impl<O: Origin> Receipt<O> {
         self.outputs.as_deref()
     }
 
+    /// Recorded linked prebuilt standard-library `.rlib` names.
+    #[must_use]
+    pub fn standard_library(&self) -> Option<&[String]> {
+        self.standard_library.as_deref()
+    }
+
     /// Recorded command unit keys.
     #[must_use]
     pub fn units(&self) -> Option<&[UnitKey]> {

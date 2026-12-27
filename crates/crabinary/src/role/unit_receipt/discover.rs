@@ -5,19 +5,10 @@ use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use platform::artifact::{DYNAMIC_LIBRARY_PREFIX, FileIdentity, file_identity};
+use crate::role::unit_args;
+use platform::artifact::{FileIdentity, file_identity};
 use receipt::digest::Digest;
 use receipt::snapshot::{Saved, Snapshot};
-use serde::Deserialize;
-
-use crate::role::unit_args;
-
-#[derive(Deserialize)]
-struct RustcArtifactLine {
-    #[serde(rename = "$message_type")]
-    message_type: Option<String>,
-    artifact: Option<String>,
-}
 
 pub(super) struct IndexedOutput {
     pub relative_path: String,
@@ -58,35 +49,15 @@ fn relative_output_path(path: &Path, target_dir: Option<&Path>) -> String {
     path.to_string_lossy().into_owned()
 }
 
-pub(super) fn discover_unit_outputs(
-    args: &[OsString],
-    cwd: &Path,
-    expected_outputs: &[PathBuf],
-    captured_stderr: &[u8],
-) -> Vec<PathBuf> {
+pub(super) fn discover_unit_outputs(cwd: &Path, expected_outputs: &[PathBuf]) -> Vec<PathBuf> {
     let mut set = BTreeSet::new();
     for path in expected_outputs {
-        record_existing_file(cwd, path, &mut set);
-    }
-    for path in stderr_artifact_paths(captured_stderr) {
-        record_existing_file(cwd, &path, &mut set);
-    }
-    for path in unit_args::explicit_output_paths(args) {
-        record_existing_file(cwd, &path, &mut set);
-    }
-    if let (Some(dir), Some(crate_name)) = (unit_args::out_dir(args), unit_args::crate_name(args)) {
-        let resolved_dir = resolve_against(cwd, &dir);
-        let extra = unit_args::extra_filename(args);
-        collect_matching_out_dir_files(&resolved_dir, &crate_name, &extra, &mut set);
+        let resolved = resolve_against(cwd, path);
+        if resolved.is_file() {
+            set.insert(resolved);
+        }
     }
     set.into_iter().collect()
-}
-
-fn record_existing_file(cwd: &Path, candidate: &Path, set: &mut BTreeSet<PathBuf>) {
-    let resolved = resolve_against(cwd, candidate);
-    if resolved.is_file() {
-        set.insert(resolved);
-    }
 }
 
 fn resolve_against(cwd: &Path, path: &Path) -> PathBuf {
@@ -95,57 +66,6 @@ fn resolve_against(cwd: &Path, path: &Path) -> PathBuf {
     } else {
         cwd.join(path)
     }
-}
-
-fn stderr_artifact_paths(captured_stderr: &[u8]) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    for line in captured_stderr.split(|byte| *byte == b'\n') {
-        if !line.starts_with(b"{") {
-            continue;
-        }
-        if let Ok(parsed) = sonic_rs::from_slice::<RustcArtifactLine>(line)
-            && parsed.message_type.as_deref() == Some("artifact")
-            && let Some(artifact) = parsed.artifact
-        {
-            paths.push(PathBuf::from(artifact));
-        }
-    }
-    paths
-}
-
-fn collect_matching_out_dir_files(
-    dir: &Path,
-    crate_name: &str,
-    extra: &str,
-    set: &mut BTreeSet<PathBuf>,
-) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let stem = format!("{crate_name}{extra}");
-    let lib_stem = format!("{DYNAMIC_LIBRARY_PREFIX}{crate_name}{extra}");
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|name| matches_unit_stem(name, &stem, &lib_stem))
-            && path.is_file()
-        {
-            set.insert(path);
-        }
-    }
-}
-
-fn matches_unit_stem(name: &str, stem: &str, lib_stem: &str) -> bool {
-    name == stem
-        || name == lib_stem
-        || name
-            .strip_prefix(stem)
-            .is_some_and(|rest| rest.starts_with('.'))
-        || name
-            .strip_prefix(lib_stem)
-            .is_some_and(|rest| rest.starts_with('.'))
 }
 
 pub(super) fn collect_input_snapshots(

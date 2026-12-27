@@ -203,7 +203,6 @@ fn handle_normal_completion(
             eff_lane,
             origin: &ctx.origin,
             state,
-            captured_stderr,
             elapsed_us: ctx.elapsed_us,
         };
         if let Err(failed_path) = unit_receipt::persist_if_needed(&attempt) {

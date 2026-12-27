@@ -74,6 +74,7 @@ pub struct RoleState {
     store_hits: Vec<Digest>,
     expected_outputs: Vec<PathBuf>,
     aborted_outputs: Vec<PathBuf>,
+    standard_library: Option<Vec<String>>,
     effective_lane: Option<u8>,
     active_capability: Option<Capability>,
     failure: Option<FailureKind>,
@@ -98,6 +99,7 @@ impl RoleState {
             store_hits: Vec::new(),
             expected_outputs: Vec::new(),
             aborted_outputs: Vec::new(),
+            standard_library: None,
             effective_lane: None,
             active_capability: None,
             failure: None,
@@ -126,6 +128,12 @@ impl RoleState {
     #[must_use]
     pub fn aborted_outputs(&self) -> &[PathBuf] {
         &self.aborted_outputs
+    }
+
+    /// Linked prebuilt standard-library archive names reported by the adapter.
+    #[must_use]
+    pub fn standard_library(&self) -> Option<&[String]> {
+        self.standard_library.as_deref()
     }
 
     /// Instance record digests hit in the store during this attempt.
@@ -187,7 +195,14 @@ impl RoleCallbacks for RoleState {
                 capabilities,
                 outputs,
                 created_outputs,
-            } => check_caps(self, &capabilities, &outputs, &created_outputs),
+                standard_library,
+            } => check_caps(
+                self,
+                &capabilities,
+                &outputs,
+                &created_outputs,
+                standard_library,
+            ),
             VerifyRequest::PreclassifyUnwind => handle_preclassify_unwind(self),
         }
     }
@@ -347,9 +362,11 @@ fn check_caps(
     capabilities: &[String],
     outputs: &[Vec<u8>],
     created_outputs: &[Vec<u8>],
+    standard_library: Option<Vec<String>>,
 ) -> CallbackOutcome {
     state.expected_outputs = decode_paths(outputs);
     state.aborted_outputs = decode_paths(created_outputs);
+    state.standard_library = standard_library;
     for text in capabilities {
         let cap = parse_capability_or_unknown(text);
         if let Err(missed) = state.check_grant(&cap) {

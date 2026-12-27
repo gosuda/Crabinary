@@ -155,9 +155,11 @@ fn selected_profile(command: &str, before_dash: &[OsString]) -> String {
     if let Some(explicit) = explicit_flag_string(before_dash, "--profile", "--profile=") {
         return explicit;
     }
-    let release = before_dash
-        .iter()
-        .any(|arg| matches!(arg.to_str(), Some("--release" | "-r")));
+    let release = before_dash.iter().any(|arg| {
+        arg.to_str().is_some_and(|text| {
+            text == "--release" || crate::cargo_1_101::short_cluster_requests_release(text)
+        })
+    });
     default_profile(command, release)
 }
 

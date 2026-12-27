@@ -1,12 +1,12 @@
-//! S1 Cargo coordinator live `<authority>/revocations` post-run verification and single-retry tests (D20, D51).
+//! S1 Cargo coordinator live `<authority>/revocations` pre-runtime verification, single-retry, and no-replay tests (D20, D51).
 #![cfg(unix)]
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::io;
+use std::io::{self, BufRead as _, BufReader, Read as _};
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 
 use platform::artifact::file_identity;
 use receipt::canonical;
@@ -48,7 +48,7 @@ fn write_minimal_lib(root: &Path) -> io::Result<PathBuf> {
     fs::create_dir_all(pkg.join("src"))?;
     fs::write(
         pkg.join("Cargo.toml"),
-        "[package]\nname = \"mini\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        "[package]\nname = \"mini\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
     )?;
     fs::write(pkg.join("src/lib.rs"), "pub fn seven() -> i32 { 7 }\n")?;
     pkg.canonicalize()
@@ -210,11 +210,11 @@ mkdir -p \"$CRABINARY_RECEIPTS/outputs\"
 cp '{}' \"$CRABINARY_RECEIPTS/outputs/{index_name}\"
 TPL='{}'
 OUT_LABEL=\"STALE_FIRST_ATTEMPT\"
-if [ \"$COUNT\" -eq 1 ]; then
+if [ \"$COUNT\" -eq 1 ] && [ \"${{SHIM_WAIT_FOR_RUNTIME_REVOCATION:-0}}\" -eq 0 ]; then
   mkdir -p \"$XDG_STATE_HOME/crabinary/authority\"
   chmod 700 \"$XDG_STATE_HOME/crabinary\" \"$XDG_STATE_HOME/crabinary/authority\"
   cp '{}' \"$XDG_STATE_HOME/crabinary/authority/revocations\"
-elif [ \"${{SHIM_FAIL_RETRY:-0}}\" -eq 0 ]; then
+elif [ \"$COUNT\" -ne 1 ] && [ \"${{SHIM_FAIL_RETRY:-0}}\" -eq 0 ]; then
   TPL='{}'
   OUT_LABEL=\"CLEAN_RETRY_ATTEMPT\"
 fi
@@ -222,6 +222,11 @@ sed \"s/__POLICY_PLACEHOLDER__/$CRABINARY_REQUEST_POLICY/g\" \"$TPL\" | tr -d '\
 printf '%s\\n' '{{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file://{}#0.1.0\",\"manifest_path\":\"{}\",\"target\":{{\"name\":\"mini\"}},\"profile\":{{\"opt_level\":\"0\",\"debuginfo\":2,\"test\":false}},\"filenames\":[\"{}\"],\"fresh\":false}}'
 printf '%s\\n' '{{\"reason\":\"build-finished\",\"success\":true}}'
 printf '%s\\n' \"$OUT_LABEL\"
+if [ \"${{SHIM_WAIT_FOR_RUNTIME_REVOCATION:-0}}\" -eq 1 ]; then
+  while [ ! -f \"$XDG_STATE_HOME/crabinary/authority/revocations\" ]; do
+    sleep 0.01
+  done
+fi
 ",
         index_file.display(),
         granted.display(),
@@ -306,4 +311,66 @@ fn assert_second_revocation_fails(
 #[test]
 fn live_revocation_triggers_single_retry_and_second_revocation_fails_closed() -> io::Result<()> {
     check_live_revocation_triggers_single_retry_and_second_revocation_fails()
+}
+
+fn write_external_runtime_revocation(state: &Path, pin: Pin) -> io::Result<()> {
+    let crabinary = state.join("crabinary");
+    let authority = crabinary.join("authority");
+    fs::create_dir_all(&authority)?;
+    fs::set_permissions(&crabinary, fs::Permissions::from_mode(0o700))?;
+    fs::set_permissions(&authority, fs::Permissions::from_mode(0o700))?;
+    let (_, rev_line) = sample_grant_and_revocation_line(pin)?;
+    fs::write(authority.join("revocations"), rev_line)
+}
+
+fn prepare_runtime_revocation_fixture()
+-> io::Result<(PathBuf, PathBuf, PathBuf, PathBuf, Pin, PathBuf, PathBuf)> {
+    let root = fixture_dir("runtime-revoke")?;
+    let pkg = write_minimal_lib(&root)?;
+    let state = root.join("state");
+    let store = root.join("store");
+    fs::create_dir_all(&state)?;
+    fs::create_dir_all(&store)?;
+    let pin = current_pin()?;
+    let script = write_shim_fixture_files(&root, &pkg, pin)?;
+    let count = root.join("runtime-count");
+    Ok((root, pkg, state, store, pin, script, count))
+}
+
+fn check_runtime_revocation_does_not_replay_visible_run() -> io::Result<()> {
+    let (root, pkg, state, store, pin, script, count) = prepare_runtime_revocation_fixture()?;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_crab"))
+        .args(["run", "--offline"])
+        .current_dir(&pkg)
+        .env("CARGO", &script)
+        .env("SHIM_COUNT_FILE", &count)
+        .env("SHIM_WAIT_FOR_RUNTIME_REVOCATION", "1")
+        .env("XDG_STATE_HOME", &state)
+        .env("CRABINARY_STORE", &store)
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    let stdout = child
+        .stdout
+        .take()
+        .ok_or_else(|| io::Error::other("missing stdout"))?;
+    let mut reader = BufReader::new(stdout);
+    let mut visible = Vec::new();
+    reader.read_until(b'\n', &mut visible)?;
+    assert_eq!(visible, b"STALE_FIRST_ATTEMPT\n");
+    write_external_runtime_revocation(&state, pin)?;
+    let status = child.wait()?;
+    reader.read_to_end(&mut visible)?;
+    assert_eq!(status.code(), Some(0));
+    assert_eq!(visible, b"STALE_FIRST_ATTEMPT\n");
+    assert_eq!(fs::read_to_string(&count)?, "1");
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn runtime_revocation_does_not_replay_visible_run() -> io::Result<()> {
+    check_runtime_revocation_does_not_replay_visible_run()
 }

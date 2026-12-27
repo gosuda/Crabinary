@@ -75,7 +75,7 @@ fn write_harness_free_project(root: &Path) -> io::Result<PathBuf> {
     fs::create_dir_all(pkg.join("benches"))?;
     fs::write(
         pkg.join("Cargo.toml"),
-        "[package]\nname = \"harness_free_pkg\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[[test]]\nname = \"raw_test\"\nharness = false\n\n[[bench]]\nname = \"raw_bench\"\nharness = false\n",
+        "[package]\nname = \"harness_free_pkg\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n\n[[test]]\nname = \"raw_test\"\nharness = false\n\n[[bench]]\nname = \"raw_bench\"\nharness = false\n",
     )?;
     fs::write(
         pkg.join("src/lib.rs"),
@@ -169,7 +169,7 @@ fn write_streaming_spammer_project(root: &Path) -> io::Result<PathBuf> {
     fs::create_dir_all(pkg.join("src"))?;
     fs::write(
         pkg.join("Cargo.toml"),
-        "[package]\nname = \"spammer_app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        "[package]\nname = \"spammer_app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
     )?;
     fs::write(
         pkg.join("src/main.rs"),

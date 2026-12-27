@@ -67,21 +67,13 @@ pub enum CallbackReply {
 #[derive(Clone, Copy, Debug)]
 pub struct HostCallbacks {
     table_addr: usize,
-    report_fd: c_int,
 }
 
 impl HostCallbacks {
-    fn from_raw(callbacks: *const CallbackTable, report_fd: c_int) -> HostCallbacks {
+    fn from_raw(callbacks: *const CallbackTable) -> HostCallbacks {
         HostCallbacks {
             table_addr: callbacks as usize,
-            report_fd,
         }
-    }
-
-    /// Whether `CRABINARY_REPORT_FD` was supplied (`>= 0`).
-    #[must_use]
-    pub fn has_report_fd(self) -> bool {
-        self.report_fd >= 0
     }
 
     /// Invokes `CallbackTable::verify` and copies the reply bytes.
@@ -202,7 +194,7 @@ fn collect_argv(argc: c_int, arguments: *const *const c_char) -> Option<Vec<Stri
 pub unsafe extern "C" fn crabinary_adapter_v1(
     argc: c_int,
     arguments: *const *const c_char,
-    report_fd: c_int,
+    _report_fd: c_int,
 ) -> c_int {
     let Some(strings) = collect_argv(argc, arguments) else {
         return 101;
@@ -218,7 +210,7 @@ pub unsafe extern "C" fn crabinary_adapter_v1(
     let Some(kind) = crate::backend::BackendKind::from_lane_byte(context.lane) else {
         return 101;
     };
-    let host = HostCallbacks::from_raw(context.callbacks, report_fd);
+    let host = HostCallbacks::from_raw(context.callbacks);
     let forced = std::env::var_os("CRABINARY_FORCE_LANE").is_some_and(|val| !val.is_empty());
     let mut compiler_args = Vec::with_capacity(strings.len() - 1);
     compiler_args.push(strings[0].clone());

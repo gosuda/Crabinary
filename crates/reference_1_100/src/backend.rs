@@ -231,7 +231,7 @@ fn after_reference_analysis(
         }
         return Compilation::Continue;
     }
-    if (state.forced || host.has_report_fd()) && register_unit_outputs_only(tcx, host).is_err() {
+    if register_unit_outputs_only(tcx, host).is_err() {
         remove_aborted_outputs(tcx);
         state.aborted = true;
         return Compilation::Stop;

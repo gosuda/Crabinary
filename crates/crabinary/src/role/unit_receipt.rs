@@ -13,7 +13,7 @@ use receipt::lane::{FrontLane, GenerationLane, LaneReason};
 use receipt::receipt::{Receipt, ReceiptId, ReceiptOutput, UnitMetadata};
 use receipt::snapshot::{Saved, Snapshot};
 
-use super::env::{request_policy, target_of};
+use super::env::request_policy;
 use super::state::RoleState;
 use super::unit_args;
 use crate::cargo_1_101;
@@ -50,8 +50,6 @@ pub struct UnitAttempt<'a> {
     pub origin: &'a ReferenceOrigin,
     /// Final role callback state.
     pub state: &'a RoleState,
-    /// Captured `rustc` stderr stream (for `--error-format=json` artifact paths).
-    pub captured_stderr: &'a [u8],
     /// Wall-clock compile duration in microseconds.
     pub elapsed_us: u64,
 }
@@ -75,12 +73,7 @@ pub fn persist_if_needed(attempt: &UnitAttempt<'_>) -> Result<(), PathBuf> {
     let receipts_dir = PathBuf::from(receipts_os);
     let target_dir = receipts_dir.parent().and_then(Path::parent);
     let cwd = platform::process::working_directory().unwrap_or_else(|_| PathBuf::from("."));
-    let output_paths = discover_unit_outputs(
-        attempt.args,
-        &cwd,
-        attempt.state.expected_outputs(),
-        attempt.captured_stderr,
-    );
+    let output_paths = discover_unit_outputs(&cwd, attempt.state.expected_outputs());
     let indexed = hash_and_stat_outputs(&output_paths, target_dir, &receipts_dir)?;
     let inputs = collect_input_snapshots(attempt.args, &cwd, &output_paths);
     let receipt =
@@ -102,7 +95,12 @@ fn build_unit_receipt(
         reason: LaneReason::new("s1")?,
     };
     let generation = resolve_generation_lane(attempt.eff_lane, attempt.origin)?;
-    let meta = build_unit_metadata(attempt.args, &generation, indexed);
+    let meta = build_unit_metadata(
+        attempt.args,
+        &generation,
+        indexed,
+        attempt.state.standard_library(),
+    );
     let grants = Uses::new(attempt.state.sorted_used_grants());
     let mut store_hits = attempt.state.store_hits().to_vec();
     store_hits.sort();
@@ -147,6 +145,7 @@ fn build_unit_metadata(
     args: &[OsString],
     generation: &GenerationLane,
     indexed: &[IndexedOutput],
+    standard_library: Option<&[String]>,
 ) -> UnitMetadata {
     let (lto_req, lto_perf) = compute_lto_pair(args, generation);
     let effective_debuginfo = unit_args::unit_debuginfo(args);
@@ -162,7 +161,6 @@ fn build_unit_metadata(
             path: item.relative_path.clone(),
         })
         .collect();
-    let target_triple = target_of(args);
     UnitMetadata {
         debug,
         linker: Some(unit_args::selected_linker(args)),
@@ -173,7 +171,7 @@ fn build_unit_metadata(
         package: cargo_package_pair(),
         policy: request_policy(),
         profile,
-        standard_library: unit_args::linked_stdlib_rlibs(args, &target_triple),
+        standard_library: standard_library.map(<[String]>::to_vec),
         target: unit_args::crate_name(args),
     }
 }

@@ -35,6 +35,8 @@ pub enum VerifyRequest {
         outputs: Vec<Vec<u8>>,
         /// Attempt-owned output paths already written before codegen in host-encoded bytes.
         created_outputs: Vec<Vec<u8>>,
+        /// Linked prebuilt standard-library `.rlib` file names when the invocation links, in sorted order.
+        standard_library: Option<Vec<String>>,
     },
     /// Query whether `generate.unwind` is live before analysis for unforced lane selection (rule 5).
     PreclassifyUnwind,
@@ -151,7 +153,7 @@ wire_struct!(ReportMissRequest {
 
 wire_enum!(VerifyRequest {
     0 => Instance { body, abis, options },
-    1 => UnitCapabilities { capabilities, outputs, created_outputs },
+    1 => UnitCapabilities { capabilities, outputs, created_outputs, standard_library },
     2 => PreclassifyUnwind,
 });
 
@@ -222,6 +224,7 @@ mod tests {
             capabilities: vec!["generate.core".to_owned()],
             outputs: vec![b"out/lib.rlib".to_vec()],
             created_outputs: vec![b"out/lib.d".to_vec()],
+            standard_library: Some(vec!["libstd-aa.rlib".to_owned()]),
         };
         assert_eq!(
             VerifyRequest::decode_bytes(&unit_req.encode_bytes()),
