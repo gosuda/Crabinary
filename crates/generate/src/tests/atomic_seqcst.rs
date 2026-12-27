@@ -44,6 +44,7 @@ const I64: LayoutId = LayoutId(7);
 const I8: LayoutId = LayoutId(8);
 const I16: LayoutId = LayoutId(9);
 const I32: LayoutId = LayoutId(10);
+const PTR_PTR: LayoutId = LayoutId(11);
 
 fn direct(layout: LayoutId) -> ArgAbi {
     ArgAbi {
@@ -70,8 +71,10 @@ fn layouts() -> LayoutTable {
             index: 0,
             discriminant: 0,
         },
-        pointee: None,
+        pointee: Some(U64),
     };
+    let mut pointer_pointer = pointer.clone();
+    pointer_pointer.pointee = Some(PTR);
     let unit = Layout {
         size: 0,
         align: 1,
@@ -95,7 +98,22 @@ fn layouts() -> LayoutTable {
         int(8, true),
         int(16, true),
         int(32, true),
+        pointer_pointer,
     ])
+}
+
+fn atomic_address_layout(value_layout: LayoutId) -> LayoutId {
+    if value_layout == PTR { PTR_PTR } else { PTR }
+}
+
+fn pointee_corrected_layouts(value_layout: LayoutId) -> LayoutTable {
+    let mut table = layouts();
+    table.0[PTR.0 as usize].pointee = Some(if value_layout == PTR {
+        U64
+    } else {
+        value_layout
+    });
+    table
 }
 
 fn abi(args: Vec<ArgAbi>, ret: ArgAbi) -> AbiRecord {
@@ -113,11 +131,15 @@ fn atomic_call(store: bool, result_layout: LayoutId, const_args: Vec<u128>) -> C
     let (args, locals, arg_count) = if store {
         (
             vec![Operand::Copy(place(1)), Operand::Copy(place(2))],
-            vec![UNIT, PTR, result_layout],
+            vec![UNIT, atomic_address_layout(result_layout), result_layout],
             2,
         )
     } else {
-        (vec![Operand::Copy(place(1))], vec![result_layout, PTR], 1)
+        (
+            vec![Operand::Copy(place(1))],
+            vec![result_layout, atomic_address_layout(result_layout)],
+            1,
+        )
     };
     let name = if store { "atomic_store" } else { "atomic_load" };
     let call = block(TerminatorKind::Call {
@@ -142,14 +164,20 @@ fn atomic_call(store: bool, result_layout: LayoutId, const_args: Vec<u128>) -> C
 fn raw(store: bool, triple: &str, result_layout: LayoutId, const_args: Vec<u128>) -> RawInstance {
     let (args, ret) = if store {
         (
-            vec![direct(PTR), direct(result_layout)],
+            vec![
+                direct(atomic_address_layout(result_layout)),
+                direct(result_layout),
+            ],
             ArgAbi {
                 layout: UNIT,
                 mode: PassMode::Ignore,
             },
         )
     } else {
-        (vec![direct(PTR)], direct(result_layout))
+        (
+            vec![direct(atomic_address_layout(result_layout))],
+            direct(result_layout),
+        )
     };
     let body = Body {
         kind: BodyKind::Function(atomic_call(store, result_layout, const_args)),
@@ -157,7 +185,7 @@ fn raw(store: bool, triple: &str, result_layout: LayoutId, const_args: Vec<u128>
         linkage: Linkage::External,
         visibility: Visibility::Hidden,
         section: None,
-        layouts: layouts(),
+        layouts: pointee_corrected_layouts(result_layout),
         constants: Vec::new(),
         allocations: Vec::new(),
         symbols: Vec::<Symbol>::new(),
