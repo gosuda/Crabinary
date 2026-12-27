@@ -10,6 +10,7 @@ use object::read::ObjectSection;
 use receipt::digest::Digest;
 use receipt::keys::Pin;
 
+mod bitand;
 mod fence;
 mod widths;
 mod xadd;
