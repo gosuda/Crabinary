@@ -15,7 +15,7 @@ use receipt::keys::Pin;
 use super::REMOVED_VARIABLES;
 use super::messages::{read_build_phase, stream_remaining_stdout};
 use super::no_store::{NoStoreError, NoStoreGuard};
-use super::request::CargoRequest;
+use super::request::{CargoRequest, ExecutionKind};
 use super::verify::{VerifiedUnits, verify_artifacts};
 use crate::authority_host::PLATFORM_AUTHORITY_HOST;
 use crate::policy;
@@ -246,7 +246,7 @@ fn post_wait_outcome(
     verified: VerifiedUnits,
 ) -> Result<Option<(u8, VerifiedUnits)>, CoordinatorFailure> {
     if used_grants_revoked(&verified.grants) {
-        if req.executes_runtime {
+        if req.execution == ExecutionKind::RunsCode {
             return Err(CoordinatorFailure::RevokedAfterExecution);
         }
         return Ok(None);
