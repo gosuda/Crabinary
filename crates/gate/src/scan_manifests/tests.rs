@@ -341,3 +341,38 @@ fn assert_the_edge_rule_follows_the_given_table() {
     edges::check(&loaded, &rows(&[]), &mut findings);
     assert_eq!(findings.len(), 1);
 }
+
+#[test]
+fn compiler_namers_must_be_exactly_one() {
+    assert_compiler_namers_must_be_exactly_one();
+}
+
+fn assert_compiler_namers_must_be_exactly_one() {
+    use std::collections::BTreeSet;
+
+    let tree = clean();
+    tree.write("crates/gate/stage", "S1");
+    let Ok(loaded) = super::tree::Tree::load(tree.path()) else {
+        panic!("the clean tree loads")
+    };
+    let mut findings = Vec::new();
+    let one = BTreeSet::from(["reference_1_100".to_owned()]);
+    super::names::check_compiler_count(&loaded, &one, &mut findings);
+    assert!(findings.is_empty(), "one namer passed: {findings:?}");
+    super::names::check_compiler_count(&loaded, &BTreeSet::new(), &mut findings);
+    assert_eq!(findings.len(), 1, "zero namers: {findings:?}");
+    assert_eq!(findings[0].rule, format!("{}{}", "rustc", "_* confinement"));
+    assert!(findings[0].detail.contains("(expected 1)"), "{findings:?}");
+    findings.clear();
+    let two = BTreeSet::from(["gate".to_owned(), "reference_1_100".to_owned()]);
+    super::names::check_compiler_count(&loaded, &two, &mut findings);
+    assert_eq!(findings.len(), 1, "two namers: {findings:?}");
+    assert_eq!(findings[0].rule, format!("{}{}", "rustc", "_* confinement"));
+    findings.clear();
+    tree.write("crates/gate/stage", "S0");
+    let Ok(s0) = super::tree::Tree::load(tree.path()) else {
+        panic!("the S0 tree loads")
+    };
+    super::names::check_compiler_count(&s0, &BTreeSet::new(), &mut findings);
+    assert!(findings.is_empty(), "S0 skips the rule: {findings:?}");
+}

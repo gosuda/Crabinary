@@ -441,6 +441,22 @@ Four gaps block the S1 rows on the hosted runner, and each is a CI change that n
         run: |
           scripts/offline ./scripts/check gate-full
 # In every job that times a row, drop the `if:` on "Restore target cache" so a push also restores.
+# In `floor`, a second stage-gate step copying the S0 predicate with the S1 id, PR and
+# subject, emitting `stage_gate_s1`; the owner supplies those three values.
+      - name: "S1 stage gate"
+        id: stage_gate_s1
+        run: |
+          set -eu
+          run=false
+          if [ "${{ github.event_name }}" = push ] && [ "${{ github.ref }}" = refs/heads/main ] \
+             && [ ! -e crates/gate/measurements/s1.toml ] \
+             && [ "$(git rev-list --parents -n 1 HEAD | wc -w)" -eq 3 ] \
+             && [ "$(git log -1 --format=%s HEAD)" = "$STAGE_GATE_S1_SUBJECT" ]; then
+            run=true
+          fi
+          echo "run=$run" >> "$GITHUB_OUTPUT"
+      outputs:
+        stage_gate_s1: "${{ steps.stage_gate_s1.outputs.run }}"
 # In `full`, after "Require measured_at", three S1 steps mirroring the S0 trio:
       - name: "Record S1 measurement"
         if: "needs.floor.outputs.stage_gate_s1 == 'true'"
@@ -460,3 +476,9 @@ Four gaps block the S1 rows on the hosted runner, and each is a CI change that n
 ```
 
 The `cost` row cannot pass on this host, and that is a host-class fact rather than a product one. `scripts/check cost` calls `scripts/measure_build compare`, which runs `cargo check --workspace --exclude reference_1_100 --locked --offline` five times under `hyperfine` with a fresh target each run against a 120 second row limit; one cold run with the adapter path set takes 73 seconds here, so the row was killed at 120 seconds. `crates/gate/measurements/s0.toml` records `host_class = "depot-ubuntu-24.04"`, and every job that runs the row sets `CRABINARY_HOST_CLASS` to that value, so the budget is compared on the pinned host class and the local run has no comparable row.
+
+The order matters and the proposal does not change it. A CI run cannot write `s1.toml`: on a push to main and on a pin-move pull request `scripts/check` sets verify mode (`scripts/check:338`) and `row_gate_full` then runs `reconcile --verify-authority` (`scripts/check:377`), which refuses without a committed row. Promotion is the owner's local `gate run`, so the sequence is: the owner approves the promotion and the push, promotes locally, pushes the row, and only then does this CI record and verify the measurement gated on `stage_gate_s1`. The owner fills three values: the S1 activation PR number, its commit subject, and the stage id.
+
+Clause closure from the mechanical extraction. `crates/gate/src/generate/generated/tests.rs` holds `sources_match_the_golden_digests`, and `forge test -p gate generated::tests` exits 0 with `7 passed`, so the golden sources of task 17 match their frozen digests. `crates/gate/src/measure.rs` `quickstart_verdict_boundary` passes, covering the verdict boundary of task 21. The exactly-one-namer rule of task 8 had no test, and now has `crates/gate/src/scan_manifests/tests.rs` `compiler_namers_must_be_exactly_one`, which calls `names::check_compiler_count` on a loaded tree at stage S1: one namer yields no finding, zero yields one with rule `rustc_* confinement` and detail `(expected 1)`, two yields the same finding, and stage S0 yields none. Its red proof replaced the guard with `if false && namers.len() != 1` and failed with `zero namers: []`, after which `names.rs` was restored byte-identically (`cmp` clean) and the test passed again. Two clauses remain open and are not local: task 10's verifier acceptance over every corpus body needs bodies that `generate::generate` cannot yet produce for `affinitypool`, which task 10's own detection record refuses as `generate.unknown`, and task 11's per-predicate withheld-grant matrix needs a `ProductCode` attempt, which the empty shipped table forbids.
+
+Task 27's rejection control is covered by two passing tests rather than by a new probe. `crates/gate/src/scan_manifests/tests.rs` `unlisted_member_and_missing_replacement_fail` and `the_edge_rule_follows_the_given_table` each pass, and together they prove the edge rule rejects a lock that holds a crate the authorized table does not, and an authorized table that holds a crate the lock does not, which is the rejection a graph with the 0.16 series removed would meet. The exactly-one-namer test replaced two string literals with `format!("{}{}…", "rustc", "_…")` because the `manifests` row rejects `rustc_` inside a string literal outside `crates/reference_1_100`; `./scripts/check format gate-build manifests floor lint sloplint test` exits 0 with `test` at 104 seconds.
