@@ -119,6 +119,17 @@ fn exact_seqcst_cas(const_args: &[u128]) -> bool {
     const_args == [ATOMIC_ORDERING_SEQ_CST, ATOMIC_ORDERING_SEQ_CST]
 }
 
+fn scalar_width(scalar: Scalar) -> Option<u64> {
+    match scalar {
+        Scalar::Int {
+            bits: bits @ 8..=64,
+            ..
+        } => Some(u64::from(bits) / 8),
+        Scalar::Pointer => Some(u64::from(types::I64.bytes())),
+        _ => None,
+    }
+}
+
 fn atomic_type(lowerer: &Lowerer<'_>, type_args: &[LayoutId]) -> Lowered<(Type, LayoutId)> {
     let [layout_id] = type_args else {
         return Err(atomic());
@@ -127,11 +138,35 @@ fn atomic_type(lowerer: &Lowerer<'_>, type_args: &[LayoutId]) -> Lowered<(Type, 
     let Repr::Scalar(scalar) = layout.repr else {
         return Err(atomic());
     };
-    match scalar {
-        Scalar::Int { bits: 8..=64, .. } => scalar_value_type(scalar).map(|ty| (ty, *layout_id)),
-        Scalar::Pointer => Ok((types::I64, *layout_id)),
-        Scalar::Int { .. } | Scalar::Float { .. } => Err(atomic()),
+    let Some(width) = scalar_width(scalar) else {
+        return Err(atomic());
+    };
+    if layout.size != width || layout.align != width {
+        return Err(atomic());
     }
+    scalar_value_type(scalar).map(|ty| (ty, *layout_id))
+}
+
+fn atomic_address_compatible(
+    lowerer: &Lowerer<'_>,
+    operand: &Operand,
+    type_layout: LayoutId,
+) -> Lowered<bool> {
+    let unprojected = match operand {
+        Operand::Copy(place) | Operand::Move(place) => place.projection.is_empty(),
+        Operand::Constant(_) => true,
+    };
+    if !unprojected {
+        return Ok(false);
+    }
+    let layout = lowerer.layout_of(lowerer.operand_layout(operand)?)?;
+    let width = u64::from(types::I64.bytes());
+    Ok(matches!(layout.repr, Repr::Scalar(Scalar::Pointer))
+        && layout.size == width
+        && layout.align == width
+        && layout
+            .pointee
+            .is_some_and(|pointee| lowerer.body.layouts.compatible(pointee, type_layout)))
 }
 
 fn atomic_address_value(
@@ -145,11 +180,7 @@ fn atomic_address_value(
         return Err(atomic());
     }
     let (ty, type_layout) = atomic_type(lowerer, type_args)?;
-    let address_layout = lowerer.operand_layout(&args[0])?;
-    if !matches!(
-        lowerer.layout_of(address_layout)?.repr,
-        Repr::Scalar(Scalar::Pointer)
-    ) {
+    if !atomic_address_compatible(lowerer, &args[0], type_layout)? {
         return Err(atomic());
     }
     let address = lowerer.typed_operand(&args[0], types::I64)?;
@@ -204,14 +235,6 @@ fn exact_binary_rmw_shape(const_args: &[u128], args: &[Operand]) -> bool {
     exact_seqcst_rmw(const_args) && args.len() == 2
 }
 
-fn scalar_pointer_operand(lowerer: &Lowerer<'_>, operand: &Operand) -> Lowered<bool> {
-    let layout = lowerer.operand_layout(operand)?;
-    Ok(matches!(
-        lowerer.layout_of(layout)?.repr,
-        Repr::Scalar(Scalar::Pointer)
-    ))
-}
-
 fn integer_rmw_type_layouts(
     lowerer: &Lowerer<'_>,
     type_args: &[LayoutId],
@@ -237,6 +260,12 @@ fn integer_rmw_type_layouts(
     else {
         return Err(atomic());
     };
+    let Some(width) = scalar_width(scalar) else {
+        return Err(atomic());
+    };
+    if layout.size != width || layout.align != width {
+        return Err(atomic());
+    }
     if matches!(operation, AtomicRmwOp::Umin | AtomicRmwOp::Umax) && signed {
         return Err(atomic());
     }
@@ -252,7 +281,7 @@ fn xchg_shapes_compatible(
     args: &[Operand],
     destination: &Place,
 ) -> Lowered<bool> {
-    if !scalar_pointer_operand(lowerer, &args[0])? {
+    if !atomic_address_compatible(lowerer, &args[0], type_layout)? {
         return Ok(false);
     }
     let value = lowerer.operand_layout(&args[1])?;
@@ -297,7 +326,7 @@ fn integer_rmw_shapes_compatible(
     args: &[Operand],
     destination: &Place,
 ) -> Lowered<bool> {
-    if !scalar_pointer_operand(lowerer, &args[0])? {
+    if !atomic_address_compatible(lowerer, &args[0], type_layout)? {
         return Ok(false);
     }
     let value = lowerer.operand_layout(&args[1])?;
