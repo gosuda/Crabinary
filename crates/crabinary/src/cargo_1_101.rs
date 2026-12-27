@@ -1,5 +1,6 @@
 //! Adapter for pinned Cargo 1.101.0 wire messages, metadata queries, and unit profile argv layout (D21, D51, D53).
 
+mod cli_options;
 mod unit_profile;
 
 use std::ffi::OsString;
@@ -10,6 +11,7 @@ use serde::Deserialize;
 
 use crate::cargo::REMOVED_VARIABLES;
 
+pub(crate) use cli_options::{has_no_run_flag, has_release_flag};
 pub(crate) use unit_profile::extract_unit_profile;
 
 /// Version-independent unit artifact facts normalized from a pinned Cargo build message.

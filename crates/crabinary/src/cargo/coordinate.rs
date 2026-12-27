@@ -5,7 +5,7 @@ mod outcome;
 use std::ffi::OsString;
 use std::io::{self, BufReader, Write as _};
 use std::path::Path;
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::time::Instant;
 
 use receipt::capability::Uses;
@@ -237,7 +237,18 @@ fn spawn_verify_and_stream(
     let status = child
         .wait()
         .map_err(|_| CoordinatorFailure::StoreWriteFailed(req.receipts_dir.clone()))?;
+    post_wait_outcome(req, status, verified)
+}
+
+fn post_wait_outcome(
+    req: &CargoRequest,
+    status: ExitStatus,
+    verified: VerifiedUnits,
+) -> Result<Option<(u8, VerifiedUnits)>, CoordinatorFailure> {
     if used_grants_revoked(&verified.grants) {
+        if req.executes_runtime {
+            return Err(CoordinatorFailure::RevokedAfterExecution);
+        }
         return Ok(None);
     }
     let code = u8::try_from(status.code().unwrap_or(101)).unwrap_or(101);
