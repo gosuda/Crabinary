@@ -47,8 +47,7 @@ pub fn compute_with_revocations(
         "unreadable".to_owned()
     } else {
         revocations_hex.clone()
-    }
-    ;
+    };
     let object = BTreeMap::from([
         ("adapter", crate::ADAPTER_DIGEST.to_owned()),
         ("forced_lane", forced_lane),
