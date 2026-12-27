@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::abi::{CallbackOutcome, CallbackTable, Reply, RoleCallbacks};
 pub use super::adapter_io::{AdapterDamageKind, LoadError, write_descriptor};
-use super::adapter_io::{digest_of, read_file, verified_adapter};
+use super::adapter_io::{hash_file, verified_adapter};
 
 static STDERR_NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -111,9 +111,9 @@ impl Adapter {
         if path.as_os_str().is_empty() {
             return Err(LoadError::AdapterDamaged(AdapterDamageKind::Load));
         }
-        let (file, bytes) =
-            read_file(path).map_err(|_| LoadError::AdapterDamaged(AdapterDamageKind::Load))?;
-        if digest_of(&bytes) != crate::ADAPTER_DIGEST {
+        let (file, digest) =
+            hash_file(path).map_err(|_| LoadError::AdapterDamaged(AdapterDamageKind::Load))?;
+        if digest.to_hex() != crate::ADAPTER_DIGEST {
             return Err(LoadError::AdapterDamaged(AdapterDamageKind::Digest));
         }
         let entry = load_from_file(&file)?;
