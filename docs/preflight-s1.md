@@ -371,6 +371,8 @@ execution_differential panic control. `crates/gate/src/compare/tests.rs` `a_chan
 
 Mixed ABI matrix. The case needs a runner that builds one caller and one callee in the four ordered lane pairs. No such runner exists in the tree: `crates/gate/src` and `crates/crabinary/src` name no mixed-pair entry point, `--crabinary-export` appears nowhere, and the plan places the mixed-pair composition in S9 task 10 (`crates/gate/src/own_front.rs`). The case therefore needs a harness before it can be measured, and that harness is new S1 work rather than a blocked measurement.
 
+Implementation sub-checks without a case line. `crates/store/src/tests.rs` `failed_lock_preserves_restart_bytes` and `corrupt_restart_record_is_rebuilt_with_only_the_new_entry` cover the store sub-checks of task 12, and `crates/crabinary/tests/build_script.rs` `a_changed_home_rebuilds_the_embedded_pin` covers the pin rerun of task 7. A `-C debuginfo=2` object from the role holds one FDE covering `pc=0..0x36` in `readelf --debug-dump=frames`. The planted second symbol of task 8 is checked by hand only: `nm -D` lists `T crabinary_adapter_v1` on the built adapter, and no test plants a second symbol.
+
 ## Current S1 state
 
 Three items block the S1 exit, and none is a lowering gap. Two of them are owner authorizations in the plan's own list: "before each `gate-full` run that can write tracked grants or epochs, obtain explicit owner approval for the candidate revision or frozen candidate digest, selected capabilities and withdrawals", and, under authority rule 9, each push of a work branch.
