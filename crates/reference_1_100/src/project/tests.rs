@@ -330,6 +330,11 @@ fn check_atomic_seqcst_intrinsic_projection() {
         pub fn fence_atomic() {
             fence(Ordering::SeqCst);
         }
+
+        #[unsafe(no_mangle)]
+        pub fn swap_atomic(value: &AtomicU64, next: u64) -> u64 {
+            value.swap(next, Ordering::SeqCst)
+        }
     ";
     let projected =
         compile_and_project(source, &["-Copt-level=3"]).expect("atomic projection succeeds");
@@ -359,6 +364,12 @@ fn check_atomic_seqcst_intrinsic_projection() {
             .iter()
             .any(|(name, args)| *name == "atomic_fence" && *args == [ATOMIC_ORDERING_SEQ_CST]),
         "SeqCst atomic fence is not projected with exact ordering constants: {found:?}"
+    );
+    assert!(
+        found
+            .iter()
+            .any(|(name, args)| *name == "atomic_xchg" && *args == [ATOMIC_ORDERING_SEQ_CST]),
+        "SeqCst atomic exchange is not projected with exact ordering constants: {found:?}"
     );
 }
 
