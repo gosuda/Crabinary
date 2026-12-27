@@ -74,7 +74,7 @@ pub(super) fn call(
     }
 }
 
-const INTEGER_RMW_OPERATIONS: [(&str, AtomicRmwOp); 9] = [
+const INTEGER_RMW_OPERATIONS: [(&str, AtomicRmwOp); 10] = [
     ("atomic_xadd", AtomicRmwOp::Add),
     ("atomic_xsub", AtomicRmwOp::Sub),
     ("atomic_and", AtomicRmwOp::And),
@@ -84,6 +84,7 @@ const INTEGER_RMW_OPERATIONS: [(&str, AtomicRmwOp); 9] = [
     ("atomic_umax", AtomicRmwOp::Umax),
     ("atomic_umin", AtomicRmwOp::Umin),
     ("atomic_max", AtomicRmwOp::Smax),
+    ("atomic_min", AtomicRmwOp::Smin),
 ];
 
 fn integer_rmw_operation(name: &str) -> Option<AtomicRmwOp> {
@@ -225,7 +226,7 @@ fn integer_rmw_type_layouts(
     if matches!(operation, AtomicRmwOp::Umin | AtomicRmwOp::Umax) && signed {
         return Err(atomic());
     }
-    if operation == AtomicRmwOp::Smax && !signed {
+    if matches!(operation, AtomicRmwOp::Smin | AtomicRmwOp::Smax) && !signed {
         return Err(atomic());
     }
     scalar_value_type(scalar).map(|ty| (ty, *result_layout, *amount_layout))
