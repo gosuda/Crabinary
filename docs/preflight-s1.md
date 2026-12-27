@@ -369,6 +369,8 @@ Both cases are grant-blocked, not defective. With an empty grant table no unit a
 
 execution_differential panic control. `crates/gate/src/compare/tests.rs` `a_changed_panic_column_is_a_difference` builds a pair whose only difference is the candidate panic column, from `x.rs 1 10` to `x.rs 1 11`, and asserts that the comparator reports exactly one difference, the `panic` line. The full case still needs the promoting run that item 1 below gates.
 
+Mixed ABI matrix. The case needs a runner that builds one caller and one callee in the four ordered lane pairs. No such runner exists in the tree: `crates/gate/src` and `crates/crabinary/src` name no mixed-pair entry point, `--crabinary-export` appears nowhere, and the plan places the mixed-pair composition in S9 task 10 (`crates/gate/src/own_front.rs`). The case therefore needs a harness before it can be measured, and that harness is new S1 work rather than a blocked measurement.
+
 ## Current S1 state
 
 Three items block the S1 exit, and none is a lowering gap. Two of them are owner authorizations in the plan's own list: "before each `gate-full` run that can write tracked grants or epochs, obtain explicit owner approval for the candidate revision or frozen candidate digest, selected capabilities and withdrawals", and, under authority rule 9, each push of a work branch.
