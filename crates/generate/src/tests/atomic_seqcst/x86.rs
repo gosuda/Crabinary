@@ -8,7 +8,7 @@ fn cmpxchg_shape(width: u64) -> (u8, bool, bool) {
     }
 }
 
-fn cmpxchg_width_matches(text: &[u8], index: usize, width: u64) -> bool {
+pub(super) fn cmpxchg_width_matches(text: &[u8], index: usize, width: u64) -> bool {
     let rex = index > 0 && (0x40..=0x4f).contains(&text[index - 1]);
     let wide = rex && text[index - 1] & 8 == 8;
     let prefix_end = index - usize::from(rex);

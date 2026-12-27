@@ -11,6 +11,7 @@ use receipt::digest::Digest;
 use receipt::keys::Pin;
 
 mod bitand;
+mod cas;
 mod fence;
 mod integer;
 mod minmax;
