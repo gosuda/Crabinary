@@ -184,7 +184,7 @@ fn generate_raw(raw: RawInstance) -> Result<crate::CodeRecord, receipt::capabili
 }
 
 fn mismatched_type_arg(store: bool, type_layout: LayoutId) -> RawInstance {
-    let mut raw = raw(store, X86_64_LINUX, U64, vec![4, 0]);
+    let mut raw = raw(store, X86_64_LINUX, U64, vec![ATOMIC_ORDERING_SEQ_CST, 0]);
     let instance::body::BodyKind::Function(code) = &mut raw.body.kind else {
         panic!("the atomic test body is a function")
     };
@@ -199,7 +199,7 @@ fn mismatched_type_arg(store: bool, type_layout: LayoutId) -> RawInstance {
 }
 
 fn integer_address() -> RawInstance {
-    let mut raw = raw(false, X86_64_LINUX, U64, vec![4, 0]);
+    let mut raw = raw(false, X86_64_LINUX, U64, vec![ATOMIC_ORDERING_SEQ_CST, 0]);
     let instance::body::BodyKind::Function(code) = &mut raw.body.kind else {
         panic!("the atomic test body is a function")
     };
