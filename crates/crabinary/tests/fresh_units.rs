@@ -3,8 +3,10 @@
 //! Cargo takes `rustdoc` from `PATH`, where a rustup proxy can select another toolchain. That
 //! `rustdoc` cannot read the pinned compiler's proc-macro metadata (`E0786`), so the doctest step
 //! must run the pinned one. In the second run Cargo reports every unit fresh, so each unit must
-//! still resolve its receipt. Each run sends both output streams to one file, where a test's
-//! descendant sets `O_APPEND` while `crab` forwards Cargo's output, which must not stop the copy.
+//! still resolve its receipt. Each run keeps standard output in one file and standard error in a
+//! separate file named in failure messages. The driver duplicates the standard-output open file
+//! description onto descriptor 3, so the writer test's GNU `make` descendant sets `O_APPEND` on
+//! that description while `crab` forwards Cargo's output, which must not stop the copy.
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
@@ -14,19 +16,24 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::sync::LazyLock;
 
-/// A `harness = false` test target that writes 1 MiB while `make` sets `O_APPEND` on the standard
-/// error it inherits, then writes one more line.
+/// A `harness = false` test target that starts GNU `make` with its standard error on descriptor
+/// 3, a duplicate of the forwarded standard-output description, writes 1 MiB, waits for `make`,
+/// checks that descriptor 3 now carries `O_APPEND`, then writes one more line.
 const WRITER_THAT_RUNS_MAKE_MID_COPY: &str = r#"use std::io::Write as _;
 use std::process::{Command, Stdio};
 
 fn main() {
     let mut out = std::io::stdout();
-    let mut make = Command::new("make");
-    make.arg("--version").stdout(Stdio::null());
+    let mut make = Command::new("sh");
+    make.args(["-c", "exec make --version 2>&3"]).stdout(Stdio::null());
     let mut child = make.spawn().unwrap();
     out.write_all(&vec![b'x'; 1 << 20]).unwrap();
     out.flush().unwrap();
     assert!(child.wait().unwrap().success());
+    let fdinfo = std::fs::read_to_string("/proc/self/fdinfo/3").unwrap();
+    let text = fdinfo.lines().find_map(|line| line.strip_prefix("flags:")).unwrap();
+    let flags = u32::from_str_radix(text.trim(), 8).unwrap();
+    assert_ne!(flags & 0o2000, 0, "fd 3 lacks O_APPEND after make: {fdinfo}");
     out.write_all(b"\nwritten-after-make\n").unwrap();
 }
 "#;
@@ -34,8 +41,9 @@ fn main() {
 /// One finished `crab test`.
 struct Run {
     status: ExitStatus,
-    /// Standard output and standard error from one file, with the writer's MiB as `<MiB>`.
-    log: String,
+    stdout: String,
+    stderr: String,
+    stderr_path: PathBuf,
 }
 
 /// The runs into `first` and then `second`, made once for all tests.
@@ -99,11 +107,20 @@ fn derived_package() -> io::Result<PathBuf> {
 }
 
 fn crab_test(package: &Path, path: &OsStr, target: &str) -> io::Result<Run> {
-    let log = package.join(target).with_extension("log");
-    let file = File::create(&log)?;
-    let mut command = Command::new(env!("CARGO_BIN_EXE_crab"));
+    let stdout_path = package.join(target).with_extension("log");
+    let stderr_path = package.join(format!("{target}-stderr.log"));
+    let stdout_file = File::create(&stdout_path)?;
+    let stderr_file = File::create(&stderr_path)?;
+    let mut command = Command::new("sh");
     command
-        .args(["test", "--offline"])
+        .args([
+            "-c",
+            "exec 3>&1; exec \"$@\"",
+            "sh",
+            env!("CARGO_BIN_EXE_crab"),
+            "test",
+            "--offline",
+        ])
         .current_dir(package)
         .env_clear()
         .env("PATH", path);
@@ -116,11 +133,24 @@ fn crab_test(package: &Path, path: &OsStr, target: &str) -> io::Result<Run> {
         .env("CARGO_TARGET_DIR", package.join(target))
         .env("CRABINARY_STORE", package.join("store"))
         .env("XDG_STATE_HOME", package.join("state"))
-        .stdout(file.try_clone()?)
-        .stderr(file)
+        .stdout(stdout_file)
+        .stderr(stderr_file)
         .status()?;
-    let log = String::from_utf8_lossy(&fs::read(&log)?).replace(&"x".repeat(1 << 20), "<MiB>");
-    Ok(Run { status, log })
+    Ok(Run {
+        status,
+        stdout: fs::read_to_string(&stdout_path)?,
+        stderr: fs::read_to_string(&stderr_path)?,
+        stderr_path,
+    })
+}
+
+fn describe(run: &Run) -> String {
+    format!(
+        "stdout {} bytes; {}: {}",
+        run.stdout.len(),
+        run.stderr_path.display(),
+        run.stderr
+    )
 }
 
 fn run_twice() -> io::Result<[Run; 2]> {
@@ -141,13 +171,13 @@ fn runs() -> io::Result<&'static [Run; 2]> {
         .map_err(|error| io::Error::other(error.to_string()))
 }
 
-fn assert_tests_passed(Run { status, log }: &Run) {
-    assert_eq!(status.code(), Some(0), "{log}");
+fn assert_tests_passed(run: &Run) {
+    assert_eq!(run.status.code(), Some(0), "{}", describe(run));
     for line in [
         "test tests::greets ... ok",
         "test src/lib.rs - S (line 1) ... ok",
     ] {
-        assert!(log.contains(line), "{line}: {log}");
+        assert!(run.stdout.contains(line), "{line}: {}", describe(run));
     }
 }
 
@@ -164,9 +194,19 @@ fn check_fresh_units_resolve_from_a_second_target_directory() -> io::Result<()> 
 }
 
 fn check_output_survives_a_descendant_that_sets_o_append() -> io::Result<()> {
-    let [Run { status, log }, _] = runs()?;
-    assert_eq!(status.code(), Some(0), "{log}");
-    assert!(log.contains("<MiB>\nwritten-after-make\n"), "{log}");
+    let [first, _] = runs()?;
+    assert_eq!(first.status.code(), Some(0), "{}", describe(first));
+    let (before, _) = first
+        .stdout
+        .split_once("\nwritten-after-make\n")
+        .ok_or_else(|| io::Error::other(describe(first)))?;
+    let payload = before.rsplit('\n').next().unwrap_or_default();
+    assert_eq!(payload.len(), 1 << 20, "{}", describe(first));
+    assert!(
+        payload.bytes().all(|byte| byte == b'x'),
+        "{}",
+        describe(first)
+    );
     Ok(())
 }
 
