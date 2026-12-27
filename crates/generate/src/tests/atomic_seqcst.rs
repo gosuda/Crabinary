@@ -19,6 +19,7 @@ mod memory;
 mod minmax;
 mod nand;
 mod or;
+mod ptrarith;
 mod smax;
 mod smin;
 mod umax;
