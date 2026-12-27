@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 
 use receipt::capability::Capability;
+use receipt::capability::lto::codegen_value;
 use receipt::digest::Digest;
 use receipt::grant::Binding;
 use receipt::keys::Pin;
@@ -51,39 +52,6 @@ fn parse_force() -> Result<Option<u8>, u8> {
             _ => Err(101),
         },
     }
-}
-
-fn codegen_value(args: &[OsString], key: &str) -> Option<String> {
-    let joined = format!("{key}=");
-    let mut rest = args.iter();
-    while let Some(arg) = rest.next() {
-        let Some(text) = arg.to_str() else {
-            continue;
-        };
-        if let Some(value) = text
-            .strip_prefix("-C")
-            .and_then(|value| value.strip_prefix(&joined))
-        {
-            return Some(value.to_owned());
-        }
-        if let Some(value) = text
-            .strip_prefix("--codegen")
-            .and_then(|value| value.strip_prefix(&joined))
-        {
-            return Some(value.to_owned());
-        }
-        if matches!(text, "-C" | "--codegen")
-            && let Some(value) = rest.next().and_then(|value| value.to_str())
-            && let Some(value) = value.strip_prefix(&joined)
-        {
-            return Some(value.to_owned());
-        }
-    }
-    None
-}
-
-fn panic_unwind(args: &[OsString]) -> bool {
-    codegen_value(args, "panic").as_deref() != Some("abort")
 }
 
 fn output_kind_preclassified(args: &[OsString]) -> bool {
@@ -148,7 +116,7 @@ fn restart_hit(unit_key: UnitKey) -> Option<Capability> {
 }
 
 fn unwind_without_grant(args: &[OsString], allowed: &BTreeSet<Capability>) -> Option<Capability> {
-    if !panic_unwind(args) {
+    if codegen_value(args, "panic") == Some("abort") {
         return None;
     }
     let capability = "generate.unwind".parse::<Capability>().ok()?;

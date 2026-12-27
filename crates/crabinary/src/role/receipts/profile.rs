@@ -2,46 +2,16 @@
 
 use std::ffi::OsString;
 
+use receipt::capability::lto::codegen_value;
 use receipt::receipt::ProfileFacts;
 
 fn profile_name() -> String {
     std::env::var("CRABINARY_PROFILE").unwrap_or_else(|_| "dev".to_owned())
 }
 
-fn codegen_attached<'a>(text: &'a str, joined: &str) -> Option<&'a str> {
-    for prefix in ["-C", "--codegen"] {
-        if let Some(value) = text.strip_prefix(prefix)
-            && let Some(value) = value.strip_prefix(joined)
-        {
-            return Some(value);
-        }
-    }
-    None
-}
-
-fn codegen_value(args: &[OsString], key: &str, default: &str) -> String {
-    let joined = format!("{key}=");
-    let mut result = default.to_owned();
-    let mut rest = args.iter();
-    while let Some(arg) = rest.next() {
-        let Some(text) = arg.to_str() else {
-            continue;
-        };
-        if let Some(value) = codegen_attached(text, &joined) {
-            value.clone_into(&mut result);
-        } else if matches!(text, "-C" | "--codegen")
-            && let Some(value) = rest.next().and_then(|value| value.to_str())
-            && let Some(value) = value.strip_prefix(&joined)
-        {
-            value.clone_into(&mut result);
-        }
-    }
-    result
-}
-
 pub(super) fn profile_facts(args: &[OsString]) -> ProfileFacts {
-    let opt_level = codegen_value(args, "opt-level", "0");
-    let debuginfo = codegen_value(args, "debuginfo", "0");
+    let opt_level = codegen_value(args, "opt-level").unwrap_or("0").to_owned();
+    let debuginfo = codegen_value(args, "debuginfo").unwrap_or("0").to_owned();
     let test = test_harness(args);
     ProfileFacts::new(profile_name(), opt_level, debuginfo, test)
 }
