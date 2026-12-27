@@ -1,4 +1,4 @@
-use cranelift_codegen::ir::{Type, types};
+use cranelift_codegen::ir::{AtomicRmwOp, Type, types};
 use instance::constant::{Allocation, ConstScalar, ConstValue, RelocTarget};
 use instance::layout::{LayoutId, Repr, Scalar};
 use instance::mir::Operand;
@@ -41,7 +41,11 @@ pub(super) fn pointer_rmw_type_layouts(
     lowerer: &Lowerer<'_>,
     result_layout: LayoutId,
     amount_layout: LayoutId,
+    operation: AtomicRmwOp,
 ) -> Lowered<(Type, LayoutId, LayoutId, u64)> {
+    if !matches!(operation, AtomicRmwOp::Add | AtomicRmwOp::Sub) {
+        return Err(atomic());
+    }
     let pointer = lowerer.layout_of(result_layout)?;
     if !matches!(pointer.repr, Repr::Scalar(Scalar::Pointer)) {
         return Err(atomic());

@@ -233,10 +233,7 @@ fn integer_rmw_type_layouts(
         .layouts
         .compatible(*result_layout, *amount_layout)
     {
-        if !matches!(operation, AtomicRmwOp::Add | AtomicRmwOp::Sub) {
-            return Err(atomic());
-        }
-        return pointer_rmw_type_layouts(lowerer, *result_layout, *amount_layout);
+        return pointer_rmw_type_layouts(lowerer, *result_layout, *amount_layout, operation);
     }
     let layout = lowerer.layout_of(*result_layout)?;
     let Repr::Scalar(
