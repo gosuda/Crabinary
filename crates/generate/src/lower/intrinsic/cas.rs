@@ -4,7 +4,7 @@ use instance::layout::{Fields, LayoutId, LayoutTable, Repr, Scalar};
 use instance::mir::{BlockId, Operand, Place};
 
 use super::super::{Lowered, Lowerer, memory, scalar_value_type};
-use super::{atomic, exact_seqcst_cas, scalar_pointer_operand};
+use super::{atomic, exact_seqcst_cas};
 
 pub(super) fn atomic_exchange(
     lowerer: &mut Lowerer<'_>,
@@ -109,6 +109,20 @@ fn cas_destination_compatible(
     first == scalar && boolean && cas_pair_fields_compatible(lowerer, type_layout, scalar, layout)
 }
 
+fn cas_address_compatible(
+    lowerer: &Lowerer<'_>,
+    operand: &Operand,
+    type_layout: LayoutId,
+) -> Lowered<bool> {
+    let layout = lowerer.layout_of(lowerer.operand_layout(operand)?)?;
+    if !matches!(layout.repr, Repr::Scalar(Scalar::Pointer)) {
+        return Ok(false);
+    }
+    Ok(layout
+        .pointee
+        .is_some_and(|pointee| lowerer.body.layouts.compatible(pointee, type_layout)))
+}
+
 fn cas_shapes_compatible(
     lowerer: &Lowerer<'_>,
     type_layout: LayoutId,
@@ -116,7 +130,10 @@ fn cas_shapes_compatible(
     args: &[Operand],
     destination: &Place,
 ) -> Lowered<bool> {
-    if !scalar_pointer_operand(lowerer, &args[0])? {
+    if !destination.projection.is_empty() {
+        return Ok(false);
+    }
+    if !cas_address_compatible(lowerer, &args[0], type_layout)? {
         return Ok(false);
     }
     let values = cas_values_compatible(lowerer, type_layout, args)?;
