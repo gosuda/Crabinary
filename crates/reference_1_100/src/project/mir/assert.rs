@@ -2,7 +2,8 @@
 
 use rustc_attr_ir::LangItem;
 use rustc_middle::mir::{
-    AssertKind, AssertMessage, Body as MirBody, TerminatorKind as MirTerminatorKind,
+    AssertKind, AssertMessage, Body as MirBody, InlineAsmMacro, InlineAsmOperand,
+    TerminatorKind as MirTerminatorKind,
 };
 use rustc_middle::ty;
 
@@ -15,6 +16,19 @@ use super::super::error::ProjectError;
 use super::{AssertTerm, BlockContext, block_id};
 
 impl<'tcx> Projection<'tcx> {
+    pub(super) fn record_assembly(
+        &mut self,
+        body: &MirBody<'tcx>,
+        reachable: impl Iterator<Item = rustc_middle::mir::BasicBlock>,
+    ) {
+        let assembly = reachable
+            .filter_map(|index| body.basic_blocks[index].terminator.as_ref())
+            .map(|terminator| &terminator.kind)
+            .filter(|kind| matches!(kind, MirTerminatorKind::InlineAsm { .. }));
+        self.required
+            .extend(assembly.map(|kind| ProjectError::unsupported_terminator(kind).capability()));
+    }
+
     pub(super) fn assert_terminator(
         &mut self,
         tables: &mut super::super::Tables,
@@ -106,11 +120,90 @@ impl<'tcx> Projection<'tcx> {
                     false,
                 )))
             }
-            MirTerminatorKind::Yield { .. } => Err(ProjectError::Unsupported("coroutine-yield")),
-            MirTerminatorKind::CoroutineDrop => Err(ProjectError::Unsupported("coroutine-drop")),
-            MirTerminatorKind::TailCall { .. } => Err(ProjectError::Unsupported("tail-call")),
-            MirTerminatorKind::InlineAsm { .. } => Err(ProjectError::Unsupported("inline-asm")),
-            _ => Err(ProjectError::Unsupported("MIR terminator")),
+            _ => Err(ProjectError::unsupported_terminator(kind)),
+        }
+    }
+}
+
+impl ProjectError {
+    fn unsupported_terminator(kind: &MirTerminatorKind<'_>) -> Self {
+        Self::Unsupported(match kind {
+            MirTerminatorKind::Yield { .. } => "coroutine-yield",
+            MirTerminatorKind::CoroutineDrop => "coroutine-drop",
+            MirTerminatorKind::TailCall { .. } => "tail-call",
+            MirTerminatorKind::InlineAsm {
+                asm_macro,
+                operands,
+                targets,
+                ..
+            } => assembly_construct(*asm_macro, operands, targets.len()),
+            _ => "MIR terminator",
+        })
+    }
+}
+
+fn assembly_construct(
+    asm_macro: InlineAsmMacro,
+    operands: &[InlineAsmOperand<'_>],
+    target_count: usize,
+) -> &'static str {
+    if asm_macro == InlineAsmMacro::NakedAsm {
+        return "naked-asm";
+    }
+    if operands
+        .iter()
+        .any(|op| matches!(op, InlineAsmOperand::Label { .. }))
+    {
+        return "asm-label-operand";
+    }
+    if target_count > 1 {
+        return "asm-multiple-targets";
+    }
+    "inline-asm"
+}
+
+#[cfg(test)]
+mod tests {
+    use rustc_middle::mir::{
+        InlineAsmMacro, InlineAsmOperand, Local, Operand, Place,
+        TerminatorKind as MirTerminatorKind,
+    };
+
+    use super::{ProjectError, assembly_construct};
+
+    #[test]
+    fn unsupported_control_flow_cannot_take_an_ordinary_assembly_grant() {
+        check_control_flow();
+    }
+
+    fn check_control_flow() {
+        let tail = MirTerminatorKind::TailCall {
+            func: Operand::Copy(Place::from(Local::from_u32(1))),
+            args: Box::new([]),
+            fn_span: rustc_span::DUMMY_SP,
+        };
+        assert_eq!(
+            ProjectError::unsupported_terminator(&tail)
+                .capability()
+                .name(),
+            "tail-calls",
+        );
+
+        let empty: &[InlineAsmOperand<'_>] = &[];
+        let label = [InlineAsmOperand::Label { target_index: 0 }];
+        let cases: [(InlineAsmMacro, &[InlineAsmOperand<'_>], usize, &str); 4] = [
+            (InlineAsmMacro::Asm, empty, 1, "inline-asm"),
+            (InlineAsmMacro::Asm, empty, 2, "unknown"),
+            (InlineAsmMacro::Asm, &label, 1, "unknown"),
+            (InlineAsmMacro::NakedAsm, empty, 0, "unknown"),
+        ];
+        for (asm_macro, operands, target_count, expected) in cases {
+            assert_eq!(
+                ProjectError::Unsupported(assembly_construct(asm_macro, operands, target_count,))
+                    .capability()
+                    .name(),
+                expected,
+            );
         }
     }
 }

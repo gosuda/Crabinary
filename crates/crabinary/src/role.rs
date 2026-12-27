@@ -12,6 +12,7 @@ mod staging;
 
 use std::ffi::{OsString, c_int};
 use std::io::Write as _;
+use std::os::unix::process::CommandExt as _;
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -100,12 +101,13 @@ fn reexec(args: &[OsString]) -> u8 {
     let Ok(exe) = std::env::current_exe() else {
         return 101;
     };
-    let status = Command::new(&exe)
+    let error = Command::new(&exe)
         .args(args)
         .env("GLIBC_TUNABLES", "glibc.rtld.optional_static_tls=65536")
         .env("CRABINARY_TLS_REEXEC", "1")
-        .status();
-    exit_code(&status)
+        .exec();
+    eprintln!("crab: EffectFailed: compiler role re-exec failed: {error}: check the executable");
+    101
 }
 
 fn exit_code(status: &std::io::Result<std::process::ExitStatus>) -> u8 {
@@ -145,7 +147,6 @@ fn decode_views(forced_lane: u8) -> Result<Vec<receipt::candidate::CandidateView
 fn install_state(decision: &lane::LaneDecision) {
     callbacks::install(RoleState {
         allowed: decision.allowed.clone(),
-        product_lane: decision.lane == 0,
         miss: None,
         error: None,
         sources: Vec::new(),

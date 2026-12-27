@@ -77,7 +77,6 @@ impl BlockContext<'_> {
 }
 
 impl<'tcx> Projection<'tcx> {
-    /// Converts one MIR body to B5 locals and blocks.
     pub(super) fn convert_code(
         &mut self,
         tables: &mut super::Tables,
@@ -106,7 +105,10 @@ impl<'tcx> Projection<'tcx> {
             rustc_middle::mir::traversal::mono_reachable_as_bitset(body, self.tcx, instance);
         for (index, block) in body.basic_blocks.iter_enumerated() {
             context.live = reachable.contains(index);
-            blocks.push(self.block(tables, body, block, &mut context)?);
+            let converted = self
+                .block(tables, body, block, &mut context)
+                .inspect_err(|_| self.record_assembly(body, reachable.iter()))?;
+            blocks.push(converted);
         }
         blocks.extend(context.pending_blocks);
         Ok((locals, arg_count, blocks))

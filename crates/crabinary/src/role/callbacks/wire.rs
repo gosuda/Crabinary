@@ -37,12 +37,24 @@ fn parse_sources(bytes: &[u8], at: &mut usize, count: usize) -> Option<Vec<Strin
     Some(sources)
 }
 
-pub(super) fn parse_miss(bytes: &[u8]) -> Option<(Capability, Vec<String>)> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Report {
+    Required,
+    Refused,
+}
+
+pub(super) fn parse_miss(bytes: &[u8]) -> Option<(Report, Capability, Vec<String>)> {
+    let (tag, bytes) = bytes.split_first()?;
+    let kind = match tag {
+        b'?' => Report::Required,
+        b'!' => Report::Refused,
+        _ => return None,
+    };
     let mut at = 0;
     let capability = take_text(bytes, &mut at)?.parse::<Capability>().ok()?;
     let count = usize::try_from(take_u32(bytes, &mut at)?).ok()?;
     let sources = parse_sources(bytes, &mut at, count)?;
-    Some((capability, sources))
+    (at == bytes.len()).then_some((kind, capability, sources))
 }
 
 fn parse_options(bytes: &[u8]) -> Option<Options> {

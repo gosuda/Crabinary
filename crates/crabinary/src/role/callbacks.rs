@@ -10,7 +10,6 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex, PoisonError};
 
-use instance::body::Body;
 use instance::record::RawInstance;
 use instance::verify::verify;
 use receipt::capability::Capability;
@@ -22,8 +21,6 @@ use super::loader::{Reply, request_bytes, set_reply};
 /// The mutable state of one compiler-role process.
 pub(crate) struct RoleState {
     pub(crate) allowed: BTreeSet<Capability>,
-    /// Whether the adapter lowers this attempt with the product backend.
-    pub(crate) product_lane: bool,
     pub(crate) miss: Option<Capability>,
     pub(crate) error: Option<String>,
     pub(crate) sources: Vec<(PathBuf, Digest)>,
@@ -167,7 +164,7 @@ fn set_error_name(message: String, name: &'static str) {
     }
 }
 
-fn set_miss(capability: Capability, body: &Body) {
+fn set_miss(capability: Capability) {
     let mut guard = lock();
     let Some(state_value) = guard.as_mut() else {
         return;
@@ -175,12 +172,7 @@ fn set_miss(capability: Capability, body: &Body) {
     if state_value.crash.is_some() {
         return;
     }
-    state_value.miss = Some(capability);
-    state_value.sources = sources_of(body);
-}
-
-fn sources_of(body: &Body) -> Vec<(PathBuf, Digest)> {
-    sources_of_files(&body.files)
+    state_value.miss.get_or_insert(capability);
 }
 
 fn sources_of_files(files: &[String]) -> Vec<(PathBuf, Digest)> {
@@ -229,7 +221,7 @@ fn missing_capability(required: &[Capability]) -> Option<Capability> {
 
 fn verify_request(bytes: &[u8]) -> Result<(), String> {
     let raw = RawInstance::decode(bytes).map_err(|error| error.to_string())?;
-    let pin = raw.pin;
+    let pin = super::pin_value().ok_or_else(|| "compiler pin unavailable".to_owned())?;
     verify(raw, &pin)
         .map(|_| ())
         .map_err(|error| error.to_string())
@@ -242,14 +234,16 @@ fn generate_request(bytes: &[u8]) -> Result<Vec<u8>, i32> {
         set_error_name(error.to_string(), "EffectFailed");
         2
     })?;
-    let pin = raw.pin;
-    let raw_body = raw.body.clone();
+    let Some(pin) = super::pin_value() else {
+        set_error_name("compiler pin unavailable".to_owned(), "VerifyFailed");
+        return Err(2);
+    };
     let (body, abis) = verify(raw, &pin).map_err(|error| {
         set_error_name(error.to_string(), "VerifyFailed");
         2
     })?;
     if let Some(capability) = missing_capability(&request.required) {
-        set_miss(capability, &raw_body);
+        set_miss(capability);
         return Err(1);
     }
     match generate::generate(body, abis, request.options) {
@@ -258,7 +252,7 @@ fn generate_request(bytes: &[u8]) -> Result<Vec<u8>, i32> {
             2
         }),
         Err(capability) => {
-            set_miss(capability, &raw_body);
+            set_miss(capability);
             Err(1)
         }
     }
@@ -357,14 +351,14 @@ pub(crate) extern "C" fn report_miss_callback(
         let Some(bytes) = request_bytes(request, request_len) else {
             return 2;
         };
-        let Some((capability, sources)) = parse_miss(bytes) else {
+        let Some((kind, capability, sources)) = parse_miss(bytes) else {
             return 2;
         };
         let mut guard = lock();
         let Some(state_value) = guard.as_mut() else {
             return 2;
         };
-        let recorded = miss::record_report(state_value, capability, &sources);
+        let recorded = miss::record_report(state_value, kind, capability, &sources);
         drop(guard);
         if !recorded {
             return 1;

@@ -7,9 +7,11 @@ pub mod layout;
 pub mod mir;
 mod params;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+use rustc_attr_ir::LangItem;
 use rustc_hir::def_id::DefId;
+use rustc_middle::middle::codegen_fn_attrs::TargetFeatureKind;
 use rustc_middle::mono::{MonoItem, MonoItemData, Visibility as RefVisibility};
 use rustc_middle::ty::{self, TyCtxt, TypingEnv};
 use rustc_target::spec::RelocModel;
@@ -19,8 +21,11 @@ use instance::body::{
     Body, BodyKind, Code, Linkage, StaticData, Symbol, TargetDescriptor, Visibility,
 };
 use instance::constant::{Allocation, Constant};
-use instance::layout::Layout;
+use instance::layout::{Layout, LayoutTable};
 use instance::record::RawInstance;
+use receipt::capability::{
+    Capability, capability_for_generate_construct, generate_arch_capability,
+};
 use receipt::keys::Pin;
 
 pub use error::ProjectError;
@@ -41,6 +46,7 @@ pub(super) struct Projection<'tcx> {
     pub tcx: TyCtxt<'tcx>,
     pub pin: Pin,
     pub layout_cache: HashMap<rustc_middle::ty::Ty<'tcx>, instance::layout::LayoutId>,
+    required: BTreeSet<Capability>,
 }
 
 fn linkage_of(linkage: rustc_attr_ir::Linkage) -> Result<Linkage, ProjectError> {
@@ -67,12 +73,35 @@ fn visibility_of(visibility: RefVisibility) -> Visibility {
     }
 }
 
+fn core_arch_item(tcx: TyCtxt<'_>, mut item: DefId) -> bool {
+    if tcx
+        .lang_items()
+        .get(LangItem::Sized)
+        .is_none_or(|id| id.krate != item.krate)
+    {
+        return false;
+    }
+    while let Some(parent) = tcx.opt_parent(item) {
+        if tcx
+            .opt_item_name(parent)
+            .is_some_and(|name| name.as_str() == "core_arch")
+        {
+            return tcx
+                .opt_item_name(item)
+                .is_some_and(|name| matches!(name.as_str(), "x86" | "x86_64"));
+        }
+        item = parent;
+    }
+    false
+}
+
 impl<'tcx> Projection<'tcx> {
     fn new(tcx: TyCtxt<'tcx>, pin: Pin) -> Projection<'tcx> {
         Projection {
             tcx,
             pin,
             layout_cache: HashMap::new(),
+            required: BTreeSet::new(),
         }
     }
 
@@ -136,6 +165,40 @@ impl<'tcx> Projection<'tcx> {
         })
     }
 
+    fn record_requirements(
+        &mut self,
+        instance: ty::Instance<'tcx>,
+        mir: &rustc_middle::mir::Body<'tcx>,
+    ) {
+        let inlined = mir
+            .source_scopes
+            .iter()
+            .filter_map(|scope| scope.inlined.map(|(callee, _)| callee));
+        let mut coroutine = mir.coroutine.is_some();
+        for function in std::iter::once(instance).chain(inlined) {
+            coroutine = coroutine || self.tcx.is_coroutine(function.def_id());
+            self.record_arch_features(function);
+        }
+        if coroutine {
+            self.required
+                .insert(capability_for_generate_construct("coroutine"));
+        }
+    }
+
+    fn record_arch_features(&mut self, instance: ty::Instance<'tcx>) {
+        let attrs = self.tcx.codegen_instance_attrs(instance.def);
+        if attrs.target_features.is_empty() || !core_arch_item(self.tcx, instance.def_id()) {
+            return;
+        }
+        self.required.extend(
+            attrs
+                .target_features
+                .iter()
+                .filter(|feature| feature.kind != TargetFeatureKind::Implied)
+                .map(|feature| generate_arch_capability(feature.name.as_str())),
+        );
+    }
+
     fn project_fn(
         &mut self,
         tables: &mut Tables,
@@ -157,6 +220,7 @@ impl<'tcx> Projection<'tcx> {
             .map_err(|error| ProjectError::Reference(format!("function ABI: {error:?}")))?;
         let abi_id = self.abi_id(&mut tables.layouts, &mut tables.abis, abi)?;
         let mir = self.tcx.instance_mir(instance.def);
+        self.record_requirements(instance, mir);
         let mut body = instance.instantiate_mir_and_normalize_erasing_regions(
             self.tcx,
             typing_env,
@@ -211,12 +275,31 @@ impl<'tcx> Projection<'tcx> {
     }
 }
 
-/// Projects every monomorphic item of one crate to B5.
-///
-/// # Errors
-///
-/// A reference query failed or a construct has no B5 projection.
-pub fn project_crate(tcx: TyCtxt<'_>, pin: Pin) -> Result<Vec<RawInstance>, ProjectError> {
+pub(super) struct ProjectedUnit {
+    pub instances: Vec<RawInstance>,
+    pub required: BTreeSet<Capability>,
+    pub refusal: Option<Capability>,
+}
+
+impl ProjectedUnit {
+    /// Keep every requirement for reference replay and the first refusal for product lowering.
+    pub(super) fn refuse(&mut self, capability: Capability) {
+        self.refusal.get_or_insert_with(|| capability.clone());
+        self.required.insert(capability);
+    }
+
+    fn reject_item(&mut self, capability: Capability, tables: Tables) {
+        self.refuse(capability);
+        crate::detect::abi_capabilities(
+            &LayoutTable(tables.layouts),
+            &tables.abis,
+            &mut self.required,
+        );
+    }
+}
+
+/// Projects independent items even when another item has no B5 representation.
+pub(super) fn project_crate(tcx: TyCtxt<'_>, pin: Pin) -> ProjectedUnit {
     let mut projection = Projection::new(tcx, pin);
     let partitions = tcx.collect_and_partition_mono_items(());
     let mut items = BTreeMap::new();
@@ -226,11 +309,19 @@ pub fn project_crate(tcx: TyCtxt<'_>, pin: Pin) -> Result<Vec<RawInstance>, Proj
             items.entry(name).or_insert((*item, *data));
         }
     }
-    let mut instances = Vec::with_capacity(items.len());
+    let mut unit = ProjectedUnit {
+        instances: Vec::with_capacity(items.len()),
+        required: BTreeSet::new(),
+        refusal: None,
+    };
     for (item, data) in items.into_values() {
         projection.layout_cache.clear();
         let mut tables = Tables::default();
-        instances.push(projection.project_item(&mut tables, item, data)?);
+        match projection.project_item(&mut tables, item, data) {
+            Ok(instance) => unit.instances.push(instance),
+            Err(error) => unit.reject_item(error.capability(), tables),
+        }
     }
-    Ok(instances)
+    unit.required.append(&mut projection.required);
+    unit
 }

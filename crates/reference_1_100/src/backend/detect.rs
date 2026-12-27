@@ -1,21 +1,23 @@
-//! Capability detection for a forced `ReferenceCode` role
+//! Whole-unit capability detection for both forced reference and product generation
 //! (D20, D51). The reference backend stays selected; before it generates,
 //! the adapter asks the role about each capability the unit requires.
 //!
-//! A projection failure stops detection with the named capability of the
-//! failing construct, or `generate.unknown` when no named capability
-//! covers it (D45). A unit that needs no code generation requires no
-//! `generate.*` capability (D22).
+//! A projection failure contributes its capability to reference detection
+//! but prevents product lowering of the entire unit (D45). Metadata-only
+//! units require no generation capabilities (D22).
 
-use std::collections::BTreeSet;
-
+use instance::abi::AbiRecords;
+use instance::record::InstanceBody;
 use instance::verify::verify;
 use receipt::capability::{Capability, capability_for_generate_construct};
+use receipt::digest::Digest;
+use receipt::keys::Pin;
 use rustc_middle::ty::TyCtxt;
+use rustc_span::fatal_error::FatalError;
 
-use super::module::miss_request;
-use super::{crate_instances, pin_from_sysroot, session_options, source_files};
-use crate::detect::required_capabilities;
+use super::module::{Report, miss_request, raise_miss};
+use super::{crate_instances, session_options, source_files};
+use crate::detect::{SessionOptions, unit_capabilities};
 use crate::entry::{CallbackFns, invoke_callback};
 
 /// Whether this process is a forced `ReferenceCode` role, with its candidate
@@ -29,37 +31,52 @@ pub(super) fn forced_reference() -> bool {
         && descriptor.is_none_or(|value| value == "0")
 }
 
-/// What the role answered about one capability. A callback returns 0 for
-/// success, 1 for a typed refusal and 2 for an error (D24).
-enum Answer {
-    /// The callback returned 1: the capability is permitted and the role
-    /// recorded no miss.
-    Permitted,
-    /// The callback returned 0: the role recorded the capability as a miss.
-    Missing,
-    /// The callback returned 2, or its reply was unusable.
-    Invalid,
+pub(super) struct VerifiedUnit {
+    pub pin: Pin,
+    pub instances: Vec<(InstanceBody, AbiRecords)>,
+    pub required: Vec<Capability>,
 }
 
-/// Asks the role about one required capability.
-fn ask(fns: CallbackFns, capability: &Capability, sources: &[String]) -> Answer {
-    let text = String::from(capability.clone());
-    let request = miss_request(&text, sources);
-    match invoke_callback(fns.report_miss, &request) {
-        Ok(_) => Answer::Missing,
-        Err(1) => Answer::Permitted,
-        Err(_) => Answer::Invalid,
+fn verified_unit(
+    tcx: TyCtxt<'_>,
+    options: &SessionOptions,
+) -> Result<VerifiedUnit, (Capability, Vec<Capability>)> {
+    let version = include_bytes!(concat!(env!("OUT_DIR"), "/rustc-vV"));
+    let pin = Pin::new(Digest::of(version));
+    let mut unit = crate_instances(tcx, pin);
+    let mut instances = Vec::with_capacity(unit.instances.len());
+    for raw in std::mem::take(&mut unit.instances) {
+        match verify(raw, &pin) {
+            Ok(pair) => instances.push(pair),
+            Err(_) => unit.refuse(capability_for_generate_construct("unknown")),
+        }
     }
+    let required = unit_capabilities(options, &instances, unit.required);
+    if let Some(refusal) = unit.refusal {
+        return Err((refusal, required));
+    }
+    Ok(VerifiedUnit {
+        pin,
+        instances,
+        required,
+    })
 }
 
-/// Reports one capability the role did not permit and stops the replay.
-/// A permitted capability ends nothing: the reference backend generates
-/// the construct itself.
-fn stop_for(fns: CallbackFns, capability: &Capability, sources: &[String]) -> bool {
-    match ask(fns, capability, sources) {
-        Answer::Permitted => false,
-        Answer::Missing | Answer::Invalid => true,
+pub(super) fn product(tcx: TyCtxt<'_>, options: &SessionOptions, fns: CallbackFns) -> VerifiedUnit {
+    let (refusal, required) = match verified_unit(tcx, options) {
+        Ok(unit) => return unit,
+        Err(rejected) => rejected,
+    };
+    if stop_for_requirements(tcx, fns, required) {
+        FatalError.raise();
     }
+    raise_miss(tcx, fns, &String::from(refusal))
+}
+
+/// The role returns 1 only for a permitted requirement. A miss or error stops this unit.
+fn stop_for(fns: CallbackFns, capability: Capability, sources: &[String]) -> bool {
+    let request = miss_request(Report::Required, &String::from(capability), sources);
+    !matches!(invoke_callback(fns.report_miss, &request), Err(1))
 }
 
 /// Detects the capabilities `tcx` requires. Returns `true` when the role
@@ -70,26 +87,18 @@ pub(super) fn reference(tcx: TyCtxt<'_>, args: &[String], fns: CallbackFns) -> b
     if !options.needs_codegen {
         return false;
     }
-    let pin = pin_from_sysroot(tcx.sess.early_sess.opts.sysroot.path());
+    let required =
+        verified_unit(tcx, &options).map_or_else(|(_, required)| required, |unit| unit.required);
+    stop_for_requirements(tcx, fns, required)
+}
+
+pub(super) fn stop_for_requirements(
+    tcx: TyCtxt<'_>,
+    fns: CallbackFns,
+    required: Vec<Capability>,
+) -> bool {
     let sources = source_files(tcx);
-    let instances = match crate_instances(tcx, pin) {
-        Ok(instances) => instances,
-        Err(error) => {
-            return stop_for(fns, &error.capability(), &sources);
-        }
-    };
-    let mut required = BTreeSet::new();
-    for raw in instances {
-        let Ok((body, abis)) = verify(raw, &pin) else {
-            return stop_for(fns, &capability_for_generate_construct("unknown"), &sources);
-        };
-        required.extend(required_capabilities(&options, &[(body, abis)]));
-    }
-    for capability in required {
-        match ask(fns, &capability, &sources) {
-            Answer::Permitted => {}
-            Answer::Missing | Answer::Invalid => return true,
-        }
-    }
-    false
+    required
+        .into_iter()
+        .any(|capability| stop_for(fns, capability, &sources))
 }

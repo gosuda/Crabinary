@@ -27,13 +27,10 @@ mod start;
 mod synth;
 
 use std::any::Any;
-use std::path::Path;
-use std::process::Command;
 
 use instance::body::{Linkage, Visibility};
 use instance::key::{OptLevel, Options};
-use instance::record::RawInstance;
-use receipt::digest::Digest;
+use receipt::capability::lto::codegen_value;
 use receipt::keys::Pin;
 use rustc_codegen_ssa::target_features::internal_target_features;
 use rustc_codegen_ssa::traits::CodegenBackend;
@@ -46,9 +43,9 @@ use rustc_session::{EarlySession, IncrCompSession, Session};
 use rustc_span::fatal_error::FatalError;
 
 use crate::entry::CallbackFns;
-use crate::project::{ProjectError, project_crate};
+use crate::project::{ProjectError, ProjectedUnit, project_crate};
 
-use self::module::{ProductContext, product_module, raise_miss};
+use self::module::product_modules;
 use self::synth::Template;
 
 /// The generation lane selected before analysis (D24).
@@ -90,31 +87,9 @@ pub fn reference_backend(sess: &EarlySession) -> Box<dyn CodegenBackend> {
     )
 }
 
-fn codegen_value(args: &[String], key: &str) -> Option<String> {
-    let joined = format!("{key}=");
-    let mut rest = args.iter();
-    while let Some(arg) = rest.next() {
-        if let Some(value) = arg.strip_prefix("-C").and_then(|v| v.strip_prefix(&joined)) {
-            return Some(value.to_owned());
-        }
-        if let Some(value) = arg
-            .strip_prefix("--codegen")
-            .and_then(|v| v.strip_prefix(&joined))
-        {
-            return Some(value.to_owned());
-        }
-        if matches!(arg.as_str(), "-C" | "--codegen")
-            && let Some(value) = rest.next().and_then(|v| v.strip_prefix(&joined))
-        {
-            return Some(value.to_owned());
-        }
-    }
-    None
-}
-
 pub(super) fn session_options(args: Vec<String>) -> crate::detect::SessionOptions {
     let mut options = crate::detect::SessionOptions::from_args(args);
-    options.panic_unwind = codegen_value(&options.args, "panic").as_deref() != Some("abort");
+    options.panic_unwind = codegen_value(&options.args, "panic") != Some("abort");
     options.debug_vars = false;
     options
 }
@@ -125,24 +100,14 @@ fn generation_options(args: &[String]) -> Options {
     } else {
         OptLevel::Speed
     };
-    let debug_lines = codegen_value(args, "debuginfo")
-        .is_some_and(|value| !matches!(value.as_str(), "0" | "none"));
+    let debug_lines =
+        codegen_value(args, "debuginfo").is_some_and(|value| !matches!(value, "0" | "none"));
     Options {
         debug_lines,
         enable_verifier: true,
         opt_level,
         regalloc_checker: true,
     }
-}
-
-pub(super) fn pin_from_sysroot(sysroot: &Path) -> Pin {
-    let output = Command::new(sysroot.join("bin/rustc"))
-        .arg("-vV")
-        .output()
-        .ok()
-        .filter(|output| output.status.success())
-        .map_or_default(|output| output.stdout);
-    Pin::new(Digest::of(&output))
 }
 
 fn product_target_config(sess: &EarlySession) -> TargetConfig {
@@ -162,55 +127,65 @@ fn product_target_config(sess: &EarlySession) -> TargetConfig {
     }
 }
 
+fn source_path(name: &rustc_span::FileName) -> String {
+    name.prefer_remapped_unconditionally()
+        .to_string_lossy()
+        .into_owned()
+}
+
 pub(super) fn source_files(tcx: TyCtxt<'_>) -> Vec<String> {
     tcx.sess
         .source_map()
         .files()
         .iter()
-        .map(|file| {
-            file.name
-                .prefer_remapped_unconditionally()
-                .to_string_lossy()
-                .into_owned()
-        })
+        .map(|file| source_path(&file.name))
         .collect()
 }
 
 /// Every instance of the crate: the projected items plus the functions the
 /// reference backend synthesizes. Each instance is its own object, so a
 /// symbol local to a codegen unit must be visible to the other objects.
-pub(super) fn crate_instances(tcx: TyCtxt<'_>, pin: Pin) -> Result<Vec<RawInstance>, ProjectError> {
-    let mut instances = project_crate(tcx, pin)?;
-    for raw in &mut instances {
+pub(super) fn crate_instances(tcx: TyCtxt<'_>, pin: Pin) -> ProjectedUnit {
+    let mut unit = project_crate(tcx, pin);
+    if let Err(error) = synthesize(tcx, pin, &mut unit) {
+        unit.refuse(error.capability());
+    }
+    unit
+}
+
+fn synthesize(tcx: TyCtxt<'_>, pin: Pin, unit: &mut ProjectedUnit) -> Result<(), ProjectError> {
+    for raw in &mut unit.instances {
         if raw.body.linkage == Linkage::Internal {
             raw.body.linkage = Linkage::External;
             raw.body.visibility = Visibility::Hidden;
         }
     }
-    let Some(first) = instances.first() else {
-        return Ok(instances);
+    let Some(first) = unit.instances.first() else {
+        return Ok(());
     };
     let template = Template {
         pin,
         target: first.body.target.clone(),
-        file: source_files(tcx)
-            .into_iter()
-            .next()
+        file: tcx
+            .sess
+            .source_map()
+            .files()
+            .first()
+            .map(|file| source_path(&file.name))
             .ok_or(ProjectError::Unsupported("synthesized instance"))?,
     };
-    instances.extend(
+    unit.instances.extend(
         shim::instances(tcx, &template).ok_or(ProjectError::Unsupported("synthesized instance"))?,
     );
-    instances.extend(
+    unit.instances.extend(
         start::instances(tcx, &template)
             .ok_or(ProjectError::Unsupported("synthesized instance"))?,
     );
-    Ok(instances)
+    Ok(())
 }
 
 struct ProductBackend {
     fns: CallbackFns,
-    pin: Pin,
     options: crate::detect::SessionOptions,
     generated: Options,
     cpu: String,
@@ -228,7 +203,6 @@ impl ProductBackend {
             .unwrap_or_else(|| sess.target.cpu.to_string());
         ProductBackend {
             fns,
-            pin: pin_from_sysroot(sess.opts.sysroot.path()),
             options,
             generated,
             cpu,
@@ -250,25 +224,8 @@ impl CodegenBackend for ProductBackend {
     }
 
     fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {
-        let instances = match crate_instances(tcx, self.pin) {
-            Ok(instances) => instances,
-            Err(error) => {
-                let sources = source_files(tcx);
-                raise_miss(self.fns, &String::from(error.capability()), &sources);
-            }
-        };
-        let context = ProductContext {
-            fns: self.fns,
-            pin: self.pin,
-            options: self.options.clone(),
-            generated: self.generated,
-            tcx,
-        };
-        let modules = instances
-            .into_iter()
-            .enumerate()
-            .map(|(index, raw)| product_module(&context, raw, index))
-            .collect();
+        let unit = detect::product(tcx, &self.options, self.fns);
+        let modules = product_modules(tcx, self.fns, self.generated, unit);
         Box::new(CompiledModules {
             modules,
             allocator_module: None,

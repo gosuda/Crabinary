@@ -1,18 +1,28 @@
-//! Code generation of one instance through the role callbacks.
+//! Code generation through the role callbacks after unit-wide detection.
 
+use super::detect::VerifiedUnit;
 use super::rustc_codegen_ssa::{CompiledModule, ModuleKind};
 use super::rustc_session::config::OutputType;
+use super::source_files;
 use instance::key::{OptLevel, Options};
-use instance::record::RawInstance;
-use instance::verify::verify;
-use receipt::keys::Pin;
+use instance::record::encode;
+use receipt::capability::Capability;
 use rustc_middle::ty::TyCtxt;
 use rustc_span::fatal_error::FatalError;
 
 use crate::entry::{CallbackFns, invoke_callback};
 
-pub(super) fn miss_request(capability: &str, sources: &[String]) -> Vec<u8> {
-    let mut request = Vec::new();
+#[derive(Clone, Copy)]
+pub(super) enum Report {
+    Required,
+    Refused,
+}
+
+pub(super) fn miss_request(kind: Report, capability: &str, sources: &[String]) -> Vec<u8> {
+    let mut request = vec![match kind {
+        Report::Required => b'?',
+        Report::Refused => b'!',
+    }];
     push_text(&mut request, capability);
     request.extend_from_slice(
         &u32::try_from(sources.len())
@@ -25,8 +35,8 @@ pub(super) fn miss_request(capability: &str, sources: &[String]) -> Vec<u8> {
     request
 }
 
-pub(super) fn raise_miss(fns: CallbackFns, capability: &str, sources: &[String]) -> ! {
-    let request = miss_request(capability, sources);
+pub(super) fn raise_miss(tcx: TyCtxt<'_>, fns: CallbackFns, capability: &str) -> ! {
+    let request = miss_request(Report::Refused, capability, &source_files(tcx));
     let _ = invoke_callback(fns.report_miss, &request);
     FatalError.raise()
 }
@@ -36,11 +46,7 @@ fn push_text(request: &mut Vec<u8>, text: &str) {
     request.extend_from_slice(text.as_bytes());
 }
 
-fn encode_generate_request(
-    required: &[receipt::capability::Capability],
-    options: Options,
-    raw: &[u8],
-) -> Vec<u8> {
+fn generate_header(required: Vec<Capability>, options: Options) -> Vec<u8> {
     let mut request = vec![
         match options.opt_level {
             OptLevel::None => 0,
@@ -56,50 +62,53 @@ fn encode_generate_request(
             .to_le_bytes(),
     );
     for capability in required {
-        push_text(&mut request, &String::from(capability.clone()));
+        push_text(&mut request, &String::from(capability));
     }
-    request.extend_from_slice(raw);
     request
 }
 
-pub(super) struct ProductContext<'tcx> {
-    pub fns: CallbackFns,
-    pub pin: Pin,
-    pub options: crate::detect::SessionOptions,
-    pub generated: Options,
-    pub tcx: TyCtxt<'tcx>,
+pub(super) fn product_modules(
+    tcx: TyCtxt<'_>,
+    fns: CallbackFns,
+    options: Options,
+    unit: VerifiedUnit,
+) -> Vec<CompiledModule> {
+    if unit.instances.is_empty() {
+        if super::detect::stop_for_requirements(tcx, fns, unit.required) {
+            FatalError.raise();
+        }
+        return Vec::new();
+    }
+    let mut request = generate_header(unit.required, options);
+    let header_len = request.len();
+    let mut modules = Vec::with_capacity(unit.instances.len());
+    for (index, (body, abis)) in unit.instances.into_iter().enumerate() {
+        let bytes = encode(&body, &abis, unit.pin);
+        if invoke_callback(fns.verify, &bytes).is_err() {
+            raise_miss(tcx, fns, "generate.unknown");
+        }
+        request.truncate(header_len);
+        request.extend_from_slice(&bytes);
+        let Ok(object) = invoke_callback(fns.generate, &request) else {
+            raise_miss(tcx, fns, "generate.unknown");
+        };
+        modules.push(write_object(tcx, fns, index, &object));
+    }
+    modules
 }
 
-pub(super) fn product_module(
-    context: &ProductContext<'_>,
-    raw: RawInstance,
-    index: usize,
-) -> CompiledModule {
-    let sources = raw.body.files.clone();
-    let bytes = raw.encode();
-    if invoke_callback(context.fns.verify, &bytes).is_err() {
-        raise_miss(context.fns, "generate.unknown", &sources);
-    }
-    let Ok((body, abis)) = verify(raw, &context.pin) else {
-        raise_miss(context.fns, "generate.unknown", &sources);
-    };
-    let required = crate::detect::required_capabilities(&context.options, &[(body, abis)]);
-    let request = encode_generate_request(&required, context.generated, &bytes);
-    let Ok(object) = invoke_callback(context.fns.generate, &request) else {
-        raise_miss(context.fns, "generate.unknown", &sources);
-    };
+fn write_object(tcx: TyCtxt<'_>, fns: CallbackFns, index: usize, object: &[u8]) -> CompiledModule {
     let name = format!("crabinary{index}");
-    let path = context
-        .tcx
+    let path = tcx
         .output_filenames(())
         .temp_path_for_cgu(OutputType::Object, &name);
     if let Some(parent) = path.parent()
         && std::fs::create_dir_all(parent).is_err()
     {
-        raise_miss(context.fns, "generate.unknown", &sources);
+        raise_miss(tcx, fns, "generate.unknown");
     }
     if std::fs::write(&path, object).is_err() {
-        raise_miss(context.fns, "generate.unknown", &sources);
+        raise_miss(tcx, fns, "generate.unknown");
     }
     CompiledModule {
         name,

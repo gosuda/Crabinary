@@ -9,15 +9,17 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 
-use instance::abi::{AbiRecord, AbiRecords, ArgAbi, PassMode, Reg, RegKind};
+use instance::abi::{AbiRecord, AbiRecords};
 use instance::body::{Body, BodyKind, SymbolKind};
-use instance::layout::{Layout, LayoutTable, Repr, Scalar};
+use instance::layout::{LayoutTable, Repr, Scalar};
 use instance::mir::{Block, Rvalue, StatementKind};
 use instance::record::InstanceBody;
 use instance::terminator::{Callee, TerminatorKind, UnwindAction};
+use receipt::capability::lto::{codegen_value, coverage_enabled};
 use receipt::capability::{
-    Capability, CapabilityMiss, LtoRequested, capability_for_generate_construct,
-    generate_arch_capability, generate_debug_vars_capability, lto_requested, lto_required,
+    Capability, CapabilityMiss, GENERATE_ARCH_FEATURES, LtoRequested,
+    capability_for_generate_construct, generate_arch_capability, generate_debug_vars_capability,
+    lto_requested, lto_required,
 };
 use receipt::digest::Digest;
 use receipt::keys::UnitKey;
@@ -103,42 +105,13 @@ fn emit_needs_codegen(value: &str) -> bool {
 /// The `-C opt-level` value of the finalized arguments, or `0` when absent.
 #[must_use]
 pub fn opt_level_of(args: &[String]) -> &str {
-    let mut rest = args.iter();
-    while let Some(arg) = rest.next() {
-        if let Some(value) = arg
-            .strip_prefix("-Copt-level=")
-            .or_else(|| arg.strip_prefix("--codegen-opt-level="))
-        {
-            return value;
-        }
-        if matches!(arg.as_str(), "-Copt-level" | "--codegen-opt-level")
-            && let Some(value) = rest.next()
-        {
-            return value;
-        }
-        if matches!(arg.as_str(), "-C" | "--codegen")
-            && let Some(value) = rest.next()
-            && let Some(level) = value.strip_prefix("opt-level=")
-        {
-            return level;
-        }
-    }
-    "0"
+    codegen_value(args, "opt-level").unwrap_or("0")
 }
 
-/// Whether the finalized arguments enable instrumented coverage.
+/// Whether the final instrument-coverage option enables coverage.
 #[must_use]
 pub fn instrument_coverage_of(args: &[String]) -> bool {
-    if args
-        .first()
-        .is_some_and(|arg| is_joined_instrument_coverage(arg))
-    {
-        return true;
-    }
-    args.windows(2).any(|pair| {
-        is_joined_instrument_coverage(&pair[1])
-            || (pair[0] == "-C" && pair[1].starts_with("instrument-coverage"))
-    })
+    coverage_enabled(args)
 }
 
 /// The LTO requested for the unit receipt (D45).
@@ -147,20 +120,20 @@ pub fn requested_lto(options: &SessionOptions) -> LtoRequested {
     lto_requested(&options.args)
 }
 
-/// Whether one argument is a joined instrument-coverage flag.
-fn is_joined_instrument_coverage(arg: &str) -> bool {
-    arg.starts_with("-Cinstrument-coverage") || arg.starts_with("--codegen-instrument-coverage")
-}
-
 /// The capability of one intrinsic call. `generate` rejects an intrinsic
 /// without a lowering as `generate.unknown`, never as a run-time trap (D45).
 #[must_use]
 pub fn intrinsic_capability(name: &str) -> Capability {
     if let Some(rest) = name.strip_prefix("llvm.x86.") {
-        return match rest.split('.').next() {
-            Some(feature) => generate_arch_capability(feature),
-            None => capability_for_generate_construct("unknown"),
-        };
+        let feature = GENERATE_ARCH_FEATURES.iter().copied().find(|&feature| {
+            rest.strip_prefix(feature)
+                .and_then(|suffix| suffix.strip_prefix('.'))
+                .is_some_and(|op| op.split('.').all(|part| !part.is_empty()))
+        });
+        return feature.map_or_else(
+            || capability_for_generate_construct("unknown"),
+            generate_arch_capability,
+        );
     }
     if name.starts_with("atomic") {
         return capability_for_generate_construct("atomic");
@@ -171,23 +144,8 @@ pub fn intrinsic_capability(name: &str) -> Capability {
     capability_for_generate_construct("call")
 }
 
-/// Whether a scalar is a 128-bit integer.
 fn is_i128(scalar: Scalar) -> bool {
     matches!(scalar, Scalar::Int { bits: 128, .. })
-}
-
-/// Whether a scalar is a boolean, pointer, or integer scalar of a width
-/// the lowering produces (8, 16, 32, 64, or 128 bits).
-fn is_integer_scalar(scalar: Scalar) -> bool {
-    matches!(
-        scalar,
-        Scalar::Pointer
-            | Scalar::Bool
-            | Scalar::Int {
-                bits: 8 | 16 | 32 | 64 | 128,
-                ..
-            }
-    )
 }
 
 /// Whether a layout repr holds a 128-bit integer scalar.
@@ -199,55 +157,6 @@ fn repr_is_i128(repr: &Repr) -> bool {
     }
 }
 
-/// Whether a variadic record needs the `c-variadic-call` capability: some
-/// argument past the fixed arguments is not passed as an integer under its
-/// pass mode. A missing layout counts, because the lowering would refuse it.
-fn variadic_needs_capability(record: &AbiRecord, layouts: &LayoutTable) -> bool {
-    record
-        .args
-        .iter()
-        .skip(
-            usize::try_from(record.fixed_count)
-                .ok()
-                .unwrap_or(usize::MAX),
-        )
-        .any(|arg| match layouts.get(arg.layout) {
-            Some(layout) => !variadic_arg_is_integer(arg, layout),
-            None => true,
-        })
-}
-
-/// Whether a variadic argument is passed as an integer under its pass mode,
-/// for the layout it carries.
-fn variadic_arg_is_integer(arg: &ArgAbi, layout: &Layout) -> bool {
-    match &arg.mode {
-        PassMode::Ignore => true,
-        PassMode::Direct(_) => {
-            matches!(&layout.repr, Repr::Scalar(scalar) if is_integer_scalar(*scalar))
-        }
-        PassMode::Pair(..) => matches!(
-            &layout.repr,
-            Repr::ScalarPair(first, second)
-                if is_integer_scalar(*first) && is_integer_scalar(*second)
-        ),
-        PassMode::Cast { pad_i32, cast } => {
-            !*pad_i32
-                && cast.prefix.iter().all(cast_reg_is_integer)
-                && (cast.rest_size == 0 || cast_reg_is_integer(&cast.rest))
-        }
-        PassMode::Indirect {
-            stack_align,
-            unsized_meta,
-        } => !*unsized_meta && stack_align.is_none_or(|align| align <= 8),
-    }
-}
-
-/// Whether a cast register is an integer register of 1, 2, 4, or 8 bytes.
-fn cast_reg_is_integer(reg: &Reg) -> bool {
-    matches!((reg.kind, reg.size), (RegKind::Integer, 1 | 2 | 4 | 8))
-}
-
-/// Add the capability for a thread-local static, if the body has one.
 fn add_static_capability(body: &Body, required: &mut BTreeSet<Capability>) {
     if let BodyKind::Static(data) = body.kind
         && data.thread_local
@@ -261,7 +170,6 @@ fn add_static_capability(body: &Body, required: &mut BTreeSet<Capability>) {
     }
 }
 
-/// Add the `generate.unwind` capability.
 fn add_unwind_capability(required: &mut BTreeSet<Capability>) {
     required.insert(capability_for_generate_construct("unwind"));
 }
@@ -274,7 +182,6 @@ fn add_call_unwind_capability(unwind: UnwindAction, required: &mut BTreeSet<Capa
     }
 }
 
-/// Add the capability one statement requires, if any.
 fn statement_capability(kind: &StatementKind, required: &mut BTreeSet<Capability>) {
     if let StatementKind::Assign {
         value: Rvalue::ThreadLocalAddress(_),
@@ -285,7 +192,6 @@ fn statement_capability(kind: &StatementKind, required: &mut BTreeSet<Capability
     }
 }
 
-/// Add the capabilities one block requires.
 fn block_capabilities(block: &Block, required: &mut BTreeSet<Capability>) {
     for statement in &block.statements {
         statement_capability(&statement.kind, required);
@@ -317,10 +223,13 @@ fn body_capabilities(body: &Body, required: &mut BTreeSet<Capability>) {
     }
 }
 
-/// Add the capabilities the ABI records require.
-fn abi_capabilities(body: &Body, records: &[AbiRecord], required: &mut BTreeSet<Capability>) {
+pub(crate) fn abi_capabilities(
+    layouts: &LayoutTable,
+    records: &[AbiRecord],
+    required: &mut BTreeSet<Capability>,
+) {
     for record in records {
-        if record.variadic && variadic_needs_capability(record, &body.layouts) {
+        if record.variadic {
             required.insert(capability_for_generate_construct("c-variadic-call"));
         }
         if record.can_unwind {
@@ -331,7 +240,7 @@ fn abi_capabilities(body: &Body, records: &[AbiRecord], required: &mut BTreeSet<
         .iter()
         .flat_map(|record| record.args.iter().chain(std::iter::once(&record.ret)))
     {
-        if let Some(layout) = body.layouts.get(arg.layout)
+        if let Some(layout) = layouts.get(arg.layout)
             && repr_is_i128(&layout.repr)
         {
             required.insert(capability_for_generate_construct("abi-i128"));
@@ -346,7 +255,15 @@ pub fn required_capabilities(
     options: &SessionOptions,
     pairs: &[(InstanceBody, AbiRecords)],
 ) -> Vec<Capability> {
-    let mut required = BTreeSet::new();
+    unit_capabilities(options, pairs, BTreeSet::new())
+}
+
+/// Include requirements that are no longer visible in the projected B5 operations.
+pub(crate) fn unit_capabilities(
+    options: &SessionOptions,
+    pairs: &[(InstanceBody, AbiRecords)],
+    mut required: BTreeSet<Capability>,
+) -> Vec<Capability> {
     if !options.needs_codegen {
         return Vec::new();
     }
@@ -364,7 +281,7 @@ pub fn required_capabilities(
     }
     for (body, records) in pairs {
         body_capabilities(body.body(), &mut required);
-        abi_capabilities(body.body(), &records.0, &mut required);
+        abi_capabilities(&body.body().layouts, &records.0, &mut required);
     }
     required.into_iter().collect()
 }
@@ -388,4 +305,45 @@ pub fn check_grants(
         }
     }
     Ok(required)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn intrinsic_requires_complete_feature_and_operation() {
+        check_intrinsics();
+    }
+
+    fn check_intrinsics() {
+        for (name, expected) in [
+            ("llvm.x86.sse4.1.round.ps", "generate.arch-sse4.1"),
+            ("llvm.x86.sse4.10.round.ps", "generate.unknown"),
+            ("llvm.x86.sse4.1", "generate.unknown"),
+            ("llvm.x86.sse4.1..ps", "generate.unknown"),
+        ] {
+            let actual = super::intrinsic_capability(name);
+            assert_eq!(String::from(actual), expected, "{name}");
+        }
+    }
+
+    #[test]
+    fn only_final_coverage_setting_requires_generation_capability() {
+        check_coverage();
+    }
+
+    fn check_coverage() {
+        let required = |args: &str| {
+            let args = args.split_ascii_whitespace().map(String::from).collect();
+            let options = super::SessionOptions::from_args(args);
+            super::required_capabilities(&options, &[])
+        };
+        assert_eq!(
+            required("-Cinstrument-coverage -C instrument-coverage=false"),
+            []
+        );
+        let enabled = required("-C instrument-coverage=no --codegen=instrument-coverage=true");
+        assert_eq!(enabled.len(), 1);
+        assert_eq!(enabled[0].name(), "coverage");
+        assert_eq!(required("--emit=metadata -Cinstrument-coverage"), []);
+    }
 }
