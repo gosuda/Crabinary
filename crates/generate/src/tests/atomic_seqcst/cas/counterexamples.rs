@@ -13,6 +13,12 @@ pub(super) fn x86_counterexample(prefix: &str) -> Vec<u8> {
 
 pub(super) fn aarch64_counterexample(load: u32, store: u32, cset: u32) -> Vec<u8> {
     [
+        0xa9bf_7bfd,
+        0x9100_03fd,
+        0xf81f_0ffc,
+        0xa9bf_6ffa,
+        0xa9bf_67f8,
+        0xd100_43ff,
         0xaa00_03f9,
         0xaa01_03fa,
         0xaa02_03fc,
@@ -27,6 +33,12 @@ pub(super) fn aarch64_counterexample(load: u32, store: u32, cset: u32) -> Vec<u8
         0x3800_83e9,
         0xf840_03e0,
         0x3840_83e1,
+        0x9100_43ff,
+        0xa8c1_67f8,
+        0xa8c1_6ffa,
+        0xf841_07fc,
+        0xa8c1_7bfd,
+        0xd65f_03c0,
     ]
     .into_iter()
     .flat_map(u32::to_le_bytes)
@@ -35,7 +47,7 @@ pub(super) fn aarch64_counterexample(load: u32, store: u32, cset: u32) -> Vec<u8
 
 pub(super) fn aarch64_retry_skip_counterexample() -> Vec<u8> {
     let mut bytes = aarch64_counterexample(0xc85f_ff3b, 0xc818_ff3c, 0x9a9f_17e9);
-    bytes.splice(16..16, 0xd503_201f_u32.to_le_bytes());
+    bytes.splice(40..40, 0xd503_201f_u32.to_le_bytes());
     bytes
 }
 
@@ -47,13 +59,13 @@ pub(super) fn x86_result_clobber_counterexample() -> Vec<u8> {
 
 pub(super) fn aarch64_result_clobber_counterexample() -> Vec<u8> {
     let mut bytes = aarch64_counterexample(0xc85f_ff3b, 0xc818_ff3c, 0x9a9f_17e9);
-    bytes.splice(32..32, 0xaa1a_03fb_u32.to_le_bytes());
+    bytes.splice(56..56, 0xaa1a_03fb_u32.to_le_bytes());
     bytes
 }
 
 pub(super) fn aarch64_input_clobber_counterexample() -> Vec<u8> {
     let mut bytes = aarch64_counterexample(0xc85f_ff3b, 0xc818_ff3c, 0x9a9f_17e9);
-    bytes.splice(12..12, 0xaa1f_03f9_u32.to_le_bytes());
+    bytes.splice(36..36, 0xaa1f_03f9_u32.to_le_bytes());
     bytes
 }
 
@@ -69,6 +81,6 @@ pub(super) fn aarch64_entry_clobber_counterexample() -> Vec<u8> {
 
 pub(super) fn aarch64_return_clobber_counterexample() -> Vec<u8> {
     let mut bytes = aarch64_counterexample(0xc85f_ff3b, 0xc818_ff3c, 0x9a9f_17e9);
-    bytes.extend(0xaa1f_03e0_u32.to_le_bytes());
+    bytes.splice(80..80, 0xaa1f_03e0_u32.to_le_bytes());
     bytes
 }

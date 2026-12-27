@@ -121,9 +121,24 @@ fn assert_aarch64_cas_loop(text: &[u8], load_base: u32, store_base: u32, compare
     let mismatch_branch = word_position(0x5400_0061);
     let store = words.iter().position(|word| *word == exact_store);
     let retry = word_position(0xb5ff_ff98);
+    let prologue = [
+        0xa9bf_7bfd,
+        0x9100_03fd,
+        0xf81f_0ffc,
+        0xa9bf_6ffa,
+        0xa9bf_67f8,
+        0xd100_43ff,
+    ];
+    let entry_ordered = prologue
+        .iter()
+        .enumerate()
+        .all(|(index, expected)| words.get(index) == Some(expected));
     let inputs_ordered = match (address_move, expected_move, replacement_move, load) {
         (Some(address), Some(expected), Some(replacement), Some(load)) => {
-            expected == address + 1 && replacement == expected + 1 && load == replacement + 1
+            address == prologue.len()
+                && expected == address + 1
+                && replacement == expected + 1
+                && load == replacement + 1
         }
         _ => false,
     };
@@ -158,11 +173,18 @@ fn assert_aarch64_cas_loop(text: &[u8], load_base: u32, store_base: u32, compare
                 && ordered_word(output.bool_store, &mut cursor)
                 && ordered_word(output.first_load, &mut cursor)
                 && ordered_word(output.second_load, &mut cursor)
+                && ordered_word(0x9100_43ff, &mut cursor)
+                && ordered_word(0xa8c1_67f8, &mut cursor)
+                && ordered_word(0xa8c1_6ffa, &mut cursor)
+                && ordered_word(0xf841_07fc, &mut cursor)
+                && ordered_word(0xa8c1_7bfd, &mut cursor)
+                && ordered_word(0xd65f_03c0, &mut cursor)
+                && cursor == words.len()
         }
     });
     assert!(
-        inputs_ordered && loop_ordered && output_ordered,
-        "AArch64 {width}-bit strong SeqCst CAS does not pin operand dataflow, the ordered exclusive compare-exchange loop, equality materialization, or pair output bytes: {text:02x?}"
+        entry_ordered && inputs_ordered && loop_ordered && output_ordered,
+        "AArch64 {width}-bit strong SeqCst CAS does not pin entry, operand dataflow, the ordered exclusive compare-exchange loop, equality materialization, pair output bytes, or return bytes: {text:02x?}"
     );
 }
 
