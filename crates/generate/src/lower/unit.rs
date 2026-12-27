@@ -1,7 +1,7 @@
 //! The code record of one instance: its section, symbols and relocations.
 
 use cranelift_codegen::binemit::Reloc;
-use cranelift_codegen::ir::{ExternalName, Function};
+use cranelift_codegen::ir::{ExternalName, Function, LibCall};
 use cranelift_codegen::{CompiledCode, MachReloc, RelocTarget};
 use instance::body::{
     Body, Linkage, StaticData, Symbol, SymbolId, SymbolKind as BodySymbolKind, Visibility,
@@ -212,6 +212,9 @@ fn referenced_symbol_index(
     allocation_symbols: &mut Vec<(AllocId, usize)>,
     format: ObjectFormat,
 ) -> Lowered<(usize, Vec<RelocationRecord>)> {
+    if reloc.target == RelocTarget::ExternalName(ExternalName::LibCall(LibCall::Memcpy)) {
+        return symbol_index(symbols, "memcpy").map(|index| (index, Vec::new()));
+    }
     let RelocTarget::ExternalName(ExternalName::User(reference)) = &reloc.target else {
         return Err(unsupported());
     };

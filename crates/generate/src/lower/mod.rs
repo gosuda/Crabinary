@@ -118,13 +118,21 @@ pub(crate) fn generate(
     abis: AbiRecords,
     options: Options,
 ) -> Lowered<CodeRecord> {
-    let body = body.into_body();
-    let target = target_format::compilation_target(&body)?;
+    generate_body(&body.into_body(), abis, options)
+}
+
+/// Lowers an unboxed instance body to its code record.
+pub(crate) fn generate_body(
+    body: &Body,
+    abis: AbiRecords,
+    options: Options,
+) -> Lowered<CodeRecord> {
+    let target = target_format::compilation_target(body)?;
     match &body.kind {
-        BodyKind::Static(data) => unit::static_record(&body, *data, target.format),
+        BodyKind::Static(data) => unit::static_record(body, *data, target.format),
         BodyKind::Function(code) | BodyKind::Shim(code) => {
-            let isa = target_isa::build(&body, &target.triple, options)?;
-            compile(&body, code, abis, &*isa, &target, options.debug_lines)
+            let isa = target_isa::build(body, &target.triple, options)?;
+            compile(body, code, abis, &*isa, &target, options.debug_lines)
         }
     }
 }

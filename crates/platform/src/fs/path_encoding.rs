@@ -53,19 +53,15 @@ pub fn decode_path(bytes: &[u8]) -> Option<PathBuf> {
 pub fn decode_path(bytes: &[u8]) -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt as _;
 
-    if bytes.len() % 2 != 0 {
+    let (units, []) = bytes.as_chunks::<2>() else {
         return None;
-    }
-    let wide: Vec<u16> = bytes
-        .chunks_exact(2)
-        .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
-        .collect();
+    };
+    let wide: Vec<u16> = units.iter().copied().map(u16::from_le_bytes).collect();
     Some(PathBuf::from(std::ffi::OsString::from_wide(&wide)))
 }
 
 #[cfg(test)]
 mod tests {
-    #[cfg(unix)]
     use super::*;
 
     #[test]
@@ -85,12 +81,27 @@ mod tests {
     }
 
     #[test]
-    #[cfg(unix)]
+    #[cfg(windows)]
+    fn wide_paths_preserve_unpaired_surrogates_and_reject_partial_units() {
+        check_wide_path_units();
+    }
+
+    #[cfg(windows)]
+    fn check_wide_path_units() {
+        use std::os::windows::ffi::OsStringExt as _;
+
+        let path = PathBuf::from(std::ffi::OsString::from_wide(&[0x41, 0xd800]));
+        let bytes = [0x41, 0, 0, 0xd8];
+        assert_eq!(encode_path(&path), bytes);
+        assert_eq!(decode_path(&bytes), Some(path));
+        assert_eq!(decode_path(&bytes[..3]), None);
+    }
+
+    #[test]
     fn empty_path_bytes_round_trip() {
         check_empty_path_bytes_round_trip();
     }
 
-    #[cfg(unix)]
     fn check_empty_path_bytes_round_trip() {
         let path = PathBuf::new();
         let encoded = encode_path(&path);

@@ -1,18 +1,16 @@
 //! Compiler-role authority and no-store adapter loading through the built `crab` executable.
 
 use std::fs;
-use std::io::{self, Write as _};
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::io;
+use std::process::Command;
 
-const CONTROL_VARIABLES: [&str; 6] = [
-    "CRABINARY_FORCE_LANE",
-    "CRABINARY_CANDIDATE_FD",
-    "CRABINARY_REPORT_FD",
-    "CRABINARY_UNIT_KEY",
-    "CRABINARY_RESTART",
-    "CRABINARY_ADAPTER_COPY",
-];
+#[path = "compiler_role/support.rs"]
+mod compiler_role_support;
+
+use compiler_role_support::{
+    CONTROL_VARIABLES, check_damaged_adapter_copy_is_not_repaired, first_file, role_command,
+    role_command_with_panic, role_temp_dir, run_with_stdin,
+};
 
 const MISMATCHED_CANDIDATE: &str = concat!(
     "{\"capabilities\":[\"generate.core\"],",
@@ -44,71 +42,6 @@ const INLINE_ASM_REFERENCE_CANDIDATE: &str = concat!(
     "\"front\":\"ReferenceFront\",",
     "\"lane\":\"ReferenceCode\"}\n",
 );
-
-fn role_temp_dir(name: &str) -> io::Result<PathBuf> {
-    let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
-    if directory.exists() {
-        fs::remove_dir_all(&directory)?;
-    }
-    fs::create_dir_all(&directory)?;
-    Ok(directory)
-}
-
-fn role_command(cwd: &Path, source_path: &Path, output: &Path) -> Command {
-    role_command_with_panic(cwd, source_path, output, "abort")
-}
-
-fn role_command_with_panic(cwd: &Path, source_path: &Path, output: &Path, panic: &str) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_crab"));
-    command
-        .args([
-            "--crate-name",
-            "sample",
-            "--crate-type",
-            "rlib",
-            "--edition",
-            "2024",
-            "-C",
-        ])
-        .arg(format!("panic={panic}"))
-        .args(["-C", "embed-bitcode=no", "-o"])
-        .arg(output)
-        .arg(source_path)
-        .current_dir(cwd)
-        .env("CRABINARY_ROLE", "compiler");
-    for variable in CONTROL_VARIABLES {
-        command.env_remove(variable);
-    }
-    command
-}
-
-fn write_child_stdin(child: &mut Child, input: Option<&[u8]>) -> io::Result<()> {
-    let Some(bytes) = input else {
-        return Ok(());
-    };
-    if let Some(mut pipe) = child.stdin.take() {
-        match pipe.write_all(bytes) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::BrokenPipe => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(())
-}
-
-fn run_with_stdin(command: &mut Command, input: Option<&[u8]>) -> io::Result<Output> {
-    let stdin = if input.is_some() {
-        Stdio::piped()
-    } else {
-        Stdio::null()
-    };
-    command.stdin(stdin);
-    command.stdout(Stdio::piped());
-    command.stderr(Stdio::piped());
-    let mut child = command.spawn()?;
-    write_child_stdin(&mut child, input)?;
-    child.wait_with_output()
-}
 
 fn check_unforced_role_rejects_candidate_descriptor() -> io::Result<()> {
     let cwd = role_temp_dir("role-unforced-candidate-fd")?;
@@ -159,17 +92,6 @@ fn check_forced_role_rejects_invalid_candidate_authority() -> io::Result<()> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-fn first_file(directory: &Path) -> io::Result<PathBuf> {
-    for entry in fs::read_dir(directory)? {
-        let path = entry?.path();
-        if path.is_file() {
-            return Ok(path);
-        }
-    }
-    Err(io::Error::other("expected a materialized adapter file"))
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
 fn check_forced_candidate_and_no_store_adapter_copy() -> io::Result<()> {
     let cwd = role_temp_dir("role-forced-and-copy")?;
     let source_path = cwd.join("lib.rs");
@@ -205,51 +127,6 @@ fn check_forced_candidate_and_no_store_adapter_copy() -> io::Result<()> {
     assert!(copy_out.is_file());
 
     check_damaged_adapter_copy_is_not_repaired(&cwd, &source_path, &blocked_store)
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn check_damaged_adapter_copy_is_not_repaired(
-    cwd: &Path,
-    source_path: &Path,
-    blocked_store: &Path,
-) -> io::Result<()> {
-    let damaged = cwd.join(format!(
-        "damaged-copy{}",
-        platform::artifact::DYNAMIC_LIBRARY_EXTENSION
-    ));
-    fs::write(&damaged, b"tampered")?;
-    let damaged_out = cwd.join("libdamaged.rlib");
-    let mut bad = role_command(cwd, source_path, &damaged_out);
-    bad.env("CRABINARY_ADAPTER_COPY", &damaged);
-    bad.env("CRABINARY_STORE", blocked_store);
-    let output = run_with_stdin(&mut bad, None)?;
-    assert_eq!(output.status.code(), Some(101));
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.starts_with("crab: AdapterDamaged: "), "{stderr}");
-    assert_eq!(fs::read(&damaged)?, b"tampered");
-    assert!(!damaged_out.exists());
-    Ok(())
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn non_empty_env(name: &str) -> Option<PathBuf> {
-    let value = std::env::var_os(name)?;
-    if value.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(value))
-    }
-}
-
-#[cfg(any(target_os = "linux", target_os = "macos"))]
-fn resolved_rustup_home() -> io::Result<PathBuf> {
-    if let Some(rustup) = non_empty_env("RUSTUP_HOME") {
-        return Ok(rustup);
-    }
-    let Some(home) = non_empty_env("HOME") else {
-        return Err(io::Error::other("neither RUSTUP_HOME nor HOME is set"));
-    };
-    Ok(home.join(".rustup"))
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -328,9 +205,10 @@ fn check_forced_product_rejects_reference_only_emit() -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn check_missing_store_reports_store_write_failed() -> io::Result<()> {
-    let rustup = resolved_rustup_home()?;
+    let rustup =
+        platform::host::rustup_home().ok_or_else(|| io::Error::other("rustup home unavailable"))?;
     let cwd = role_temp_dir("role-missing-store")?;
     let source_path = cwd.join("lib.rs");
     let output_rlib = cwd.join("libmissing.rlib");
@@ -340,6 +218,7 @@ fn check_missing_store_reports_store_write_failed() -> io::Result<()> {
     command.env_remove("CRABINARY_STORE");
     command.env_remove("XDG_CACHE_HOME");
     command.env_remove("HOME");
+    command.env_remove("LOCALAPPDATA");
     let output = run_with_stdin(&mut command, None)?;
     assert_eq!(output.status.code(), Some(101));
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -365,7 +244,7 @@ fn forced_candidate_and_no_store_adapter_copy_execute_cleanly() -> io::Result<()
 }
 
 #[test]
-#[cfg(any(target_os = "linux", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "macos", windows))]
 fn missing_store_without_adapter_copy_reports_store_write_failed() -> io::Result<()> {
     check_missing_store_reports_store_write_failed()
 }
@@ -386,4 +265,42 @@ fn forced_reference_projection_failure_still_checks_session_grants() -> io::Resu
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 fn forced_product_rejects_reference_only_emit() -> io::Result<()> {
     check_forced_product_rejects_reference_only_emit()
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_loads_the_verified_dll_and_repairs_only_the_store() -> io::Result<()> {
+    check_windows_adapter()
+}
+
+#[cfg(windows)]
+fn check_windows_adapter() -> io::Result<()> {
+    let cwd = role_temp_dir("role DLL 測試")?;
+    let source = cwd.join("lib.rs");
+    let store = cwd.join("crabinary/store");
+    fs::write(
+        &source,
+        b"pub fn answer() -> u32 { let unused_example = 1; 42 }",
+    )?;
+    for name in ["first", "repaired"] {
+        let output = cwd.join(format!("lib{name}.rlib"));
+        let run = role_command(&cwd, &source, &output)
+            .env_remove("CRABINARY_STORE")
+            .env("LOCALAPPDATA", &cwd)
+            .output()?;
+        assert!(run.status.success(), "{run:?}");
+        assert!(output.is_file());
+        let diagnostics = String::from_utf8_lossy(&run.stderr);
+        assert_eq!(
+            diagnostics.matches("warning: unused variable").count(),
+            1,
+            "{diagnostics}"
+        );
+        let library = first_file(&store.join("adapter"))?;
+        assert_eq!(library.extension(), Some(std::ffi::OsStr::new("dll")));
+        if name == "first" {
+            fs::write(library, b"damaged")?;
+        }
+    }
+    check_damaged_adapter_copy_is_not_repaired(&cwd, &source, &store)
 }
