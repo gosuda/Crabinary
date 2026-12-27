@@ -303,41 +303,59 @@ fn aarch64_counterexample(load: u32, store: u32, cset: u32) -> Vec<u8> {
     .collect()
 }
 
-fn assert_x86_shape_rejected(bytes: &[u8]) {
-    assert!(
-        std::panic::catch_unwind(|| assert_x86_cas_shape(bytes, 64)).is_err(),
-        "the x86 object matcher accepted a broken compare-exchange shape"
-    );
+fn aarch64_retry_skip_counterexample() -> Vec<u8> {
+    let mut bytes = aarch64_counterexample(0xc85f_ff3b, 0xc818_ff3c, 0x9a9f_17e9);
+    bytes.splice(16..16, 0xd503_201f_u32.to_le_bytes());
+    bytes
 }
 
-fn assert_aarch64_shape_rejected(bytes: &[u8]) {
-    assert!(
-        std::panic::catch_unwind(|| {
-            assert_aarch64_cas_loop(bytes, 0xc85f_fc00, 0xc818_fc00, 0xeb1a_037f, 64);
-        })
-        .is_err(),
-        "the AArch64 object matcher accepted a broken compare-exchange shape"
-    );
+fn x86_shape_accepts(bytes: &[u8]) -> bool {
+    std::panic::catch_unwind(|| assert_x86_cas_shape(bytes, 64)).is_ok()
+}
+
+fn aarch64_shape_accepts(bytes: &[u8]) -> bool {
+    std::panic::catch_unwind(|| {
+        assert_aarch64_cas_loop(bytes, 0xc85f_fc00, 0xc818_fc00, 0xeb1a_037f, 64);
+    })
+    .is_ok()
 }
 
 pub(super) fn check_cas_object_matcher_counterexamples_are_rejected() {
-    assert_x86_shape_rejected(&x86_counterexample("4889f0480fb117"));
-    assert_x86_shape_rejected(&x86_counterexample("4889f0f0480fb137"));
-    assert_aarch64_shape_rejected(&aarch64_counterexample(
-        0xc85f_ff3a,
-        0xc818_ff3c,
-        0x9a9f_17e9,
-    ));
-    assert_aarch64_shape_rejected(&aarch64_counterexample(
-        0xc85f_ff3b,
-        0xc818_ff3a,
-        0x9a9f_17e9,
-    ));
-    assert_aarch64_shape_rejected(&aarch64_counterexample(
-        0xc85f_ff3b,
-        0xc818_ff3c,
-        0x9a9f_17e8,
-    ));
+    let x86_cases = [
+        ("missing-lock", "4889f0480fb117"),
+        ("wrong-modrm-replacement", "4889f0f0480fb137"),
+        ("rex-extended-replacement", "4889f0f04c0fb117"),
+        ("rex-extended-address", "4889f0f0490fb117"),
+    ];
+    let accepted_x86: Vec<_> = x86_cases
+        .into_iter()
+        .filter(|(_, prefix)| x86_shape_accepts(&x86_counterexample(prefix)))
+        .map(|(name, _)| name)
+        .collect();
+    let aarch64_cases = [
+        (
+            "wrong-load-register",
+            aarch64_counterexample(0xc85f_ff3a, 0xc818_ff3c, 0x9a9f_17e9),
+        ),
+        (
+            "wrong-store-register",
+            aarch64_counterexample(0xc85f_ff3b, 0xc818_ff3a, 0x9a9f_17e9),
+        ),
+        (
+            "wrong-cset-register",
+            aarch64_counterexample(0xc85f_ff3b, 0xc818_ff3c, 0x9a9f_17e8),
+        ),
+        ("retry-skips-load", aarch64_retry_skip_counterexample()),
+    ];
+    let accepted_aarch64: Vec<_> = aarch64_cases
+        .into_iter()
+        .filter(|(_, bytes)| aarch64_shape_accepts(bytes))
+        .map(|(name, _)| name)
+        .collect();
+    assert!(
+        accepted_x86.is_empty() && accepted_aarch64.is_empty(),
+        "the object matchers accepted broken compare-exchange shapes, x86: {accepted_x86:?}, AArch64: {accepted_aarch64:?}"
+    );
 }
 
 pub(super) fn check_exact_pointer_cas_matches_object_oracles() {
