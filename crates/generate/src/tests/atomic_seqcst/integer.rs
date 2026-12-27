@@ -307,6 +307,9 @@ pub(super) fn check_non_exact_orderings_and_types_are_typed_refusals_with_layout
         );
     }
     for layout in [U128, PTR] {
+        if layout == PTR && matches!(intrinsic, "atomic_xadd" | "atomic_xsub") {
+            continue;
+        }
         assert_eq!(
             exact_integer_rmw(intrinsic, X86_64_LINUX, layout)
                 .expect_err("an unsupported SeqCst atomic RMW type is refused")

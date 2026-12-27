@@ -11,7 +11,7 @@ use super::terminator::CallSite;
 mod cas;
 mod shape;
 use super::{Lowered, Lowerer, place, scalar_value_type, unsupported};
-use shape::{atomic_type, constant_address_compatible, scalar_width};
+use shape::{atomic_type, constant_address_compatible, pointer_rmw_type_layouts, scalar_width};
 
 fn atomic() -> Capability {
     capability_for_generate_construct("atomic")
@@ -233,7 +233,7 @@ fn integer_rmw_type_layouts(
         .layouts
         .compatible(*result_layout, *amount_layout)
     {
-        return Err(atomic());
+        return pointer_rmw_type_layouts(lowerer, *result_layout, *amount_layout, operation);
     }
     let layout = lowerer.layout_of(*result_layout)?;
     let Repr::Scalar(

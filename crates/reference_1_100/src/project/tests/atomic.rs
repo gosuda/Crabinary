@@ -169,6 +169,101 @@ fn check_direct_atomic_weak_pointer_cas_projection() {
     );
 }
 
+fn exact_rmw_type_args(
+    expected_name: &str,
+    block: &instance::mir::Block,
+) -> Option<(LayoutId, LayoutId)> {
+    let TerminatorKind::Call {
+        callee:
+            Callee::Intrinsic {
+                name,
+                type_args,
+                const_args,
+            },
+        ..
+    } = &block.terminator.kind
+    else {
+        return None;
+    };
+    if name != expected_name || const_args.as_slice() != [ATOMIC_ORDERING_SEQ_CST] {
+        return None;
+    }
+    let [value_layout, amount_layout]: [LayoutId; 2] = type_args
+        .as_slice()
+        .try_into()
+        .expect("atomic RMW has two type arguments");
+    Some((value_layout, amount_layout))
+}
+
+fn check_pointer_rmw_layouts(item: &RawInstance, value_layout: LayoutId, amount_layout: LayoutId) {
+    check_pointer_cas_layout(item, value_layout);
+    let amount = item
+        .body
+        .layouts
+        .get(amount_layout)
+        .expect("the pointer RMW amount layout resolves");
+    assert_eq!(amount.size, 8, "pointer RMW amount is not pointer-sized");
+    assert!(
+        matches!(
+            amount.repr,
+            Repr::Scalar(Scalar::Int {
+                bits: 64,
+                signed: false
+            })
+        ),
+        "pointer RMW amount is not the pinned usize-width unsigned layout: {:?}",
+        amount.repr
+    );
+}
+
+fn exact_pointer_rmw_count(expected_name: &str, item: &RawInstance) -> usize {
+    let BodyKind::Function(code) = &item.body.kind else {
+        return 0;
+    };
+    let mut count = 0;
+    for (value_layout, amount_layout) in code
+        .blocks
+        .iter()
+        .filter_map(|block| exact_rmw_type_args(expected_name, block))
+    {
+        check_pointer_rmw_layouts(item, value_layout, amount_layout);
+        count += 1;
+    }
+    count
+}
+
+fn check_atomic_pointer_rmw_projection() {
+    let source = r"
+        use std::sync::atomic::{AtomicPtr, Ordering};
+
+        #[unsafe(no_mangle)]
+        pub fn add_pointer(value: &AtomicPtr<u64>, amount: usize) -> *mut u64 {
+            value.fetch_byte_add(amount, Ordering::SeqCst)
+        }
+
+        #[unsafe(no_mangle)]
+        pub fn sub_pointer(value: &AtomicPtr<u64>, amount: usize) -> *mut u64 {
+            value.fetch_byte_sub(amount, Ordering::SeqCst)
+        }
+    ";
+    let projected = compile_and_project(source, &["-Copt-level=3"])
+        .expect("atomic pointer RMW projection succeeds");
+    for (symbol, intrinsic) in [
+        ("add_pointer", "atomic_xadd"),
+        ("sub_pointer", "atomic_xsub"),
+    ] {
+        let body = projected
+            .iter()
+            .find(|item| item.body.symbol == symbol)
+            .unwrap_or_else(|| panic!("the {symbol} body is projected"));
+        assert_eq!(
+            exact_pointer_rmw_count(intrinsic, body),
+            1,
+            "the {symbol} body does not contain exactly one exact pointer RMW intrinsic"
+        );
+    }
+}
+
 fn intrinsic_shape(block: &instance::mir::Block) -> Option<(&str, &[u128])> {
     let TerminatorKind::Call {
         callee: Callee::Intrinsic {
@@ -281,4 +376,9 @@ fn direct_atomic_pointer_cas_projection() {
 #[test]
 fn direct_atomic_weak_pointer_cas_projection() {
     check_direct_atomic_weak_pointer_cas_projection();
+}
+
+#[test]
+fn atomic_pointer_rmw_projection() {
+    check_atomic_pointer_rmw_projection();
 }
