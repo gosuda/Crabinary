@@ -118,6 +118,18 @@ fn exit_code(status: &std::io::Result<std::process::ExitStatus>) -> u8 {
     }
 }
 
+/// Answers a version query outside the role with the pinned compiler's own bytes and status.
+///
+/// # Errors
+///
+/// The pinned compiler cannot be located or started.
+pub fn pinned_version(args: &[OsString]) -> std::io::Result<u8> {
+    let rustc =
+        pin_rustc().ok_or_else(|| std::io::Error::other("neither RUSTUP_HOME nor HOME is set"))?;
+    let status = Command::new(rustc).args(args).status()?;
+    Ok(exit_code(&Ok(status)))
+}
+
 fn decode_views(forced_lane: u8) -> Result<Vec<receipt::candidate::CandidateView>, u8> {
     let lane = if forced_lane == 0 {
         GenerationLane::ProductCode

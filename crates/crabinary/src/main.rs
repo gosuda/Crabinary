@@ -49,6 +49,7 @@ fn run(args: &[OsString]) -> io::Result<u8> {
             print!("{}", cli::HELP);
             Ok(0)
         }
+        cli::Invocation::Version => role::pinned_version(args),
         cli::Invocation::Doctor => doctor(pin),
         cli::Invocation::Cargo => Ok(cargo::run(args, policy_snapshot(pin).as_deref(), pin)),
         cli::Invocation::Refuse(refusal) => {

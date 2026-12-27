@@ -20,7 +20,20 @@ fn crab(args: &[&str], cwd: &Path) -> io::Result<Output> {
     Command::new(env!("CARGO_BIN_EXE_crab"))
         .args(args)
         .current_dir(cwd)
+        .env_remove("CRABINARY_ROLE")
         .output()
+}
+
+fn pinned_rustc() -> io::Result<PathBuf> {
+    let rustup = match std::env::var_os("RUSTUP_HOME") {
+        Some(rustup_home) => PathBuf::from(rustup_home),
+        None => PathBuf::from(
+            std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is unset"))?,
+        )
+        .join(".rustup"),
+    };
+    let rustc = rustup.join("toolchains/1.100.1-x86_64-unknown-linux-gnu/bin/rustc");
+    Ok(rustc)
 }
 
 fn canonical_by_jq(json: &str) -> io::Result<String> {
@@ -46,6 +59,29 @@ fn check_help_exits_zero_without_a_receipt() -> io::Result<()> {
 #[test]
 fn help_exits_zero_without_a_receipt() -> io::Result<()> {
     check_help_exits_zero_without_a_receipt()
+}
+
+fn check_every_version_query_is_answered_by_the_pinned_compiler() -> io::Result<()> {
+    let cwd = empty_directory("version")?;
+    let rustc = pinned_rustc()?;
+    for query in ["-vV", "-Vv", "--version", "-V"] {
+        let pinned = Command::new(&rustc).arg(query).output()?;
+        let output = crab(&[query], &cwd)?;
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "{query}: {stderr}");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&pinned.stdout),
+            "{query}"
+        );
+        assert_eq!(stderr, "", "{query}");
+    }
+    Ok(())
+}
+
+#[test]
+fn every_version_query_is_answered_by_the_pinned_compiler() -> io::Result<()> {
+    check_every_version_query_is_answered_by_the_pinned_compiler()
 }
 
 fn check_every_refusal_prints_its_diagnostic_and_one_receipt_and_writes_no_file() -> io::Result<()>
@@ -101,14 +137,7 @@ fn every_refusal_prints_its_diagnostic_and_one_receipt_and_writes_no_file() -> i
 }
 
 fn check_the_receipt_pin_is_the_digest_of_the_pinned_rustc_version() -> io::Result<()> {
-    let rustup = match std::env::var_os("RUSTUP_HOME") {
-        Some(rustup_home) => PathBuf::from(rustup_home),
-        None => PathBuf::from(
-            std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is unset"))?,
-        )
-        .join(".rustup"),
-    };
-    let rustc = rustup.join("toolchains/1.100.1-x86_64-unknown-linux-gnu/bin/rustc");
+    let rustc = pinned_rustc()?;
     let version = Command::new(rustc).arg("-vV").output()?.stdout;
 
     let output = crab(&["repl"], &empty_directory("pin")?)?;
