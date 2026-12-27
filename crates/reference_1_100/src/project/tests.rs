@@ -312,6 +312,15 @@ fn intrinsic_shape(block: &instance::mir::Block) -> Option<(&str, &[u128])> {
     Some((name.as_str(), const_args.as_slice()))
 }
 
+fn assert_projected_ordering(found: &[(&str, &[u128])], name: &str, args: &[u128]) {
+    assert!(
+        found
+            .iter()
+            .any(|(found_name, found_args)| *found_name == name && *found_args == args),
+        "SeqCst {name} is not projected with exact ordering constants: {found:?}"
+    );
+}
+
 fn check_atomic_seqcst_intrinsic_projection() {
     let source = r"
         use std::sync::atomic::{AtomicU64, Ordering, fence};
@@ -357,42 +366,12 @@ fn check_atomic_seqcst_intrinsic_projection() {
         .flat_map(|code| &code.blocks)
         .filter_map(intrinsic_shape)
         .collect();
-    assert!(
-        found
-            .iter()
-            .any(|(name, args)| *name == "atomic_load" && *args == [ATOMIC_ORDERING_SEQ_CST, 0]),
-        "SeqCst atomic load is not projected with exact ordering constants: {found:?}"
-    );
-    assert!(
-        found
-            .iter()
-            .any(|(name, args)| *name == "atomic_store" && *args == [ATOMIC_ORDERING_SEQ_CST, 0]),
-        "SeqCst atomic store is not projected with exact ordering constants: {found:?}"
-    );
-    assert!(
-        found
-            .iter()
-            .any(|(name, args)| *name == "atomic_fence" && *args == [ATOMIC_ORDERING_SEQ_CST]),
-        "SeqCst atomic fence is not projected with exact ordering constants: {found:?}"
-    );
-    assert!(
-        found
-            .iter()
-            .any(|(name, args)| *name == "atomic_xchg" && *args == [ATOMIC_ORDERING_SEQ_CST]),
-        "SeqCst atomic exchange is not projected with exact ordering constants: {found:?}"
-    );
-    assert!(
-        found
-            .iter()
-            .any(|(name, args)| *name == "atomic_xadd" && *args == [ATOMIC_ORDERING_SEQ_CST]),
-        "SeqCst atomic fetch-add is not projected with exact ordering constants: {found:?}"
-    );
-    assert!(
-        found
-            .iter()
-            .any(|(name, args)| *name == "atomic_xsub" && *args == [ATOMIC_ORDERING_SEQ_CST]),
-        "SeqCst atomic fetch-sub is not projected with exact ordering constants: {found:?}"
-    );
+    assert_projected_ordering(&found, "atomic_load", &[ATOMIC_ORDERING_SEQ_CST, 0]);
+    assert_projected_ordering(&found, "atomic_store", &[ATOMIC_ORDERING_SEQ_CST, 0]);
+    assert_projected_ordering(&found, "atomic_fence", &[ATOMIC_ORDERING_SEQ_CST]);
+    assert_projected_ordering(&found, "atomic_xchg", &[ATOMIC_ORDERING_SEQ_CST]);
+    assert_projected_ordering(&found, "atomic_xadd", &[ATOMIC_ORDERING_SEQ_CST]);
+    assert_projected_ordering(&found, "atomic_xsub", &[ATOMIC_ORDERING_SEQ_CST]);
 }
 
 #[test]
