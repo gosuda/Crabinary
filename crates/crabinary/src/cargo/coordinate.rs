@@ -2,10 +2,9 @@
 
 use std::collections::BTreeMap;
 use std::ffi::OsString;
-use std::fs;
-use std::io::{self, Write as _};
+use std::io::{self, BufReader, Write as _};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::Instant;
 
 use receipt::canonical;
@@ -16,7 +15,7 @@ use receipt::receipt::{Receipt, ReceiptId};
 use receipt::snapshot::Saved;
 
 use super::REMOVED_VARIABLES;
-use super::messages::{CargoStream, read_cargo_stream};
+use super::messages::{read_build_phase, stream_remaining_stdout};
 use super::no_store::{NoStoreError, NoStoreGuard};
 use super::request::CargoRequest;
 use super::verify::{VerifiedUnits, verify_artifacts};
@@ -29,7 +28,6 @@ struct AttemptOutcome {
     policy_hex: String,
     revocations_label: String,
     verified: VerifiedUnits,
-    buffered_stdout: Vec<u8>,
 }
 
 enum CoordinatorFailure {
@@ -107,14 +105,13 @@ fn run_with_single_revocation_retry(
     started: Instant,
 ) -> io::Result<u8> {
     for _ in 0..2 {
-        let outcome = match run_single_attempt(req, grants, store_dir, adapter_copy) {
-            Ok(outcome) => outcome,
+        match run_single_attempt(req, grants, store_dir, adapter_copy) {
+            Ok(Some(outcome)) => {
+                let receipt = build_command_receipt(req, &outcome, started);
+                return persist_command_receipt(req, receipt, outcome.exit_status);
+            }
+            Ok(None) => {}
             Err(failure) => return finish_with_error(req, grants, started, &failure),
-        };
-        if !used_grants_revoked(&outcome.verified.grants) {
-            flush_stdout(&outcome.buffered_stdout)?;
-            let receipt = build_command_receipt(req, &outcome, started);
-            return persist_command_receipt(req, receipt, outcome.exit_status);
         }
     }
     finish_with_error(req, grants, started, &CoordinatorFailure::RevokedAfterRetry)
@@ -139,54 +136,30 @@ fn run_single_attempt(
     grants: &[Grant],
     store_dir: Option<&Path>,
     adapter_copy: Option<&Path>,
-) -> Result<AttemptOutcome, CoordinatorFailure> {
+) -> Result<Option<AttemptOutcome>, CoordinatorFailure> {
     let authority = platform::fs::authority_directory();
     let (policy_hex, revocations_label) =
         policy::compute_with_revocations(authority.as_deref(), grants).map_err(|_| {
             CoordinatorFailure::StoreWriteFailed(req.target_dir.join("crabinary/policy"))
         })?;
-    sync_policy_file(&req.target_dir, &req.receipts_dir, &policy_hex)?;
-    let (exit_status, stream) = spawn_and_read_cargo(req, &policy_hex, store_dir, adapter_copy)?;
-    let verified = verify_artifacts(
-        &stream.artifacts,
-        &req.receipts_dir,
-        &policy_hex,
-        &req.profile,
-    )
-    .map_err(CoordinatorFailure::ReceiptMissing)?;
-    Ok(AttemptOutcome {
+    sync_policy_file(&req.target_dir, &policy_hex)?;
+    let Some((exit_status, verified)) =
+        spawn_verify_and_stream(req, &policy_hex, store_dir, adapter_copy)?
+    else {
+        return Ok(None);
+    };
+    Ok(Some(AttemptOutcome {
         exit_status,
         policy_hex,
         revocations_label,
         verified,
-        buffered_stdout: stream.buffered_stdout,
-    })
+    }))
 }
 
-fn sync_policy_file(
-    target_dir: &Path,
-    receipts_dir: &Path,
-    policy_hex: &str,
-) -> Result<(), CoordinatorFailure> {
+fn sync_policy_file(target_dir: &Path, policy_hex: &str) -> Result<(), CoordinatorFailure> {
     let policy_path = target_dir.join("crabinary").join("policy");
-    let previous = fs::read_to_string(&policy_path).ok();
-    if previous
-        .as_deref()
-        .is_some_and(|old| old.trim() != policy_hex)
-    {
-        clear_stale_output_index(&receipts_dir.join("outputs"));
-    }
     write_atomic_bytes(&policy_path, policy_hex.as_bytes())
         .map_err(CoordinatorFailure::StoreWriteFailed)
-}
-
-fn clear_stale_output_index(outputs_dir: &Path) {
-    let Ok(entries) = fs::read_dir(outputs_dir) else {
-        return;
-    };
-    for path in entries.flatten().map(|e| e.path()).filter(|p| p.is_file()) {
-        let _ = fs::remove_file(path);
-    }
 }
 
 fn resolve_cargo_executable() -> OsString {
@@ -231,23 +204,62 @@ fn build_cargo_command(
     cmd
 }
 
-fn spawn_and_read_cargo(
+fn spawn_verify_and_stream(
     req: &CargoRequest,
     policy_hex: &str,
     store_dir: Option<&Path>,
     adapter_copy: Option<&Path>,
-) -> Result<(u8, CargoStream), CoordinatorFailure> {
+) -> Result<Option<(u8, VerifiedUnits)>, CoordinatorFailure> {
     let crab = platform::process::current_executable()
         .map_err(|_| CoordinatorFailure::RevokedAfterRetry)?;
     let mut cmd = build_cargo_command(req, &crab, policy_hex, store_dir, adapter_copy);
     let fail = || CoordinatorFailure::StoreWriteFailed(req.receipts_dir.clone());
     let mut child = cmd.spawn().map_err(|_| fail())?;
-    let stdout = child.stdout.take().ok_or_else(fail)?;
-    let stream = read_cargo_stream(stdout, req.json_stream, req.user_wants_json_stdout)
-        .map_err(|_| fail())?;
+    let Some(stdout) = child.stdout.take() else {
+        kill_and_reap(&mut child);
+        return Err(fail());
+    };
+    let mut reader = BufReader::new(stdout);
+    let Ok(build) = read_build_phase(&mut reader, req.json_stream, req.user_wants_json_stdout)
+    else {
+        kill_and_reap(&mut child);
+        return Err(fail());
+    };
+    let verified = match verify_artifacts(
+        &build.artifacts,
+        &req.receipts_dir,
+        policy_hex,
+        &req.profile,
+    ) {
+        Ok(units) => units,
+        Err(missing) => {
+            kill_and_reap(&mut child);
+            return Err(CoordinatorFailure::ReceiptMissing(missing));
+        }
+    };
+    if used_grants_revoked(&verified.grants) {
+        kill_and_reap(&mut child);
+        return Ok(None);
+    }
+    forward_live_runtime_stdout(&mut reader, &build.buffered_stdout);
     let status = child.wait().map_err(|_| fail())?;
+    if used_grants_revoked(&verified.grants) {
+        return Ok(None);
+    }
     let code = u8::try_from(status.code().unwrap_or(101)).unwrap_or(101);
-    Ok((code, stream))
+    Ok(Some((code, verified)))
+}
+
+fn forward_live_runtime_stdout<R: io::Read>(reader: &mut R, buffered_stdout: &[u8]) {
+    if flush_stdout(buffered_stdout).is_ok() {
+        let mut stdout = io::stdout();
+        let _ = stream_remaining_stdout(reader, &mut stdout);
+    }
+}
+
+fn kill_and_reap(child: &mut Child) {
+    let _ = child.kill();
+    let _ = child.wait();
 }
 
 fn build_command_receipt(

@@ -1,4 +1,5 @@
 //! S1 Cargo coordinator live `<authority>/revocations` post-run verification and single-retry tests (D20, D51).
+#![cfg(unix)]
 
 use std::collections::BTreeMap;
 use std::fs;

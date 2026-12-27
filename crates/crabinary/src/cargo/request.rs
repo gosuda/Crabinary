@@ -1,12 +1,13 @@
 //! S1 Cargo request resolution: `--no-store`, profile, workspace, target directory, and `RequestDigest` (D46, D51).
 
 use std::ffi::OsString;
-use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use receipt::keys::Pin;
 use receipt::request::{CommandRequest, RequestDigest};
+
+use super::{config, metadata};
 
 /// Resolved parameters for one `crab` Cargo command request.
 pub struct CargoRequest {
@@ -47,7 +48,10 @@ impl CargoRequest {
             .iter()
             .any(|arg| arg.to_str() == Some("--no-store"));
         let profile = selected_profile(&command, before_dash);
-        let (workspace, target_dir) = resolve_workspace_and_target_dir(before_dash, &cwd);
+        let (cargo_args, json_stream, user_wants_json_stdout) =
+            build_cargo_args(&command, before_dash, dash_tail);
+        let (workspace, target_dir) =
+            resolve_workspace_and_target_dir(before_dash, &cwd, json_stream);
         let request_digest = RequestDigest::of(&CommandRequest {
             command: &command,
             args: after_cmd,
@@ -57,8 +61,6 @@ impl CargoRequest {
             profile: &profile,
             pin,
         })?;
-        let (cargo_args, json_stream, user_wants_json_stdout) =
-            build_cargo_args(&command, before_dash, dash_tail);
         let receipts_dir = target_dir.join("crabinary").join("receipts");
         Ok(CargoRequest {
             cargo_args,
@@ -194,20 +196,38 @@ fn explicit_flag_string(before_dash: &[OsString], flag: &str, prefix: &str) -> O
     explicit_flag_path(before_dash, flag, prefix).map(|p| p.to_string_lossy().into_owned())
 }
 
-fn resolve_workspace_and_target_dir(before_dash: &[OsString], cwd: &Path) -> (PathBuf, PathBuf) {
-    let manifest = explicit_flag_path(before_dash, "--manifest-path", "--manifest-path=")
-        .map(|path| resolve_path(cwd, &path))
-        .or_else(|| find_nearest_manifest(cwd));
-    let package_dir = manifest.as_deref().and_then(Path::parent).unwrap_or(cwd);
-    let workspace = find_workspace_root(package_dir);
-    let raw_target = explicit_flag_path(before_dash, "--target-dir", "--target-dir=")
-        .map(|path| resolve_path(cwd, &path))
-        .or_else(|| env_target_dir(cwd))
-        .unwrap_or_else(|| workspace.join("target"));
+fn resolve_workspace_and_target_dir(
+    before_dash: &[OsString],
+    cwd: &Path,
+    query_metadata: bool,
+) -> (PathBuf, PathBuf) {
+    let explicit_target = explicit_flag_path(before_dash, "--target-dir", "--target-dir=")
+        .map(|p| resolve_path(cwd, &p));
+    let probed = query_metadata
+        .then(|| metadata::query_workspace_and_target_dir(before_dash, cwd))
+        .flatten();
+    if let Some((workspace, meta_target)) = probed {
+        let raw_target = explicit_target.unwrap_or(meta_target);
+        return (
+            normalize_absolute(&workspace),
+            normalize_absolute(&raw_target),
+        );
+    }
+    let fallback_ws = fallback_workspace_dir(before_dash, cwd);
+    let raw_target = explicit_target
+        .or_else(|| config::configured_target_dir(before_dash, cwd))
+        .unwrap_or_else(|| fallback_ws.join("target"));
     (
-        normalize_absolute(&workspace),
+        normalize_absolute(&fallback_ws),
         normalize_absolute(&raw_target),
     )
+}
+
+fn fallback_workspace_dir(before_dash: &[OsString], cwd: &Path) -> PathBuf {
+    explicit_flag_path(before_dash, "--manifest-path", "--manifest-path=")
+        .map(|path| resolve_path(cwd, &path))
+        .and_then(|manifest| manifest.parent().map(Path::to_path_buf))
+        .unwrap_or_else(|| cwd.to_path_buf())
 }
 
 fn explicit_flag_path(before_dash: &[OsString], flag: &str, prefix: &str) -> Option<PathBuf> {
@@ -228,40 +248,6 @@ fn explicit_flag_path(before_dash: &[OsString], flag: &str, prefix: &str) -> Opt
     found
 }
 
-fn env_target_dir(cwd: &Path) -> Option<PathBuf> {
-    for var in ["CARGO_TARGET_DIR", "CARGO_BUILD_TARGET_DIR"] {
-        if let Some(val) = std::env::var_os(var).filter(|v| !v.is_empty()) {
-            return Some(resolve_path(cwd, Path::new(&val)));
-        }
-    }
-    None
-}
-
-fn find_nearest_manifest(cwd: &Path) -> Option<PathBuf> {
-    cwd.ancestors()
-        .map(|dir| dir.join("Cargo.toml"))
-        .find(|candidate| candidate.is_file())
-}
-
-fn find_workspace_root(package_dir: &Path) -> PathBuf {
-    let mut root = package_dir.to_path_buf();
-    for ancestor in package_dir.ancestors() {
-        if let Ok(text) = fs::read_to_string(ancestor.join("Cargo.toml"))
-            && has_workspace_table(&text)
-        {
-            root = ancestor.to_path_buf();
-        }
-    }
-    root
-}
-
-fn has_workspace_table(toml_text: &str) -> bool {
-    toml_text.lines().any(|line| {
-        let trimmed = line.trim();
-        trimmed == "[workspace]" || trimmed.starts_with("[workspace.")
-    })
-}
-
 fn resolve_path(cwd: &Path, path: &Path) -> PathBuf {
     if path.is_absolute() {
         path.to_path_buf()
@@ -271,8 +257,9 @@ fn resolve_path(cwd: &Path, path: &Path) -> PathBuf {
 }
 
 fn normalize_absolute(path: &Path) -> PathBuf {
+    let cleaned = clean_components(path);
     let mut suffix = Vec::new();
-    let mut cursor = path;
+    let mut cursor = cleaned.as_path();
     while !cursor.exists() {
         let Some(name) = cursor.file_name() else {
             break;

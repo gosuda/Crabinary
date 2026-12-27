@@ -22,7 +22,7 @@ struct RustcArtifactLine {
 pub(super) struct IndexedOutput {
     pub relative_path: String,
     pub digest: Digest,
-    pub identity: FileIdentity,
+    pub identity: Option<FileIdentity>,
 }
 
 pub(super) fn hash_and_stat_outputs(
@@ -34,11 +34,10 @@ pub(super) fn hash_and_stat_outputs(
     for path in paths {
         let bytes = fs::read(path).map_err(|_| receipts_dir.to_path_buf())?;
         let meta = fs::metadata(path).map_err(|_| receipts_dir.to_path_buf())?;
-        let identity = file_identity(&meta).map_err(|_| receipts_dir.to_path_buf())?;
         items.push(IndexedOutput {
             relative_path: relative_output_path(path, target_dir),
             digest: Digest::of(&bytes),
-            identity,
+            identity: file_identity(&meta).ok(),
         });
     }
     items.sort_by(|left, right| left.relative_path.cmp(&right.relative_path));

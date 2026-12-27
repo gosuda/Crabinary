@@ -142,14 +142,14 @@ fn build_unit_metadata(
     } else {
         (None, None)
     };
-    let debuginfo = unit_args::unit_debuginfo(args);
+    let effective_debuginfo = unit_args::unit_debuginfo(args);
     let debug = (matches!(generation, GenerationLane::ProductCode)
-        && unit_args::asks_more_than_line_tables(&debuginfo))
+        && unit_args::asks_more_than_line_tables(&effective_debuginfo))
     .then(|| String::from("lines"));
     let profile = Some(UnitProfile {
-        debuginfo,
+        debuginfo: unit_args::cargo_profile_debuginfo(args),
         name: std::env::var("CRABINARY_PROFILE").unwrap_or_default(),
-        opt_level: unit_args::unit_opt_level(args),
+        opt_level: unit_args::cargo_profile_opt_level(args),
         test: unit_args::is_test_harness(args),
     });
     let outputs = indexed
@@ -200,7 +200,7 @@ fn write_output_index_entries(
     let manifest_dir = receipt.manifest_dir().unwrap_or_default().to_owned();
     let target = receipt.target().unwrap_or_default().to_owned();
     let outputs_dir = receipts_dir.join("outputs");
-    for item in indexed {
+    for (idx, item) in indexed.iter().enumerate() {
         let entry = OutputIndexEntry {
             digest: item.digest,
             manifest_dir: manifest_dir.clone(),
@@ -209,7 +209,11 @@ fn write_output_index_entries(
             target: target.clone(),
             unit_key,
         };
-        let entry_path = outputs_dir.join(index_entry_name(item.identity));
+        let file_name = item.identity.map_or_else(
+            || format!("copy-{}-{idx}", item.digest.to_hex()),
+            index_entry_name,
+        );
+        let entry_path = outputs_dir.join(file_name);
         write_canonical_json(&entry_path, &entry)?;
     }
     Ok(())

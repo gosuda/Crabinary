@@ -5,10 +5,10 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use receipt::digest::Digest;
+use receipt::revoke::AuthorityHost as _;
 
 use crate::authority_host::PLATFORM_AUTHORITY_HOST;
 use crate::receipt_io::write_atomic_bytes;
-use receipt::revoke::AuthorityHost as _;
 
 /// Typed failure while preparing `<target_dir>/crabinary/no-store/<request_digest>`.
 #[derive(Debug)]
@@ -28,7 +28,7 @@ pub struct NoStoreGuard {
 
 impl NoStoreGuard {
     /// Sweeps unlocked sibling `no-store/*` directories, locks `<request_digest>/lock`,
-    /// and extracts and verifies `<request_digest>/adapter/<digest>.so` once (D46, D51).
+    /// and extracts and verifies `<request_digest>/adapter/<digest>.<ext>` once (D46, D51).
     ///
     /// # Errors
     ///
@@ -114,7 +114,6 @@ fn remove_non_lock_children(dir: &Path) {
     }
 }
 
-#[cfg(unix)]
 fn extract_verified_adapter(request_dir: &Path) -> Result<PathBuf, NoStoreError> {
     let adapter_dir = request_dir.join("adapter");
     let copy_path = adapter_dir.join(format!(
@@ -132,10 +131,4 @@ fn extract_verified_adapter(request_dir: &Path) -> Result<PathBuf, NoStoreError>
         return Err(NoStoreError::AdapterDamaged);
     }
     Ok(copy_path)
-}
-
-#[cfg(not(unix))]
-fn extract_verified_adapter(request_dir: &Path) -> Result<PathBuf, NoStoreError> {
-    let _ = (request_dir, write_atomic_bytes, Digest::of);
-    Err(NoStoreError::AdapterDamaged)
 }

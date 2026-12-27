@@ -1,4 +1,5 @@
 //! S1 Cargo coordinator `--no-store`, missing store, and receipt-write failure fallback tests (D46, D51).
+#![cfg(unix)]
 
 use std::fs::{self, File};
 use std::io;

@@ -1,7 +1,14 @@
 //! Compiler-role argument inspection for S1 unit receipts and output indexing (D19, D22, D45, D51).
 
+mod profile;
+
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
+
+pub use profile::{
+    asks_more_than_line_tables, cargo_profile_debuginfo, cargo_profile_opt_level, is_test_harness,
+    linked_stdlib_rlibs, selected_linker, unit_debuginfo,
+};
 
 /// Returns `true` when `args` asks `rustc` for printed information rather than compiling a unit.
 #[must_use]
@@ -140,120 +147,6 @@ fn emit_paths_in_spec(spec: &str) -> Vec<PathBuf> {
         .collect()
 }
 
-/// Normalized optimization level matching Cargo's `ArtifactProfile.opt_level`.
-#[must_use]
-pub fn unit_opt_level(args: &[OsString]) -> String {
-    let mut level = String::from("0");
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        let Some(text) = arg.to_str() else {
-            continue;
-        };
-        if text == "-O" {
-            level = String::from("2");
-        } else if let Some(opt) = step_codegen_arg(text, &mut iter)
-            && let Some(val) = opt.strip_prefix("opt-level=")
-        {
-            val.clone_into(&mut level);
-        }
-    }
-    level
-}
-
-/// Normalized debuginfo setting matching Cargo's `ArtifactProfile.debuginfo`.
-#[must_use]
-pub fn unit_debuginfo(args: &[OsString]) -> String {
-    let mut debug = String::from("0");
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        let Some(text) = arg.to_str() else {
-            continue;
-        };
-        if let Some(updated) = step_debuginfo(text, &mut iter) {
-            debug = updated;
-        }
-    }
-    debug
-}
-
-fn step_debuginfo<'a>(text: &str, iter: &mut impl Iterator<Item = &'a OsString>) -> Option<String> {
-    if text == "-g" {
-        return Some(String::from("2"));
-    }
-    let opt = step_codegen_arg(text, iter)?;
-    if opt == "debuginfo" {
-        return Some(String::from("2"));
-    }
-    opt.strip_prefix("debuginfo=").map(normalize_debuginfo)
-}
-
-fn normalize_debuginfo(raw: &str) -> String {
-    match raw {
-        "0" | "none" | "false" | "no" | "n" | "off" => String::from("0"),
-        "1" | "limited" => String::from("1"),
-        "2" | "full" | "true" | "yes" | "y" | "on" | "" => String::from("2"),
-        other => other.to_owned(),
-    }
-}
-
-/// Whether requested debuginfo asks for more than line tables (D19).
-#[must_use]
-pub fn asks_more_than_line_tables(debuginfo: &str) -> bool {
-    matches!(debuginfo, "1" | "2")
-}
-
-/// Whether `--test` is active in `args`.
-#[must_use]
-pub fn is_test_harness(args: &[OsString]) -> bool {
-    args.iter().any(|arg| arg.to_str() == Some("--test"))
-}
-
-/// Configured linker name (`-C linker=...` or `-fuse-ld=...`), or `"default"` (D3, D26).
-#[must_use]
-pub fn selected_linker(args: &[OsString]) -> String {
-    let mut linker = String::from("default");
-    for opt in codegen_options(args) {
-        if let Some(val) = opt
-            .strip_prefix("linker=")
-            .or_else(|| extract_fuse_ld(&opt))
-        {
-            val.clone_into(&mut linker);
-        }
-    }
-    linker
-}
-
-fn extract_fuse_ld(opt: &str) -> Option<&str> {
-    if let Some(arg) = opt.strip_prefix("link-arg=") {
-        return arg.strip_prefix("-fuse-ld=");
-    }
-    let args = opt.strip_prefix("link-args=")?;
-    args.split_whitespace()
-        .filter_map(|word| word.strip_prefix("-fuse-ld="))
-        .next_back()
-}
-
-/// Lists prebuilt standard-library `.rlib` names in the pinned target sysroot when linking (D3, D9).
-#[must_use]
-pub fn linked_stdlib_rlibs(args: &[OsString], target: &str) -> Option<Vec<String>> {
-    if !links_artifact(args) {
-        return None;
-    }
-    let lib_dir = platform::artifact::target_library_dir(&platform::host::pin_directory(), target);
-    let entries = std::fs::read_dir(lib_dir).ok()?;
-    let mut rlibs: Vec<String> = entries
-        .flatten()
-        .filter_map(|entry| entry.file_name().into_string().ok())
-        .filter(|name| {
-            std::path::Path::new(name)
-                .extension()
-                .is_some_and(|ext| ext.eq_ignore_ascii_case("rlib"))
-        })
-        .collect();
-    rlibs.sort();
-    (!rlibs.is_empty()).then_some(rlibs)
-}
-
 /// Finds the primary `.rs` input path argument when `--emit=dep-info` was not used.
 #[must_use]
 pub fn primary_source_arg(args: &[OsString]) -> Option<PathBuf> {
@@ -345,7 +238,7 @@ fn step_flag_value<'a>(
     text.strip_prefix(prefix).map(str::to_owned)
 }
 
-fn codegen_options(args: &[OsString]) -> Vec<String> {
+pub(super) fn codegen_options(args: &[OsString]) -> Vec<String> {
     let mut opts = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
@@ -358,7 +251,7 @@ fn codegen_options(args: &[OsString]) -> Vec<String> {
     opts
 }
 
-fn step_codegen_arg<'a>(
+pub(super) fn step_codegen_arg<'a>(
     text: &str,
     iter: &mut impl Iterator<Item = &'a OsString>,
 ) -> Option<String> {

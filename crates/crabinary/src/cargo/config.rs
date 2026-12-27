@@ -8,7 +8,10 @@ use std::path::{Path, PathBuf};
 use toml::{KeyValueRef, Value};
 
 mod paths;
+mod target_dir;
 mod toml;
+
+pub(super) use target_dir::configured_target_dir;
 
 enum TargetEntry {
     One(String, bool),

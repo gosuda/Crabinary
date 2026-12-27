@@ -1,6 +1,6 @@
-//! Pinned Cargo JSON message parsing and post-`build-finished` stdout buffering (D21, D51).
+//! Pinned Cargo JSON build-phase parsing and live post-`build-finished` stdout streaming (D21, D51).
 
-use std::io::{self, BufRead as _, BufReader, Read};
+use std::io::{self, BufRead, Read, Write};
 
 use serde::Deserialize;
 
@@ -66,69 +66,87 @@ struct ReasonProbe {
     reason: Option<String>,
 }
 
-/// Collected Cargo JSON artifacts and buffered user-visible stdout bytes.
-pub struct CargoStream {
+/// Collected Cargo JSON build-phase artifacts and pre-runtime stdout bytes.
+pub struct CargoBuildPhase {
     /// `compiler-artifact` messages observed before `build-finished`.
     pub artifacts: Vec<CargoArtifactMessage>,
-    /// Output bytes to flush to `stdout` once live revocation and receipt checks pass.
+    /// Output bytes buffered during the JSON build phase before `build-finished`.
     pub buffered_stdout: Vec<u8>,
+    /// Whether Cargo emitted `{"reason":"build-finished",...}` before EOF.
+    pub saw_build_finished: bool,
 }
 
-/// Drains Cargo's `stdout` stream, parsing JSON build messages when `json_stream` is active.
+/// Reads Cargo's JSON build messages up to `build-finished`, stopping immediately so runtime stdout streams live.
 ///
 /// # Errors
 ///
 /// Returns an I/O error if reading from the Cargo stdout pipe fails.
-pub fn read_cargo_stream<R: Read>(
-    stdout: R,
+pub fn read_build_phase<R: BufRead>(
+    reader: &mut R,
     json_stream: bool,
     user_wants_json_stdout: bool,
-) -> io::Result<CargoStream> {
-    let mut reader = BufReader::new(stdout);
-    let mut stream = CargoStream {
+) -> io::Result<CargoBuildPhase> {
+    let mut phase = CargoBuildPhase {
         artifacts: Vec::new(),
         buffered_stdout: Vec::new(),
+        saw_build_finished: false,
     };
     if !json_stream {
-        reader.read_to_end(&mut stream.buffered_stdout)?;
-        return Ok(stream);
+        return Ok(phase);
     }
     let mut line = Vec::new();
     while reader.read_until(b'\n', &mut line)? > 0 {
-        let finished = consume_json_line(&line, user_wants_json_stdout, &mut stream);
+        let finished = consume_json_line(&line, user_wants_json_stdout, &mut phase);
         line.clear();
         if finished {
-            reader.read_to_end(&mut stream.buffered_stdout)?;
+            phase.saw_build_finished = true;
             break;
         }
     }
-    Ok(stream)
+    Ok(phase)
 }
 
-fn consume_json_line(line: &[u8], keep_json: bool, stream: &mut CargoStream) -> bool {
+/// Streams remaining runtime `stdout` chunks live, flushing after every read so prompts appear immediately.
+///
+/// # Errors
+///
+/// Returns an I/O error if reading from `reader` or writing/flushing `out` fails.
+pub fn stream_remaining_stdout<R: Read, W: Write>(reader: &mut R, out: &mut W) -> io::Result<()> {
+    let mut chunk = [0_u8; 4096];
+    loop {
+        let count = reader.read(&mut chunk)?;
+        if count == 0 {
+            return Ok(());
+        }
+        out.write_all(&chunk[..count])?;
+        out.flush()?;
+    }
+}
+
+fn consume_json_line(line: &[u8], keep_json: bool, phase: &mut CargoBuildPhase) -> bool {
     match classify_json_line(line) {
         LineKind::Artifact(artifact) => {
             let _ = artifact.fresh;
-            stream.artifacts.push(*artifact);
+            phase.artifacts.push(*artifact);
             if keep_json {
-                stream.buffered_stdout.extend_from_slice(line);
+                phase.buffered_stdout.extend_from_slice(line);
             }
             false
         }
         LineKind::BuildFinished => {
             if keep_json {
-                stream.buffered_stdout.extend_from_slice(line);
+                phase.buffered_stdout.extend_from_slice(line);
             }
             true
         }
         LineKind::OtherJson => {
             if keep_json {
-                stream.buffered_stdout.extend_from_slice(line);
+                phase.buffered_stdout.extend_from_slice(line);
             }
             false
         }
         LineKind::PlainText => {
-            stream.buffered_stdout.extend_from_slice(line);
+            phase.buffered_stdout.extend_from_slice(line);
             false
         }
     }
@@ -201,4 +219,27 @@ fn split_fragment_or_url<'a>(before_fragment: &'a str, fragment: &'a str) -> (&'
         .rsplit_once('/')
         .map_or(without_query, |(_, seg)| seg);
     (last_segment, fragment)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{BufReader, Cursor};
+
+    use super::{read_build_phase, stream_remaining_stdout};
+
+    fn check_build_phase_stops_at_build_finished_leaving_runtime_prompt_unconsumed() {
+        let input = b"{\"reason\":\"build-finished\",\"success\":true}\nprompt> ";
+        let mut reader = BufReader::new(Cursor::new(&input[..]));
+        let phase = read_build_phase(&mut reader, true, false).unwrap();
+        assert!(phase.saw_build_finished);
+        assert_eq!(phase.buffered_stdout, b"");
+        let mut live_out = Vec::new();
+        stream_remaining_stdout(&mut reader, &mut live_out).unwrap();
+        assert_eq!(live_out, b"prompt> ");
+    }
+
+    #[test]
+    fn build_phase_stops_at_build_finished_leaving_runtime_prompt_unconsumed() {
+        check_build_phase_stops_at_build_finished_leaving_runtime_prompt_unconsumed();
+    }
 }

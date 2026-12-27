@@ -134,8 +134,7 @@ fn verify_single_artifact(
         policy: expected_policy,
         profile: request_profile,
     };
-    let (unit_key, file_digests) =
-        resolve_artifact_files(msg, &receipts_dir.join("outputs"), &expected)?;
+    let (unit_key, file_digests) = resolve_artifact_files(msg, receipts_dir, &expected)?;
     let receipt = load_canonical_unit_receipt(receipts_dir, unit_key, first)?;
     validate_receipt_metadata(&receipt, msg, &expected, &file_digests)?;
     Ok((unit_key, receipt))
@@ -143,14 +142,14 @@ fn verify_single_artifact(
 
 fn resolve_artifact_files<'a>(
     msg: &'a CargoArtifactMessage,
-    outputs_dir: &Path,
+    receipts_dir: &Path,
     expected: &ExpectedArtifact<'_>,
 ) -> Result<(UnitKey, Vec<FileDigestPair<'a>>), String> {
     let mut resolved_key: Option<UnitKey> = None;
     let mut file_digests = Vec::with_capacity(msg.filenames.len());
     for file_str in &msg.filenames {
         let (key, digest) =
-            resolve_output_unit_key(Path::new(file_str), file_str, outputs_dir, expected)?;
+            resolve_output_unit_key(Path::new(file_str), file_str, receipts_dir, expected)?;
         if resolved_key.is_some_and(|prev| prev != key) {
             return Err(file_str.clone());
         }
@@ -164,45 +163,71 @@ fn resolve_artifact_files<'a>(
 fn resolve_output_unit_key(
     file_path: &Path,
     display_name: &str,
-    outputs_dir: &Path,
+    receipts_dir: &Path,
     expected: &ExpectedArtifact<'_>,
 ) -> Result<(UnitKey, Digest), String> {
     let bytes = fs::read(file_path).map_err(|_| display_name.to_owned())?;
     let meta = fs::metadata(file_path).map_err(|_| display_name.to_owned())?;
-    let identity = file_identity(&meta).map_err(|_| display_name.to_owned())?;
     let actual_digest = Digest::of(&bytes);
-    let direct_path = outputs_dir.join(index_entry_name(identity));
-    if direct_path.exists() {
-        let entry = read_index_entry(&direct_path).ok_or_else(|| display_name.to_owned())?;
-        return (entry.digest == actual_digest)
-            .then_some((entry.unit_key, actual_digest))
-            .ok_or_else(|| display_name.to_owned());
+    let outputs_dir = receipts_dir.join("outputs");
+    if let Ok(identity) = file_identity(&meta) {
+        let direct_path = outputs_dir.join(index_entry_name(identity));
+        if direct_path.exists() {
+            let entry = read_index_entry(&direct_path).ok_or_else(|| display_name.to_owned())?;
+            return (entry.digest == actual_digest)
+                .then_some((entry.unit_key, actual_digest))
+                .ok_or_else(|| display_name.to_owned());
+        }
     }
-    let key = lookup_copied_output(outputs_dir, actual_digest, expected, display_name)?;
+    let key = lookup_copied_output(
+        receipts_dir,
+        &outputs_dir,
+        actual_digest,
+        expected,
+        display_name,
+    )?;
     Ok((key, actual_digest))
 }
 
 fn lookup_copied_output(
+    receipts_dir: &Path,
     outputs_dir: &Path,
     actual_digest: Digest,
     expected: &ExpectedArtifact<'_>,
     display_name: &str,
 ) -> Result<UnitKey, String> {
     let entries = fs::read_dir(outputs_dir).map_err(|_| display_name.to_owned())?;
-    let mut matched = Vec::new();
+    let mut matched = BTreeSet::new();
     for item in entries.flatten() {
         let path = item.path();
         if is_temp_or_non_file(&path) {
             continue;
         }
-        let entry = read_index_entry(&path).ok_or_else(|| display_name.to_owned())?;
-        if entry_matches_copy(&entry, actual_digest, expected) {
-            matched.push(entry.unit_key);
+        if let Some(unit_key) =
+            match_copied_index_file(&path, receipts_dir, actual_digest, expected, display_name)?
+        {
+            matched.insert(unit_key);
         }
     }
     (matched.len() == 1)
-        .then(|| matched[0])
+        .then(|| matched.into_iter().next())
+        .flatten()
         .ok_or_else(|| display_name.to_owned())
+}
+
+fn match_copied_index_file(
+    index_path: &Path,
+    receipts_dir: &Path,
+    actual_digest: Digest,
+    expected: &ExpectedArtifact<'_>,
+    display_name: &str,
+) -> Result<Option<UnitKey>, String> {
+    let entry = read_index_entry(index_path).ok_or_else(|| display_name.to_owned())?;
+    if !entry_matches_copy(&entry, actual_digest, expected) {
+        return Ok(None);
+    }
+    let receipt = load_canonical_unit_receipt(receipts_dir, entry.unit_key, display_name)?;
+    Ok((receipt.policy() == Some(expected.policy)).then_some(entry.unit_key))
 }
 
 fn is_temp_or_non_file(path: &Path) -> bool {

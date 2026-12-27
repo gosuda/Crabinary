@@ -1,4 +1,5 @@
 //! S1 Cargo coordinator unit/command receipt, hard-link index, copy fallback, and `ReceiptMissing` tests (D21, D51).
+#![cfg(unix)]
 
 use std::fs;
 use std::io;
