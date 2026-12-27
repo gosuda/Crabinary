@@ -41,6 +41,11 @@ fn constant_cas_allocations_are_checked() {
 }
 
 #[test]
+fn nonallocation_constant_cas_addresses_are_checked() {
+    constant::check_nonallocation_constant_cas_addresses_are_checked();
+}
+
+#[test]
 fn unsupported_cas_types_are_typed_refusals() {
     refusal::check_unsupported_cas_types_are_typed_refusals();
 }
