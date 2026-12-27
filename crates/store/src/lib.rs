@@ -130,9 +130,9 @@ impl<'a> Store<'a> {
 
     /// Adds `entry` to the restart record of `key` and returns the
     /// merged sorted entries. The update holds the exclusive per-key
-    /// lock from re-reading the current record to the atomic rename. An
-    /// absent or corrupt current record unions with the empty list,
-    /// leaving a verified record holding only the new entry.
+    /// lock from re-reading the current record to the atomic rename. A
+    /// verified duplicate needs no write. An absent or corrupt current
+    /// record is replaced with a verified record holding only the new entry.
     ///
     /// # Errors
     ///
@@ -154,6 +154,12 @@ impl<'a> Store<'a> {
             Ok(None) | Err(StoreError::Corrupt { .. }) => Vec::new(),
             Err(error) => return Err(error),
         };
+        if entries
+            .binary_search_by(|stored| restart::compare_entries(stored, &entry, self.path_codec))
+            .is_ok()
+        {
+            return Ok(entries);
+        }
         entries.push(entry);
         sort_entries(&mut entries, self.path_codec);
         self.publish_locked(key, &restart::encode(&entries, self.path_codec))?;
