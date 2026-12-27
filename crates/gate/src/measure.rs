@@ -2,6 +2,7 @@
 
 mod budget;
 mod entries;
+mod instance_bytes;
 mod render;
 
 use std::path::{Path, PathBuf};
@@ -78,11 +79,12 @@ type Table = toml::Table;
 pub(crate) fn dispatch(args: &[String]) -> Result<(), Failure> {
     let Some((mode, rest)) = args.split_first() else {
         return Err(Failure::tool(
-            "usage: gate measure compare|record <stage>|rebaseline <stage>",
+            "usage: gate measure compare|record <stage>|rebaseline <stage>|instance-bytes <dir>",
         ));
     };
     match mode.as_str() {
         "compare" => compare_mode(rest),
+        "instance-bytes" => instance_bytes::command(rest),
         "record" => stage_mode(rest, record),
         "rebaseline" => stage_mode(rest, rebaseline),
         _ => Err(Failure::tool(format!("unknown measure mode: {mode}"))),
