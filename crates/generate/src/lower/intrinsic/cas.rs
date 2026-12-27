@@ -28,7 +28,7 @@ fn cas_type(lowerer: &Lowerer<'_>, type_args: &[LayoutId]) -> Lowered<(Type, Lay
     let Some(width) = scalar_width(scalar) else {
         return Err(atomic());
     };
-    if layout.size != width {
+    if layout.size != width || layout.align != width {
         return Err(atomic());
     }
     scalar_value_type(scalar).map(|ty| (ty, *layout_id, scalar))
