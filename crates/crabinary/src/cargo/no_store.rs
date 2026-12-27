@@ -4,11 +4,9 @@ use std::fs::{self, File};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
+use platform::artifact::file_identity;
+use platform::fs::ContainedDirectory;
 use receipt::digest::Digest;
-use receipt::revoke::AuthorityHost as _;
-
-use crate::authority_host::PLATFORM_AUTHORITY_HOST;
-use crate::receipt_io::write_atomic_bytes;
 
 /// Typed failure while preparing `<target_dir>/crabinary/no-store/<request_digest>`.
 #[derive(Debug)]
@@ -22,7 +20,7 @@ pub enum NoStoreError {
 /// Active `--no-store` request directory guard holding the exclusive `lock` descriptor (D51).
 pub struct NoStoreGuard {
     _lock_file: File,
-    request_dir: PathBuf,
+    request_dir: ContainedDirectory,
     adapter_copy: PathBuf,
 }
 
@@ -37,20 +35,22 @@ impl NoStoreGuard {
         target_dir: &Path,
         request_digest_hex: &str,
     ) -> Result<NoStoreGuard, NoStoreError> {
-        let base_dir = target_dir.join("crabinary").join("no-store");
-        fs::create_dir_all(&base_dir)
-            .map_err(|_| NoStoreError::StoreWriteFailed(base_dir.clone()))?;
-        sweep_unlocked_siblings(&base_dir, request_digest_hex);
-        let request_dir = base_dir.join(request_digest_hex);
-        fs::create_dir_all(&request_dir)
-            .map_err(|_| NoStoreError::StoreWriteFailed(request_dir.clone()))?;
-        let lock_path = request_dir.join("lock");
-        let lock_file = open_lock_file(&lock_path)
+        let base_path = target_dir.join("crabinary").join("no-store");
+        let no_store_dir = open_no_store_base(target_dir, &base_path)?;
+        sweep_unlocked_siblings(&no_store_dir, request_digest_hex);
+        let request_path = base_path.join(request_digest_hex);
+        let request_dir = no_store_dir
+            .ensure_child(request_digest_hex)
+            .map_err(|_| NoStoreError::StoreWriteFailed(request_path.clone()))?;
+        let lock_path = request_path.join("lock");
+        let lock_file = request_dir
+            .open_private_file("lock")
             .map_err(|_| NoStoreError::StoreWriteFailed(lock_path.clone()))?;
         lock_file
             .lock()
             .map_err(|_| NoStoreError::StoreWriteFailed(lock_path))?;
-        let adapter_copy = extract_verified_adapter(&request_dir)?;
+        request_dir.remove_children_except(Some("lock"));
+        let adapter_copy = extract_verified_adapter(&request_dir, &request_path)?;
         Ok(NoStoreGuard {
             _lock_file: lock_file,
             request_dir,
@@ -67,68 +67,87 @@ impl NoStoreGuard {
 
 impl Drop for NoStoreGuard {
     fn drop(&mut self) {
-        remove_non_lock_children(&self.request_dir);
+        self.request_dir.remove_children_except(Some("lock"));
     }
 }
 
-fn open_lock_file(lock_path: &Path) -> std::io::Result<File> {
-    PLATFORM_AUTHORITY_HOST.open_private_update_file(lock_path)
+fn open_no_store_base(
+    target_dir: &Path,
+    base_path: &Path,
+) -> Result<ContainedDirectory, NoStoreError> {
+    let crabinary_path = target_dir.join("crabinary");
+    let root = ContainedDirectory::open_root(target_dir)
+        .map_err(|_| NoStoreError::StoreWriteFailed(base_path.to_path_buf()))?;
+    let crabinary_dir = root
+        .ensure_child("crabinary")
+        .map_err(|_| NoStoreError::StoreWriteFailed(crabinary_path))?;
+    crabinary_dir
+        .ensure_child("no-store")
+        .map_err(|_| NoStoreError::StoreWriteFailed(base_path.to_path_buf()))
 }
 
-fn sweep_unlocked_siblings(base_dir: &Path, active_name: &str) {
-    let Ok(entries) = fs::read_dir(base_dir) else {
+fn sweep_unlocked_siblings(no_store_dir: &ContainedDirectory, active_name: &str) {
+    let Ok(names) = no_store_dir.child_directory_names() else {
         return;
     };
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if !path.is_dir() {
-            continue;
-        }
-        if path.file_name().and_then(|n| n.to_str()) == Some(active_name) {
-            continue;
-        }
-        let lock_path = path.join("lock");
-        let Ok(lock_file) = open_lock_file(&lock_path) else {
-            continue;
-        };
-        if lock_file.try_lock().is_ok() {
-            remove_non_lock_children(&path);
+    for name in names {
+        if name != active_name {
+            sweep_one_sibling(no_store_dir, &name);
         }
     }
 }
 
-fn remove_non_lock_children(dir: &Path) {
-    let Ok(entries) = fs::read_dir(dir) else {
+fn sweep_one_sibling(no_store_dir: &ContainedDirectory, name: &str) {
+    let Ok(sibling) = no_store_dir.open_child(name) else {
         return;
     };
-    for entry in entries.flatten() {
-        let child = entry.path();
-        if child.file_name().and_then(|n| n.to_str()) == Some("lock") {
-            continue;
-        }
-        if child.is_dir() {
-            let _ = fs::remove_dir_all(&child);
-        } else {
-            let _ = fs::remove_file(&child);
-        }
+    let Ok(lock_file) = sibling.open_private_file("lock") else {
+        return;
+    };
+    if lock_file.try_lock().is_ok() {
+        sibling.remove_children_except(Some("lock"));
     }
 }
 
-fn extract_verified_adapter(request_dir: &Path) -> Result<PathBuf, NoStoreError> {
-    let adapter_dir = request_dir.join("adapter");
-    let copy_path = adapter_dir.join(format!(
+fn extract_verified_adapter(
+    request_dir: &ContainedDirectory,
+    request_path: &Path,
+) -> Result<PathBuf, NoStoreError> {
+    let file_name = format!(
         "{}{}",
         crate::ADAPTER_DIGEST,
         platform::artifact::DYNAMIC_LIBRARY_EXTENSION
-    ));
-    write_atomic_bytes(&copy_path, crate::ADAPTER_BYTES).map_err(NoStoreError::StoreWriteFailed)?;
-    let mut file = File::open(&copy_path).map_err(|_| NoStoreError::AdapterDamaged)?;
+    );
+    let copy_path = request_path.join("adapter").join(&file_name);
+    let adapter_dir = request_dir
+        .ensure_child("adapter")
+        .map_err(|_| NoStoreError::StoreWriteFailed(copy_path.clone()))?;
+    let mut file = adapter_dir
+        .write_atomic_file(&file_name, crate::ADAPTER_BYTES)
+        .map_err(|_| NoStoreError::StoreWriteFailed(copy_path.clone()))?;
     let mut read_back = Vec::new();
     file.read_to_end(&mut read_back)
         .map_err(|_| NoStoreError::AdapterDamaged)?;
     if Digest::of(&read_back).to_hex() != crate::ADAPTER_DIGEST {
-        let _ = fs::remove_dir_all(&adapter_dir);
+        adapter_dir.remove_children_except(None);
         return Err(NoStoreError::AdapterDamaged);
     }
+    verify_copy_path_identity(&file, &copy_path)?;
     Ok(copy_path)
+}
+
+fn verify_copy_path_identity(file: &File, copy_path: &Path) -> Result<(), NoStoreError> {
+    let open_meta = file
+        .metadata()
+        .map_err(|_| NoStoreError::StoreWriteFailed(copy_path.to_path_buf()))?;
+    let path_meta = fs::symlink_metadata(copy_path)
+        .map_err(|_| NoStoreError::StoreWriteFailed(copy_path.to_path_buf()))?;
+    if path_meta.file_type().is_symlink() {
+        return Err(NoStoreError::StoreWriteFailed(copy_path.to_path_buf()));
+    }
+    let same = file_identity(&open_meta).ok() == file_identity(&path_meta).ok();
+    if !same {
+        return Err(NoStoreError::StoreWriteFailed(copy_path.to_path_buf()));
+    }
+    Ok(())
 }

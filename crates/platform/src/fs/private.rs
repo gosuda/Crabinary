@@ -139,7 +139,7 @@ pub fn sync_directory(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn effective_uid() -> Option<u32> {
+pub(super) fn effective_uid() -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
 
     std::fs::read_to_string("/proc/self/status")

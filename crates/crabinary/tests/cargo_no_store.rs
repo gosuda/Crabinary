@@ -209,3 +209,81 @@ fn receipt_write_failure_prints_store_write_failed_and_canonical_fallback_receip
 {
     check_receipt_write_failure_emits_fallback_receipt_on_stderr()
 }
+
+fn plant_symlink_traps(pkg: &Path, victim: &Path) -> io::Result<(PathBuf, PathBuf)> {
+    fs::create_dir_all(victim.join("nested"))?;
+    fs::write(victim.join("keep.txt"), b"keep")?;
+    fs::write(victim.join("nested/inner.txt"), b"inner")?;
+
+    let base = pkg.join("target/crabinary/no-store");
+    let stale_dir = base.join("2222stale");
+    fs::create_dir_all(&stale_dir)?;
+    fs::write(stale_dir.join("lock"), b"")?;
+    platform::fs::symlink(victim, &stale_dir.join("inner_escape"))?;
+
+    let evil_sibling = base.join("evil");
+    platform::fs::symlink(Path::new("../../../../victim"), &evil_sibling)?;
+    let hex_sibling = base.join("a".repeat(64));
+    platform::fs::symlink(victim, &hex_sibling)?;
+    Ok((stale_dir, evil_sibling))
+}
+
+fn check_no_store_rejects_symlink_sweep_and_symlink_base() -> io::Result<()> {
+    let root = fixture_dir("symlink-sweep")?;
+    let pkg = write_minimal_lib(&root)?;
+    let victim = root.join("victim");
+    let (state, cargo_home) = create_two_dirs(&root, "state", "cargo-home")?;
+    let rustup = current_rustup()?;
+    let (stale_dir, evil_sibling) = plant_symlink_traps(&pkg, &victim)?;
+
+    let ok_out = run_without_store_vars(
+        &pkg,
+        &state,
+        &cargo_home,
+        &rustup,
+        &["check", "--no-store", "--offline"],
+    )?;
+    assert_eq!(ok_out.status.code(), Some(0));
+    assert!(victim.join("keep.txt").is_file());
+    assert!(victim.join("nested/inner.txt").is_file());
+    assert!(!victim.join("lock").exists());
+    assert!(
+        fs::symlink_metadata(&evil_sibling)?
+            .file_type()
+            .is_symlink()
+    );
+    assert!(fs::symlink_metadata(stale_dir.join("inner_escape")).is_err());
+
+    verify_symlinked_no_store_root_refused(&root, &victim, &state, &cargo_home, &rustup)?;
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+fn verify_symlinked_no_store_root_refused(
+    root: &Path,
+    victim: &Path,
+    state: &Path,
+    cargo_home: &Path,
+    rustup: &Path,
+) -> io::Result<()> {
+    let second_root = root.join("second");
+    let pkg2 = write_minimal_lib(&second_root)?;
+    fs::create_dir_all(pkg2.join("target/crabinary"))?;
+    platform::fs::symlink(victim, &pkg2.join("target/crabinary/no-store"))?;
+    let refused = run_without_store_vars(
+        &pkg2,
+        state,
+        cargo_home,
+        rustup,
+        &["check", "--no-store", "--offline"],
+    )?;
+    assert_eq!(refused.status.code(), Some(101));
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("crab: StoreWriteFailed:"));
+    assert!(victim.join("keep.txt").is_file());
+    Ok(())
+}
+
+#[test]
+fn no_store_rejects_symlink_siblings_and_symlinked_base_without_escaping() -> io::Result<()> {
+    check_no_store_rejects_symlink_sweep_and_symlink_base()
+}

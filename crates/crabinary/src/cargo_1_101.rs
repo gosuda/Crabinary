@@ -201,7 +201,13 @@ pub(crate) fn query_workspace_and_target_dir(
 ) -> Option<(PathBuf, PathBuf)> {
     let mut cmd = Command::new(pinned_cargo_executable());
     cmd.current_dir(cwd)
-        .args(["metadata", "--format-version", "1", "--no-deps", "--offline"])
+        .args([
+            "metadata",
+            "--format-version",
+            "1",
+            "--no-deps",
+            "--offline",
+        ])
         .args(forwarded_metadata_args(before_dash))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
