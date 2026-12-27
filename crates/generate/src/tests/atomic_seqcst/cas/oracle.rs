@@ -110,81 +110,44 @@ fn sequence_position(text: &[u8], sequence: &[u8], start: usize) -> Option<usize
 
 fn assert_aarch64_cas_loop(text: &[u8], load_base: u32, store_base: u32, compare: u32, width: u64) {
     let words = harness::aarch64_words(text);
-    let word_position = |expected: u32| words.iter().position(|word| *word == expected);
-    let address_move = word_position(0xaa00_03f9);
-    let expected_move = word_position(0xaa01_03fa);
-    let replacement_move = word_position(0xaa02_03fc);
     let exact_load = load_base | 0x0000_033b;
     let exact_store = store_base | 0x0000_033c;
-    let load = words.iter().position(|word| *word == exact_load);
-    let compare_position = words.iter().position(|word| *word == compare);
-    let mismatch_branch = word_position(0x5400_0061);
-    let store = words.iter().position(|word| *word == exact_store);
-    let retry = word_position(0xb5ff_ff98);
-    let prologue = [
+    let output = aarch64_output_shape(width);
+    let mut expected = vec![
         0xa9bf_7bfd,
         0x9100_03fd,
         0xf81f_0ffc,
         0xa9bf_6ffa,
         0xa9bf_67f8,
         0xd100_43ff,
+        0xaa00_03f9,
+        0xaa01_03fa,
+        0xaa02_03fc,
+        exact_load,
+        compare,
+        0x5400_0061,
+        exact_store,
+        0xb5ff_ff98,
     ];
-    let entry_ordered = prologue
-        .iter()
-        .enumerate()
-        .all(|(index, expected)| words.get(index) == Some(expected));
-    let inputs_ordered = match (address_move, expected_move, replacement_move, load) {
-        (Some(address), Some(expected), Some(replacement), Some(load)) => {
-            address == prologue.len()
-                && expected == address + 1
-                && replacement == expected + 1
-                && load == replacement + 1
-        }
-        _ => false,
-    };
-    let loop_ordered = match (load, compare_position, mismatch_branch, store, retry) {
-        (Some(load), Some(compare), Some(branch), Some(store), Some(retry)) => {
-            compare == load + 1
-                && branch == compare + 1
-                && store == branch + 1
-                && retry == store + 1
-        }
-        _ => false,
-    };
-    let output = aarch64_output_shape(width);
-    let output_compare = retry.and_then(|retry| {
-        let position = retry + 1 + usize::from(output.extension.is_some());
-        (words.get(position) == Some(&output.compare)).then_some(position)
-    });
-    let output_ordered = output_compare.is_some_and(|compare_position| {
-        let extension_ordered = match output.extension {
-            Some(extension) => compare_position > 0 && words[compare_position - 1] == extension,
-            None => true,
-        };
-        let mut cursor = compare_position + 1;
-        let ordered_word = |expected: u32, cursor: &mut usize| {
-            let matched = words.get(*cursor) == Some(&expected);
-            *cursor += 1;
-            matched
-        };
-        extension_ordered && words.get(cursor).is_some_and(|word| *word == output.cset) && {
-            cursor += 1;
-            ordered_word(output.first_store, &mut cursor)
-                && ordered_word(output.bool_store, &mut cursor)
-                && ordered_word(output.first_load, &mut cursor)
-                && ordered_word(output.second_load, &mut cursor)
-                && ordered_word(0x9100_43ff, &mut cursor)
-                && ordered_word(0xa8c1_67f8, &mut cursor)
-                && ordered_word(0xa8c1_6ffa, &mut cursor)
-                && ordered_word(0xf841_07fc, &mut cursor)
-                && ordered_word(0xa8c1_7bfd, &mut cursor)
-                && ordered_word(0xd65f_03c0, &mut cursor)
-                && cursor == words.len()
-        }
-    });
-    assert!(
-        entry_ordered && inputs_ordered && loop_ordered && output_ordered,
-        "AArch64 {width}-bit strong SeqCst CAS does not pin entry, operand dataflow, the ordered exclusive compare-exchange loop, equality materialization, pair output bytes, or return bytes: {text:02x?}"
+    expected.extend(output.extension);
+    expected.extend([
+        output.compare,
+        output.cset,
+        output.first_store,
+        output.bool_store,
+        output.first_load,
+        output.second_load,
+        0x9100_43ff,
+        0xa8c1_67f8,
+        0xa8c1_6ffa,
+        0xf841_07fc,
+        0xa8c1_7bfd,
+        0xd65f_03c0,
+    ]);
+    assert_eq!(
+        (text.len(), words.as_slice()),
+        (expected.len() * 4, expected.as_slice()),
+        "AArch64 {width}-bit strong SeqCst CAS does not match the pinned complete function shape"
     );
 }
 
