@@ -43,15 +43,24 @@ fn generate_checked(
 
 pub(super) fn check_constant_cas_allocations_are_checked() {
     for triple in [X86_64_LINUX, AARCH64_LINUX] {
-        for (len, align, mutable, addend) in [(8, 8, true, 0), (16, 8, true, 8), (8, 16, true, 0)] {
+        for (len, align, mutable, addend) in [
+            (8, 8, true, 0),
+            (16, 8, true, 8),
+            (8, 16, true, 0),
+            (8, 4096, true, 0),
+        ] {
             generate_checked(constant_address_raw(triple, len, align, mutable, addend))
-                .expect("a writable in-bounds aligned constant CAS allocation lowers");
+                .expect("a writable in-bounds aligned constant CAS allocation lowers")
+                .emit()
+                .expect("a valid constant CAS allocation emits an object");
         }
         for (index, (len, align, mutable, addend)) in [
             (1, 8, true, 0),
             (16, 8, true, 1),
             (8, 8, false, 0),
             (8, 4, true, 0),
+            (8, 24, true, 0),
+            (8, 8192, true, 0),
             (8, 8, true, 8),
             (16, 8, true, -8),
         ]
