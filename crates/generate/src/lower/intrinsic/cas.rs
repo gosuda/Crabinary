@@ -121,6 +121,9 @@ fn cas_address_compatible(
     if !matches!(layout.repr, Repr::Scalar(Scalar::Pointer)) {
         return Ok(false);
     }
+    if layout.size != u64::from(types::I64.bytes()) {
+        return Ok(false);
+    }
     Ok(layout
         .pointee
         .is_some_and(|pointee| lowerer.body.layouts.compatible(pointee, type_layout)))
