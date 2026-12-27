@@ -10,18 +10,26 @@ pub mod coordinate;
 pub mod messages;
 mod no_store;
 mod request;
+mod runner;
 mod verify;
 
-pub(crate) const REMOVED_VARIABLES: [&str; 8] = [
+pub(crate) const REMOVED_VARIABLES: [&str; 13] = [
+    "CRABINARY_CAPTURE_RUNNER",
     "CRABINARY_FORCE_LANE",
+    "CRABINARY_PROFILE",
+    "CRABINARY_RECEIPTS",
+    "CRABINARY_REQUEST_POLICY",
+    "CRABINARY_ROLE",
+    "CRABINARY_STORE",
     "CRABINARY_CANDIDATE_FD",
     "CRABINARY_RESTART",
     "CRABINARY_ADAPTER_COPY",
     "CRABINARY_REPORT_FD",
-    "CRABINARY_REQUEST_POLICY",
     "CRABINARY_UNIT_KEY",
     "CRABINARY_NO_STORE_RUN",
 ];
+
+pub(crate) use runner::{CAPTURE_INVOCATION, CAPTURE_READY_LINE, capture_runner};
 
 /// Cargo's exact `CARGO_BUILD_TARGET` environment value.
 ///
@@ -84,8 +92,9 @@ fn normalize_targets(targets: Vec<String>) -> Vec<String> {
 #[must_use]
 fn explicit_compilation_targets(args: &[OsString]) -> Vec<String> {
     let mut targets = Vec::new();
+    let scan_len = crate::cargo_1_101::cargo_option_scan_len(args);
     let mut index = 0;
-    while index < args.len() {
+    while index < scan_len {
         let word = args[index].to_str();
         if word == Some("--") {
             break;
@@ -142,8 +151,13 @@ pub fn matrix_row(target: &str) -> bool {
 /// # Errors
 ///
 /// Returns an I/O error if working directory or executable discovery fails.
-pub fn run(pin: Pin, grants: &[Grant], args: &[OsString]) -> std::io::Result<u8> {
-    coordinate::execute(pin, grants, args)
+pub fn run(
+    pin: Pin,
+    grants: &[Grant],
+    args: &[OsString],
+    host_runtime: bool,
+) -> std::io::Result<u8> {
+    coordinate::execute(pin, grants, args, host_runtime)
 }
 
 #[cfg(test)]
@@ -233,6 +247,13 @@ mod tests {
         assert_eq!(
             isolated_targets(&["build", "--target", "host-tuple"], None),
             [platform::host::HOST_TRIPLE.to_owned()]
+        );
+        assert_eq!(
+            isolated_targets(
+                &["run", "input.txt", "--target", "aarch64-unknown-linux-gnu"],
+                None,
+            ),
+            Vec::<String>::new()
         );
     }
 

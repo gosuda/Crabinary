@@ -7,10 +7,12 @@ use std::path::{Path, PathBuf};
 
 use toml::{KeyValueRef, Value};
 
+mod includes;
 mod paths;
 mod target_dir;
 mod toml;
 
+pub(super) use includes::include_paths;
 pub(super) use target_dir::configured_target_dir;
 
 enum TargetEntry {
@@ -24,7 +26,7 @@ enum ConfiguredTarget {
     Many(Vec<(String, bool)>),
 }
 
-struct Include {
+pub(crate) struct Include {
     path: PathBuf,
     optional: bool,
 }
@@ -82,7 +84,10 @@ fn values_at<'a>(entries: &[KeyValueRef<'a>], key: &[&str]) -> Vec<&'a Value> {
         .collect()
 }
 
-fn single_value<'a>(entries: &[KeyValueRef<'a>], key: &[&str]) -> io::Result<Option<&'a Value>> {
+pub(super) fn single_value<'a>(
+    entries: &[KeyValueRef<'a>],
+    key: &[&str],
+) -> io::Result<Option<&'a Value>> {
     let values = values_at(entries, key);
     if values.len() > 1 {
         return Err(invalid(format!(
@@ -91,82 +96,6 @@ fn single_value<'a>(entries: &[KeyValueRef<'a>], key: &[&str]) -> io::Result<Opt
         )));
     }
     Ok(values.first().copied())
-}
-
-fn table_string<'a>(entries: &'a [(Vec<String>, Value)], key: &str) -> Option<&'a str> {
-    entries.iter().find_map(|(path, value)| {
-        if path.len() == 1
-            && path[0] == key
-            && let Value::String(text) = value
-        {
-            return Some(text.as_str());
-        }
-        None
-    })
-}
-
-fn table_boolean(entries: &[(Vec<String>, Value)], key: &str) -> io::Result<Option<bool>> {
-    let Some((_, value)) = entries
-        .iter()
-        .find(|(path, _)| path.len() == 1 && path[0] == key)
-    else {
-        return Ok(None);
-    };
-    if let Value::Boolean(value) = value {
-        return Ok(Some(*value));
-    }
-    Err(invalid("cargo config include optional is not a boolean"))
-}
-
-fn include_paths(entries: &[KeyValueRef<'_>]) -> io::Result<Vec<Include>> {
-    let Some(include) = single_value(entries, &["include"])? else {
-        return Ok(Vec::new());
-    };
-    let Value::Array(items) = include else {
-        return Err(invalid("cargo config include is not an array"));
-    };
-    let mut includes = Vec::new();
-    for item in items {
-        let (path, optional) = include_item(item)?;
-        includes.push(Include {
-            path: include_path(path)?,
-            optional,
-        });
-    }
-    Ok(includes)
-}
-
-fn include_item(item: &Value) -> io::Result<(&str, bool)> {
-    if let Value::String(path) = item {
-        return Ok((path, false));
-    }
-    let Value::Table(table) = item else {
-        return Err(invalid(
-            "cargo config include item is not a string or table",
-        ));
-    };
-    let path = table_string(table, "path")
-        .ok_or_else(|| invalid("cargo config include table is missing a string path"))?;
-    let optional = table_boolean(table, "optional")?.unwrap_or(false);
-    Ok((path, optional))
-}
-
-fn include_path(path: &str) -> io::Result<PathBuf> {
-    let path = PathBuf::from(path);
-    if path.extension() != Some(OsStr::new("toml")) {
-        return Err(invalid("cargo config include path does not end in .toml"));
-    }
-    if let Some(text) = path.to_str() {
-        if text.contains(['*', '?', '[', ']']) {
-            return Err(invalid("cargo config include path contains a glob pattern"));
-        }
-        if text.contains(['{', '}']) {
-            return Err(invalid(
-                "cargo config include path contains template braces",
-            ));
-        }
-    }
-    Ok(path)
 }
 
 fn target_entry(entries: &[KeyValueRef<'_>], cli: bool) -> io::Result<Option<TargetEntry>> {
@@ -207,15 +136,17 @@ fn append_document(
     base: &Path,
     cli: bool,
     entries: &mut Vec<TargetEntry>,
+    runner: &mut bool,
     seen: &mut HashSet<PathBuf>,
 ) -> io::Result<()> {
     let flattened = toml::flatten(document);
-    for include in include_paths(&flattened)? {
+    *runner |= runner_entry(&flattened);
+    for include in includes::include_paths(&flattened)? {
         let path = paths::normalize(&base.join(include.path));
         if include.optional && !path.exists() {
             continue;
         }
-        append_file(&path, cli, entries, seen)?;
+        append_file(&path, cli, entries, runner, seen)?;
     }
     if let Some(entry) = target_entry(&flattened, cli)? {
         entries.push(entry);
@@ -227,6 +158,7 @@ fn append_file(
     path: &Path,
     cli: bool,
     entries: &mut Vec<TargetEntry>,
+    runner: &mut bool,
     seen: &mut HashSet<PathBuf>,
 ) -> io::Result<()> {
     let identity = path.to_path_buf();
@@ -239,13 +171,14 @@ fn append_file(
     let text = std::fs::read_to_string(path)?;
     let document = parse_document(&text, path)?;
     let base = path.parent().unwrap_or_else(|| Path::new(""));
-    append_document(&document, base, cli, entries, seen)
+    append_document(&document, base, cli, entries, runner, seen)
 }
 
 fn cli_config_arguments(args: &[OsString]) -> io::Result<Vec<String>> {
     let mut configs = Vec::new();
+    let scan_len = crate::cargo_1_101::cargo_option_scan_len(args);
     let mut index = 0;
-    while index < args.len() {
+    while index < scan_len {
         let word = args[index].to_str();
         if word == Some("--") {
             break;
@@ -278,6 +211,7 @@ fn append_cli_config(
     argument: &str,
     cwd: &Path,
     entries: &mut Vec<TargetEntry>,
+    runner: &mut bool,
     seen: &mut HashSet<PathBuf>,
 ) -> io::Result<()> {
     if argument.is_empty() {
@@ -285,11 +219,48 @@ fn append_cli_config(
     }
     let path = cwd.join(argument);
     if path.exists() {
-        return append_file(&path, true, entries, seen);
+        return append_file(&path, true, entries, runner, seen);
     }
     let document = parse_document(argument, Path::new("--config"));
     let document = document?;
-    append_document(&document, cwd, true, entries, &mut HashSet::new())
+    append_document(&document, cwd, true, entries, runner, &mut HashSet::new())
+}
+
+fn runner_entry(entries: &[KeyValueRef<'_>]) -> bool {
+    entries.iter().any(|entry| {
+        entry.path.len() >= 3
+            && entry.path.first().is_some_and(|part| part == "target")
+            && entry.path.last().is_some_and(|part| part == "runner")
+    })
+}
+
+fn environment_runner_present() -> bool {
+    std::env::vars_os().any(|(key, _)| {
+        key.to_string_lossy()
+            .strip_prefix("CARGO_TARGET_")
+            .is_some_and(|rest| rest.ends_with("_RUNNER"))
+    })
+}
+
+/// Whether Cargo configuration supplies a target runner that must remain in control of execution.
+pub(super) fn configured_runner_present(
+    args: &[OsString],
+    cwd: &Path,
+    cargo_home: &Path,
+) -> io::Result<bool> {
+    if environment_runner_present() {
+        return Ok(true);
+    }
+    let mut entries = Vec::new();
+    let mut runner = false;
+    for argument in cli_config_arguments(args)? {
+        let mut seen = HashSet::new();
+        append_cli_config(&argument, cwd, &mut entries, &mut runner, &mut seen)?;
+    }
+    for path in configuration_files(cwd, cargo_home) {
+        append_file(&path, false, &mut entries, &mut runner, &mut HashSet::new())?;
+    }
+    Ok(runner)
 }
 
 fn resolve_entries(entries: Vec<TargetEntry>) -> io::Result<ConfiguredTarget> {
@@ -375,11 +346,11 @@ pub(super) fn configured_targets(
     }
     let mut entries = Vec::new();
     for path in configuration_files(cwd, cargo_home) {
-        append_file(&path, false, &mut entries, &mut HashSet::new())?;
+        append_file(&path, false, &mut entries, &mut false, &mut HashSet::new())?;
     }
     let mut seen = HashSet::new();
     for argument in cli_config_arguments(args)? {
-        append_cli_config(&argument, cwd, &mut entries, &mut seen)?;
+        append_cli_config(&argument, cwd, &mut entries, &mut false, &mut seen)?;
     }
     let configured = resolve_entries(entries)?;
     Ok(apply_environment(configured, environment_target))

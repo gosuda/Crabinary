@@ -78,7 +78,7 @@ fn step_release_token(text: &str) -> (bool, usize) {
     (false, option_step(text))
 }
 
-fn option_step(text: &str) -> usize {
+pub(super) fn option_step(text: &str) -> usize {
     if LONG_VALUE_FLAGS.contains(&text) {
         return 2;
     }
@@ -160,6 +160,14 @@ fn manifest_at(before_dash: &[OsString], idx: usize) -> Option<(OsString, usize)
         return Some((OsString::from(value), 1));
     }
     let rest = text.strip_prefix('-').filter(|_| !text.starts_with("--"))?;
+    short_manifest_at(before_dash, idx, rest)
+}
+
+fn short_manifest_at(
+    before_dash: &[OsString],
+    idx: usize,
+    rest: &str,
+) -> Option<(OsString, usize)> {
     for (pos, ch) in rest.char_indices() {
         if !SHORT_VALUE_FLAGS.contains(&ch) {
             continue;
@@ -167,13 +175,23 @@ fn manifest_at(before_dash: &[OsString], idx: usize) -> Option<(OsString, usize)
         if ch != 'm' {
             return None;
         }
-        let after = &rest[pos + ch.len_utf8()..];
-        if !after.is_empty() {
-            return Some((OsString::from(after), 1));
-        }
-        return before_dash.get(idx + 1).map(|value| (value.clone(), 2));
+        return short_manifest_value(before_dash, idx, &rest[pos + ch.len_utf8()..]);
     }
     None
+}
+
+fn short_manifest_value(
+    before_dash: &[OsString],
+    idx: usize,
+    after: &str,
+) -> Option<(OsString, usize)> {
+    if let Some(value) = after.strip_prefix('=') {
+        return Some((OsString::from(value), 1));
+    }
+    if !after.is_empty() {
+        return Some((OsString::from(after), 1));
+    }
+    before_dash.get(idx + 1).map(|value| (value.clone(), 2))
 }
 
 fn forward_non_manifest_arg(
@@ -321,5 +339,17 @@ mod tests {
     #[test]
     fn no_run_flag_skips_option_values_and_double_dash() {
         check_no_run_flag_skips_option_values_and_double_dash();
+    }
+
+    #[test]
+    fn short_manifest_equals_form_uses_the_value_after_equals() {
+        check_short_manifest_equals_form_uses_the_value_after_equals();
+    }
+
+    fn check_short_manifest_equals_form_uses_the_value_after_equals() {
+        assert_eq!(
+            manifest_path(&os_args(&["-m=nested/Cargo.toml"])),
+            Some(OsString::from("nested/Cargo.toml"))
+        );
     }
 }

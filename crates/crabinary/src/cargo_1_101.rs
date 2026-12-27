@@ -1,6 +1,7 @@
 //! Adapter for pinned Cargo 1.101.0 wire messages, metadata queries, and unit profile argv layout (D21, D51, D53).
 
 mod cli_options;
+mod run_scan;
 mod unit_profile;
 
 use std::ffi::OsString;
@@ -12,6 +13,7 @@ use serde::Deserialize;
 use crate::cargo::REMOVED_VARIABLES;
 
 pub(crate) use cli_options::{has_no_run_flag, has_release_flag, manifest_path, metadata_args};
+pub(crate) use run_scan::{cargo_option_scan_len, run_cargo_option_len, run_double_dash_position};
 pub(crate) use unit_profile::extract_unit_profile;
 
 /// Version-independent unit artifact facts normalized from a pinned Cargo build message.
@@ -39,8 +41,8 @@ pub(crate) struct ReportedArtifact {
 pub(crate) enum DecodedCargoLine {
     /// Normalized `compiler-artifact` facts.
     Artifact(Box<ReportedArtifact>),
-    /// Terminal `build-finished` marker before runtime output begins.
-    BuildFinished,
+    /// Terminal `build-finished` marker before runtime output begins, with Cargo's success bit.
+    BuildFinished(bool),
     /// Another Cargo JSON message (`compiler-message`, `build-script-executed`, ...).
     OtherJson,
     /// Non-JSON text output.
@@ -50,6 +52,7 @@ pub(crate) enum DecodedCargoLine {
 #[derive(Deserialize)]
 struct WireReasonProbe {
     reason: Option<String>,
+    success: Option<bool>,
 }
 
 #[derive(Deserialize)]
@@ -131,7 +134,7 @@ pub(crate) fn decode_stdout_line(line: &[u8]) -> DecodedCargoLine {
         return DecodedCargoLine::PlainText;
     };
     if reason == "build-finished" {
-        return DecodedCargoLine::BuildFinished;
+        return DecodedCargoLine::BuildFinished(probe.success.unwrap_or(false));
     }
     if reason == "compiler-artifact"
         && let Ok(wire) = sonic_rs::from_slice::<WireArtifactMessage>(trimmed)

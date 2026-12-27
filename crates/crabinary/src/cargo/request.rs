@@ -19,14 +19,23 @@ pub enum ExecutionKind {
     RunsCode,
 }
 
+/// Whether the selected runtime artifact targets this host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuntimeTarget {
+    /// The sole compilation target is the host triple.
+    Host,
+    /// Any other or multiple compilation targets.
+    Other,
+}
+
 /// Resolved parameters for one `crab` Cargo command request.
 pub struct CargoRequest {
     /// Arguments passed to the pinned Cargo child (with `--no-store` removed and JSON format injected).
     pub cargo_args: Vec<OsString>,
-    /// Compile-only JSON arguments used to validate a terminal runtime command before direct execution.
-    pub validation_args: Vec<OsString>,
-    /// Original runtime arguments with `--no-store` removed, used when terminal stdout can be inherited directly.
-    pub terminal_args: Vec<OsString>,
+    /// Cargo subcommand selected by the caller.
+    pub command: String,
+    /// Whether the selected runtime artifact targets this host.
+    pub runtime_target: RuntimeTarget,
     /// Whether `--no-store` was requested before `--`.
     pub no_store: bool,
     /// Whether `--message-format=json...` is active on Cargo's stdout.
@@ -53,27 +62,25 @@ impl CargoRequest {
     /// # Errors
     ///
     /// Returns an I/O error if the working directory or canonical `RequestDigest` cannot be resolved.
-    pub fn resolve(pin: Pin, args: &[OsString]) -> io::Result<CargoRequest> {
+    pub fn resolve(
+        pin: Pin,
+        args: &[OsString],
+        runtime_target: RuntimeTarget,
+    ) -> io::Result<CargoRequest> {
         let cwd = platform::process::working_directory()?;
         let command = args
             .first()
             .map_or_else(String::new, |word| word.to_string_lossy().into_owned());
         let after_cmd = args.get(1..).unwrap_or(&[]);
-        let (before_dash, dash_tail) = split_at_double_dash(after_cmd);
-        let no_store = before_dash
-            .iter()
-            .any(|arg| arg.to_str() == Some("--no-store"));
-        let profile = selected_profile(&command, before_dash);
-        let execution = execution_kind(&command, before_dash);
+        let (before_dash, dash_tail) = split_at_double_dash(&command, after_cmd);
+        let scan_len = cargo_option_len(&command, before_dash);
+        let scan = &before_dash[..scan_len];
+        let no_store = scan.iter().any(|arg| arg.to_str() == Some("--no-store"));
+        let profile = selected_profile(&command, scan);
+        let execution = execution_kind(&command, scan);
         let (cargo_args, json_stream, user_wants_json_stdout) =
             build_cargo_args(&command, before_dash, dash_tail);
-        let (validation_command, validation_before_dash) =
-            compile_only_command_args(&command, before_dash);
-        let (validation_args, _, _) =
-            build_cargo_args(&validation_command, &validation_before_dash, &[]);
-        let terminal_args = direct_runtime_args(&command, before_dash, dash_tail);
-        let (workspace, target_dir) =
-            resolve_workspace_and_target_dir(before_dash, &cwd, json_stream);
+        let (workspace, target_dir) = resolve_workspace_and_target_dir(scan, &cwd, json_stream);
         let request_digest = RequestDigest::of(&CommandRequest {
             command: &command,
             args: after_cmd,
@@ -86,8 +93,8 @@ impl CargoRequest {
         let receipts_dir = target_dir.join("crabinary").join("receipts");
         Ok(CargoRequest {
             cargo_args,
-            validation_args,
-            terminal_args,
+            command,
+            runtime_target,
             no_store,
             json_stream,
             user_wants_json_stdout,
@@ -101,11 +108,28 @@ impl CargoRequest {
     }
 }
 
-fn split_at_double_dash(args: &[OsString]) -> (&[OsString], &[OsString]) {
+fn split_at_double_dash<'a>(
+    command: &str,
+    args: &'a [OsString],
+) -> (&'a [OsString], &'a [OsString]) {
+    if command == "run" {
+        return match cargo_1_101::run_double_dash_position(args) {
+            Some(pos) => (&args[..pos], &args[pos..]),
+            None => (args, &[]),
+        };
+    }
     if let Some(pos) = args.iter().position(|arg| arg.to_str() == Some("--")) {
         (&args[..pos], &args[pos..])
     } else {
         (args, &[])
+    }
+}
+
+fn cargo_option_len(command: &str, before_dash: &[OsString]) -> usize {
+    if command == "run" {
+        cargo_1_101::run_cargo_option_len(before_dash)
+    } else {
+        before_dash.len()
     }
 }
 
@@ -115,14 +139,19 @@ struct FilteredBeforeDash {
     user_format: Option<String>,
 }
 
-fn filter_before_dash(before_dash: &[OsString]) -> FilteredBeforeDash {
+fn filter_before_dash(command: &str, before_dash: &[OsString]) -> FilteredBeforeDash {
     let mut out = FilteredBeforeDash {
         args: Vec::with_capacity(before_dash.len()),
         help_or_version: false,
         user_format: None,
     };
+    let cargo_end = cargo_option_len(command, before_dash);
     let mut idx = 0;
     while idx < before_dash.len() {
+        if idx >= cargo_end {
+            out.args.extend_from_slice(&before_dash[idx..]);
+            break;
+        }
         idx += consume_one_before_dash(before_dash, idx, &mut out);
     }
     out
@@ -154,42 +183,12 @@ fn consume_one_before_dash(
     1
 }
 
-fn compile_only_command_args(command: &str, before_dash: &[OsString]) -> (String, Vec<OsString>) {
-    let mut compile_before = before_dash.to_vec();
-    let compile_command = if command == "run" {
-        String::from("build")
-    } else {
-        if (command == "test" || command == "bench") && !cargo_1_101::has_no_run_flag(before_dash) {
-            compile_before.insert(0, OsString::from("--no-run"));
-        }
-        command.to_owned()
-    };
-    (compile_command, compile_before)
-}
-
-fn direct_runtime_args(
-    command: &str,
-    before_dash: &[OsString],
-    dash_tail: &[OsString],
-) -> Vec<OsString> {
-    let mut out = Vec::with_capacity(before_dash.len() + dash_tail.len() + 1);
-    out.push(OsString::from(command));
-    out.extend(
-        before_dash
-            .iter()
-            .filter(|arg| arg.to_str() != Some("--no-store"))
-            .cloned(),
-    );
-    out.extend_from_slice(dash_tail);
-    out
-}
-
 fn build_cargo_args(
     command: &str,
     before_dash: &[OsString],
     dash_tail: &[OsString],
 ) -> (Vec<OsString>, bool, bool) {
-    let filtered = filter_before_dash(before_dash);
+    let filtered = filter_before_dash(command, before_dash);
     let mut out = Vec::with_capacity(filtered.args.len() + dash_tail.len() + 2);
     out.push(OsString::from(command));
     if filtered.help_or_version {
@@ -339,60 +338,4 @@ fn clean_components(path: &Path) -> PathBuf {
 }
 
 #[cfg(test)]
-mod tests {
-    use std::ffi::OsString;
-
-    use super::{ExecutionKind, execution_kind, selected_profile};
-
-    fn os_args(items: &[&str]) -> Vec<OsString> {
-        items.iter().map(OsString::from).collect()
-    }
-
-    fn check_selected_profile_and_executes_runtime() {
-        assert_eq!(selected_profile("build", &os_args(&["-qr"])), "release");
-        assert_eq!(selected_profile("build", &os_args(&["-mr"])), "dev");
-        assert_eq!(
-            selected_profile("build", &os_args(&["--profile", "fast"])),
-            "fast"
-        );
-        assert_eq!(selected_profile("bench", &os_args(&["-r"])), "bench");
-        assert_eq!(selected_profile("test", &os_args(&["-qr"])), "release");
-        assert_eq!(
-            execution_kind("run", &os_args(&["--offline"])),
-            ExecutionKind::RunsCode
-        );
-        assert_eq!(
-            execution_kind("test", &os_args(&["--offline"])),
-            ExecutionKind::RunsCode
-        );
-        assert_eq!(
-            execution_kind("bench", &os_args(&["--offline"])),
-            ExecutionKind::RunsCode
-        );
-        assert_eq!(
-            execution_kind("test", &os_args(&["--no-run", "-qr"])),
-            ExecutionKind::BuildOnly
-        );
-        assert_eq!(
-            execution_kind("bench", &os_args(&["--no-run"])),
-            ExecutionKind::BuildOnly
-        );
-        assert_eq!(
-            execution_kind("build", &os_args(&["-qr"])),
-            ExecutionKind::BuildOnly
-        );
-        assert_eq!(
-            execution_kind("check", &os_args(&["-qr"])),
-            ExecutionKind::BuildOnly
-        );
-        assert_eq!(
-            execution_kind("test", &os_args(&["--", "--no-run"])),
-            ExecutionKind::RunsCode
-        );
-    }
-
-    #[test]
-    fn selected_profile_and_executes_runtime_follow_cargo_flags() {
-        check_selected_profile_and_executes_runtime();
-    }
-}
+mod tests;

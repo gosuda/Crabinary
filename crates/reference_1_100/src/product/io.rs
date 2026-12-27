@@ -238,12 +238,59 @@ fn collect_exe_outputs(
     set: &mut BTreeSet<PathBuf>,
 ) {
     for &crate_type in tcx.crate_types() {
-        insert_real_path(out_filename(tcx.sess, crate_type, outputs, crate_name), set);
+        insert_exe_path(
+            tcx,
+            out_filename(tcx.sess, crate_type, outputs, crate_name),
+            set,
+        );
     }
+}
+
+fn insert_exe_path(tcx: TyCtxt<'_>, name: OutFileName, set: &mut BTreeSet<PathBuf>) {
+    let OutFileName::Real(path) = name else {
+        return;
+    };
+    if let Some(sidecar) = emscripten_wasm_sidecar(&path, tcx.sess.target.os.desc_symbol().as_str())
+    {
+        set.insert(sidecar);
+    }
+    set.insert(path);
+}
+
+fn emscripten_wasm_sidecar(path: &Path, target_os: &str) -> Option<PathBuf> {
+    (target_os == "emscripten" && path.extension().is_some_and(|extension| extension == "js"))
+        .then(|| path.with_extension("wasm"))
 }
 
 fn insert_real_path(name: OutFileName, set: &mut BTreeSet<PathBuf>) {
     if let OutFileName::Real(path) = name {
         set.insert(path);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::{Path, PathBuf};
+
+    use super::emscripten_wasm_sidecar;
+
+    #[test]
+    fn emscripten_executables_register_their_wasm_sidecar() {
+        check_emscripten_executables_register_their_wasm_sidecar();
+    }
+
+    fn check_emscripten_executables_register_their_wasm_sidecar() {
+        assert_eq!(
+            emscripten_wasm_sidecar(Path::new("target/debug/probe.js"), "emscripten"),
+            Some(PathBuf::from("target/debug/probe.wasm"))
+        );
+        assert_eq!(
+            emscripten_wasm_sidecar(Path::new("target/debug/probe.js"), "wasip1"),
+            None
+        );
+        assert_eq!(
+            emscripten_wasm_sidecar(Path::new("target/debug/probe"), "emscripten"),
+            None
+        );
     }
 }

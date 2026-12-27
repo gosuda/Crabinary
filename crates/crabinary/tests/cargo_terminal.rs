@@ -1,52 +1,20 @@
 //! Coordinator regressions for manifest selection, informational Cargo commands, and terminal runtime stdout.
 #![cfg(unix)]
 
+#[path = "support/cargo_terminal.rs"]
+mod terminal_support;
+
+use terminal_support::{
+    assert_ok_exit, create_state_and_store, expected_command_receipt, fixture_dir, run_in_terminal,
+    shell_quote, write_doctest_project, write_interactive_run_project, write_lib_project,
+    write_marker_project,
+};
+
 use std::fs;
 use std::io;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
-
-fn fixture_dir(name: &str) -> io::Result<PathBuf> {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("cargo-terminal-{name}-{}", std::process::id()));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir)?;
-    dir.canonicalize()
-}
-
-fn write_lib_project(root: &Path, name: &str) -> io::Result<PathBuf> {
-    let pkg = root.join(name);
-    fs::create_dir_all(pkg.join("src"))?;
-    fs::write(
-        pkg.join("Cargo.toml"),
-        format!(
-            "[package]\nname = \"{name}\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n"
-        ),
-    )?;
-    fs::write(
-        pkg.join("src/lib.rs"),
-        "#[must_use]\npub fn answer() -> i32 { 42 }\n",
-    )?;
-    Ok(pkg)
-}
-
-fn create_state_and_store(root: &Path) -> io::Result<(PathBuf, PathBuf)> {
-    let state = root.join("state");
-    let store = root.join("store");
-    fs::create_dir_all(&state)?;
-    fs::create_dir_all(&store)?;
-    Ok((state, store))
-}
-
-fn assert_ok_exit(out: &Output) {
-    assert_eq!(
-        out.status.code(),
-        Some(0),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-}
+use std::process::Command;
 
 fn check_short_manifest_flag_uses_the_selected_workspace() -> io::Result<()> {
     let root = fixture_dir("short-manifest")?;
@@ -62,6 +30,16 @@ fn check_short_manifest_flag_uses_the_selected_workspace() -> io::Result<()> {
         .env_remove("CARGO_BUILD_TARGET_DIR")
         .output()?;
     assert_ok_exit(&out);
+    let equals = Command::new(env!("CARGO_BIN_EXE_crab"))
+        .args(["build", "-m=nested_pkg/Cargo.toml", "--offline"])
+        .current_dir(&root)
+        .env("XDG_STATE_HOME", &state)
+        .env("CRABINARY_STORE", &store)
+        .env_remove("CARGO")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .output()?;
+    assert_ok_exit(&equals);
     assert!(nested.join("target/crabinary/receipts").is_dir());
     assert!(!root.join("target/crabinary/receipts").exists());
     let _ = fs::remove_dir_all(&root);
@@ -98,10 +76,6 @@ fn check_cargo_help_does_not_require_storage() -> io::Result<()> {
 #[test]
 fn cargo_help_does_not_require_storage() -> io::Result<()> {
     check_cargo_help_does_not_require_storage()
-}
-
-fn shell_quote(text: &str) -> String {
-    format!("'{}'", text.replace('\'', "'\\''"))
 }
 
 fn write_terminal_probe_project(root: &Path) -> io::Result<PathBuf> {
@@ -159,4 +133,132 @@ fn check_terminal_run_preserves_terminal_stdout() -> io::Result<()> {
 #[test]
 fn terminal_run_preserves_terminal_stdout() -> io::Result<()> {
     check_terminal_run_preserves_terminal_stdout()
+}
+
+fn check_terminal_run_preserves_program_args_and_job_control() -> io::Result<()> {
+    let root = fixture_dir("terminal-run-args-job")?;
+    let pkg = write_interactive_run_project(&root)?;
+    let (state, store) = create_state_and_store(&root)?;
+    assert_interactive_run(&pkg, &state, &store, &["run", "--offline"], "args:")?;
+    assert_interactive_run(
+        &pkg,
+        &state,
+        &store,
+        &["run", "--offline", "input.txt"],
+        "args:input.txt",
+    )?;
+    assert_interactive_run(
+        &pkg,
+        &state,
+        &store,
+        &[
+            "run",
+            "--offline",
+            "input.txt",
+            "--target=not-a-target",
+            "--help",
+        ],
+        "args:input.txt,--target=not-a-target,--help",
+    )?;
+    assert!(
+        expected_command_receipt(
+            &pkg,
+            &["--offline", "input.txt", "--target=not-a-target", "--help"]
+        )?
+        .exists()
+    );
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+fn assert_interactive_run(
+    pkg: &Path,
+    state: &Path,
+    store: &Path,
+    args: &[&str],
+    expected_args: &str,
+) -> io::Result<()> {
+    let out = run_in_terminal(pkg, state, store, args)?;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains(expected_args), "{stdout}");
+    assert!(stdout.contains("jobcontrol:true"), "{stdout}");
+    Ok(())
+}
+
+#[test]
+fn terminal_run_preserves_program_args_and_job_control() -> io::Result<()> {
+    check_terminal_run_preserves_program_args_and_job_control()
+}
+
+fn remove_unit_receipts(pkg: &Path) -> io::Result<()> {
+    for entry in fs::read_dir(pkg.join("target/crabinary/receipts"))? {
+        let path = entry?.path();
+        if path
+            .extension()
+            .is_some_and(|extension| extension == "json")
+        {
+            fs::remove_file(path)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_terminal_run_validates_before_execution() -> io::Result<()> {
+    let root = fixture_dir("terminal-run-validation")?;
+    let pkg = write_marker_project(&root)?;
+    let (state, store) = create_state_and_store(&root)?;
+    let build = Command::new(env!("CARGO_BIN_EXE_crab"))
+        .args(["build", "--offline"])
+        .current_dir(&pkg)
+        .env("XDG_STATE_HOME", &state)
+        .env("CRABINARY_STORE", &store)
+        .env_remove("CARGO")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .output()?;
+    assert_ok_exit(&build);
+    remove_unit_receipts(&pkg)?;
+    let out = run_in_terminal(&pkg, &state, &store, &["run", "--offline"])?;
+    assert_eq!(
+        out.status.code(),
+        Some(101),
+        "{}",
+        String::from_utf8_lossy(&out.stdout)
+    );
+    assert!(!pkg.join("marker.txt").exists());
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn terminal_run_validates_before_execution() -> io::Result<()> {
+    check_terminal_run_validates_before_execution()
+}
+
+fn check_test_doc_runs_doctests() -> io::Result<()> {
+    let root = fixture_dir("test-doc")?;
+    let pkg = write_doctest_project(&root)?;
+    let (state, store) = create_state_and_store(&root)?;
+    let out = run_in_terminal(&pkg, &state, &store, &["test", "--doc", "--offline"])?;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains("1 passed"), "{stdout}");
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn test_doc_runs_doctests() -> io::Result<()> {
+    check_test_doc_runs_doctests()
 }

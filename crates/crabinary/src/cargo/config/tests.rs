@@ -3,6 +3,8 @@ use std::path::PathBuf;
 
 use super::configured_targets;
 
+mod runner_tests;
+
 struct Fixture {
     root: PathBuf,
     home: PathBuf,

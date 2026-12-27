@@ -16,7 +16,7 @@ use receipt::keys::Pin;
 use super::REMOVED_VARIABLES;
 use super::messages::{read_build_phase, stream_remaining_stdout};
 use super::no_store::{NoStoreError, NoStoreGuard};
-use super::request::{CargoRequest, ExecutionKind};
+use super::request::{CargoRequest, ExecutionKind, RuntimeTarget};
 use super::verify::{VerifiedUnits, verify_artifacts};
 use crate::authority_host::PLATFORM_AUTHORITY_HOST;
 use crate::policy;
@@ -31,9 +31,19 @@ use outcome::{
 /// # Errors
 ///
 /// Returns an I/O error only when fundamental process metadata (such as `cwd` or `current_exe`) fails.
-pub fn execute(pin: Pin, grants: &[Grant], args: &[OsString]) -> io::Result<u8> {
+pub fn execute(
+    pin: Pin,
+    grants: &[Grant],
+    args: &[OsString],
+    host_runtime: bool,
+) -> io::Result<u8> {
     let started = Instant::now();
-    let req = CargoRequest::resolve(pin, args)?;
+    let runtime_target = if host_runtime {
+        RuntimeTarget::Host
+    } else {
+        RuntimeTarget::Other
+    };
+    let req = CargoRequest::resolve(pin, args, runtime_target)?;
     if !req.json_stream {
         return run_informational(&req);
     }
@@ -241,7 +251,7 @@ fn read_and_verify_build(
     policy_hex: &str,
     child: &mut Child,
     reader: &mut BufReader<ChildStdout>,
-) -> Result<(Vec<u8>, VerifiedUnits), CoordinatorFailure> {
+) -> Result<(Vec<u8>, VerifiedUnits, bool), CoordinatorFailure> {
     let Ok(build) = read_build_phase(reader, req.json_stream, req.user_wants_json_stdout) else {
         kill_and_reap(child);
         return Err(CoordinatorFailure::StoreWriteFailed(
@@ -254,7 +264,7 @@ fn read_and_verify_build(
         policy_hex,
         &req.profile,
     ) {
-        Ok(units) => Ok((build.buffered_stdout, units)),
+        Ok(units) => Ok((build.buffered_stdout, units, build.build_succeeded)),
         Err(missing) => {
             kill_and_reap(child);
             Err(CoordinatorFailure::ReceiptMissing(missing))
@@ -273,7 +283,7 @@ fn spawn_verify_and_stream(
     }
     let (mut child, mut reader) =
         spawn_cargo_with_stdout(req, &req.cargo_args, policy_hex, store_dir, adapter_copy)?;
-    let (buffered_stdout, verified) =
+    let (buffered_stdout, verified, _) =
         read_and_verify_build(req, policy_hex, &mut child, &mut reader)?;
     if used_grants_revoked(&verified.grants) {
         drop(reader);

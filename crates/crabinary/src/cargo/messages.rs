@@ -10,6 +10,8 @@ pub(crate) struct CargoBuildPhase {
     pub(crate) artifacts: Vec<ReportedArtifact>,
     /// Output bytes buffered during the build phase before `build-finished`.
     pub(crate) buffered_stdout: Vec<u8>,
+    /// Whether Cargo reported `build-finished.success = true`.
+    pub(crate) build_succeeded: bool,
 }
 
 /// Reads Cargo's build-phase stream up to `build-finished`, stopping immediately so runtime stdout streams live.
@@ -25,6 +27,7 @@ pub(crate) fn read_build_phase<R: BufRead>(
     let mut phase = CargoBuildPhase {
         artifacts: Vec::new(),
         buffered_stdout: Vec::new(),
+        build_succeeded: false,
     };
     if !json_stream {
         return Ok(phase);
@@ -66,7 +69,8 @@ fn consume_decoded_line(line: &[u8], keep_json: bool, phase: &mut CargoBuildPhas
             }
             false
         }
-        DecodedCargoLine::BuildFinished => {
+        DecodedCargoLine::BuildFinished(success) => {
+            phase.build_succeeded = success;
             if keep_json {
                 phase.buffered_stdout.extend_from_slice(line);
             }
