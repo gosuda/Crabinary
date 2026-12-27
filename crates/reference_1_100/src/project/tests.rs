@@ -355,6 +355,7 @@ fn check_atomic_seqcst_intrinsic_projection() {
         rmw!(or_atomic, fetch_or);
         rmw!(xor_atomic, fetch_xor);
         rmw!(nand_atomic, fetch_nand);
+rmw!(umax_atomic, fetch_max);
     ";
     let projected =
         compile_and_project(source, &["-Copt-level=3"]).expect("atomic projection succeeds");
@@ -377,6 +378,7 @@ fn check_atomic_seqcst_intrinsic_projection() {
     assert_projected_ordering(&found, "atomic_or", &[ATOMIC_ORDERING_SEQ_CST]);
     assert_projected_ordering(&found, "atomic_xor", &[ATOMIC_ORDERING_SEQ_CST]);
     assert_projected_ordering(&found, "atomic_nand", &[ATOMIC_ORDERING_SEQ_CST]);
+    assert_projected_ordering(&found, "atomic_umax", &[ATOMIC_ORDERING_SEQ_CST]);
 }
 
 #[test]

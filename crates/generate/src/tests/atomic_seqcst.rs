@@ -15,6 +15,7 @@ mod fence;
 mod integer;
 mod nand;
 mod or;
+mod umax;
 mod widths;
 mod x86;
 mod xadd;

@@ -145,6 +145,28 @@ fn signed_amount_type_mismatch(intrinsic: &str) -> RawInstance {
     raw
 }
 
+pub(super) fn signed_integer_rmw(intrinsic: &str) -> RawInstance {
+    let mut raw = integer_rmw_raw(intrinsic, X86_64_LINUX, U64, vec![ATOMIC_ORDERING_SEQ_CST]);
+    raw.body.layouts.0.push(single(
+        8,
+        8,
+        Repr::Scalar(Scalar::Int {
+            bits: 64,
+            signed: true,
+        }),
+        Fields::Primitive,
+    ));
+    let signed = LayoutId(7);
+    let type_args = call_type_args(&mut raw);
+    type_args[0] = signed;
+    type_args[1] = signed;
+    function_code(&mut raw).locals[0] = signed;
+    function_code(&mut raw).locals[2] = signed;
+    raw.abis.0[0].ret.layout = signed;
+    raw.abis.0[0].args[1].layout = signed;
+    raw
+}
+
 fn function_code(raw: &mut RawInstance) -> &mut Code {
     let instance::body::BodyKind::Function(code) = &mut raw.body.kind else {
         panic!("the integer-RMW test body is a function")
