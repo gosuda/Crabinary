@@ -9,7 +9,7 @@ use cranelift_codegen::isa::CallConv;
 use instance::abi::{AbiRecord, ArgAbi, Convention, Extension, PassMode};
 use instance::layout::{LayoutId, LayoutTable, Repr, Tail};
 use receipt::capability::capability_for_generate_construct;
-use target_lexicon::{Architecture, Triple};
+use target_lexicon::{Architecture, CallingConvention, Triple};
 
 use crate::lower::{Lowered, scalar_type, scalar_value_type, unsupported};
 
@@ -33,6 +33,13 @@ pub(crate) enum Passing {
     Indirect {
         /// The memory layout behind the pointer.
         layout: LayoutId,
+    },
+    /// The value bytes are copied into a fixed outgoing stack argument area.
+    StackArgument {
+        /// The memory layout copied into the stack argument.
+        layout: LayoutId,
+        /// The rounded byte size copied into the stack argument.
+        copy_size: u64,
     },
 }
 
@@ -58,8 +65,15 @@ pub(crate) fn lower(
     }
     let conv = call_conv(record.convention, default_call_conv)?;
     let mut signature = Signature::new(conv);
-    let sysv_x86_64 = triple.architecture == Architecture::X86_64 && conv == CallConv::SystemV;
-    let (ret, returns) = register(&record.ret, layouts, RegisterRole::Return)?;
+    let sysv_x86_64 = fixed_stack_argument_target(triple, conv);
+    let consecutive_float_casts = matches!(triple.architecture, Architecture::Aarch64(_));
+    let (ret, returns) = register(
+        &record.ret,
+        layouts,
+        RegisterRole::Return,
+        consecutive_float_casts,
+        false,
+    )?;
     let indirect_return = matches!(ret, Passing::Indirect { .. });
     if indirect_return {
         let hidden = returns.first().copied().ok_or_else(unsupported)?;
@@ -75,13 +89,27 @@ pub(crate) fn lower(
         float_capacity,
         integer_abi: integer_register_abi(triple, conv),
         spilled_wide_boundary: false,
+        windows_wide_spill_padding: 0,
     };
-    let args = lower_arguments(record, layouts, &mut signature, &mut register_state)?;
+    let args = lower_arguments(
+        record,
+        layouts,
+        &mut signature,
+        &mut register_state,
+        consecutive_float_casts,
+        sysv_x86_64,
+    )?;
     Ok(CallSignature {
         signature,
         args,
         ret,
     })
+}
+
+fn fixed_stack_argument_target(triple: &Triple, conv: CallConv) -> bool {
+    triple.architecture == Architecture::X86_64
+        && conv == CallConv::SystemV
+        && triple.default_calling_convention() == Ok(CallingConvention::SystemV)
 }
 
 fn integer_register_abi(triple: &Triple, conv: CallConv) -> registers::IntegerRegisterAbi {
@@ -93,6 +121,8 @@ fn integer_register_abi(triple: &Triple, conv: CallConv) -> registers::IntegerRe
     }
     if conv == CallConv::AppleAarch64 {
         registers::IntegerRegisterAbi::Aarch64Unaligned
+    } else if conv == CallConv::WindowsFastcall {
+        registers::IntegerRegisterAbi::Aarch64Windows
     } else {
         registers::IntegerRegisterAbi::Aarch64Aligned
     }
@@ -116,10 +146,18 @@ fn lower_arguments(
     layouts: &LayoutTable,
     signature: &mut Signature,
     state: &mut registers::ArgumentRegisterState,
+    consecutive_float_casts: bool,
+    fixed_stack_arguments: bool,
 ) -> Lowered<Vec<Passing>> {
     let mut args = Vec::with_capacity(record.args.len());
     for arg in &record.args {
-        let (mut passing, mut params) = register(arg, layouts, RegisterRole::Argument)?;
+        let (mut passing, mut params) = register(
+            arg,
+            layouts,
+            RegisterRole::Argument,
+            consecutive_float_casts,
+            fixed_stack_arguments,
+        )?;
         let forced_stack =
             registers::force_uniform_word_cast_stack(&mut passing, &mut params, state);
         if !forced_stack && registers::wide_integer_boundary(passing, state) {
@@ -150,6 +188,8 @@ fn register(
     arg: &ArgAbi,
     layouts: &LayoutTable,
     role: RegisterRole,
+    consecutive_float_casts: bool,
+    fixed_stack_arguments: bool,
 ) -> Lowered<(Passing, Vec<AbiParam>)> {
     match arg.mode {
         PassMode::Ignore => Ok((Passing::Ignore, Vec::new())),
@@ -160,16 +200,22 @@ fn register(
         PassMode::Indirect {
             stack_align,
             unsized_meta,
-        } if role == RegisterRole::Argument => {
-            indirect_register(arg, layouts, stack_align, unsized_meta)
-        }
+        } if role == RegisterRole::Argument => indirect_register(
+            arg,
+            layouts,
+            stack_align,
+            unsized_meta,
+            fixed_stack_arguments,
+        ),
         PassMode::Indirect {
             stack_align,
             unsized_meta,
         } if role == RegisterRole::Return => {
             indirect_return_register(arg, layouts, stack_align, unsized_meta)
         }
-        PassMode::Cast { pad_i32, ref cast } => cast::cast_register(arg, layouts, pad_i32, cast),
+        PassMode::Cast { pad_i32, ref cast } => {
+            cast::cast_register(arg, layouts, pad_i32, cast, consecutive_float_casts)
+        }
         PassMode::Indirect { .. } => Err(unsupported()),
     }
 }
@@ -212,10 +258,38 @@ fn indirect_register(
     layouts: &LayoutTable,
     stack_align: Option<u64>,
     unsized_meta: bool,
+    fixed_stack_arguments: bool,
 ) -> Lowered<(Passing, Vec<AbiParam>)> {
-    indirect_memory_layout(arg, layouts, stack_align, unsized_meta)?;
-    let passing = Passing::Indirect { layout: arg.layout };
-    Ok((passing, vec![AbiParam::new(types::I64)]))
+    indirect_memory_layout(arg, layouts, unsized_meta)?;
+    if stack_align.is_none() {
+        let passing = Passing::Indirect { layout: arg.layout };
+        return Ok((passing, vec![AbiParam::new(types::I64)]));
+    }
+    fixed_stack_register(arg, layouts, stack_align, fixed_stack_arguments)
+}
+
+fn fixed_stack_register(
+    arg: &ArgAbi,
+    layouts: &LayoutTable,
+    stack_align: Option<u64>,
+    fixed_stack_arguments: bool,
+) -> Lowered<(Passing, Vec<AbiParam>)> {
+    if !fixed_stack_arguments {
+        return Err(unsupported());
+    }
+    let layout = layouts.get(arg.layout).ok_or_else(unsupported)?;
+    let align = stack_align.ok_or_else(unsupported)?;
+    if align != layout.align || align > 8 || !align.is_power_of_two() {
+        return Err(unsupported());
+    }
+    let copy_size = layout.size.checked_add(7).ok_or_else(unsupported)? & !7;
+    let copy_size32 = u32::try_from(copy_size).map_err(|_| unsupported())?;
+    let passing = Passing::StackArgument {
+        layout: arg.layout,
+        copy_size,
+    };
+    let param = AbiParam::special(types::I64, ArgumentPurpose::StructArgument(copy_size32));
+    Ok((passing, vec![param]))
 }
 
 fn indirect_return_register(
@@ -224,19 +298,17 @@ fn indirect_return_register(
     stack_align: Option<u64>,
     unsized_meta: bool,
 ) -> Lowered<(Passing, Vec<AbiParam>)> {
-    indirect_memory_layout(arg, layouts, stack_align, unsized_meta)?;
+    if stack_align.is_some() {
+        return Err(unsupported());
+    }
+    indirect_memory_layout(arg, layouts, unsized_meta)?;
     let passing = Passing::Indirect { layout: arg.layout };
     let hidden = AbiParam::special(types::I64, ArgumentPurpose::StructReturn);
     Ok((passing, vec![hidden]))
 }
 
-fn indirect_memory_layout(
-    arg: &ArgAbi,
-    layouts: &LayoutTable,
-    stack_align: Option<u64>,
-    unsized_meta: bool,
-) -> Lowered<()> {
-    if stack_align.is_some() || unsized_meta {
+fn indirect_memory_layout(arg: &ArgAbi, layouts: &LayoutTable, unsized_meta: bool) -> Lowered<()> {
+    if unsized_meta {
         return Err(unsupported());
     }
     let layout = layouts.get(arg.layout).ok_or_else(unsupported)?;
