@@ -7,6 +7,7 @@ mod binding_inputs;
 mod cargo;
 mod cli;
 mod policy;
+mod receipt_io;
 mod role;
 mod command {
     pub mod doctor;
@@ -77,8 +78,8 @@ fn cargo_invocation(pin: Pin, args: &[OsString]) -> io::Result<u8> {
     }) {
         return target_standard_library_missing(pin, args, target);
     }
-    let policy = policy_snapshot(pin, &targets);
-    cargo::run(args, policy.as_deref())
+    let grants = parsed_grants_for_targets(pin, &targets);
+    cargo::run(pin, &grants, args)
 }
 
 fn foreign_target(pin: Pin, args: &[OsString], target: &str) -> io::Result<u8> {
@@ -125,28 +126,24 @@ fn expected_bindings(
     Ok(ExpectedBindings::new(explicit).with_prospective(prospective))
 }
 
-pub(crate) fn live_grants_for_target(pin: Pin, target: &str) -> Vec<Grant> {
-    let targets = [target];
-    let Ok(expected) = expected_bindings(EXPECTED, &targets) else {
+fn parsed_grants_for_targets(pin: Pin, targets: &[impl AsRef<str>]) -> Vec<Grant> {
+    let Ok(expected) = expected_bindings(EXPECTED, targets) else {
         return Vec::new();
     };
-    let Ok(grants) = Grant::parse(GRANTS, &pin, &expected) else {
-        return Vec::new();
-    };
+    Grant::parse(GRANTS, &pin, &expected).unwrap_or_default()
+}
+
+pub(crate) fn live_grants_lookup_for_target(pin: Pin, target: &str) -> (Vec<Grant>, bool) {
+    let grants = parsed_grants_for_targets(pin, &[target]);
     let authority = platform::fs::authority_directory();
-    receipt::revoke::lookup_in(
+    let lookup = receipt::revoke::lookup_in(
         authority.as_deref(),
         &grants,
         &authority_host::PLATFORM_AUTHORITY_HOST,
-    )
-    .effective
-}
-
-fn policy_snapshot(pin: Pin, targets: &[String]) -> Option<String> {
-    let expected = expected_bindings(EXPECTED, targets).ok()?;
-    let grants = Grant::parse(GRANTS, &pin, &expected).ok()?;
-    let authority = platform::fs::authority_directory();
-    policy::compute(authority.as_deref(), &grants).ok()
+    );
+    let failed_closed =
+        authority.is_none() || lookup.revocations_digest == Digest::of(b"unreadable");
+    (lookup.effective, failed_closed)
 }
 
 fn doctor(pin: Pin) -> io::Result<u8> {

@@ -50,27 +50,6 @@ pub(super) fn target_of(args: &[OsString]) -> String {
     platform::host::HOST_TRIPLE.to_owned()
 }
 
-pub(super) fn has_preclassified_emit(args: &[OsString]) -> bool {
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        let Some(text) = arg.to_str() else {
-            continue;
-        };
-        if let Some(spec) = text.strip_prefix("--emit=")
-            && emit_spec_is_reference_only(spec)
-        {
-            return true;
-        }
-        if text == "--emit"
-            && let Some(spec) = iter.next().and_then(|val| val.to_str())
-            && emit_spec_is_reference_only(spec)
-        {
-            return true;
-        }
-    }
-    false
-}
-
 pub(super) fn invocation_args(args: &[OsString]) -> Vec<OsString> {
     let mut full_args = Vec::with_capacity(args.len() + 1);
     full_args.push(
@@ -81,13 +60,6 @@ pub(super) fn invocation_args(args: &[OsString]) -> Vec<OsString> {
     );
     full_args.extend(args.iter().cloned());
     full_args
-}
-
-fn emit_spec_is_reference_only(spec: &str) -> bool {
-    spec.split(',').any(|entry| {
-        let kind = entry.split('=').next().unwrap_or_default();
-        matches!(kind, "obj" | "asm" | "llvm-bc" | "llvm-ir" | "mir")
-    })
 }
 
 fn pin_rustc() -> Option<PathBuf> {
@@ -109,7 +81,7 @@ fn version_text() -> Option<String> {
     String::from_utf8(output.stdout).ok()
 }
 
-fn request_policy() -> Option<String> {
+pub(super) fn request_policy() -> Option<String> {
     match std::env::var("CRABINARY_REQUEST_POLICY") {
         Ok(value) if !value.is_empty() => Some(value),
         _ => {

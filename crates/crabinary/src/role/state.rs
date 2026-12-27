@@ -71,6 +71,7 @@ pub struct RoleState {
     authority: AuthorityView,
     store_root: Option<PathBuf>,
     used_grants: Vec<(Capability, Binding)>,
+    store_hits: Vec<Digest>,
     expected_outputs: Vec<PathBuf>,
     aborted_outputs: Vec<PathBuf>,
     effective_lane: Option<u8>,
@@ -94,6 +95,7 @@ impl RoleState {
             authority,
             store_root,
             used_grants: Vec::new(),
+            store_hits: Vec::new(),
             expected_outputs: Vec::new(),
             aborted_outputs: Vec::new(),
             effective_lane: None,
@@ -124,6 +126,12 @@ impl RoleState {
     #[must_use]
     pub fn aborted_outputs(&self) -> &[PathBuf] {
         &self.aborted_outputs
+    }
+
+    /// Instance record digests hit in the store during this attempt.
+    #[must_use]
+    pub fn store_hits(&self) -> &[Digest] {
+        &self.store_hits
     }
 
     /// Resolved generation lane byte (`0` = `ProductCode`, `1` = `ReferenceCode`).
@@ -203,7 +211,10 @@ impl RoleCallbacks for RoleState {
             return CallbackOutcome::Refuse(Vec::new());
         };
         match Store::new(root.clone(), &HOST_PATH_CODEC).read_instance(digest) {
-            Ok(Some(bytes)) => CallbackOutcome::Ok(bytes),
+            Ok(Some(bytes)) => {
+                self.store_hits.push(digest);
+                CallbackOutcome::Ok(bytes)
+            }
             _ => CallbackOutcome::Refuse(Vec::new()),
         }
     }

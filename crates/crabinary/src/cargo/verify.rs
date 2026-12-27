@@ -1,0 +1,320 @@
+//! D21 / D51 unit receipt and `(st_dev, st_ino)` output index verification after pinned Cargo completes.
+
+use std::collections::BTreeSet;
+use std::fs;
+use std::path::Path;
+
+use platform::artifact::file_identity;
+use receipt::canonical;
+use receipt::capability::{Capability, Uses};
+use receipt::digest::Digest;
+use receipt::grant::Binding;
+use receipt::keys::UnitKey;
+use receipt::lane::{FrontLane, GenerationLane, LaneReason};
+use receipt::receipt::{Receipt, ReceiptId, UnitProfile};
+use receipt::snapshot::{Saved, Snapshot};
+
+use super::messages::{CargoArtifactMessage, parse_package_id_pair};
+use crate::receipt_io::{OutputIndexEntry, index_entry_name};
+
+type FileDigestPair<'a> = (&'a str, Digest);
+
+/// Aggregated unit facts verified across all `compiler-artifact` messages of one Cargo run.
+pub struct VerifiedUnits {
+    /// Ordered distinct `UnitKey`s of all units in the request.
+    pub unit_keys: Vec<UnitKey>,
+    /// Sorted distinct non-secret input snapshots across all units.
+    pub inputs: Vec<Snapshot<Saved>>,
+    /// Representative front and generation lanes (`None` when zero units ran).
+    pub lanes: Option<(FrontLane, GenerationLane)>,
+    /// Union of used grants across all units (including `fresh` units, D51).
+    pub grants: Uses,
+    /// Sorted distinct store hit digests across all units.
+    pub store_hits: Vec<Digest>,
+}
+
+#[derive(Default)]
+struct VerifyAccumulator {
+    unit_keys: Vec<UnitKey>,
+    seen_keys: BTreeSet<UnitKey>,
+    all_inputs: BTreeSet<(String, Digest)>,
+    raw_grants: Vec<(Capability, Binding)>,
+    all_hits: BTreeSet<Digest>,
+    fallback_generation: Option<GenerationLane>,
+}
+
+impl VerifyAccumulator {
+    fn push(&mut self, unit_key: UnitKey, receipt: &Receipt<Saved>) {
+        if self.seen_keys.insert(unit_key) {
+            self.unit_keys.push(unit_key);
+        }
+        for snap in receipt.inputs() {
+            self.all_inputs
+                .insert((snap.path().to_owned(), snap.digest()));
+        }
+        self.raw_grants
+            .extend_from_slice(receipt.grants().as_slice());
+        self.all_hits.extend(receipt.store_hits().iter().copied());
+        if self.fallback_generation.is_none()
+            && let Some(gen_lane @ GenerationLane::ReferenceCode { .. }) = receipt.generation()
+        {
+            self.fallback_generation = Some(gen_lane.clone());
+        }
+    }
+
+    fn finish(self, receipts_dir: &Path) -> Result<VerifiedUnits, String> {
+        let lanes = if self.unit_keys.is_empty() {
+            None
+        } else {
+            let reason = LaneReason::new("s1").ok_or_else(|| receipts_dir.display().to_string())?;
+            let generation = self
+                .fallback_generation
+                .unwrap_or(GenerationLane::ProductCode);
+            Some((FrontLane::ReferenceFront { reason }, generation))
+        };
+        let inputs = self
+            .all_inputs
+            .into_iter()
+            .map(|(path, digest)| Snapshot::new(path, digest))
+            .collect();
+        Ok(VerifiedUnits {
+            unit_keys: self.unit_keys,
+            inputs,
+            lanes,
+            grants: Uses::new(self.raw_grants),
+            store_hits: self.all_hits.into_iter().collect(),
+        })
+    }
+}
+
+struct ExpectedArtifact<'a> {
+    pkg: String,
+    manifest_dir: &'a Path,
+    target: String,
+    policy: &'a str,
+    profile: &'a str,
+}
+
+/// Validates every `compiler-artifact` message against `<receipts_dir>/outputs/` and `<unit_key>.json`.
+///
+/// # Errors
+///
+/// Returns the offending file path string on any `ReceiptMissing` condition (D21, D51).
+pub fn verify_artifacts(
+    artifacts: &[CargoArtifactMessage],
+    receipts_dir: &Path,
+    expected_policy: &str,
+    request_profile: &str,
+) -> Result<VerifiedUnits, String> {
+    let mut acc = VerifyAccumulator::default();
+    for msg in artifacts {
+        let (unit_key, receipt) =
+            verify_single_artifact(msg, receipts_dir, expected_policy, request_profile)?;
+        acc.push(unit_key, &receipt);
+    }
+    acc.finish(receipts_dir)
+}
+
+fn verify_single_artifact(
+    msg: &CargoArtifactMessage,
+    receipts_dir: &Path,
+    expected_policy: &str,
+    request_profile: &str,
+) -> Result<(UnitKey, Receipt<Saved>), String> {
+    let first = msg
+        .filenames
+        .first()
+        .ok_or_else(|| msg.manifest_path.clone())?;
+    let expected = ExpectedArtifact {
+        pkg: parse_package_id_pair(&msg.package_id).ok_or_else(|| first.clone())?,
+        manifest_dir: Path::new(&msg.manifest_path)
+            .parent()
+            .ok_or_else(|| first.clone())?,
+        target: msg.target.name.replace('-', "_"),
+        policy: expected_policy,
+        profile: request_profile,
+    };
+    let (unit_key, file_digests) =
+        resolve_artifact_files(msg, &receipts_dir.join("outputs"), &expected)?;
+    let receipt = load_canonical_unit_receipt(receipts_dir, unit_key, first)?;
+    validate_receipt_metadata(&receipt, msg, &expected, &file_digests)?;
+    Ok((unit_key, receipt))
+}
+
+fn resolve_artifact_files<'a>(
+    msg: &'a CargoArtifactMessage,
+    outputs_dir: &Path,
+    expected: &ExpectedArtifact<'_>,
+) -> Result<(UnitKey, Vec<FileDigestPair<'a>>), String> {
+    let mut resolved_key: Option<UnitKey> = None;
+    let mut file_digests = Vec::with_capacity(msg.filenames.len());
+    for file_str in &msg.filenames {
+        let (key, digest) =
+            resolve_output_unit_key(Path::new(file_str), file_str, outputs_dir, expected)?;
+        if resolved_key.is_some_and(|prev| prev != key) {
+            return Err(file_str.clone());
+        }
+        resolved_key = Some(key);
+        file_digests.push((file_str.as_str(), digest));
+    }
+    let unit_key = resolved_key.ok_or_else(|| msg.manifest_path.clone())?;
+    Ok((unit_key, file_digests))
+}
+
+fn resolve_output_unit_key(
+    file_path: &Path,
+    display_name: &str,
+    outputs_dir: &Path,
+    expected: &ExpectedArtifact<'_>,
+) -> Result<(UnitKey, Digest), String> {
+    let bytes = fs::read(file_path).map_err(|_| display_name.to_owned())?;
+    let meta = fs::metadata(file_path).map_err(|_| display_name.to_owned())?;
+    let identity = file_identity(&meta).map_err(|_| display_name.to_owned())?;
+    let actual_digest = Digest::of(&bytes);
+    let direct_path = outputs_dir.join(index_entry_name(identity));
+    if direct_path.exists() {
+        let entry = read_index_entry(&direct_path).ok_or_else(|| display_name.to_owned())?;
+        return (entry.digest == actual_digest)
+            .then_some((entry.unit_key, actual_digest))
+            .ok_or_else(|| display_name.to_owned());
+    }
+    let key = lookup_copied_output(outputs_dir, actual_digest, expected, display_name)?;
+    Ok((key, actual_digest))
+}
+
+fn lookup_copied_output(
+    outputs_dir: &Path,
+    actual_digest: Digest,
+    expected: &ExpectedArtifact<'_>,
+    display_name: &str,
+) -> Result<UnitKey, String> {
+    let entries = fs::read_dir(outputs_dir).map_err(|_| display_name.to_owned())?;
+    let mut matched = Vec::new();
+    for item in entries.flatten() {
+        let path = item.path();
+        if is_temp_or_non_file(&path) {
+            continue;
+        }
+        let entry = read_index_entry(&path).ok_or_else(|| display_name.to_owned())?;
+        if entry_matches_copy(&entry, actual_digest, expected) {
+            matched.push(entry.unit_key);
+        }
+    }
+    (matched.len() == 1)
+        .then(|| matched[0])
+        .ok_or_else(|| display_name.to_owned())
+}
+
+fn is_temp_or_non_file(path: &Path) -> bool {
+    !path.is_file()
+        || path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.starts_with(".tmp-"))
+}
+
+fn entry_matches_copy(
+    entry: &OutputIndexEntry,
+    actual_digest: Digest,
+    expected: &ExpectedArtifact<'_>,
+) -> bool {
+    entry.digest == actual_digest
+        && entry.package == expected.pkg
+        && entry.target == expected.target
+        && paths_equivalent(Path::new(&entry.manifest_dir), expected.manifest_dir)
+}
+
+fn read_index_entry(path: &Path) -> Option<OutputIndexEntry> {
+    let bytes = fs::read(path).ok()?;
+    let entry: OutputIndexEntry = canonical::from_slice(&bytes).ok()?;
+    (canonical::to_vec(&entry).ok().as_deref() == Some(bytes.as_slice())).then_some(entry)
+}
+
+fn load_canonical_unit_receipt(
+    receipts_dir: &Path,
+    unit_key: UnitKey,
+    fallback_file: &str,
+) -> Result<Receipt<Saved>, String> {
+    let path = receipts_dir.join(format!("{}.json", unit_key.digest().to_hex()));
+    let bytes = fs::read(&path).map_err(|_| fallback_file.to_owned())?;
+    let receipt: Receipt<Saved> =
+        canonical::from_slice(&bytes).map_err(|_| fallback_file.to_owned())?;
+    let canonical_bytes = canonical::to_vec(&receipt).map_err(|_| fallback_file.to_owned())?;
+    if canonical_bytes != bytes || receipt.id() != (ReceiptId::Unit { unit_key }) {
+        return Err(fallback_file.to_owned());
+    }
+    Ok(receipt)
+}
+
+fn validate_receipt_metadata(
+    receipt: &Receipt<Saved>,
+    msg: &CargoArtifactMessage,
+    expected: &ExpectedArtifact<'_>,
+    file_digests: &[FileDigestPair<'_>],
+) -> Result<(), String> {
+    let first_file = file_digests[0].0;
+    if !identity_fields_match(receipt, expected) {
+        return Err(first_file.to_owned());
+    }
+    let Some(profile) = receipt.profile() else {
+        return Err(first_file.to_owned());
+    };
+    if !profile_matches(profile, expected.profile, msg) {
+        return Err(first_file.to_owned());
+    }
+    validate_output_digests(receipt, file_digests, first_file)
+}
+
+fn identity_fields_match(receipt: &Receipt<Saved>, expected: &ExpectedArtifact<'_>) -> bool {
+    receipt.policy() == Some(expected.policy)
+        && receipt.package() == Some(expected.pkg.as_str())
+        && receipt.target() == Some(expected.target.as_str())
+        && receipt
+            .manifest_dir()
+            .is_some_and(|dir| paths_equivalent(Path::new(dir), expected.manifest_dir))
+}
+
+fn validate_output_digests(
+    receipt: &Receipt<Saved>,
+    file_digests: &[FileDigestPair<'_>],
+    first_file: &str,
+) -> Result<(), String> {
+    let Some(recorded_outputs) = receipt.outputs() else {
+        return Err(first_file.to_owned());
+    };
+    for (file_str, digest) in file_digests {
+        if !recorded_outputs.iter().any(|out| out.digest == *digest) {
+            return Err((*file_str).to_owned());
+        }
+    }
+    Ok(())
+}
+
+fn profile_matches(
+    unit_profile: &UnitProfile,
+    request_profile: &str,
+    msg: &CargoArtifactMessage,
+) -> bool {
+    profile_family(&unit_profile.name) == profile_family(request_profile)
+        && unit_profile.opt_level == msg.profile.opt_level
+        && unit_profile.debuginfo == msg.profile.debuginfo.normalized()
+        && unit_profile.test == msg.profile.test
+}
+
+fn profile_family(name: &str) -> &str {
+    match name {
+        "dev" | "test" => "dev",
+        "release" | "bench" => "release",
+        other => other,
+    }
+}
+
+fn paths_equivalent(left: &Path, right: &Path) -> bool {
+    if left == right {
+        return true;
+    }
+    match (left.canonicalize(), right.canonicalize()) {
+        (Ok(canon_left), Ok(canon_right)) => canon_left == canon_right,
+        _ => false,
+    }
+}

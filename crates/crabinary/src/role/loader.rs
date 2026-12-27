@@ -170,7 +170,7 @@ impl Adapter {
             publish_instance: cb_publish_instance::<S>,
             report_miss: cb_report_miss::<S>,
         };
-        if lane != 0 {
+        if lane != 0 && std::env::var_os("CRABINARY_RECEIPTS").is_none() {
             return (self.invoke(args, lane, &table, report_fd), Vec::new());
         }
         invoke_capturing_stderr(self, args, lane, &table, report_fd)

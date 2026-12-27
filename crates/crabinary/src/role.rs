@@ -5,6 +5,8 @@ mod adapter_io;
 mod env;
 mod report;
 mod state;
+mod unit_args;
+mod unit_receipt;
 mod wire_json;
 
 #[cfg(unix)]
@@ -15,18 +17,19 @@ pub mod loader;
 
 use std::ffi::{OsStr, OsString, c_int};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
-use env::{
-    has_preclassified_emit, invocation_args, needs_reexec, reexec, target_of, version_status,
-};
+use env::{invocation_args, needs_reexec, reexec, target_of, version_status};
 use loader::Adapter;
 use receipt::candidate::{CandidateView, decode_candidate};
+use receipt::capability::{Capability, generate_named_capability};
 use receipt::digest::Digest;
 use receipt::keys::{Pin, UnitKey};
 use receipt::lane::{GenerationLane, LaneReason};
 use report::{ReportContext, finish, report_effect_failed, report_load_failure};
 use state::{AuthorityView, HOST_PATH_CODEC, RoleState};
 use store::{RecordKey, RecordKind, Store, s1_unit_key};
+use unit_receipt::ReferenceOrigin;
 
 const EMPTY_REASON: &str = "crab: EffectFailed: empty forced lane reason: rebuild the workspace";
 const INVALID_FORCE_LANE: &str =
@@ -55,13 +58,9 @@ fn forced_reference_lane() -> Result<GenerationLane, &'static str> {
 
 fn classify_forced_lane(lane: &OsStr, candidate: bool) -> Result<LaunchPlan, &'static str> {
     match lane.to_str() {
-        Some("ProductCode") => {
-            let forced = GenerationLane::ProductCode;
-            Ok(LaunchPlan::ForcedCandidate(0, forced))
-        }
+        Some("ProductCode") => Ok(LaunchPlan::ForcedCandidate(0, GenerationLane::ProductCode)),
         Some("ReferenceCode") if candidate => {
-            let forced = forced_reference_lane()?;
-            Ok(LaunchPlan::ForcedCandidate(1, forced))
+            Ok(LaunchPlan::ForcedCandidate(1, forced_reference_lane()?))
         }
         Some("ReferenceCode") => Ok(LaunchPlan::ForcedReference),
         _ => Err(INVALID_FORCE_LANE),
@@ -103,15 +102,12 @@ fn prepare_launch(unit_key: Option<UnitKey>, report_fd: c_int) -> Result<Launch,
     let force_lane = std::env::var_os("CRABINARY_FORCE_LANE");
     let candidate_fd = std::env::var_os("CRABINARY_CANDIDATE_FD");
     let restart = std::env::var_os("CRABINARY_RESTART");
-    let classified = classify_launch(
+    let plan = classify_launch(
         force_lane.as_deref(),
         candidate_fd.as_deref(),
         restart.as_deref(),
-    );
-    let plan = match classified {
-        Ok(plan) => plan,
-        Err(diagnostic) => return Err(report_effect_failed(diagnostic, unit_key, report_fd)),
-    };
+    )
+    .map_err(|diagnostic| report_effect_failed(diagnostic, unit_key, report_fd))?;
     match plan {
         LaunchPlan::Unforced(lane) => Ok((lane, false, None)),
         LaunchPlan::ForcedReference => Ok((1, true, None)),
@@ -125,8 +121,7 @@ fn load_adapter(unit_key: UnitKey, report_fd: c_int) -> Result<Adapter, u8> {
     let loaded = if let Some(copy) = std::env::var_os("CRABINARY_ADAPTER_COPY") {
         Adapter::load_copy(Path::new(&copy))
     } else {
-        let store_root = platform::fs::store_directory();
-        Adapter::load(store_root.as_deref())
+        Adapter::load(platform::fs::store_directory().as_deref())
     };
     loaded.map_err(|error| report_load_failure(&error, unit_key, report_fd))
 }
@@ -173,23 +168,40 @@ fn load_pin_and_unit_key(args: &[OsString], report_fd: c_int) -> Result<(Pin, Un
     Ok((pin, unit_key))
 }
 
+fn restart_capability() -> Capability {
+    std::env::var("CRABINARY_RESTART")
+        .ok()
+        .and_then(|val| val.parse().ok())
+        .unwrap_or_else(|| generate_named_capability("unknown"))
+}
+
 fn select_unforced_lane(
     initial_lane: u8,
     args: &[OsString],
     unit_key: UnitKey,
     store_root: Option<&Path>,
-) -> u8 {
-    if initial_lane != 0 || has_preclassified_emit(args) {
-        return 1;
+    authority_failed_closed: bool,
+) -> (u8, ReferenceOrigin) {
+    if initial_lane != 0 {
+        return (1, ReferenceOrigin::Restart(restart_capability()));
+    }
+    if authority_failed_closed {
+        return (1, ReferenceOrigin::AuthorityUnavailable);
+    }
+    if let Some(kind) = unit_args::preclassified_emit_kind(args) {
+        return (1, ReferenceOrigin::Preclassified(kind));
     }
     if let Some(root) = store_root {
         let store = Store::new(root.to_path_buf(), &HOST_PATH_CODEC);
         let key = RecordKey::new(RecordKind::Restart, unit_key.digest());
-        if !store.lookup_restart(key, store::digest_of).is_empty() {
-            return 1;
+        if let Some(first) = store.lookup_restart(key, store::digest_of).first() {
+            return (
+                1,
+                ReferenceOrigin::PersistedMiss(first.capability().clone()),
+            );
         }
     }
-    0
+    (0, ReferenceOrigin::None)
 }
 
 /// Runs the compiler role for `args` and returns its exit status.
@@ -204,26 +216,16 @@ pub fn run(args: &[OsString]) -> u8 {
         .ok()
         .and_then(|value| value.parse::<c_int>().ok())
         .unwrap_or(-1);
-    let (pin, unit_key) = match load_pin_and_unit_key(args, report_fd) {
-        Ok(pair) => pair,
-        Err(status) => return status,
+    let Ok((pin, unit_key)) = load_pin_and_unit_key(args, report_fd) else {
+        return 101;
     };
-    let (initial_lane, forced, candidate_views) = match prepare_launch(Some(unit_key), report_fd) {
-        Ok(launch) => launch,
-        Err(status) => return status,
+    let Ok(launch) = prepare_launch(Some(unit_key), report_fd) else {
+        return 101;
     };
-    let adapter = match load_adapter(unit_key, report_fd) {
-        Ok(adapter) => adapter,
-        Err(status) => return status,
+    let Ok(adapter) = load_adapter(unit_key, report_fd) else {
+        return 101;
     };
-    execute_role(
-        args,
-        pin,
-        unit_key,
-        report_fd,
-        (initial_lane, forced, candidate_views),
-        &adapter,
-    )
+    execute_role(args, pin, unit_key, report_fd, launch, &adapter)
 }
 
 fn execute_role(
@@ -234,30 +236,43 @@ fn execute_role(
     launch: Launch,
     adapter: &Adapter,
 ) -> u8 {
+    let started = Instant::now();
     let (initial_lane, forced, candidate_views) = launch;
     let no_store = std::env::var_os("CRABINARY_ADAPTER_COPY").is_some();
     let store_root = (!forced && !no_store)
         .then(platform::fs::store_directory)
         .flatten();
-    let lane = if forced {
-        initial_lane
+    let (authority, failed_closed) = if let Some(views) = candidate_views {
+        (AuthorityView::Candidate(views), false)
     } else {
-        select_unforced_lane(initial_lane, args, unit_key, store_root.as_deref())
+        let (grants, closed) = crate::live_grants_lookup_for_target(pin, &target_of(args));
+        (AuthorityView::Grants(grants), closed)
     };
-    let authority = match candidate_views {
-        Some(views) => AuthorityView::Candidate(views),
-        None => AuthorityView::Grants(crate::live_grants_for_target(pin, &target_of(args))),
+    let (lane, origin) = if forced {
+        (initial_lane, ReferenceOrigin::None)
+    } else {
+        select_unforced_lane(
+            initial_lane,
+            args,
+            unit_key,
+            store_root.as_deref(),
+            failed_closed,
+        )
     };
     let mut state = RoleState::new(pin, unit_key, authority, store_root.clone());
-    let full_args = invocation_args(args);
-    let (exit_code, captured_stderr) = adapter.invoke_role(&full_args, lane, &mut state, report_fd);
+    let (exit_code, captured_stderr) =
+        adapter.invoke_role(&invocation_args(args), lane, &mut state, report_fd);
+    let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
     let ctx = ReportContext {
         args,
+        pin,
         lane,
+        origin,
         forced,
         no_store,
         report_fd,
         store_root,
+        elapsed_us,
     };
     finish(&ctx, &mut state, exit_code, &captured_stderr)
 }
@@ -270,7 +285,7 @@ mod tests {
 
     use super::{
         INVALID_FORCE_LANE, LaunchPlan, UNFORCED_CANDIDATE_FD, classify_launch,
-        forced_reference_lane, has_preclassified_emit,
+        forced_reference_lane, unit_args,
     };
 
     #[test]
@@ -301,9 +316,8 @@ mod tests {
     }
 
     fn check_unforced_launches_reject_a_candidate_descriptor() {
-        let fd = OsStr::new("0");
         assert_eq!(
-            classify_launch(None, Some(fd), None),
+            classify_launch(None, Some(OsStr::new("0")), None),
             Err(UNFORCED_CANDIDATE_FD)
         );
     }
@@ -344,13 +358,19 @@ mod tests {
     }
 
     fn check_reference_only_emit_kinds_are_preclassified() {
-        assert!(!has_preclassified_emit(&[OsString::from(
-            "--emit=link,dep-info"
-        )]));
-        assert!(has_preclassified_emit(&[OsString::from("--emit=llvm-ir")]));
-        assert!(has_preclassified_emit(&[
-            OsString::from("--emit"),
-            OsString::from("metadata,obj")
-        ]));
+        assert!(
+            unit_args::preclassified_emit_kind(&[OsString::from("--emit=link,dep-info")]).is_none()
+        );
+        assert_eq!(
+            unit_args::preclassified_emit_kind(&[OsString::from("--emit=llvm-ir")]),
+            Some("llvm-ir")
+        );
+        assert_eq!(
+            unit_args::preclassified_emit_kind(&[
+                OsString::from("--emit"),
+                OsString::from("metadata,obj")
+            ]),
+            Some("obj")
+        );
     }
 }
