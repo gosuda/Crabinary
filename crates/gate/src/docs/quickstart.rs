@@ -6,7 +6,7 @@ use std::process::Command;
 use super::{QUICKSTART_MARKER, block, first_diff};
 use crate::failure::Failure;
 
-/// One quickstart command run: its line, exit code, and combined output.
+/// One quickstart command run: its line, exit code, and standard output.
 pub(super) struct QuickRun {
     pub(super) name: String,
     pub(super) code: Option<i32>,
@@ -148,7 +148,7 @@ struct Place<'a> {
     path: Option<&'a str>,
 }
 
-/// Runs `program` with `args` in `place`, combining stdout and stderr lossily.
+/// Runs `program` with `args` in `place`, keeping diagnostics out of test outcomes.
 fn capture(
     name: &str,
     program: &Path,
@@ -166,11 +166,7 @@ fn capture(
     Ok(QuickRun {
         name: name.to_string(),
         code: output.status.code(),
-        text: format!(
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        ),
+        text: String::from_utf8_lossy(&output.stdout).into_owned(),
     })
 }
 
@@ -180,35 +176,56 @@ fn run_pinned(dir: &Path) -> Result<QuickRun, Failure> {
     capture("cargo test", &cargo, &["test"], &Place { dir, path: None })
 }
 
-/// The test-outcome lines of one run, with summary finish times cut.
-fn outcomes(text: &str) -> Vec<String> {
+/// The ordered libtest lines, without elapsed times in group summaries.
+fn outcomes(text: &str) -> Vec<&str> {
     text.lines()
         .map(str::trim)
         .filter_map(|line| {
-            if line.starts_with("test result:")
-                || (line.starts_with("test ") && line.contains(" ... "))
-                || (line.starts_with("running ") && line.contains(" test"))
-            {
-                Some(
-                    line.split(" finished in")
-                        .next()
-                        .unwrap_or(line)
-                        .to_string(),
-                )
-            } else {
-                None
+            if line.starts_with("test result:") {
+                return Some(
+                    line.split_once(" finished in")
+                        .map_or(line, |(head, _)| head),
+                );
             }
+            let named_result = line.starts_with("test ") && line.contains(" ... ");
+            let group = line.starts_with("running ") && line.contains(" test");
+            (named_result || group).then_some(line)
         })
         .collect()
 }
 
-/// Requires each earlier run to exit 0 and the last run to match the pinned
-/// run in exit code and test outcomes.
+fn has_passing_test(lines: &[&str]) -> bool {
+    let mut named = 0;
+    let mut passed = false;
+    for line in lines {
+        if let Some(name) = line.strip_circumfix("test ", " ... ok")
+            && !name.is_empty()
+        {
+            named += 1;
+            continue;
+        }
+        let Some(summary) = line.strip_prefix("test result:") else {
+            continue;
+        };
+        let count = summary
+            .strip_prefix(" ok. ")
+            .and_then(|text| text.split_once(" passed;"))
+            .and_then(|(count, _)| count.parse::<usize>().ok());
+        if count != Some(named) {
+            return false;
+        }
+        passed |= named > 0;
+        named = 0;
+    }
+    passed && named == 0
+}
+
+/// Requires successful commands and matching evidence of a passing test.
 pub(super) fn check_runs(runs: &[QuickRun], pinned: &QuickRun) -> Result<(), Failure> {
     let Some(last) = runs.last() else {
         return Err(Failure::finding("quickstart block is empty"));
     };
-    for run in &runs[..runs.len() - 1] {
+    for run in runs.iter().chain([pinned]) {
         if run.code != Some(0) {
             return Err(Failure::finding(format!(
                 "quickstart command {} failed with status {:?}",
@@ -218,23 +235,18 @@ pub(super) fn check_runs(runs: &[QuickRun], pinned: &QuickRun) -> Result<(), Fai
     }
     let want = outcomes(&pinned.text);
     let got = outcomes(&last.text);
-    if last.code == pinned.code && got == want {
-        return Ok(());
+    if got != want {
+        let (line, expected, found) = first_diff(&want.join("\n"), &got.join("\n"));
+        return Err(Failure::finding(format!(
+            "quickstart last command {} differs from pinned cargo test at outcome line {line}: expected {expected:?}, found {found:?}",
+            last.name
+        )));
     }
-    let (line, expected, found) = first_diff(
-        &want.iter().fold(String::new(), |mut text, line| {
-            text.push_str(line);
-            text.push('\n');
-            text
-        }),
-        &got.iter().fold(String::new(), |mut text, line| {
-            text.push_str(line);
-            text.push('\n');
-            text
-        }),
-    );
-    Err(Failure::finding(format!(
-        "quickstart last command {} differs from pinned cargo test at outcome line {line}: status expected {:?}, found {:?}; expected {expected:?}, found {found:?}",
-        last.name, pinned.code, last.code
-    )))
+    if !has_passing_test(&got) {
+        return Err(Failure::finding(format!(
+            "quickstart command {} and pinned cargo test must report a named passing test and matching pass counts",
+            last.name
+        )));
+    }
+    Ok(())
 }
