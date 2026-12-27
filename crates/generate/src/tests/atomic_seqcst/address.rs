@@ -46,6 +46,48 @@ fn value_layout_cases(size: u64, align: u64) -> Vec<RawInstance> {
         .collect()
 }
 
+fn projected_address(mut raw: RawInstance) -> RawInstance {
+    let parent_layout = LayoutId(
+        u32::try_from(raw.body.layouts.0.len()).expect("the atomic layout count fits u32"),
+    );
+    raw.body.layouts.0.push(Layout {
+        size: 8,
+        align: 8,
+        repr: Repr::Memory(instance::layout::Tail::Sized),
+        fields: Fields::Offsets(vec![instance::layout::Field {
+            offset: 0,
+            layout: PTR,
+        }]),
+        variants: Variants::Single {
+            index: 0,
+            discriminant: 0,
+        },
+        pointee: None,
+    });
+    let BodyKind::Function(code) = &mut raw.body.kind else {
+        panic!("the atomic test body is a function")
+    };
+    code.locals.push(parent_layout);
+    let mut projected =
+        place(u32::try_from(code.locals.len() - 1).expect("the local count fits u32"));
+    projected.projection.push(instance::mir::Projection {
+        kind: instance::mir::ProjectionKind::Field(0),
+        layout: PTR,
+    });
+    let TerminatorKind::Call { args, .. } = &mut code.blocks[0].terminator.kind else {
+        panic!("the atomic test entry is a call")
+    };
+    args[0] = Operand::Copy(projected);
+    raw
+}
+
+fn projected_address_cases() -> Vec<RawInstance> {
+    [load_raw(), store_raw(), exchange_raw(), rmw_raw()]
+        .into_iter()
+        .map(projected_address)
+        .collect()
+}
+
 fn check_refusals(cases: Vec<RawInstance>, label: &str) {
     for (index, raw) in cases.into_iter().enumerate() {
         let error = generate_raw(raw).expect_err("a malformed atomic memory shape is refused");
@@ -56,11 +98,13 @@ fn check_refusals(cases: Vec<RawInstance>, label: &str) {
 pub(super) fn check_atomic_address_pointees_are_checked() {
     check_refusals(address_cases(None), "missing pointee");
     check_refusals(address_cases(Some(U32)), "mismatched pointee");
+    check_refusals(projected_address_cases(), "projected address");
 }
 
 pub(super) fn check_atomic_value_layouts_are_checked() {
     check_refusals(value_layout_cases(1, 8), "undersized value");
     check_refusals(value_layout_cases(8, 1), "underaligned value");
+    check_refusals(value_layout_cases(8, 16), "overaligned value");
 }
 
 #[test]
