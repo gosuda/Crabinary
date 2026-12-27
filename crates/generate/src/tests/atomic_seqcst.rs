@@ -12,6 +12,7 @@ use receipt::keys::Pin;
 
 mod bitand;
 mod fence;
+mod or;
 mod widths;
 mod xadd;
 mod xchg;
