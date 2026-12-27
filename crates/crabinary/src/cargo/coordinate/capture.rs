@@ -1,156 +1,127 @@
-//! Control channel that holds Cargo runtime execution until validation.
+//! Cross-host lock-file control channel holding Cargo runtime execution until build validation.
 
-use std::io;
+use std::collections::BTreeMap;
+use std::fs::{self, File};
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg(unix)]
-use std::fs;
-#[cfg(unix)]
-use std::io::Write as _;
-#[cfg(unix)]
-use std::net::Shutdown;
-#[cfg(unix)]
-use std::os::unix::net::{UnixListener, UnixStream};
-#[cfg(unix)]
-use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(unix)]
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-#[cfg(unix)]
-use std::thread::JoinHandle;
-#[cfg(unix)]
-use std::time::{Duration, SystemTime};
+static CAPTURE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(unix)]
-struct CaptureState {
-    released: bool,
-    streams: Vec<UnixStream>,
-}
-
-#[cfg(unix)]
 pub(super) struct CaptureControl {
     dir: PathBuf,
-    socket: PathBuf,
-    state: Arc<Mutex<CaptureState>>,
-    stop: Arc<AtomicBool>,
-    thread: Option<JoinHandle<()>>,
+    hold: Option<File>,
 }
 
-#[cfg(unix)]
 impl CaptureControl {
     pub(super) fn start() -> io::Result<Self> {
-        let nanos = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map_or(0, |duration| duration.as_nanos());
+        let seq = CAPTURE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
         let dir = platform::fs::temporary_root()?.join(format!(
-            "crabinary-capture-{}-{nanos}",
+            "crab-cap-{}-{seq}",
             platform::process::current_process_id()
         ));
-        fs::create_dir(&dir)?;
-        platform::fs::make_directory_private(&dir)?;
-        let socket = dir.join("control.sock");
-        let listener = UnixListener::bind(&socket)?;
-        listener.set_nonblocking(true)?;
-        let state = Arc::new(Mutex::new(CaptureState {
-            released: false,
-            streams: Vec::new(),
-        }));
-        let stop = Arc::new(AtomicBool::new(false));
-        let thread = {
-            let state = Arc::clone(&state);
-            let stop = Arc::clone(&stop);
-            std::thread::spawn(move || accept_capture_connections(&listener, &state, &stop))
+        create_private_dir(&dir)?;
+        let mut control = Self { dir, hold: None };
+        let hold = open_control_file(&control.dir.join("hold"))?;
+        hold.lock()?;
+        control.hold = Some(hold);
+        Ok(control)
+    }
+
+    pub(super) fn dir_path(&self) -> &Path {
+        &self.dir
+    }
+
+    pub(super) fn release(&mut self) -> io::Result<()> {
+        let mut marker = open_control_file(&self.dir.join("allow"))?;
+        marker.write_all(b"1")?;
+        marker.flush()?;
+        drop(self.hold.take());
+        Ok(())
+    }
+
+    pub(super) fn abort_and_terminate_children(&mut self) {
+        drop(self.hold.take());
+        let Ok(contents) = fs::read_to_string(self.dir.join("children")) else {
+            return;
         };
-        Ok(Self {
-            dir,
-            socket,
-            state,
-            stop,
-            thread: Some(thread),
-        })
-    }
-
-    pub(super) fn socket_path(&self) -> &Path {
-        &self.socket
-    }
-
-    pub(super) fn release(&self) {
-        let mut state = lock_state(&self.state);
-        state.released = true;
-        for mut stream in state.streams.drain(..) {
-            let _ = stream.write_all(b"1");
+        for line in contents.lines() {
+            terminate_recorded_child(line);
         }
     }
 }
 
-#[cfg(unix)]
 impl Drop for CaptureControl {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-        shutdown_streams(&self.state);
+        drop(self.hold.take());
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
 
-#[cfg(unix)]
-fn lock_state(state: &Mutex<CaptureState>) -> MutexGuard<'_, CaptureState> {
-    state.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-#[cfg(unix)]
-fn shutdown_streams(state: &Mutex<CaptureState>) {
-    let mut state = lock_state(state);
-    for stream in state.streams.drain(..) {
-        let _ = stream.shutdown(Shutdown::Both);
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    match platform::fs::ensure_owned_private_directory(dir) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+            fs::create_dir_all(dir)?;
+            let _ = platform::fs::make_directory_private(dir);
+            Ok(())
+        }
+        Err(err) => Err(err),
     }
 }
 
-#[cfg(unix)]
-fn accept_capture_connections(
-    listener: &UnixListener,
-    state: &Arc<Mutex<CaptureState>>,
-    stop: &Arc<AtomicBool>,
-) {
-    while !stop.load(Ordering::Relaxed) {
-        match listener.accept() {
-            Ok((stream, _)) => accept_one(stream, state),
-            Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(2));
-            }
-            Err(_) => std::thread::sleep(Duration::from_millis(2)),
+fn open_control_file(path: &Path) -> io::Result<File> {
+    match platform::fs::open_private_update_file(path) {
+        Ok(file) => Ok(file),
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => File::options()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(path),
+        Err(err) => Err(err),
+    }
+}
+
+fn terminate_recorded_child(line: &str) {
+    let mut parts = line.split_whitespace();
+    let (Some(pid_str), Some(start_str)) = (parts.next(), parts.next()) else {
+        return;
+    };
+    let (Ok(pid), Ok(start)) = (pid_str.parse::<u32>(), start_str.parse::<u64>()) else {
+        return;
+    };
+    let _ = platform::process::terminate_if_current(pid, start);
+}
+
+/// Terminates live descendants of `root_pid` verified by their host start token.
+pub(super) fn terminate_descendants_of(root_pid: u32) {
+    let Ok(table) = platform::process::table() else {
+        return;
+    };
+    for (&pid, info) in &table {
+        if pid != root_pid && has_ancestor(pid, root_pid, &table) {
+            let _ = platform::process::terminate_if_current(pid, info.start);
         }
     }
 }
 
-#[cfg(unix)]
-fn accept_one(mut stream: UnixStream, state: &Arc<Mutex<CaptureState>>) {
-    let mut state = lock_state(state);
-    if state.released {
-        let _ = stream.write_all(b"1");
-    } else {
-        state.streams.push(stream);
+fn has_ancestor(
+    mut current: u32,
+    ancestor: u32,
+    table: &BTreeMap<u32, platform::process::Process>,
+) -> bool {
+    for _ in 0..32 {
+        let Some(proc_info) = table.get(&current) else {
+            return false;
+        };
+        if proc_info.parent == ancestor {
+            return true;
+        }
+        if proc_info.parent == 0 || proc_info.parent == current {
+            return false;
+        }
+        current = proc_info.parent;
     }
-}
-
-#[cfg(not(unix))]
-pub(super) struct CaptureControl {
-    socket: PathBuf,
-}
-
-#[cfg(not(unix))]
-impl CaptureControl {
-    pub(super) fn start() -> io::Result<Self> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "capture control requires Unix sockets",
-        ))
-    }
-
-    pub(super) fn socket_path(&self) -> &Path {
-        &self.socket
-    }
-
-    pub(super) fn release(&self) {}
+    false
 }

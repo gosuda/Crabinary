@@ -105,12 +105,7 @@ fn cargo_invocation(pin: Pin, args: &[OsString]) -> io::Result<u8> {
         return target_standard_library_missing(pin, args, target);
     }
     let grants = parsed_grants_for_targets(pin, &targets);
-    cargo::run(
-        pin,
-        &grants,
-        args,
-        targets.len() == 1 && targets[0] == platform::host::HOST_TRIPLE,
-    )
+    cargo::run(pin, &grants, &targets, args)
 }
 
 fn foreign_target(pin: Pin, args: &[OsString], target: &str) -> io::Result<u8> {

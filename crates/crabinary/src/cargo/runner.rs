@@ -1,73 +1,117 @@
 //! Internal Cargo runner handoff used after compile validation.
 
 use std::ffi::OsString;
-use std::io;
+use std::fs::File;
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use super::REMOVED_VARIABLES;
 
 pub(crate) const CAPTURE_INVOCATION: &str = "__crabinary_capture_runner";
 
-/// Executes the program Cargo selected after the coordinator releases its control socket.
+/// Executes the program Cargo selected after the coordinator releases its verification lock.
 ///
 /// # Errors
 ///
-/// Returns an I/O error when the control handshake, terminal, spawn, or wait fails.
+/// Returns an I/O error when spawning or waiting on the target command fails.
 pub(crate) fn capture_runner(args: &[OsString]) -> io::Result<u8> {
-    capture_runner_unix(args)
-}
-
-#[cfg(unix)]
-fn capture_runner_unix(args: &[OsString]) -> io::Result<u8> {
-    use std::io::{Read as _, Write as _};
-    use std::os::unix::net::UnixStream;
-    use std::path::PathBuf;
-
     if args.len() < 3 {
         return Ok(101);
     }
-    let mut control = UnixStream::connect(PathBuf::from(&args[0]))?;
-    control.write_all(b"ready\n")?;
-    let mut byte = [0_u8; 1];
-    if control.read_exact(&mut byte).is_err() {
+    let Some(control_dir) = resolve_control_dir(&args[0]) else {
+        return Ok(101);
+    };
+    if !wait_for_release(&control_dir) {
         return Ok(101);
     }
-    execute_captured(&args[2], &args[3..], args[1].to_str() == Some("terminal"))
+    let terminal_stdout = args[1].to_str() == Some("terminal");
+    execute_captured(&control_dir, &args[2], &args[3..], terminal_stdout)
 }
 
-#[cfg(not(unix))]
-fn capture_runner_unix(args: &[OsString]) -> io::Result<u8> {
-    let _ = args;
-    Ok(101)
+fn resolve_control_dir(arg: &OsString) -> Option<PathBuf> {
+    if arg.to_str() == Some("__crabinary_env_dir") {
+        return std::env::var_os("CRABINARY_CAPTURE_DIR").map(PathBuf::from);
+    }
+    Some(PathBuf::from(arg))
+}
+
+fn wait_for_release(control_dir: &Path) -> bool {
+    let Ok(hold) = File::open(control_dir.join("hold")) else {
+        return false;
+    };
+    if hold.lock_shared().is_err() {
+        return false;
+    }
+    drop(hold);
+    control_dir.join("allow").is_file()
 }
 
 fn execute_captured(
+    control_dir: &Path,
     program: &OsString,
     args: &[OsString],
     terminal_stdout: bool,
 ) -> io::Result<u8> {
+    let orig_rustc = std::env::var_os("CRABINARY_ORIG_RUSTC");
+    let orig_rustdoc = std::env::var_os("CRABINARY_ORIG_RUSTDOC");
+    let tty_path = std::env::var_os("CRABINARY_CAPTURE_TTY");
     let mut command = Command::new(program);
     command.args(args);
-    if terminal_stdout {
-        command.stdout(terminal_stdout_stdio()?);
+    if terminal_stdout && let Some(stdio) = open_terminal_stdout_stdio(tty_path.as_deref()) {
+        command.stdout(stdio);
     }
     for name in REMOVED_VARIABLES {
         command.env_remove(name);
     }
-    let status = command.status()?;
-    Ok(u8::try_from(status.code().unwrap_or(101)).unwrap_or(101))
+    restore_tool_variable(&mut command, "RUSTC", orig_rustc);
+    restore_tool_variable(&mut command, "RUSTDOC", orig_rustdoc);
+    let mut child = command.spawn()?;
+    record_spawned_child(control_dir, child.id());
+    let status = child.wait()?;
+    Ok(u8::try_from(platform::process::exit_code(status)).unwrap_or(101))
 }
 
-#[cfg(unix)]
-fn terminal_stdout_stdio() -> io::Result<Stdio> {
-    use std::fs::OpenOptions;
-
-    Ok(Stdio::from(
-        OpenOptions::new().write(true).open("/dev/tty")?,
-    ))
+fn restore_tool_variable(command: &mut Command, key: &str, original: Option<OsString>) {
+    match original {
+        Some(value) => {
+            command.env(key, value);
+        }
+        None => {
+            command.env_remove(key);
+        }
+    }
 }
 
-#[cfg(not(unix))]
-fn terminal_stdout_stdio() -> io::Result<Stdio> {
-    Ok(Stdio::inherit())
+fn open_terminal_stdout_stdio(tty_hint: Option<&std::ffi::OsStr>) -> Option<Stdio> {
+    if let Some(path) = tty_hint.filter(|val| !val.is_empty())
+        && let Ok(file) = File::options().write(true).open(Path::new(path))
+    {
+        return Some(Stdio::from(file));
+    }
+    #[cfg(unix)]
+    {
+        File::options()
+            .write(true)
+            .open("/dev/tty")
+            .ok()
+            .map(Stdio::from)
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
+}
+
+fn record_spawned_child(control_dir: &Path, pid: u32) {
+    let Ok(Some(start)) = platform::process::start_token(pid) else {
+        return;
+    };
+    if let Ok(mut file) = File::options()
+        .create(true)
+        .append(true)
+        .open(control_dir.join("children"))
+    {
+        let _ = writeln!(file, "{pid} {start}");
+    }
 }

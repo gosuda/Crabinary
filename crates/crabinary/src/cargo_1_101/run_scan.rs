@@ -16,7 +16,7 @@ pub(crate) fn run_double_dash_position(args: &[OsString]) -> Option<usize> {
         if !text.starts_with('-') || text == "-" {
             return None;
         }
-        idx += cargo_option_step(args, idx);
+        idx = (idx + cargo_option_step(args, idx)).min(args.len());
     }
     None
 }
@@ -32,9 +32,9 @@ pub(crate) fn run_cargo_option_len(args: &[OsString]) -> usize {
         if text == "--" || !text.starts_with('-') || text == "-" {
             return idx;
         }
-        idx += cargo_option_step(args, idx);
+        idx = (idx + cargo_option_step(args, idx)).min(args.len());
     }
-    idx
+    idx.min(args.len())
 }
 
 /// Number of leading argv entries Cargo may still parse as its own options,
@@ -45,7 +45,7 @@ pub(crate) fn cargo_option_scan_len(args: &[OsString]) -> usize {
         return 0;
     };
     if command == "run" {
-        return 1 + args.get(1..).map_or(0, run_cargo_option_len);
+        return (1 + args.get(1..).map_or(0, run_cargo_option_len)).min(args.len());
     }
     args.iter()
         .position(|arg| arg.to_str() == Some("--"))
@@ -56,7 +56,7 @@ pub(crate) fn cargo_option_scan_len(args: &[OsString]) -> usize {
 mod tests {
     use std::ffi::OsString;
 
-    use super::{run_cargo_option_len, run_double_dash_position};
+    use super::{cargo_option_scan_len, run_cargo_option_len, run_double_dash_position};
 
     fn os_args(words: &[&str]) -> Vec<OsString> {
         words.iter().map(OsString::from).collect()
@@ -72,6 +72,9 @@ mod tests {
             run_cargo_option_len(&os_args(&["--release", "input.txt", "--help"])),
             1
         );
+        assert_eq!(run_cargo_option_len(&os_args(&["--jobs"])), 1);
+        assert_eq!(run_cargo_option_len(&os_args(&["-qm"])), 1);
+        assert_eq!(cargo_option_scan_len(&os_args(&["run", "--jobs"])), 2);
         assert_eq!(
             run_double_dash_position(&os_args(&["--release", "input.txt", "--", "--help"])),
             None

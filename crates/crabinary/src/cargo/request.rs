@@ -9,21 +9,12 @@ use receipt::request::{CommandRequest, RequestDigest};
 
 use crate::cargo_1_101;
 
-/// Whether the selected runtime artifact targets this host.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum RuntimeTarget {
-    /// The sole compilation target is the host triple.
-    Host,
-    /// Any other or multiple compilation targets.
-    Other,
-}
-
 /// Resolved parameters for one `crab` Cargo command request.
 pub struct CargoRequest {
     /// Arguments passed to the pinned Cargo child (with `--no-store` removed and JSON format injected).
     pub cargo_args: Vec<OsString>,
-    /// Whether the selected runtime artifact targets this host.
-    pub runtime_target: RuntimeTarget,
+    /// Resolved compilation target triples for this invocation.
+    pub targets: Vec<String>,
     /// Whether this command only builds artifacts or executes compiled runtime code.
     pub execution: cargo_1_101::ExecutionKind,
     /// Whether `--no-store` was requested before `--`.
@@ -45,16 +36,12 @@ pub struct CargoRequest {
 }
 
 impl CargoRequest {
-    /// Resolves `args` (`[command, ...]`) against the current working directory and `pin`.
+    /// Resolves `args` (`[command, ...]`) against the current working directory, `targets`, and `pin`.
     ///
     /// # Errors
     ///
     /// Returns an I/O error if the working directory or canonical `RequestDigest` cannot be resolved.
-    pub fn resolve(
-        pin: Pin,
-        args: &[OsString],
-        runtime_target: RuntimeTarget,
-    ) -> io::Result<CargoRequest> {
+    pub fn resolve(pin: Pin, targets: &[String], args: &[OsString]) -> io::Result<CargoRequest> {
         let cwd = platform::process::working_directory()?;
         let command = args
             .first()
@@ -81,7 +68,7 @@ impl CargoRequest {
         let receipts_dir = target_dir.join("crabinary").join("receipts");
         Ok(CargoRequest {
             cargo_args,
-            runtime_target,
+            targets: targets.to_vec(),
             execution,
             no_store,
             json_stream,

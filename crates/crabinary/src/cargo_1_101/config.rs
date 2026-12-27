@@ -9,10 +9,12 @@ use toml::{KeyValueRef, Value};
 
 mod includes;
 mod paths;
+mod runner;
 mod target_dir;
 mod toml;
 
 pub(super) use includes::include_paths;
+pub(crate) use runner::configured_runner_for_target;
 pub(crate) use target_dir::configured_target_dir;
 
 enum TargetEntry {
@@ -54,7 +56,7 @@ fn same_file(left: &Path, right: &Path) -> bool {
     }
 }
 
-fn configuration_files(cwd: &Path, cargo_home: &Path) -> Vec<PathBuf> {
+pub(super) fn configuration_files(cwd: &Path, cargo_home: &Path) -> Vec<PathBuf> {
     let mut high_to_low = Vec::new();
     for directory in cwd.ancestors() {
         if let Some(path) = config_file(&directory.join(".cargo")) {
@@ -122,7 +124,7 @@ fn target_entry(entries: &[KeyValueRef<'_>], cli: bool) -> io::Result<Option<Tar
     Ok(Some(TargetEntry::Many(values)))
 }
 
-fn parse_document(text: &str, source: &Path) -> io::Result<Vec<toml::KeyValue>> {
+pub(super) fn parse_document(text: &str, source: &Path) -> io::Result<Vec<toml::KeyValue>> {
     toml::parse(text).map_err(|error| {
         invalid(format!(
             "could not parse cargo config {}: {error}",
@@ -136,17 +138,15 @@ fn append_document(
     base: &Path,
     cli: bool,
     entries: &mut Vec<TargetEntry>,
-    runner: &mut bool,
     seen: &mut HashSet<PathBuf>,
 ) -> io::Result<()> {
     let flattened = toml::flatten(document);
-    *runner |= runner_entry(&flattened);
     for include in includes::include_paths(&flattened)? {
         let path = paths::normalize(&base.join(include.path));
         if include.optional && !path.exists() {
             continue;
         }
-        append_file(&path, cli, entries, runner, seen)?;
+        append_file(&path, cli, entries, seen)?;
     }
     if let Some(entry) = target_entry(&flattened, cli)? {
         entries.push(entry);
@@ -158,7 +158,6 @@ fn append_file(
     path: &Path,
     cli: bool,
     entries: &mut Vec<TargetEntry>,
-    runner: &mut bool,
     seen: &mut HashSet<PathBuf>,
 ) -> io::Result<()> {
     let identity = path.to_path_buf();
@@ -171,10 +170,10 @@ fn append_file(
     let text = std::fs::read_to_string(path)?;
     let document = parse_document(&text, path)?;
     let base = path.parent().unwrap_or_else(|| Path::new(""));
-    append_document(&document, base, cli, entries, runner, seen)
+    append_document(&document, base, cli, entries, seen)
 }
 
-fn cli_config_arguments(args: &[OsString]) -> io::Result<Vec<String>> {
+pub(super) fn cli_config_arguments(args: &[OsString]) -> io::Result<Vec<String>> {
     let mut configs = Vec::new();
     let scan_len = super::cargo_option_scan_len(args);
     let mut index = 0;
@@ -211,7 +210,6 @@ fn append_cli_config(
     argument: &str,
     cwd: &Path,
     entries: &mut Vec<TargetEntry>,
-    runner: &mut bool,
     seen: &mut HashSet<PathBuf>,
 ) -> io::Result<()> {
     if argument.is_empty() {
@@ -219,48 +217,10 @@ fn append_cli_config(
     }
     let path = cwd.join(argument);
     if path.exists() {
-        return append_file(&path, true, entries, runner, seen);
+        return append_file(&path, true, entries, seen);
     }
-    let document = parse_document(argument, Path::new("--config"));
-    let document = document?;
-    append_document(&document, cwd, true, entries, runner, &mut HashSet::new())
-}
-
-fn runner_entry(entries: &[KeyValueRef<'_>]) -> bool {
-    entries.iter().any(|entry| {
-        entry.path.len() >= 3
-            && entry.path.first().is_some_and(|part| part == "target")
-            && entry.path.last().is_some_and(|part| part == "runner")
-    })
-}
-
-fn environment_runner_present() -> bool {
-    std::env::vars_os().any(|(key, _)| {
-        key.to_string_lossy()
-            .strip_prefix("CARGO_TARGET_")
-            .is_some_and(|rest| rest.ends_with("_RUNNER"))
-    })
-}
-
-/// Whether Cargo configuration supplies a target runner that must remain in control of execution.
-pub(crate) fn configured_runner_present(
-    args: &[OsString],
-    cwd: &Path,
-    cargo_home: &Path,
-) -> io::Result<bool> {
-    if environment_runner_present() {
-        return Ok(true);
-    }
-    let mut entries = Vec::new();
-    let mut runner = false;
-    for argument in cli_config_arguments(args)? {
-        let mut seen = HashSet::new();
-        append_cli_config(&argument, cwd, &mut entries, &mut runner, &mut seen)?;
-    }
-    for path in configuration_files(cwd, cargo_home) {
-        append_file(&path, false, &mut entries, &mut runner, &mut HashSet::new())?;
-    }
-    Ok(runner)
+    let document = parse_document(argument, Path::new("--config"))?;
+    append_document(&document, cwd, true, entries, &mut HashSet::new())
 }
 
 fn resolve_entries(entries: Vec<TargetEntry>) -> io::Result<ConfiguredTarget> {
@@ -346,11 +306,11 @@ pub(crate) fn configured_targets(
     }
     let mut entries = Vec::new();
     for path in configuration_files(cwd, cargo_home) {
-        append_file(&path, false, &mut entries, &mut false, &mut HashSet::new())?;
+        append_file(&path, false, &mut entries, &mut HashSet::new())?;
     }
     let mut seen = HashSet::new();
     for argument in cli_config_arguments(args)? {
-        append_cli_config(&argument, cwd, &mut entries, &mut false, &mut seen)?;
+        append_cli_config(&argument, cwd, &mut entries, &mut seen)?;
     }
     let configured = resolve_entries(entries)?;
     Ok(apply_environment(configured, environment_target))

@@ -13,10 +13,14 @@ mod runner;
 mod rustdoc_proxy;
 mod verify;
 
-pub(crate) const REMOVED_VARIABLES: [&str; 16] = [
+pub(crate) const REMOVED_VARIABLES: [&str; 20] = [
+    "CRABINARY_CAPTURE_DIR",
     "CRABINARY_CAPTURE_MODE",
     "CRABINARY_CAPTURE_RUNNER",
     "CRABINARY_CAPTURE_SOCKET",
+    "CRABINARY_CAPTURE_TTY",
+    "CRABINARY_ORIG_RUSTC",
+    "CRABINARY_ORIG_RUSTDOC",
     "CRABINARY_RUSTDOC_REAL",
     "CRABINARY_FORCE_LANE",
     "CRABINARY_PROFILE",
@@ -159,10 +163,10 @@ pub fn matrix_row(target: &str) -> bool {
 pub fn run(
     pin: Pin,
     grants: &[Grant],
+    targets: &[String],
     args: &[OsString],
-    host_runtime: bool,
 ) -> std::io::Result<u8> {
-    coordinate::execute(pin, grants, args, host_runtime)
+    coordinate::execute(pin, grants, targets, args)
 }
 
 #[cfg(test)]

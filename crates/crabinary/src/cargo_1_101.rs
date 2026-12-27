@@ -16,7 +16,7 @@ use crate::cargo::REMOVED_VARIABLES;
 pub(crate) use cli_flags::{
     ExecutionKind, execution_kind, explicit_flag_path, has_help_or_version, selected_profile,
 };
-pub(crate) use config::{configured_runner_present, configured_target_dir, configured_targets};
+pub(crate) use config::{configured_runner_for_target, configured_target_dir, configured_targets};
 pub(crate) use run_scan::{cargo_option_scan_len, run_cargo_option_len, run_double_dash_position};
 pub(crate) use unit_profile::extract_unit_profile;
 
@@ -254,22 +254,32 @@ fn forwarded_metadata_args(before_dash: &[OsString]) -> Vec<OsString> {
     let mut out = Vec::new();
     let mut idx = 0;
     while idx < before_dash.len() {
-        idx += forward_one_arg(before_dash, idx, &mut out);
+        if let Some((step, manifest)) = cli_flags::manifest_arg_at(before_dash, idx) {
+            out.push(OsString::from("--manifest-path"));
+            out.push(manifest.into_os_string());
+            idx += step;
+            continue;
+        }
+        idx += forward_non_manifest_arg(before_dash, idx, &mut out);
     }
     out
 }
 
-fn forward_one_arg(before_dash: &[OsString], idx: usize, out: &mut Vec<OsString>) -> usize {
+fn forward_non_manifest_arg(
+    before_dash: &[OsString],
+    idx: usize,
+    out: &mut Vec<OsString>,
+) -> usize {
     let Some(text) = before_dash[idx].to_str() else {
         return 1;
     };
-    if matches!(text, "--manifest-path" | "-m" | "--config" | "-Z") {
+    if matches!(text, "--config" | "-Z") {
         return forward_separate_metadata_arg(before_dash, idx, out);
     }
-    if inline_metadata_arg(text) {
+    if text.starts_with("--config=") || inline_short_z_arg(text) {
         out.push(before_dash[idx].clone());
     }
-    1
+    cli_flags::cargo_option_step(before_dash, idx)
 }
 
 fn forward_separate_metadata_arg(
@@ -285,20 +295,19 @@ fn forward_separate_metadata_arg(
     2
 }
 
-fn inline_metadata_arg(text: &str) -> bool {
-    text.starts_with("--manifest-path=")
-        || text.starts_with("--config=")
-        || inline_short_metadata_arg(text, "-Z")
-        || inline_short_metadata_arg(text, "-m")
-}
-
-fn inline_short_metadata_arg(text: &str, flag: &str) -> bool {
-    text.starts_with(flag) && !text.starts_with("--") && text.len() > flag.len()
+fn inline_short_z_arg(text: &str) -> bool {
+    text.starts_with("-Z") && !text.starts_with("--") && text.len() > 2
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DecodedCargoLine, decode_stdout_line};
+    use std::ffi::OsString;
+
+    use super::{DecodedCargoLine, decode_stdout_line, forwarded_metadata_args};
+
+    fn os_args(words: &[&str]) -> Vec<OsString> {
+        words.iter().map(OsString::from).collect()
+    }
 
     fn check_decode_normalizes_int_and_named_debuginfo_and_targets() {
         let line = br#"{"reason":"compiler-artifact","package_id":"path+file:///ws/my-pkg#0.2.0","manifest_path":"/ws/my-pkg/Cargo.toml","target":{"name":"my-target"},"profile":{"opt_level":"1","debuginfo":"line-tables-only","test":true},"filenames":["/ws/target/debug/my-target"],"fresh":false}"#;
@@ -310,6 +319,14 @@ mod tests {
         assert_eq!(art.opt_level, "1");
         assert_eq!(art.debuginfo, "line-tables-only");
         assert!(art.test);
+        assert_eq!(
+            forwarded_metadata_args(&os_args(&["-qm", "other/Cargo.toml", "--offline"])),
+            os_args(&["--manifest-path", "other/Cargo.toml"])
+        );
+        assert_eq!(
+            forwarded_metadata_args(&os_args(&["-qm=eq/Cargo.toml"])),
+            os_args(&["--manifest-path", "eq/Cargo.toml"])
+        );
     }
 
     #[test]

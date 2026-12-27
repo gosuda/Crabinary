@@ -15,14 +15,37 @@ pub(crate) fn rustdoc_proxy(args: &[OsString]) -> io::Result<u8> {
     let Some(real) = std::env::var_os("CRABINARY_RUSTDOC_REAL") else {
         return Ok(101);
     };
+    let preserved = [
+        (
+            "CRABINARY_CAPTURE_DIR",
+            std::env::var_os("CRABINARY_CAPTURE_DIR"),
+        ),
+        (
+            "CRABINARY_CAPTURE_TTY",
+            std::env::var_os("CRABINARY_CAPTURE_TTY"),
+        ),
+        (
+            "CRABINARY_ORIG_RUSTC",
+            std::env::var_os("CRABINARY_ORIG_RUSTC"),
+        ),
+        (
+            "CRABINARY_ORIG_RUSTDOC",
+            std::env::var_os("CRABINARY_ORIG_RUSTDOC"),
+        ),
+    ];
     let mut command = Command::new(real);
     command.args(args);
     inject_test_runtool(&mut command, args)?;
     for name in REMOVED_VARIABLES {
         command.env_remove(name);
     }
+    for (key, value) in preserved {
+        if let Some(val) = value {
+            command.env(key, val);
+        }
+    }
     let status = command.status()?;
-    Ok(u8::try_from(status.code().unwrap_or(101)).unwrap_or(101))
+    Ok(u8::try_from(platform::process::exit_code(status)).unwrap_or(101))
 }
 
 fn inject_test_runtool(command: &mut Command, args: &[OsString]) -> io::Result<()> {
@@ -33,10 +56,7 @@ fn inject_test_runtool(command: &mut Command, args: &[OsString]) -> io::Result<(
     {
         return Ok(());
     }
-    let Some(socket) = std::env::var_os("CRABINARY_CAPTURE_SOCKET") else {
-        return Ok(());
-    };
-    let Some(mode) = std::env::var_os("CRABINARY_CAPTURE_MODE") else {
+    let Some(control_dir) = std::env::var_os("CRABINARY_CAPTURE_DIR") else {
         return Ok(());
     };
     let crab = platform::process::current_executable()?;
@@ -46,8 +66,8 @@ fn inject_test_runtool(command: &mut Command, args: &[OsString]) -> io::Result<(
         .arg("--test-runtool-arg")
         .arg(super::CAPTURE_INVOCATION)
         .arg("--test-runtool-arg")
-        .arg(socket)
+        .arg(control_dir)
         .arg("--test-runtool-arg")
-        .arg(mode);
+        .arg("pipe");
     Ok(())
 }

@@ -17,12 +17,13 @@ use receipt::keys::Pin;
 use super::REMOVED_VARIABLES;
 use super::messages::{read_build_phase, stream_remaining_stdout};
 use super::no_store::{NoStoreError, NoStoreGuard};
-use super::request::{CargoRequest, RuntimeTarget};
+use super::request::CargoRequest;
 use super::verify::{VerifiedUnits, verify_artifacts};
 use crate::authority_host::PLATFORM_AUTHORITY_HOST;
 use crate::cargo_1_101::ExecutionKind;
 use crate::policy;
 use crate::receipt_io::write_atomic_bytes;
+use capture::terminate_descendants_of;
 use outcome::{
     AttemptOutcome, CoordinatorFailure, build_command_receipt, finish_with_error,
     persist_command_receipt,
@@ -36,16 +37,11 @@ use outcome::{
 pub fn execute(
     pin: Pin,
     grants: &[Grant],
+    targets: &[String],
     args: &[OsString],
-    host_runtime: bool,
 ) -> io::Result<u8> {
     let started = Instant::now();
-    let runtime_target = if host_runtime {
-        RuntimeTarget::Host
-    } else {
-        RuntimeTarget::Other
-    };
-    let req = CargoRequest::resolve(pin, args, runtime_target)?;
+    let req = CargoRequest::resolve(pin, targets, args)?;
     if !req.json_stream {
         return run_informational(&req);
     }
@@ -68,7 +64,7 @@ fn run_informational(req: &CargoRequest) -> io::Result<u8> {
         cmd.env_remove(name);
     }
     let status = cmd.status()?;
-    Ok(u8::try_from(status.code().unwrap_or(101)).unwrap_or(101))
+    Ok(u8::try_from(platform::process::exit_code(status)).unwrap_or(101))
 }
 
 fn prepare_optional_no_store(
@@ -224,11 +220,9 @@ fn spawn_cargo_with_stdout(
         store_dir,
         adapter_copy,
     );
-    #[cfg(unix)]
-    let isolated = !(io::stdin().is_terminal() || io::stdout().is_terminal())
-        && platform::process::isolate_child(&mut cmd).is_ok();
-    #[cfg(not(unix))]
-    let isolated = false;
+    let isolated =
+        !(io::stdin().is_terminal() || io::stdout().is_terminal() || io::stderr().is_terminal())
+            && platform::process::isolate_child(&mut cmd).is_ok();
     let mut child = cmd
         .spawn()
         .map_err(|_| CoordinatorFailure::StoreWriteFailed(req.receipts_dir.clone()))?;
@@ -282,21 +276,27 @@ fn spawn_verify_and_stream(
         read_and_verify_build(req, policy_hex, &mut child, &mut reader)?;
     if used_grants_revoked(&verified.grants) {
         drop(reader);
-        kill_and_reap(&mut child);
+        stop_child(&mut child, isolated);
         return Ok(None);
     }
     if let Err(error) = forward_live_runtime_stdout(reader, &buffered_stdout) {
-        if isolated {
-            kill_process_group_and_reap(&mut child);
-        } else {
-            kill_and_reap(&mut child);
-        }
+        stop_child(&mut child, isolated);
         return Err(CoordinatorFailure::StdoutForwardFailed(error.to_string()));
     }
     let status = child
         .wait()
         .map_err(|_| CoordinatorFailure::StoreWriteFailed(req.receipts_dir.clone()))?;
     post_wait_outcome(req, status, verified)
+}
+
+fn stop_child(child: &mut Child, isolated: bool) {
+    if isolated {
+        kill_process_group_and_reap(child);
+    } else {
+        let _ = child.kill();
+        terminate_descendants_of(child.id());
+        let _ = child.wait();
+    }
 }
 
 fn post_wait_outcome(
@@ -310,7 +310,7 @@ fn post_wait_outcome(
         }
         return Ok(None);
     }
-    let code = u8::try_from(status.code().unwrap_or(101)).unwrap_or(101);
+    let code = u8::try_from(platform::process::exit_code(status)).unwrap_or(101);
     Ok(Some((code, verified)))
 }
 

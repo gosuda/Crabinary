@@ -68,6 +68,20 @@ pub(crate) fn cargo_option_step(before_dash: &[OsString], idx: usize) -> usize {
     consume_flag_token(before_dash, idx, &mut parsed)
 }
 
+/// Matches a manifest option (`--manifest-path`, `--manifest-path=`, `-m`, `-m=`, `-qm`, ...) at `idx`.
+pub(super) fn manifest_arg_at(before_dash: &[OsString], idx: usize) -> Option<(usize, PathBuf)> {
+    let text = before_dash.get(idx)?.to_str()?;
+    if text == "--manifest-path" {
+        let path = before_dash.get(idx + 1).map(PathBuf::from)?;
+        return Some((2, path));
+    }
+    if let Some(rest) = text.strip_prefix("--manifest-path=") {
+        return Some((1, PathBuf::from(rest)));
+    }
+    let (step, matched) = match_short_path(before_dash, idx, text, Some('m'))?;
+    Some((step, matched?))
+}
+
 /// Extracts the last path argument supplied via `long`, `prefix`, or optional `short` flag.
 #[must_use]
 pub(crate) fn explicit_flag_path(
