@@ -124,6 +124,34 @@ fn extra_xadd_type_arg() -> RawInstance {
     raw
 }
 
+fn signed_amount_type_mismatch() -> RawInstance {
+    let mut raw = xadd_raw(X86_64_LINUX, U64, vec![ATOMIC_ORDERING_SEQ_CST]);
+    raw.body.layouts.0.push(single(
+        8,
+        8,
+        Repr::Scalar(Scalar::Int {
+            bits: 64,
+            signed: true,
+        }),
+        Fields::Primitive,
+    ));
+    let signed = LayoutId(7);
+    let TerminatorKind::Call {
+        callee: Callee::Intrinsic { type_args, .. },
+        ..
+    } = mutate_xadd_call(&mut raw)
+    else {
+        panic!("the xadd test starts with an intrinsic call")
+    };
+    type_args[1] = signed;
+    let instance::body::BodyKind::Function(code) = &mut raw.body.kind else {
+        panic!("the xadd test body is a function")
+    };
+    code.locals[2] = signed;
+    raw.abis.0[0].args[1].layout = signed;
+    raw
+}
+
 fn mismatched_xadd_destination() -> RawInstance {
     let mut raw = xadd_raw(X86_64_LINUX, U64, vec![ATOMIC_ORDERING_SEQ_CST]);
     let instance::body::BodyKind::Function(code) = &mut raw.body.kind else {
@@ -298,6 +326,7 @@ fn check_malformed_xadd_shapes_are_typed_refusals() {
         mismatched_xadd_second_type_arg(),
         missing_xadd_type_arg(),
         extra_xadd_type_arg(),
+        signed_amount_type_mismatch(),
         mismatched_xadd_destination(),
         mismatched_xadd_value(),
         integer_xadd_address(),
