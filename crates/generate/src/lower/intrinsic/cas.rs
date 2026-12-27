@@ -31,13 +31,16 @@ fn integer_cas_type(
     let layout = lowerer.layout_of(*layout_id)?;
     let Repr::Scalar(
         scalar @ Scalar::Int {
-            bits: 8..=64,
+            bits: bits @ 8..=64,
             signed: _,
         },
     ) = layout.repr
     else {
         return Err(atomic());
     };
+    if layout.size != u64::from(bits / 8) {
+        return Err(atomic());
+    }
     scalar_value_type(scalar).map(|ty| (ty, *layout_id, scalar))
 }
 
