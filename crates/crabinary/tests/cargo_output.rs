@@ -10,11 +10,12 @@ use std::process::{Command, Stdio};
 
 fn main() {
     let mut out = std::io::stdout();
-    out.write_all(&vec![b'x'; 1 << 20]).unwrap();
-    out.flush().unwrap();
     let mut make = Command::new("make");
     make.arg("--version").stdout(Stdio::null());
-    assert!(make.status().unwrap().success());
+    let mut child = make.spawn().unwrap();
+    out.write_all(&vec![b'x'; 1 << 20]).unwrap();
+    out.flush().unwrap();
+    assert!(child.wait().unwrap().success());
     out.write_all(b"\nwritten-after-make\n").unwrap();
 }
 "#;

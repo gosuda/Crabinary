@@ -72,11 +72,17 @@ fn derived_package() -> io::Result<PathBuf> {
 }
 
 fn crab_test(package: &Path, path: &OsStr, target: &str) -> io::Result<Output> {
-    Command::new(env!("CARGO_BIN_EXE_crab"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_crab"));
+    command
         .args(["test", "--offline"])
         .current_dir(package)
-        .env("PATH", path)
-        .env_remove("RUSTDOC")
+        .env_clear()
+        .env("PATH", path);
+    if let Some(home) = std::env::var_os("HOME") {
+        command.env("HOME", home);
+    }
+    command
+        .env("CARGO_NET_OFFLINE", "true")
         .env("CARGO_BUILD_BUILD_DIR", package.join("build"))
         .env("CARGO_TARGET_DIR", package.join(target))
         .env("CRABINARY_STORE", package.join("store"))
