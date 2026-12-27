@@ -20,7 +20,7 @@ fn integer_rmw_call(intrinsic: &str, result_layout: LayoutId, const_args: Vec<u1
     }
 }
 
-fn integer_rmw_raw(
+pub(super) fn integer_rmw_raw(
     intrinsic: &str,
     triple: &str,
     result_layout: LayoutId,

@@ -20,7 +20,11 @@ fn xchg_call(result_layout: LayoutId, const_args: Vec<u128>) -> Code {
     }
 }
 
-fn xchg_raw(triple: &str, result_layout: LayoutId, const_args: Vec<u128>) -> RawInstance {
+pub(super) fn xchg_raw(
+    triple: &str,
+    result_layout: LayoutId,
+    const_args: Vec<u128>,
+) -> RawInstance {
     let body = Body {
         kind: BodyKind::Function(xchg_call(result_layout, const_args)),
         symbol: "atomicxchg".to_owned(),
