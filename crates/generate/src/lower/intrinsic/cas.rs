@@ -1,6 +1,6 @@
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Type, types};
-use instance::layout::{LayoutId, Repr, Scalar};
+use instance::layout::{Fields, LayoutId, LayoutTable, Repr, Scalar};
 use instance::mir::{BlockId, Operand, Place};
 
 use super::super::{Lowered, Lowerer, memory, scalar_value_type};
@@ -52,7 +52,50 @@ fn cas_values_compatible(
         && lowerer.body.layouts.compatible(type_layout, replacement))
 }
 
-fn cas_destination_compatible(scalar: Scalar, layout: &instance::layout::Layout) -> bool {
+fn unsigned_byte_layout(layouts: &LayoutTable, layout_id: LayoutId) -> bool {
+    let Some(layout) = layouts.get(layout_id) else {
+        return false;
+    };
+    layout.size == 1
+        && layout.align == 1
+        && matches!(
+            layout.repr,
+            Repr::Scalar(Scalar::Int {
+                bits: 8,
+                signed: false
+            })
+        )
+}
+
+fn cas_pair_fields_compatible(
+    lowerer: &Lowerer<'_>,
+    type_layout: LayoutId,
+    scalar: Scalar,
+    layout: &instance::layout::Layout,
+) -> bool {
+    let Scalar::Int { bits, .. } = scalar else {
+        return false;
+    };
+    let width = u64::from(bits / 8);
+    let Fields::Offsets(fields) = &layout.fields else {
+        return false;
+    };
+    let [first, second] = fields.as_slice() else {
+        return false;
+    };
+    first.offset == 0
+        && lowerer.body.layouts.compatible(type_layout, first.layout)
+        && second.offset == width
+        && unsigned_byte_layout(&lowerer.body.layouts, second.layout)
+        && layout.size > width
+}
+
+fn cas_destination_compatible(
+    lowerer: &Lowerer<'_>,
+    type_layout: LayoutId,
+    scalar: Scalar,
+    layout: &instance::layout::Layout,
+) -> bool {
     let Repr::ScalarPair(first, second) = layout.repr else {
         return false;
     };
@@ -63,7 +106,7 @@ fn cas_destination_compatible(scalar: Scalar, layout: &instance::layout::Layout)
             signed: false
         }
     );
-    first == scalar && boolean
+    first == scalar && boolean && cas_pair_fields_compatible(lowerer, type_layout, scalar, layout)
 }
 
 fn cas_shapes_compatible(
@@ -78,7 +121,7 @@ fn cas_shapes_compatible(
     }
     let values = cas_values_compatible(lowerer, type_layout, args)?;
     let destination_layout = lowerer.layout_of(lowerer.place_layout(destination)?)?;
-    Ok(values && cas_destination_compatible(scalar, destination_layout))
+    Ok(values && cas_destination_compatible(lowerer, type_layout, scalar, destination_layout))
 }
 
 fn cas_shape(const_args: &[u128], args: &[Operand]) -> bool {
