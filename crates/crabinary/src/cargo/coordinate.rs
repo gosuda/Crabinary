@@ -5,7 +5,7 @@ mod outcome;
 use std::ffi::OsString;
 use std::io::{self, BufReader, Write as _};
 use std::path::Path;
-use std::process::{Child, ChildStdout, Command, Stdio};
+use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::time::Instant;
 
 use receipt::capability::Uses;
@@ -15,7 +15,7 @@ use receipt::keys::Pin;
 use super::REMOVED_VARIABLES;
 use super::messages::{read_build_phase, stream_remaining_stdout};
 use super::no_store::{NoStoreError, NoStoreGuard};
-use super::request::CargoRequest;
+use super::request::{CargoRequest, ExecutionKind};
 use super::verify::{VerifiedUnits, verify_artifacts};
 use crate::authority_host::PLATFORM_AUTHORITY_HOST;
 use crate::policy;
@@ -237,6 +237,20 @@ fn spawn_verify_and_stream(
     let status = child
         .wait()
         .map_err(|_| CoordinatorFailure::StoreWriteFailed(req.receipts_dir.clone()))?;
+    post_wait_outcome(req, status, verified)
+}
+
+fn post_wait_outcome(
+    req: &CargoRequest,
+    status: ExitStatus,
+    verified: VerifiedUnits,
+) -> Result<Option<(u8, VerifiedUnits)>, CoordinatorFailure> {
+    if used_grants_revoked(&verified.grants) {
+        if req.execution == ExecutionKind::RunsCode {
+            return Err(CoordinatorFailure::RevokedAfterExecution);
+        }
+        return Ok(None);
+    }
     let code = u8::try_from(status.code().unwrap_or(101)).unwrap_or(101);
     Ok(Some((code, verified)))
 }

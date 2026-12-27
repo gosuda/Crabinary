@@ -110,16 +110,6 @@ fn expected_command_receipt(
     command: &str,
     args: &[&str],
 ) -> io::Result<PathBuf> {
-    expected_command_receipt_with_profile(pkg, target_dir, command, args, "dev")
-}
-
-fn expected_command_receipt_with_profile(
-    pkg: &Path,
-    target_dir: &Path,
-    command: &str,
-    args: &[&str],
-    profile: &str,
-) -> io::Result<PathBuf> {
     let os_args: Vec<std::ffi::OsString> = args.iter().map(std::ffi::OsString::from).collect();
     let req = RequestDigest::of(&CommandRequest {
         command,
@@ -127,7 +117,7 @@ fn expected_command_receipt_with_profile(
         cwd: pkg,
         workspace: pkg,
         target_dir,
-        profile,
+        profile: "dev",
         pin: current_pin()?,
     })?;
     Ok(target_dir
@@ -227,41 +217,6 @@ fn check_rustflags_overrides_keep_receipt_profile_valid() -> io::Result<()> {
 #[test]
 fn rustflags_opt_level_and_debuginfo_overrides_keep_receipt_profile_valid() -> io::Result<()> {
     check_rustflags_overrides_keep_receipt_profile_valid()
-}
-
-fn check_clustered_short_release_selects_the_release_profile() -> io::Result<()> {
-    let root = fixture_dir("clustered-release")?;
-    let pkg = write_lib_project(&root, "clustered_release_pkg")?;
-    let (state, store) = create_state_and_store(&root)?;
-    let args = ["build", "--offline", "-qr"];
-    let out = run_crab(&pkg, &state, &store, &args)?;
-    assert_ok_exit(&out);
-    let receipt_path = expected_command_receipt_with_profile(
-        &pkg,
-        &pkg.join("target"),
-        "build",
-        &args[1..],
-        "release",
-    )?;
-    let cmd = read_canonical_receipt(&receipt_path)?;
-    assert_eq!(cmd.units().unwrap_or(&[]).len(), 1);
-    assert!(
-        !expected_command_receipt_with_profile(
-            &pkg,
-            &pkg.join("target"),
-            "build",
-            &args[1..],
-            "dev",
-        )?
-        .exists()
-    );
-    let _ = fs::remove_dir_all(&root);
-    Ok(())
-}
-
-#[test]
-fn clustered_short_release_selects_the_release_profile() -> io::Result<()> {
-    check_clustered_short_release_selects_the_release_profile()
 }
 
 fn write_interactive_bin_project(root: &Path) -> io::Result<PathBuf> {

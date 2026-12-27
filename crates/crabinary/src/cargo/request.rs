@@ -10,6 +10,15 @@ use receipt::request::{CommandRequest, RequestDigest};
 use super::config;
 use crate::cargo_1_101;
 
+/// Whether a Cargo command only builds/checks artifacts or also executes compiled runtime code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ExecutionKind {
+    /// Builds or checks artifacts without executing user code (`build`, `check`, `--no-run`).
+    BuildOnly,
+    /// Executes compiled runtime code (`run`, or `test`/`bench` without `--no-run`).
+    RunsCode,
+}
+
 /// Resolved parameters for one `crab` Cargo command request.
 pub struct CargoRequest {
     /// Arguments passed to the pinned Cargo child (with `--no-store` removed and JSON format injected).
@@ -20,6 +29,8 @@ pub struct CargoRequest {
     pub json_stream: bool,
     /// Whether the caller explicitly asked for JSON on stdout.
     pub user_wants_json_stdout: bool,
+    /// Whether this command only builds artifacts or executes compiled runtime code.
+    pub execution: ExecutionKind,
     /// Selected Cargo profile name (`dev`, `release`, `test`, `bench`, or `--profile`).
     pub profile: String,
     /// Canonicalized/normalized target directory.
@@ -49,6 +60,7 @@ impl CargoRequest {
             .iter()
             .any(|arg| arg.to_str() == Some("--no-store"));
         let profile = selected_profile(&command, before_dash);
+        let execution = execution_kind(&command, before_dash);
         let (cargo_args, json_stream, user_wants_json_stdout) =
             build_cargo_args(&command, before_dash, dash_tail);
         let (workspace, target_dir) =
@@ -68,6 +80,7 @@ impl CargoRequest {
             no_store,
             json_stream,
             user_wants_json_stdout,
+            execution,
             profile,
             target_dir,
             receipts_dir,
@@ -155,12 +168,19 @@ fn selected_profile(command: &str, before_dash: &[OsString]) -> String {
     if let Some(explicit) = explicit_flag_string(before_dash, "--profile", "--profile=") {
         return explicit;
     }
-    let release = before_dash.iter().any(|arg| {
-        arg.to_str().is_some_and(|text| {
-            text == "--release" || crate::cargo_1_101::short_cluster_requests_release(text)
-        })
-    });
+    let release = cargo_1_101::has_release_flag(command, before_dash);
     default_profile(command, release)
+}
+
+fn execution_kind(command: &str, before_dash: &[OsString]) -> ExecutionKind {
+    let runs = command == "run"
+        || ((command == "test" || command == "bench")
+            && !cargo_1_101::has_no_run_flag(before_dash));
+    if runs {
+        ExecutionKind::RunsCode
+    } else {
+        ExecutionKind::BuildOnly
+    }
 }
 
 fn default_profile(command: &str, release: bool) -> String {
@@ -275,4 +295,63 @@ fn clean_components(path: &Path) -> PathBuf {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+
+    use super::{ExecutionKind, execution_kind, selected_profile};
+
+    fn os_args(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    fn check_selected_profile_and_executes_runtime() {
+        assert_eq!(selected_profile("build", &os_args(&["-qr"])), "release");
+        assert_eq!(selected_profile("build", &os_args(&["-mr"])), "dev");
+        assert_eq!(
+            selected_profile("build", &os_args(&["--profile", "fast"])),
+            "fast"
+        );
+        assert_eq!(selected_profile("bench", &os_args(&["-r"])), "bench");
+        assert_eq!(selected_profile("test", &os_args(&["-qr"])), "release");
+        assert_eq!(
+            execution_kind("run", &os_args(&["--offline"])),
+            ExecutionKind::RunsCode
+        );
+        assert_eq!(
+            execution_kind("test", &os_args(&["--offline"])),
+            ExecutionKind::RunsCode
+        );
+        assert_eq!(
+            execution_kind("bench", &os_args(&["--offline"])),
+            ExecutionKind::RunsCode
+        );
+        assert_eq!(
+            execution_kind("test", &os_args(&["--no-run", "-qr"])),
+            ExecutionKind::BuildOnly
+        );
+        assert_eq!(
+            execution_kind("bench", &os_args(&["--no-run"])),
+            ExecutionKind::BuildOnly
+        );
+        assert_eq!(
+            execution_kind("build", &os_args(&["-qr"])),
+            ExecutionKind::BuildOnly
+        );
+        assert_eq!(
+            execution_kind("check", &os_args(&["-qr"])),
+            ExecutionKind::BuildOnly
+        );
+        assert_eq!(
+            execution_kind("test", &os_args(&["--", "--no-run"])),
+            ExecutionKind::RunsCode
+        );
+    }
+
+    #[test]
+    fn selected_profile_and_executes_runtime_follow_cargo_flags() {
+        check_selected_profile_and_executes_runtime();
+    }
 }

@@ -356,3 +356,31 @@ fn plant_duplicate_index(pkg: &Path, copied_rlib: &Path) -> io::Result<PathBuf> 
 fn copied_artifacts_and_damaged_or_ambiguous_receipts_enforce_d51() -> io::Result<()> {
     check_copied_artifacts_and_damaged_or_ambiguous_receipts()
 }
+
+fn check_release_and_clustered_qr_reuse_fresh_receipts() -> io::Result<()> {
+    let root = fixture_dir("release-qr")?;
+    let pkg = write_sample_project(&root)?;
+    let (state, store) = create_state_and_store(&root)?;
+    assert_ok_exit(&run_crab(
+        &pkg,
+        &state,
+        &store,
+        &["build", "--offline", "--release"],
+    )?);
+    let second = run_crab(
+        &pkg,
+        &state,
+        &store,
+        &["build", "--offline", "-qr", "--message-format=json"],
+    )?;
+    assert_ok_exit(&second);
+    let stdout = String::from_utf8_lossy(&second.stdout);
+    assert!(stdout.contains("\"fresh\":true"), "{stdout}");
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn release_and_clustered_qr_reuse_fresh_receipts() -> io::Result<()> {
+    check_release_and_clustered_qr_reuse_fresh_receipts()
+}

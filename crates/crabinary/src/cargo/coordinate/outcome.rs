@@ -29,6 +29,7 @@ pub(super) enum CoordinatorFailure {
     AdapterDamaged,
     ReceiptMissing(String),
     RevokedAfterRetry,
+    RevokedAfterExecution,
     StdoutForwardFailed(String),
 }
 
@@ -50,6 +51,9 @@ impl CoordinatorFailure {
             ),
             CoordinatorFailure::RevokedAfterRetry => String::from(
                 "crab: EffectFailed: used grant was revoked on retry: rerun the command",
+            ),
+            CoordinatorFailure::RevokedAfterExecution => String::from(
+                "crab: EffectFailed: used grant was revoked during runtime execution: rerun the command",
             ),
             CoordinatorFailure::StdoutForwardFailed(cause) => format!(
                 "crab: EffectFailed: stdout forwarding failed ({cause}): check standard output"
