@@ -43,12 +43,24 @@ pub(super) fn call(
             site.target,
         ),
         "atomic_store" => atomic_store(lowerer, type_args, const_args, site.args, site.target),
+        "atomic_fence" => atomic_fence(
+            lowerer,
+            type_args,
+            const_args,
+            site.args,
+            site.destination,
+            site.target,
+        ),
         _ => Err(atomic()),
     }
 }
 
-fn exact_seqcst(const_args: &[u128]) -> bool {
+fn exact_seqcst_memory(const_args: &[u128]) -> bool {
     const_args == [ATOMIC_ORDERING_SEQ_CST, 0]
+}
+
+fn exact_seqcst_fence(const_args: &[u128]) -> bool {
+    const_args == [ATOMIC_ORDERING_SEQ_CST]
 }
 
 fn atomic_type(lowerer: &Lowerer<'_>, type_args: &[LayoutId]) -> Lowered<(Type, LayoutId)> {
@@ -73,7 +85,7 @@ fn atomic_address_value(
     args: &[Operand],
     value_count: usize,
 ) -> Lowered<(Type, LayoutId, cranelift_codegen::ir::Value)> {
-    if !exact_seqcst(const_args) || args.len() != value_count {
+    if !exact_seqcst_memory(const_args) || args.len() != value_count {
         return Err(atomic());
     }
     let (ty, type_layout) = atomic_type(lowerer, type_args)?;
@@ -110,6 +122,25 @@ fn atomic_load(
         .ins()
         .atomic_load(ty, MemFlagsData::new(), address);
     place::write_scalar_place(lowerer, destination, value)?;
+    lowerer.goto(target)
+}
+
+fn atomic_fence(
+    lowerer: &mut Lowerer<'_>,
+    type_args: &[LayoutId],
+    const_args: &[u128],
+    args: &[Operand],
+    destination: &Place,
+    target: Option<BlockId>,
+) -> Lowered<()> {
+    let target = target.ok_or_else(atomic)?;
+    if !type_args.is_empty() || !exact_seqcst_fence(const_args) || !args.is_empty() {
+        return Err(atomic());
+    }
+    if lowerer.layout_of(lowerer.place_layout(destination)?)?.size != 0 {
+        return Err(atomic());
+    }
+    lowerer.builder.ins().fence();
     lowerer.goto(target)
 }
 
