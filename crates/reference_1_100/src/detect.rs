@@ -162,6 +162,9 @@ pub fn intrinsic_capability(name: &str) -> Capability {
             None => capability_for_generate_construct("unknown"),
         };
     }
+    if name == "catch_unwind" {
+        return capability_for_generate_construct("unwind");
+    }
     if name.starts_with("atomic") {
         return capability_for_generate_construct("atomic");
     }
@@ -296,33 +299,26 @@ pub fn required_capabilities(
     if options.debug_vars {
         required.insert(generate_debug_vars_capability(opt_level_of(&options.args)));
     }
-    for body in bodies {
+    for (body, records) in bodies.iter().zip(abis) {
         body_capabilities(body.body(), &mut required);
-    }
-    for records in abis {
         abi_capabilities(&records.0, &mut required);
     }
     required.into_iter().collect()
 }
 
-/// The required capabilities, or a miss for the first one without a grant.
-///
-/// # Errors
-/// Returns a [`CapabilityMiss`] for the first required capability that has
-/// no grant.
-pub fn check_grants(
+/// The first required capability that is not in `live`, or `None` when every
+/// required capability has a grant.
+#[must_use]
+pub fn first_missing(
     unit_key: UnitKey,
     options: &SessionOptions,
     bodies: &[InstanceBody],
     abis: &[AbiRecords],
-    sources: Vec<(PathBuf, Digest)>,
-    granted: &BTreeSet<Capability>,
-) -> Result<Vec<Capability>, CapabilityMiss> {
-    let required = required_capabilities(options, bodies, abis);
-    for capability in &required {
-        if !granted.contains(capability) {
-            return Err(CapabilityMiss::new(unit_key, capability.clone(), sources));
-        }
-    }
-    Ok(required)
+    live: &BTreeSet<Capability>,
+    sources: &[(PathBuf, Digest)],
+) -> Option<CapabilityMiss> {
+    required_capabilities(options, bodies, abis)
+        .into_iter()
+        .find(|capability| !live.contains(capability))
+        .map(|capability| CapabilityMiss::new(unit_key, capability, sources.to_vec()))
 }

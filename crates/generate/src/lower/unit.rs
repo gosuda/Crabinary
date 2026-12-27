@@ -2,6 +2,7 @@
 
 use cranelift_codegen::binemit::Reloc;
 use cranelift_codegen::ir::{ExternalName, Function, LibCall};
+use cranelift_codegen::isa::TargetIsa;
 use cranelift_codegen::{CompiledCode, MachReloc, RelocTarget};
 use instance::body::{
     Body, Linkage, StaticData, Symbol, SymbolId, SymbolKind as BodySymbolKind, Visibility,
@@ -11,7 +12,7 @@ use receipt::capability::capability_for_generate_construct;
 
 use super::compiler_rt::{COMPILER_RT_NAMESPACE, compiler_rt_symbol};
 use super::debug::{self, DebugLocs};
-use super::{ALLOCATION_NAMESPACE, Lowered, unsupported};
+use super::{ALLOCATION_NAMESPACE, Lowered, unsupported, unwind};
 mod allocations;
 
 use crate::record::{
@@ -137,6 +138,7 @@ pub(super) fn function_record(
     compiled: &CompiledCode,
     format: ObjectFormat,
     debug_locs: Option<&DebugLocs>,
+    unwind_isa: Option<&dyn TargetIsa>,
 ) -> Lowered<CodeRecord> {
     let section = SectionRecord {
         name: section_name(body, ".text", format)?,
@@ -166,6 +168,15 @@ pub(super) fn function_record(
             kind: reloc_kind(reloc.kind)?,
             addend: reloc.addend,
         });
+    }
+    if let Some(isa) = unwind_isa {
+        unwind::append_function_unwind(
+            isa,
+            compiled,
+            &mut sections,
+            &mut symbols,
+            &mut relocations,
+        )?;
     }
     if let Some(locs) = debug_locs {
         debug::append_function_debug(
@@ -247,7 +258,7 @@ fn referenced_symbol_index(
 }
 
 /// The index of the symbol with this name, adding an import when it is new.
-fn symbol_index(symbols: &mut Vec<SymbolRecord>, name: &str) -> Lowered<usize> {
+pub(super) fn symbol_index(symbols: &mut Vec<SymbolRecord>, name: &str) -> Lowered<usize> {
     if let Some(index) = symbols.iter().position(|symbol| symbol.name == name) {
         let existing = &symbols[index];
         if existing.linkage == SymbolLinkage::Import && existing.kind == SymbolKind::Function {
