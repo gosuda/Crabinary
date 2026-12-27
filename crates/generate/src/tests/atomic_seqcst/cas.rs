@@ -103,7 +103,10 @@ fn cas_raw(
         body,
         abis: AbiRecords(vec![abi(
             vec![direct(PTR), direct(value_layout), direct(value_layout)],
-            direct(pair_layout),
+            ArgAbi {
+                layout: pair_layout,
+                mode: PassMode::Pair(Extension::None, Extension::None),
+            },
         )]),
     }
 }
@@ -191,11 +194,13 @@ fn mismatched_cas_replacement() -> RawInstance {
 
 fn mismatched_cas_destination() -> RawInstance {
     let mut raw = exact_raw();
-    let instance::body::BodyKind::Function(code) = &mut raw.body.kind else {
-        panic!("the cas test body is a function")
+    let Repr::ScalarPair(_, second) = &mut raw.body.layouts.0[U64_PAIR.0 as usize].repr else {
+        panic!("the cas destination layout is a scalar pair")
     };
-    code.locals[0] = U64;
-    raw.abis.0[0].ret.layout = U64;
+    *second = Scalar::Int {
+        bits: 8,
+        signed: true,
+    };
     raw
 }
 
@@ -270,7 +275,7 @@ fn assert_aarch64_cas_loop(text: &[u8], load_base: u32, store_base: u32, compare
         }
         _ => false,
     };
-    let success = words.iter().any(|word| word & 0xffff_ffe0 == 0x1a9f_17e0);
+    let success = words.iter().any(|word| word & 0xffff_ffe0 == 0x9a9f_17e0);
     assert!(
         ordered && success,
         "AArch64 {width}-bit strong SeqCst CAS is not an ordered exclusive compare-exchange loop with equality materialization: {text:02x?}"
@@ -355,12 +360,9 @@ fn check_malformed_cas_shapes_are_typed_refusals() {
         let pin = raw.pin;
         let (body, abis) = verify(raw, &pin)
             .unwrap_or_else(|error| panic!("malformed cas case {index} verifies: {error:?}"));
-        assert_eq!(
-            generate(body, abis, options())
-                .expect_err("a malformed CAS intrinsic shape is refused")
-                .name(),
-            "atomics"
-        );
+        let error = generate(body, abis, options())
+            .expect_err("a malformed CAS intrinsic shape is refused");
+        assert_eq!(error.name(), "atomics", "malformed cas case {index}");
     }
 }
 
