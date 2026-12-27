@@ -1,13 +1,10 @@
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Type, types};
-use instance::constant::{ConstScalar, ConstValue, RelocTarget};
 use instance::layout::{Fields, LayoutId, LayoutTable, Repr, Scalar};
 use instance::mir::{BlockId, Operand, Place};
 
 use super::super::{Lowered, Lowerer, memory, scalar_value_type};
-use super::{atomic, exact_seqcst_cas, scalar_width};
-
-const MAX_CONSTANT_ATOMIC_ALIGNMENT: u64 = 4096;
+use super::{atomic, constant_address_compatible, exact_seqcst_cas, scalar_width};
 
 fn cas_type(lowerer: &Lowerer<'_>, type_args: &[LayoutId]) -> Lowered<(Type, LayoutId, Scalar)> {
     let [layout_id] = type_args else {
@@ -93,43 +90,6 @@ fn cas_destination_compatible(
     first == scalar && boolean && cas_pair_fields_compatible(lowerer, type_layout, scalar, layout)
 }
 
-fn allocation_address_compatible(
-    memory: &instance::constant::Allocation,
-    addend: i64,
-    width: u64,
-) -> bool {
-    let Ok(offset) = u64::try_from(addend) else {
-        return false;
-    };
-    let length = u64::try_from(memory.bytes.len()).unwrap_or(u64::MAX);
-    memory.mutable
-        && memory.align != 0
-        && memory.align <= MAX_CONSTANT_ATOMIC_ALIGNMENT
-        && memory.align.is_power_of_two()
-        && memory.align.is_multiple_of(width)
-        && offset.is_multiple_of(width)
-        && offset.checked_add(width).is_some_and(|end| end <= length)
-}
-
-fn constant_address_compatible(
-    lowerer: &Lowerer<'_>,
-    operand: &Operand,
-    width: u64,
-) -> Lowered<bool> {
-    let Operand::Constant(id) = operand else {
-        return Ok(true);
-    };
-    let constant = lowerer.body.constant(*id).ok_or_else(atomic)?;
-    let ConstValue::Scalar(ConstScalar::Pointer { target, addend }) = &constant.value else {
-        return Ok(true);
-    };
-    let RelocTarget::Alloc(allocation) = target else {
-        return Ok(true);
-    };
-    let memory = lowerer.body.allocation(*allocation).ok_or_else(atomic)?;
-    Ok(allocation_address_compatible(memory, *addend, width))
-}
-
 fn cas_address_compatible(
     lowerer: &Lowerer<'_>,
     operand: &Operand,
@@ -149,7 +109,7 @@ fn cas_address_compatible(
     {
         return Ok(false);
     }
-    constant_address_compatible(lowerer, operand, width)
+    constant_address_compatible(lowerer, operand, width, true)
 }
 
 fn operand_unprojected(operand: &Operand) -> bool {
