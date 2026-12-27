@@ -91,7 +91,12 @@ fn push_generic_arg<'tcx>(
             let ordering_argument = const_args.is_empty()
                 && matches!(
                     intrinsic_name,
-                    "atomic_load" | "atomic_store" | "atomic_fence" | "atomic_xchg" | "atomic_xadd"
+                    "atomic_load"
+                        | "atomic_store"
+                        | "atomic_fence"
+                        | "atomic_xchg"
+                        | "atomic_xadd"
+                        | "atomic_xsub"
                 );
             const_args.push(normalize_ordering(bits, ordering_argument)?);
         }
