@@ -1,214 +1,5 @@
 use super::*;
 
-fn nand_call(result_layout: LayoutId, const_args: Vec<u128>) -> Code {
-    let call = block(TerminatorKind::Call {
-        callee: Callee::Intrinsic {
-            name: "atomic_nand".to_owned(),
-            type_args: vec![result_layout, result_layout],
-            const_args,
-        },
-        args: vec![Operand::Copy(place(1)), Operand::Copy(place(2))],
-        destination: place(0),
-        target: Some(BlockId(1)),
-        unwind: UnwindAction::Unreachable,
-    });
-    Code {
-        abi: AbiId(0),
-        locals: vec![result_layout, PTR, result_layout],
-        arg_count: 2,
-        blocks: vec![call, block(TerminatorKind::Return)],
-    }
-}
-
-fn nand_raw(triple: &str, result_layout: LayoutId, const_args: Vec<u128>) -> RawInstance {
-    let body = Body {
-        kind: BodyKind::Function(nand_call(result_layout, const_args)),
-        symbol: "atomicnand".to_owned(),
-        linkage: Linkage::External,
-        visibility: Visibility::Hidden,
-        section: None,
-        layouts: layouts(),
-        constants: Vec::new(),
-        allocations: Vec::new(),
-        symbols: Vec::<Symbol>::new(),
-        comp_dir: String::new(),
-        files: vec!["src/lib.rs".to_owned()],
-        target: TargetDescriptor {
-            triple: triple.to_owned(),
-            cpu: cpu_for_triple(triple).to_owned(),
-            features: Vec::new(),
-            pic: true,
-        },
-    };
-    RawInstance {
-        pin: Pin::new(Digest::of(b"crab generate seqcst nand test")),
-        body,
-        abis: AbiRecords(vec![abi(
-            vec![direct(PTR), direct(result_layout)],
-            direct(result_layout),
-        )]),
-    }
-}
-
-fn nand_record(
-    triple: &str,
-    result_layout: LayoutId,
-    const_args: Vec<u128>,
-) -> Result<crate::CodeRecord, receipt::capability::Capability> {
-    generate_raw(nand_raw(triple, result_layout, const_args))
-}
-
-fn exact_nand(
-    triple: &str,
-    result_layout: LayoutId,
-) -> Result<crate::CodeRecord, receipt::capability::Capability> {
-    nand_record(triple, result_layout, vec![ATOMIC_ORDERING_SEQ_CST])
-}
-
-fn mutate_nand_call(raw: &mut RawInstance) -> &mut TerminatorKind {
-    let instance::body::BodyKind::Function(code) = &mut raw.body.kind else {
-        panic!("the nand test body is a function")
-    };
-    &mut code.blocks[0].terminator.kind
-}
-
-fn mismatched_nand_first_type_arg() -> RawInstance {
-    let mut raw = nand_raw(X86_64_LINUX, U64, vec![ATOMIC_ORDERING_SEQ_CST]);
-    let TerminatorKind::Call {
-        callee: Callee::Intrinsic { type_args, .. },
-        ..
-    } = mutate_nand_call(&mut raw)
-    else {
-        panic!("the nand test starts with an intrinsic call")
-    };
-    type_args[0] = U32;
-    raw
-}
-
-fn mismatched_nand_second_type_arg() -> RawInstance {
-    let mut raw = nand_raw(X86_64_LINUX, U64, vec![ATOMIC_ORDERING_SEQ_CST]);
-    let TerminatorKind::Call {
-        callee: Callee::Intrinsic { type_args, .. },
-        ..
-    } = mutate_nand_call(&mut raw)
-    else {
-        panic!("the nand test starts with an intrinsic call")
-    };
-    type_args[1] = U32;
-    raw
-}
-
-fn missing_nand_type_arg() -> RawInstance {
-    let mut raw = nand_raw(X86_64_LINUX, U64, vec![ATOMIC_ORDERING_SEQ_CST]);
-    let TerminatorKind::Call {
-        callee: Callee::Intrinsic { type_args, .. },
-        ..
-    } = mutate_nand_call(&mut raw)
-    else {
-        panic!("the nand test starts with an intrinsic call")
-    };
-    type_args.pop();
-    raw
-}
-
-fn extra_nand_type_arg() -> RawInstance {
-    let mut raw = nand_raw(X86_64_LINUX, U64, vec![ATOMIC_ORDERING_SEQ_CST]);
-    let TerminatorKind::Call {
-        callee: Callee::Intrinsic { type_args, .. },
-        ..
-    } = mutate_nand_call(&mut raw)
-    else {
-        panic!("the nand test starts with an intrinsic call")
-    };
-    type_args.push(U64);
-    raw
-}
-
-fn signed_amount_type_mismatch() -> RawInstance {
-    let mut raw = nand_raw(X86_64_LINUX, U64, vec![ATOMIC_ORDERING_SEQ_CST]);
-    raw.body.layouts.0.push(single(
-        8,
-        8,
-        Repr::Scalar(Scalar::Int {
-            bits: 64,
-            signed: true,
-        }),
-        Fields::Primitive,
-    ));
-    let signed = LayoutId(7);
-    let TerminatorKind::Call {
-        callee: Callee::Intrinsic { type_args, .. },
-        ..
-    } = mutate_nand_call(&mut raw)
-    else {
-        panic!("the nand test starts with an intrinsic call")
-    };
-    type_args[1] = signed;
-    let instance::body::BodyKind::Function(code) = &mut raw.body.kind else {
-        panic!("the nand test body is a function")
-    };
-    code.locals[2] = signed;
-    raw.abis.0[0].args[1].layout = signed;
-    raw
-}
-
-fn mismatched_nand_destination() -> RawInstance {
-    let mut raw = nand_raw(X86_64_LINUX, U64, vec![ATOMIC_ORDERING_SEQ_CST]);
-    let instance::body::BodyKind::Function(code) = &mut raw.body.kind else {
-        panic!("the nand test body is a function")
-    };
-    code.locals[0] = U32;
-    raw.abis.0[0].ret.layout = U32;
-    raw
-}
-
-fn mismatched_nand_value() -> RawInstance {
-    let mut raw = nand_raw(X86_64_LINUX, U64, vec![ATOMIC_ORDERING_SEQ_CST]);
-    let instance::body::BodyKind::Function(code) = &mut raw.body.kind else {
-        panic!("the nand test body is a function")
-    };
-    code.locals[2] = U32;
-    raw.abis.0[0].args[1].layout = U32;
-    raw
-}
-
-fn integer_nand_address() -> RawInstance {
-    let mut raw = nand_raw(X86_64_LINUX, U64, vec![ATOMIC_ORDERING_SEQ_CST]);
-    let instance::body::BodyKind::Function(code) = &mut raw.body.kind else {
-        panic!("the nand test body is a function")
-    };
-    code.locals[1] = U64;
-    raw.abis.0[0].args[0].layout = U64;
-    raw
-}
-
-fn missing_nand_value() -> RawInstance {
-    let mut raw = nand_raw(X86_64_LINUX, U64, vec![ATOMIC_ORDERING_SEQ_CST]);
-    let TerminatorKind::Call { args, .. } = mutate_nand_call(&mut raw) else {
-        panic!("the nand test starts with a call")
-    };
-    args.pop();
-    raw
-}
-
-fn extra_nand_argument() -> RawInstance {
-    let mut raw = nand_raw(X86_64_LINUX, U64, vec![ATOMIC_ORDERING_SEQ_CST]);
-    let TerminatorKind::Call { args, .. } = mutate_nand_call(&mut raw) else {
-        panic!("the nand test starts with a call")
-    };
-    args.push(Operand::Copy(place(2)));
-    raw
-}
-
-fn missing_nand_target() -> RawInstance {
-    let mut raw = nand_raw(X86_64_LINUX, U64, vec![ATOMIC_ORDERING_SEQ_CST]);
-    let TerminatorKind::Call { target, .. } = mutate_nand_call(&mut raw) else {
-        panic!("the nand test starts with a call")
-    };
-    *target = None;
-    raw
-}
-
 fn aarch64_nand_words(text: &[u8]) -> Vec<u32> {
     text.as_chunks::<4>()
         .0
@@ -285,10 +76,11 @@ fn check_exact_nand_widths_match_object_oracles() {
         (U64, 0xc85f_fc00, 0xc818_fc00, 0x8a00_0000, 0xaa20_0000, 64),
     ];
     for (layout, load_base, store_base, and_base, not_base, width) in shapes {
-        let x86 = exact_nand(X86_64_LINUX, layout).expect("x86 SeqCst nand generation succeeds");
+        let x86 = super::integer::exact_integer_rmw("atomic_nand", X86_64_LINUX, layout)
+            .expect("x86 SeqCst nand generation succeeds");
         assert_x86_nand_loop(&text(&x86), width);
-        let aarch64 =
-            exact_nand(AARCH64_LINUX, layout).expect("AArch64 SeqCst nand generation succeeds");
+        let aarch64 = super::integer::exact_integer_rmw("atomic_nand", AARCH64_LINUX, layout)
+            .expect("AArch64 SeqCst nand generation succeeds");
         assert_aarch64_nand_loop(
             &text(&aarch64),
             load_base,
@@ -300,66 +92,6 @@ fn check_exact_nand_widths_match_object_oracles() {
     }
 }
 
-fn check_non_exact_nand_orderings_and_types_are_typed_refusals() {
-    for const_args in [
-        vec![0],
-        vec![1],
-        vec![2],
-        vec![3],
-        vec![4],
-        vec![5],
-        vec![6],
-        vec![],
-        vec![ATOMIC_ORDERING_SEQ_CST, 0],
-        vec![ATOMIC_ORDERING_SEQ_CST, 0, 0],
-    ] {
-        assert_eq!(
-            nand_record(X86_64_LINUX, U64, const_args)
-                .expect_err("a non-exact atomic nand ordering or shape is refused")
-                .name(),
-            "atomics"
-        );
-    }
-    for layout in [U128, PTR] {
-        assert_eq!(
-            exact_nand(X86_64_LINUX, layout)
-                .expect_err("an unsupported SeqCst atomic nand type is refused")
-                .name(),
-            "atomics"
-        );
-    }
-}
-
-fn check_malformed_nand_shapes_are_typed_refusals() {
-    for raw in [
-        mismatched_nand_first_type_arg(),
-        mismatched_nand_second_type_arg(),
-        missing_nand_type_arg(),
-        extra_nand_type_arg(),
-        signed_amount_type_mismatch(),
-        mismatched_nand_destination(),
-        mismatched_nand_value(),
-        integer_nand_address(),
-        missing_nand_value(),
-        extra_nand_argument(),
-        missing_nand_target(),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let (index, raw) = raw;
-        let pin = raw.pin;
-        let (body, abis) = verify(raw, &pin)
-            .unwrap_or_else(|error| panic!("malformed nand case {index} verifies: {error:?}"));
-        assert_eq!(
-            generate(body, abis, options())
-                .expect_err("a malformed atomic nand shape is refused")
-                .name(),
-            "atomics"
-        );
-    }
-}
-
 #[test]
 fn exact_nand_widths_match_object_oracles() {
     check_exact_nand_widths_match_object_oracles();
@@ -367,10 +99,10 @@ fn exact_nand_widths_match_object_oracles() {
 
 #[test]
 fn non_exact_nand_orderings_and_types_are_typed_refusals() {
-    check_non_exact_nand_orderings_and_types_are_typed_refusals();
+    super::integer::check_non_exact_orderings_and_types_are_typed_refusals("atomic_nand");
 }
 
 #[test]
 fn malformed_nand_shapes_are_typed_refusals() {
-    check_malformed_nand_shapes_are_typed_refusals();
+    super::integer::check_malformed_shapes_are_typed_refusals("atomic_nand");
 }
