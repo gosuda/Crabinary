@@ -13,7 +13,7 @@ mod runner;
 mod rustdoc_proxy;
 mod verify;
 
-pub(crate) const REMOVED_VARIABLES: [&str; 20] = [
+pub(crate) const REMOVED_VARIABLES: [&str; 21] = [
     "CRABINARY_CAPTURE_DIR",
     "CRABINARY_CAPTURE_MODE",
     "CRABINARY_CAPTURE_RUNNER",
@@ -21,6 +21,7 @@ pub(crate) const REMOVED_VARIABLES: [&str; 20] = [
     "CRABINARY_CAPTURE_TTY",
     "CRABINARY_ORIG_RUSTC",
     "CRABINARY_ORIG_RUSTDOC",
+    "CRABINARY_ORIG_PATH",
     "CRABINARY_RUSTDOC_REAL",
     "CRABINARY_FORCE_LANE",
     "CRABINARY_PROFILE",

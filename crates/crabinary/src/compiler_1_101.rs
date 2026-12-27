@@ -1,4 +1,6 @@
-//! Adapter for pinned Rust 1.101.0 stderr JSON messages, output path discovery, and dep-info inputs (D3, D51, D53).
+//! Adapter for pinned Rust 1.101.0 CLI queries, `rustdoc` flags, stderr JSON messages, and output discovery (D3, D51, D53).
+
+mod cli;
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
@@ -6,6 +8,8 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
+
+pub(crate) use cli::{is_query_invocation, is_rustdoc_invocation, rewrite_rustdoc_args};
 
 use crate::role::unit_args;
 

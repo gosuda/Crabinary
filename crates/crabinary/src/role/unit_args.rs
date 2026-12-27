@@ -10,13 +10,7 @@ pub use profile::{asks_more_than_line_tables, selected_linker, unit_debuginfo};
 /// Returns `true` when `args` asks `rustc` for printed information rather than compiling a unit.
 #[must_use]
 pub fn is_query_invocation(args: &[OsString]) -> bool {
-    args.iter().filter_map(|arg| arg.to_str()).any(|text| {
-        matches!(
-            text,
-            "-V" | "--version" | "-vV" | "-h" | "--help" | "--print" | "--explain"
-        ) || text.starts_with("--print=")
-            || text.starts_with("--explain=")
-    })
+    crate::compiler_1_101::is_query_invocation(args)
 }
 
 /// Returns the first reference-only output kind named in `--emit`, if any (lane rule 7).
@@ -161,6 +155,7 @@ fn takes_separate_value(flag: &str) -> bool {
             | "--error-format"
             | "--json"
             | "--remap-path-prefix"
+            | "--print"
             | "-A"
             | "-W"
             | "-D"

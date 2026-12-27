@@ -1,79 +1,155 @@
-//! Cargo `target.<triple>.runner` lookup across CLI `--config`, environment, and `.cargo/config(.toml)`.
+//! Cargo `target.<triple>.runner` and `target.'cfg(...)'.runner` lookup across CLI `--config`,
+//! environment, and `.cargo/config(.toml)`.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::toml::{self, Value};
-use super::{
-    cli_config_arguments, configuration_files, include_paths, parse_document, paths, single_value,
-};
+use super::cfg_expr::TargetCfgFacts;
+use super::rustdoc::{config_definition_root, resolve_executable_str};
+use super::toml::{self, KeyValueRef, Value};
+use super::{cli_config_arguments, configuration_files, include_paths, parse_document, paths};
 
-struct RunnerEntry {
+/// Effective Cargo runner resolution for one target triple.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ResolvedRunner {
+    /// Zero or more resolved runner argv words, plus whether any TOML layer defined the exact
+    /// `target.<triple>.runner` key as a string scalar.
+    Selected {
+        words: Vec<String>,
+        exact_string_toml: bool,
+    },
+    /// Two or more distinct `target.'cfg(...)'.runner` tables matched `triple` with no exact
+    /// `target.<triple>.runner` override.
+    AmbiguousCfg,
+}
+
+#[derive(Clone)]
+struct RawRunnerLayer {
+    key: String,
     words: Vec<String>,
     cli: bool,
     string_toml: bool,
 }
 
-/// Resolves Cargo 1.101.0's configured `target.<triple>.runner` argv prefix and whether any TOML
-/// layer declared that key as a string scalar (requiring string-typed `--config` overrides).
+/// Resolves Cargo 1.101.0's effective `target.<triple>.runner` (or matching `target.'cfg(...)'.runner`).
 pub(crate) fn configured_runner_for_target(
     args: &[OsString],
     triple: &str,
     cwd: &Path,
     cargo_home: &Path,
-) -> io::Result<(Vec<String>, bool)> {
-    let mut entries = Vec::new();
+) -> io::Result<ResolvedRunner> {
+    let mut layers = Vec::new();
     for file in configuration_files(cwd, cargo_home) {
-        collect_file_runner(&file, triple, false, &mut entries, &mut HashSet::new())?;
+        collect_file_runners(&file, cwd, false, &mut layers, &mut HashSet::new())?;
     }
     let mut seen = HashSet::new();
     for argument in cli_config_arguments(args)? {
-        collect_cli_runner(&argument, triple, cwd, &mut entries, &mut seen)?;
+        collect_cli_runners(&argument, cwd, &mut layers, &mut seen)?;
     }
-    let string_toml = entries.iter().any(|entry| entry.string_toml);
-    if let Some(cli_entry) = entries.iter().rfind(|entry| entry.cli) {
-        return Ok((cli_entry.words.clone(), string_toml));
-    }
-    if let Some(env_words) = environment_runner_for_target(triple) {
-        return Ok((env_words, string_toml));
-    }
-    let words = entries.pop().map_or_default(|entry| entry.words);
-    Ok((words, string_toml))
+    Ok(select_effective_runner(triple, cwd, &layers))
 }
 
-fn environment_runner_for_target(triple: &str) -> Option<Vec<String>> {
+fn select_effective_runner(triple: &str, cwd: &Path, layers: &[RawRunnerLayer]) -> ResolvedRunner {
+    let exact_string_toml = layers
+        .iter()
+        .any(|layer| layer.key == triple && layer.string_toml);
+    let merged = merge_layers_with_env(triple, cwd, layers);
+    if let Some(words) = merged.get(triple) {
+        return ResolvedRunner::Selected {
+            words: words.clone(),
+            exact_string_toml,
+        };
+    }
+    select_cfg_runner(triple, exact_string_toml, &merged)
+}
+
+fn merge_layers_with_env(
+    triple: &str,
+    cwd: &Path,
+    layers: &[RawRunnerLayer],
+) -> BTreeMap<String, Vec<String>> {
+    let mut merged = BTreeMap::new();
+    for layer in layers.iter().filter(|layer| !layer.cli) {
+        merged.insert(layer.key.clone(), layer.words.clone());
+    }
+    if let Some(env_words) = environment_runner_for_target(triple, cwd) {
+        merged.insert(triple.to_owned(), env_words);
+    }
+    for layer in layers.iter().filter(|layer| layer.cli) {
+        merged.insert(layer.key.clone(), layer.words.clone());
+    }
+    merged
+}
+
+fn select_cfg_runner(
+    triple: &str,
+    exact_string_toml: bool,
+    merged: &BTreeMap<String, Vec<String>>,
+) -> ResolvedRunner {
+    let has_cfg_candidates = merged
+        .iter()
+        .any(|(key, words)| key.trim().starts_with("cfg(") && !words.is_empty());
+    if !has_cfg_candidates {
+        return ResolvedRunner::Selected {
+            words: Vec::new(),
+            exact_string_toml,
+        };
+    }
+    let facts = TargetCfgFacts::query(triple);
+    let mut matched: Vec<&Vec<String>> = merged
+        .iter()
+        .filter(|(key, words)| !words.is_empty() && facts.matches_table_key(key))
+        .map(|(_, words)| words)
+        .collect();
+    match matched.len() {
+        0 => ResolvedRunner::Selected {
+            words: Vec::new(),
+            exact_string_toml,
+        },
+        1 => ResolvedRunner::Selected {
+            words: matched.pop().cloned().unwrap_or_default(),
+            exact_string_toml,
+        },
+        _ => ResolvedRunner::AmbiguousCfg,
+    }
+}
+
+fn environment_runner_for_target(triple: &str, cwd: &Path) -> Option<Vec<String>> {
     let key = format!(
         "CARGO_TARGET_{}_RUNNER",
         triple.to_ascii_uppercase().replace(['-', '.'], "_")
     );
     let raw = std::env::var_os(&key)?;
     let text = raw.to_string_lossy();
-    let words: Vec<String> = text.split_whitespace().map(str::to_owned).collect();
-    (!words.is_empty()).then_some(words)
+    let mut words: Vec<String> = text.split_whitespace().map(str::to_owned).collect();
+    if words.is_empty() {
+        return None;
+    }
+    words[0] = resolve_executable_str(&words[0], cwd);
+    Some(words)
 }
 
-fn collect_cli_runner(
+fn collect_cli_runners(
     argument: &str,
-    triple: &str,
     cwd: &Path,
-    entries: &mut Vec<RunnerEntry>,
+    layers: &mut Vec<RawRunnerLayer>,
     seen: &mut HashSet<PathBuf>,
 ) -> io::Result<()> {
     let candidate = cwd.join(argument);
     if candidate.exists() {
-        return collect_file_runner(&candidate, triple, true, entries, seen);
+        return collect_file_runners(&candidate, cwd, true, layers, seen);
     }
     let doc = parse_document(argument, Path::new("--config"))?;
-    collect_doc_runner(&doc, triple, cwd, true, entries, &mut HashSet::new())
+    collect_doc_runners(&doc, cwd, cwd, true, layers, &mut HashSet::new())
 }
 
-fn collect_file_runner(
+fn collect_file_runners(
     path: &Path,
-    triple: &str,
+    cwd: &Path,
     cli: bool,
-    entries: &mut Vec<RunnerEntry>,
+    layers: &mut Vec<RawRunnerLayer>,
     seen: &mut HashSet<PathBuf>,
 ) -> io::Result<()> {
     if !seen.insert(path.to_path_buf()) {
@@ -82,15 +158,16 @@ fn collect_file_runner(
     let text = std::fs::read_to_string(path)?;
     let doc = parse_document(&text, path)?;
     let include_base = path.parent().unwrap_or_else(|| Path::new(""));
-    collect_doc_runner(&doc, triple, include_base, cli, entries, seen)
+    let value_base = config_definition_root(path, cwd, cli);
+    collect_doc_runners(&doc, include_base, value_base, cli, layers, seen)
 }
 
-fn collect_doc_runner(
+fn collect_doc_runners(
     doc: &[toml::KeyValue],
-    triple: &str,
     include_base: &Path,
+    value_base: &Path,
     cli: bool,
-    entries: &mut Vec<RunnerEntry>,
+    layers: &mut Vec<RawRunnerLayer>,
     seen: &mut HashSet<PathBuf>,
 ) -> io::Result<()> {
     let flattened = toml::flatten(doc);
@@ -99,22 +176,47 @@ fn collect_doc_runner(
         if include.optional && !next.exists() {
             continue;
         }
-        collect_file_runner(&next, triple, cli, entries, seen)?;
+        collect_file_runners(&next, value_base, cli, layers, seen)?;
     }
-    if let Some((words, string_toml)) =
-        parse_runner_value(single_value(&flattened, &["target", triple, "runner"])?)
-    {
-        entries.push(RunnerEntry {
-            words,
-            cli,
-            string_toml,
-        });
-    }
+    append_target_runners(&flattened, value_base, cli, layers);
     Ok(())
 }
 
-fn parse_runner_value(val: Option<&Value>) -> Option<(Vec<String>, bool)> {
-    match val? {
+fn append_target_runners(
+    flattened: &[KeyValueRef<'_>],
+    value_base: &Path,
+    cli: bool,
+    layers: &mut Vec<RawRunnerLayer>,
+) {
+    for entry in flattened {
+        if let Some(layer) = runner_layer_from_entry(entry, value_base, cli) {
+            layers.push(layer);
+        }
+    }
+}
+
+fn runner_layer_from_entry(
+    entry: &KeyValueRef<'_>,
+    value_base: &Path,
+    cli: bool,
+) -> Option<RawRunnerLayer> {
+    if entry.path.len() != 3 || entry.path[0] != "target" || entry.path[2] != "runner" {
+        return None;
+    }
+    let (mut words, string_toml) = parse_runner_value(entry.value)?;
+    if let Some(first) = words.first_mut().filter(|word| !word.is_empty()) {
+        *first = resolve_executable_str(first, value_base);
+    }
+    Some(RawRunnerLayer {
+        key: entry.path[1].clone(),
+        words,
+        cli,
+        string_toml,
+    })
+}
+
+fn parse_runner_value(val: &Value) -> Option<(Vec<String>, bool)> {
+    match val {
         Value::String(raw) => Some((raw.split_whitespace().map(str::to_owned).collect(), true)),
         Value::Array(items) => Some((
             items

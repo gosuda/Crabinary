@@ -79,9 +79,7 @@ fn internal_role(args: &[OsString]) -> io::Result<Option<u8>> {
 
 fn compiler_role(args: &[OsString]) -> io::Result<u8> {
     if std::env::var_os("CRABINARY_RUSTDOC_REAL").is_some()
-        && args
-            .iter()
-            .any(|arg| arg.to_str() == Some("--test-run-directory"))
+        && compiler_1_101::is_rustdoc_invocation(args)
     {
         return cargo::rustdoc_proxy(args);
     }

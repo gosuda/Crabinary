@@ -7,14 +7,17 @@ use std::path::{Path, PathBuf};
 
 use toml::{KeyValueRef, Value};
 
+mod cfg_expr;
 mod includes;
 mod paths;
 mod runner;
+mod rustdoc;
 mod target_dir;
 mod toml;
 
 pub(super) use includes::include_paths;
-pub(crate) use runner::configured_runner_for_target;
+pub(crate) use runner::{ResolvedRunner, configured_runner_for_target};
+pub(crate) use rustdoc::configured_rustdoc;
 pub(crate) use target_dir::configured_target_dir;
 
 enum TargetEntry {
