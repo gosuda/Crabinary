@@ -141,7 +141,7 @@ fn assert_aarch64_xchg_loop(text: &[u8], load_base: u32, store_base: u32, width:
     let store = words
         .iter()
         .position(|word| word & 0xffff_fc00 == store_base);
-    let retry = words.iter().any(|word| word & 0xff00_0000 == 0x3500_0000);
+    let retry = words.iter().any(|word| word & 0x7f00_0000 == 0x3500_0000);
     assert!(
         load.is_some_and(|load| store.is_some_and(|store| load < store)) && retry,
         "AArch64 {width}-bit SeqCst xchg is not a load-acquire/store-release exclusive retry loop: {text:02x?}"
