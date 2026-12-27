@@ -21,6 +21,7 @@ fn integer_cas_address() -> RawInstance {
     };
     code.locals[1] = U64;
     raw.abis.0[0].args[0].layout = U64;
+    raw.body.layouts.0[U64.0 as usize].pointee = Some(U64);
     raw
 }
 
