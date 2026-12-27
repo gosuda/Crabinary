@@ -4,7 +4,8 @@ use instance::layout::{Fields, LayoutId, LayoutTable, Repr, Scalar};
 use instance::mir::{BlockId, Operand, Place};
 
 use super::super::{Lowered, Lowerer, memory, scalar_value_type};
-use super::{atomic, constant_address_compatible, exact_seqcst_cas, scalar_width};
+use super::shape::{constant_address_compatible, scalar_width};
+use super::{atomic, exact_seqcst_cas};
 
 fn cas_type(lowerer: &Lowerer<'_>, type_args: &[LayoutId]) -> Lowered<(Type, LayoutId, Scalar)> {
     let [layout_id] = type_args else {
