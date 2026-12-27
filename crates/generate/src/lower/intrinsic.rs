@@ -235,14 +235,6 @@ fn exact_binary_rmw_shape(const_args: &[u128], args: &[Operand]) -> bool {
     exact_seqcst_rmw(const_args) && args.len() == 2
 }
 
-fn scalar_pointer_operand(
-    lowerer: &Lowerer<'_>,
-    operand: &Operand,
-    type_layout: LayoutId,
-) -> Lowered<bool> {
-    atomic_address_compatible(lowerer, operand, type_layout)
-}
-
 fn integer_rmw_type_layouts(
     lowerer: &Lowerer<'_>,
     type_args: &[LayoutId],
@@ -289,7 +281,7 @@ fn xchg_shapes_compatible(
     args: &[Operand],
     destination: &Place,
 ) -> Lowered<bool> {
-    if !scalar_pointer_operand(lowerer, &args[0], type_layout)? {
+    if !atomic_address_compatible(lowerer, &args[0], type_layout)? {
         return Ok(false);
     }
     let value = lowerer.operand_layout(&args[1])?;
@@ -334,7 +326,7 @@ fn integer_rmw_shapes_compatible(
     args: &[Operand],
     destination: &Place,
 ) -> Lowered<bool> {
-    if !scalar_pointer_operand(lowerer, &args[0], type_layout)? {
+    if !atomic_address_compatible(lowerer, &args[0], type_layout)? {
         return Ok(false);
     }
     let value = lowerer.operand_layout(&args[1])?;
