@@ -32,6 +32,7 @@ const PTR_SLICE_PREFIX: LayoutId = LayoutId(12);
 const PTR_DYN_ZST: LayoutId = LayoutId(13);
 const PTR_DYN_PREFIX: LayoutId = LayoutId(14);
 const WIDE_PTR_SLICE: LayoutId = LayoutId(15);
+const WIDE_PTR_U32: LayoutId = LayoutId(16);
 
 fn single(size: u64, align: u64, repr: Repr, fields: Fields, pointee: Option<LayoutId>) -> Layout {
     Layout {
@@ -66,11 +67,21 @@ fn thin_ptr(pointee: LayoutId) -> Layout {
     )
 }
 
-fn layouts() -> LayoutTable {
+fn wide_ptr(pointee: LayoutId) -> Layout {
     let usize_scalar = Scalar::Int {
         bits: 64,
         signed: false,
     };
+    single(
+        16,
+        8,
+        Repr::ScalarPair(Scalar::Pointer, usize_scalar),
+        Fields::Primitive,
+        Some(pointee),
+    )
+}
+
+fn layouts() -> LayoutTable {
     let slice_fields = Fields::Array {
         element: U8,
         stride: 1,
@@ -131,13 +142,8 @@ fn layouts() -> LayoutTable {
         thin_ptr(SLICE_PREFIX),
         thin_ptr(DYN_ZST),
         thin_ptr(DYN_PREFIX),
-        single(
-            16,
-            8,
-            Repr::ScalarPair(Scalar::Pointer, usize_scalar),
-            Fields::Primitive,
-            Some(SLICE_ZST),
-        ),
+        wide_ptr(SLICE_ZST),
+        wide_ptr(U32),
     ])
 }
 
@@ -148,16 +154,48 @@ fn direct(layout: LayoutId) -> ArgAbi {
     }
 }
 
-fn compile_copy(triple: &str, source: LayoutId, dest: LayoutId) -> Result<CodeRecord, Capability> {
+fn pair_arg(layout: LayoutId) -> ArgAbi {
+    ArgAbi {
+        layout,
+        mode: PassMode::Pair(Extension::None, Extension::None),
+    }
+}
+
+fn arg_abi(table: &LayoutTable, layout: LayoutId) -> ArgAbi {
+    let repr = &table.get(layout).expect("test layout exists").repr;
+    match repr {
+        Repr::ScalarPair(_, _) => pair_arg(layout),
+        _ => direct(layout),
+    }
+}
+
+fn checked_options() -> Options {
+    Options {
+        debug_lines: false,
+        enable_verifier: true,
+        opt_level: OptLevel::Speed,
+        regalloc_checker: true,
+    }
+}
+
+fn raw_copy_instance(
+    triple: &str,
+    source: LayoutId,
+    dest: LayoutId,
+    emit_copy: bool,
+) -> RawInstance {
+    let table = layouts();
     let mut entry = block(TerminatorKind::Return);
-    entry.statements.push(Statement {
-        loc: LOC,
-        kind: StatementKind::CopyNonOverlapping {
-            source: Operand::Copy(place(1)),
-            destination: Operand::Copy(place(2)),
-            count: Operand::Copy(place(3)),
-        },
-    });
+    if emit_copy {
+        entry.statements.push(Statement {
+            loc: LOC,
+            kind: StatementKind::CopyNonOverlapping {
+                source: Operand::Copy(place(1)),
+                destination: Operand::Copy(place(2)),
+                count: Operand::Copy(place(3)),
+            },
+        });
+    }
     let code = Code {
         abi: AbiId(0),
         locals: vec![UNIT, source, dest, U64],
@@ -166,7 +204,11 @@ fn compile_copy(triple: &str, source: LayoutId, dest: LayoutId) -> Result<CodeRe
     };
     let abi = AbiRecord {
         convention: Convention::C,
-        args: vec![direct(source), direct(dest), direct(U64)],
+        args: vec![
+            arg_abi(&table, source),
+            arg_abi(&table, dest),
+            arg_abi(&table, U64),
+        ],
         ret: ArgAbi {
             layout: UNIT,
             mode: PassMode::Ignore,
@@ -181,7 +223,7 @@ fn compile_copy(triple: &str, source: LayoutId, dest: LayoutId) -> Result<CodeRe
         linkage: Linkage::External,
         visibility: Visibility::Hidden,
         section: None,
-        layouts: layouts(),
+        layouts: table,
         constants: Vec::new(),
         allocations: Vec::new(),
         symbols: Vec::new(),
@@ -194,22 +236,43 @@ fn compile_copy(triple: &str, source: LayoutId, dest: LayoutId) -> Result<CodeRe
             pic: true,
         },
     };
-    let raw = RawInstance {
+    RawInstance {
         pin: Pin::new(Digest::of(b"crab generate copy_nonoverlapping test")),
         body,
         abis: AbiRecords(vec![abi]),
-    };
+    }
+}
+
+fn compile_verified_copy(
+    triple: &str,
+    source: LayoutId,
+    dest: LayoutId,
+) -> Result<CodeRecord, Capability> {
+    let raw = raw_copy_instance(triple, source, dest, true);
     let pin = raw.pin;
-    let Ok((verified, abis)) = verify(raw, &pin) else {
-        return Err(crate::lower::unsupported());
-    };
-    let options = Options {
-        debug_lines: false,
-        enable_verifier: true,
-        opt_level: OptLevel::Speed,
-        regalloc_checker: true,
-    };
-    generate(verified, abis, options)
+    let (verified, abis) = verify(raw, &pin).expect("sized copy_nonoverlapping verifies");
+    generate(verified, abis, checked_options())
+}
+
+fn lower_copy_directly(
+    triple: &str,
+    name: &str,
+    source: LayoutId,
+    dest: LayoutId,
+) -> Result<CodeRecord, Capability> {
+    let shell = raw_copy_instance(triple, source, dest, false);
+    let shell_res = crate::lower::generate_body(&shell.body, shell.abis, checked_options());
+    assert!(
+        shell_res.is_ok(),
+        "function shell without copy failed for {triple} {name}"
+    );
+    let raw = raw_copy_instance(triple, source, dest, true);
+    let pin = raw.pin;
+    assert!(
+        verify(raw.clone(), &pin).is_err(),
+        "verifier unexpectedly accepted {triple} {name}"
+    );
+    crate::lower::generate_body(&raw.body, raw.abis, checked_options())
 }
 
 fn text_len(record: &CodeRecord) -> usize {
@@ -235,13 +298,15 @@ fn check_unsized_and_mismatched_pointees_are_refused() {
         ("source_slice_prefix", PTR_SLICE_PREFIX, PTR_U32),
         ("source_dyn_prefix", PTR_DYN_PREFIX, PTR_U32),
         ("wide_slice", WIDE_PTR_SLICE, WIDE_PTR_SLICE),
+        ("wide_sized_source", WIDE_PTR_U32, PTR_U32),
+        ("wide_sized_dest", PTR_U32, WIDE_PTR_U32),
         ("size_mismatch", PTR_U8, PTR_U32),
         ("zst_mismatch", PTR_UNIT, PTR_U32),
     ];
     let mut accepted = Vec::new();
     for triple in [X86_64_LINUX, AARCH64_LINUX] {
         for (name, source, dest) in cases {
-            match compile_copy(triple, source, dest) {
+            match lower_copy_directly(triple, name, source, dest) {
                 Ok(_) => accepted.push(format!("{triple} {name}")),
                 Err(cap) => assert_eq!(cap.name(), "unknown", "{triple} {name}"),
             }
@@ -255,10 +320,10 @@ fn check_unsized_and_mismatched_pointees_are_refused() {
 
 fn check_sized_pointees_lower_copy_nonoverlapping() {
     for triple in [X86_64_LINUX, AARCH64_LINUX] {
-        let zst =
-            compile_copy(triple, PTR_UNIT, PTR_UNIT).expect("sized ZST copy_nonoverlapping lowers");
-        let word =
-            compile_copy(triple, PTR_U32, PTR_U32).expect("sized u32 copy_nonoverlapping lowers");
+        let zst = compile_verified_copy(triple, PTR_UNIT, PTR_UNIT);
+        let zst = zst.expect("sized ZST copy_nonoverlapping lowers");
+        let word = compile_verified_copy(triple, PTR_U32, PTR_U32);
+        let word = word.expect("sized u32 copy_nonoverlapping lowers");
         assert_eq!(zst.relocations(), []);
         assert_eq!(word.relocations(), []);
         assert!(text_len(&zst) < text_len(&word));
