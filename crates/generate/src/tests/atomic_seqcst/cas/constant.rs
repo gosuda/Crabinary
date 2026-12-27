@@ -41,6 +41,21 @@ fn generate_checked(
     generate(body, abis, options())
 }
 
+fn check_constant_object(bytes: &[u8], len: usize, align: u64) {
+    let object = object::File::parse(bytes).expect("the constant CAS object parses");
+    let data: Vec<_> = object
+        .sections()
+        .filter(|section| section.kind() == object::SectionKind::Data)
+        .collect();
+    assert_eq!(
+        data.len(),
+        1,
+        "the constant CAS allocation has one data section"
+    );
+    assert_eq!(data[0].align(), align);
+    assert_eq!(data[0].size(), len as u64);
+}
+
 pub(super) fn check_constant_cas_allocations_are_checked() {
     for triple in [X86_64_LINUX, AARCH64_LINUX] {
         for (len, align, mutable, addend) in [
@@ -49,10 +64,11 @@ pub(super) fn check_constant_cas_allocations_are_checked() {
             (8, 16, true, 0),
             (8, 4096, true, 0),
         ] {
-            generate_checked(constant_address_raw(triple, len, align, mutable, addend))
+            let bytes = generate_checked(constant_address_raw(triple, len, align, mutable, addend))
                 .expect("a writable in-bounds aligned constant CAS allocation lowers")
                 .emit()
                 .expect("a valid constant CAS allocation emits an object");
+            check_constant_object(&bytes, len, align);
         }
         for (index, (len, align, mutable, addend)) in [
             (1, 8, true, 0),
