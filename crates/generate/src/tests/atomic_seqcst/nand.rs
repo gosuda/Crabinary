@@ -233,16 +233,19 @@ fn assert_aarch64_nand_loop(
     let store = words
         .iter()
         .position(|word| word & 0xffff_fc00 == store_base);
-    let between = |low: usize, high: usize, base: u32| {
+    let position_between = |low: usize, high: usize, base: u32| {
         words[low + 1..high]
             .iter()
-            .any(|word| word & 0xffe0_fc00 == base)
+            .position(|word| word & 0xffe0_fc00 == base)
     };
     let retry = words.iter().any(|word| word & 0x7f00_0000 == 0x3500_0000);
     assert!(
         load.is_some_and(|load| {
             store.is_some_and(|store| {
-                load < store && between(load, store, and_base) && between(load, store, not_base)
+                load < store
+                    && position_between(load, store, and_base).is_some_and(|and| {
+                        position_between(load, store, not_base).is_some_and(|not| and < not)
+                    })
             })
         }) && retry,
         "AArch64 {width}-bit SeqCst atomic-nand is not a load-acquire/and-not/store-release exclusive retry loop: {text:02x?}"
@@ -260,12 +263,18 @@ fn assert_x86_nand_loop(text: &[u8], width: u64) {
     let before = &text[position.saturating_sub(16)..position];
     let and = before
         .windows(3)
-        .any(|window| wide_rex(window[0]) && window[1] == 0x23);
-    let not = before.windows(3).any(|window| {
-        wide_rex(window[0]) && window[1] == 0xf7 && window[2] >> 6 == 3 && window[2] & 0x38 == 0x10
+        .enumerate()
+        .find_map(|(index, window)| (wide_rex(window[0]) && window[1] == 0x23).then_some(index));
+    let not = before.windows(3).enumerate().find_map(|(index, window)| {
+        (wide_rex(window[0])
+            && window[1] == 0xf7
+            && window[2] >> 6 == 3
+            && window[2] & 0x38 == 0x10)
+            .then_some(index)
     });
+    let ordered = and.is_some_and(|and| not.is_some_and(|not| and < not));
     assert!(
-        and && not && super::x86::retry_after(text, position),
+        ordered && super::x86::retry_after(text, position),
         "x86 {width}-bit SeqCst atomic-nand is not a wide-and-not lock-cmpxchg retry loop: {text:02x?}"
     );
 }
