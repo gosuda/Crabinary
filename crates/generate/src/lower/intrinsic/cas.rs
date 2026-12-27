@@ -6,21 +6,6 @@ use instance::mir::{BlockId, Operand, Place};
 use super::super::{Lowered, Lowerer, memory, scalar_value_type};
 use super::{atomic, exact_seqcst_cas};
 
-pub(super) fn atomic_exchange(
-    lowerer: &mut Lowerer<'_>,
-    name: &str,
-    type_args: &[LayoutId],
-    const_args: &[u128],
-    args: &[Operand],
-    destination: &Place,
-    target: Option<BlockId>,
-) -> Lowered<()> {
-    if name == "atomic_xchg" {
-        return super::atomic_xchg(lowerer, type_args, const_args, args, destination, target);
-    }
-    atomic_cxchg(lowerer, type_args, const_args, args, destination, target)
-}
-
 fn integer_cas_type(
     lowerer: &Lowerer<'_>,
     type_args: &[LayoutId],
@@ -161,7 +146,7 @@ fn cas_shape(const_args: &[u128], args: &[Operand]) -> bool {
     exact_seqcst_cas(const_args) && args.len() == 3
 }
 
-fn atomic_cxchg(
+pub(super) fn atomic_cxchg(
     lowerer: &mut Lowerer<'_>,
     type_args: &[LayoutId],
     const_args: &[u128],

@@ -64,9 +64,16 @@ pub(super) fn call(
             site.destination,
             site.target,
         ),
-        "atomic_xchg" | "atomic_cxchg" => cas::atomic_exchange(
+        "atomic_xchg" => atomic_xchg(
             lowerer,
-            name,
+            type_args,
+            const_args,
+            site.args,
+            site.destination,
+            site.target,
+        ),
+        "atomic_cxchg" => cas::atomic_cxchg(
+            lowerer,
             type_args,
             const_args,
             site.args,
