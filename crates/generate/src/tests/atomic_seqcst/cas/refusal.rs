@@ -143,6 +143,29 @@ fn mismatched_cas_pointee() -> RawInstance {
     raw
 }
 
+fn undersized_forced_cas_pointer_layout() -> RawInstance {
+    let mut raw = harness::exact_raw();
+    raw.body.layouts.0[PTR.0 as usize].size = 1;
+    let pointer_pointer =
+        LayoutId(u32::try_from(raw.body.layouts.0.len()).expect("the cas layout count fits u32"));
+    let mut pointer_pointer_layout = raw.body.layouts.0[PTR.0 as usize].clone();
+    pointer_pointer_layout.size = 8;
+    pointer_pointer_layout.pointee = Some(PTR);
+    raw.body.layouts.0.push(pointer_pointer_layout);
+    let instance::body::BodyKind::Function(code) = &mut raw.body.kind else {
+        panic!("the cas test body is a function")
+    };
+    code.locals.push(pointer_pointer);
+    code.blocks[0].statements.push(instance::mir::Statement {
+        loc: crate::tests::LOC,
+        kind: instance::mir::StatementKind::Assign {
+            place: place(4),
+            value: instance::mir::Rvalue::AddressOf(place(1)),
+        },
+    });
+    raw
+}
+
 fn missing_cas_target() -> RawInstance {
     let mut raw = harness::exact_raw();
     let TerminatorKind::Call { target, .. } = harness::mutate_cas_call(&mut raw) else {
@@ -267,6 +290,7 @@ pub(super) fn check_malformed_cas_shapes_are_typed_refusals() {
         primitive_pair_cas_destination(),
         projected_cas_destination(),
         mismatched_cas_pointee(),
+        undersized_forced_cas_pointer_layout(),
         missing_cas_target(),
         missing_cas_argument(),
         extra_cas_argument(),
