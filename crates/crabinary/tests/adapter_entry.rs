@@ -1,8 +1,10 @@
 //! Integration tests for the `crab` adapter entry point.
 //!
-//! Verifies that invoking `crab` in the `compiler` role with `--version`
-//! reports the same version as the pinned toolchain `rustc`.
+//! Verifies that invoking `crab` in the `compiler` role reports the same
+//! version as the pinned toolchain `rustc`, and that it encodes the same
+//! metadata bytes for one source file.
 
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -63,4 +65,75 @@ fn check_role_version_matches_pinned_rustc() -> io::Result<()> {
 #[test]
 fn role_version_matches_pinned_rustc() -> io::Result<()> {
     check_role_version_matches_pinned_rustc()
+}
+
+fn metadata_scratch() -> io::Result<PathBuf> {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("adapter-entry-metadata");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join("unit.rs"), "pub fn value() -> u32 {\n    7\n}\n")?;
+    Ok(dir)
+}
+
+fn metadata_arguments(source: &Path, out: &Path) -> Vec<OsString> {
+    let mut arguments: Vec<OsString> = ["--crate-name", "q", "--edition=2024"]
+        .iter()
+        .map(OsString::from)
+        .collect();
+    arguments.push(source.into());
+    for argument in ["--crate-type", "lib", "--emit=metadata", "-o"] {
+        arguments.push(argument.into());
+    }
+    arguments.push(out.into());
+    arguments
+}
+
+fn checked(mut command: Command) -> io::Result<()> {
+    let status = command.status()?;
+    if status.success() {
+        return Ok(());
+    }
+    Err(io::Error::other(format!(
+        "{command:?} failed with {status}"
+    )))
+}
+
+fn run_rustc(dir: &Path, out: &Path) -> io::Result<()> {
+    let mut command = Command::new(toolchain_rustc());
+    command.args(metadata_arguments(&dir.join("unit.rs"), out));
+    command.current_dir(dir);
+    checked(command)
+}
+
+fn run_role(dir: &Path, out: &Path) -> io::Result<()> {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_crab"));
+    command
+        .args(metadata_arguments(&dir.join("unit.rs"), out))
+        .env("CRABINARY_ROLE", "compiler")
+        .env("CRABINARY_STORE", dir.join("store"))
+        .current_dir(dir);
+    checked(command)
+}
+
+fn check_role_metadata_matches_pinned_rustc() -> io::Result<()> {
+    let dir = metadata_scratch()?;
+    let role = dir.join("role.rmeta");
+    run_role(&dir, &role)?;
+    let reference = dir.join("reference.rmeta");
+    run_rustc(&dir, &reference)?;
+    let role_bytes = std::fs::read(&role)?;
+    let reference_bytes = std::fs::read(&reference)?;
+    if role_bytes != reference_bytes {
+        return Err(io::Error::other(format!(
+            "role metadata has {} bytes and pinned rustc has {}",
+            role_bytes.len(),
+            reference_bytes.len()
+        )));
+    }
+    Ok(())
+}
+
+#[test]
+fn role_metadata_matches_pinned_rustc() -> io::Result<()> {
+    check_role_metadata_matches_pinned_rustc()
 }
