@@ -205,8 +205,14 @@ mod tests {
                 fail_at_end: false,
             };
             let expected = expected_hex(bytes);
-            assert_eq!(Digest::from_reader(reader).expect("read").to_hex(), expected);
-            assert_eq!(Digest::from_reader(bytes).expect("slice").to_hex(), expected);
+            assert_eq!(
+                Digest::from_reader(reader).expect("read").to_hex(),
+                expected
+            );
+            assert_eq!(
+                Digest::from_reader(bytes).expect("slice").to_hex(),
+                expected
+            );
         }
     }
 
