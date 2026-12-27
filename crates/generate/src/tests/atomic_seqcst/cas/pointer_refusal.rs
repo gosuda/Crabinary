@@ -39,6 +39,26 @@ fn mismatched_pointer_cas_replacement() -> RawInstance {
     raw
 }
 
+fn mismatched_pointer_cas_expected_pointee() -> RawInstance {
+    let mut raw = harness::exact_pointer_raw(X86_64_LINUX);
+    let BodyKind::Function(code) = &mut raw.body.kind else {
+        panic!("the pointer cas test body is a function")
+    };
+    code.locals[2] = harness::PTR_PTR;
+    raw.abis.0[0].args[1].layout = harness::PTR_PTR;
+    raw
+}
+
+fn mismatched_pointer_cas_replacement_pointee() -> RawInstance {
+    let mut raw = harness::exact_pointer_raw(X86_64_LINUX);
+    let BodyKind::Function(code) = &mut raw.body.kind else {
+        panic!("the pointer cas test body is a function")
+    };
+    code.locals[3] = harness::PTR_PTR;
+    raw.abis.0[0].args[2].layout = harness::PTR_PTR;
+    raw
+}
+
 fn mismatched_pointer_cas_pair_first() -> RawInstance {
     let mut raw = harness::exact_pointer_raw(X86_64_LINUX);
     let Fields::Offsets(fields) = &mut raw.body.layouts.0[harness::PTR_PAIR.0 as usize].fields
@@ -68,6 +88,8 @@ pub(super) fn check_malformed_pointer_cas_shapes_are_typed_refusals() {
         underaligned_pointer_cas_value_layout(),
         mismatched_pointer_cas_expected(),
         mismatched_pointer_cas_replacement(),
+        mismatched_pointer_cas_expected_pointee(),
+        mismatched_pointer_cas_replacement_pointee(),
         mismatched_pointer_cas_pair_first(),
         missing_pointer_cas_pointee(),
         mismatched_pointer_cas_pointee(),
