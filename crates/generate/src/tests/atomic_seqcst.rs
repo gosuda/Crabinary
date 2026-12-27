@@ -14,6 +14,7 @@ mod bitand;
 mod fence;
 mod or;
 mod widths;
+mod x86;
 mod xadd;
 mod xchg;
 mod xsub;

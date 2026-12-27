@@ -239,49 +239,8 @@ fn assert_aarch64_or_loop(text: &[u8], load_base: u32, store_base: u32, or_base:
     );
 }
 
-fn x86_cmpxchg_shape(width: u64) -> (u8, bool, bool) {
-    match width {
-        8 => (0xb0, false, false),
-        16 => (0xb1, true, false),
-        32 => (0xb1, false, false),
-        64 => (0xb1, false, true),
-        _ => unreachable!("the atomic-or widths are 8, 16, 32, or 64 bits"),
-    }
-}
-
-fn x86_cmpxchg_width_matches(text: &[u8], index: usize, width: u64) -> bool {
-    let rex = index > 0 && (0x40..=0x4f).contains(&text[index - 1]);
-    let wide = rex && text[index - 1] & 8 == 8;
-    let prefix_end = index - usize::from(rex);
-    let prefixes = &text[prefix_end.saturating_sub(4)..prefix_end];
-    let (opcode, operand_size, expected_wide) = x86_cmpxchg_shape(width);
-    text[index + 1] == opcode
-        && prefixes.contains(&0xf0)
-        && prefixes.contains(&0x66) == operand_size
-        && wide == expected_wide
-}
-
-fn x86_cmpxchg_position(text: &[u8], width: u64) -> Option<usize> {
-    (0..text.len().saturating_sub(2)).find(|index| {
-        text[*index] == 0x0f
-            && x86_cmpxchg_width_matches(text, *index, width)
-            && text.get(*index + 2).is_some_and(|modrm| modrm >> 6 != 3)
-    })
-}
-
-fn x86_retry_after(text: &[u8], position: usize) -> bool {
-    let end = (position + 14).min(text.len());
-    let after = &text[position + 3..end];
-    after
-        .windows(2)
-        .any(|window| window[0] == 0x75 && window[1] >= 0x80)
-        || after
-            .windows(6)
-            .any(|window| window[0] == 0x0f && window[1] == 0x85 && window[5] == 0xff)
-}
-
 fn assert_x86_or_loop(text: &[u8], width: u64) {
-    let position = x86_cmpxchg_position(text, width).unwrap_or_else(|| {
+    let position = super::x86::cmpxchg_position(text, width).unwrap_or_else(|| {
         panic!("x86 {width}-bit SeqCst atomic-or has no width-correct lock cmpxchg: {text:02x?}")
     });
     let before = &text[position.saturating_sub(16)..position];
@@ -289,7 +248,7 @@ fn assert_x86_or_loop(text: &[u8], width: u64) {
         .windows(3)
         .any(|window| (0x48..=0x4f).contains(&window[0]) && window[1] == 0x0b);
     assert!(
-        or && x86_retry_after(text, position),
+        or && super::x86::retry_after(text, position),
         "x86 {width}-bit SeqCst atomic-or is not a wide-or lock-cmpxchg retry loop: {text:02x?}"
     );
 }
