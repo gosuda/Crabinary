@@ -10,7 +10,10 @@ use object::read::ObjectSection;
 use receipt::digest::Digest;
 use receipt::keys::Pin;
 
+mod fence;
 mod widths;
+mod xadd;
+mod xchg;
 
 use super::cast_abi::single;
 use super::{AARCH64_LINUX, X86_64_LINUX, block, cpu_for_triple, object_bytes, options, place};

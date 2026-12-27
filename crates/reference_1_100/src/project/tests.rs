@@ -314,7 +314,7 @@ fn intrinsic_shape(block: &instance::mir::Block) -> Option<(&str, &[u128])> {
 
 fn check_atomic_seqcst_intrinsic_projection() {
     let source = r"
-        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::sync::atomic::{AtomicU64, Ordering, fence};
 
         #[unsafe(no_mangle)]
         pub fn load_atomic(value: &AtomicU64) -> u64 {
@@ -324,6 +324,21 @@ fn check_atomic_seqcst_intrinsic_projection() {
         #[unsafe(no_mangle)]
         pub fn store_atomic(value: &AtomicU64, next: u64) {
             value.store(next, Ordering::SeqCst)
+        }
+
+        #[unsafe(no_mangle)]
+        pub fn fence_atomic() {
+            fence(Ordering::SeqCst);
+        }
+
+        #[unsafe(no_mangle)]
+        pub fn swap_atomic(value: &AtomicU64, next: u64) -> u64 {
+            value.swap(next, Ordering::SeqCst)
+        }
+
+        #[unsafe(no_mangle)]
+        pub fn add_atomic(value: &AtomicU64, next: u64) -> u64 {
+            value.fetch_add(next, Ordering::SeqCst)
         }
     ";
     let projected =
@@ -348,6 +363,24 @@ fn check_atomic_seqcst_intrinsic_projection() {
             .iter()
             .any(|(name, args)| *name == "atomic_store" && *args == [ATOMIC_ORDERING_SEQ_CST, 0]),
         "SeqCst atomic store is not projected with exact ordering constants: {found:?}"
+    );
+    assert!(
+        found
+            .iter()
+            .any(|(name, args)| *name == "atomic_fence" && *args == [ATOMIC_ORDERING_SEQ_CST]),
+        "SeqCst atomic fence is not projected with exact ordering constants: {found:?}"
+    );
+    assert!(
+        found
+            .iter()
+            .any(|(name, args)| *name == "atomic_xchg" && *args == [ATOMIC_ORDERING_SEQ_CST]),
+        "SeqCst atomic exchange is not projected with exact ordering constants: {found:?}"
+    );
+    assert!(
+        found
+            .iter()
+            .any(|(name, args)| *name == "atomic_xadd" && *args == [ATOMIC_ORDERING_SEQ_CST]),
+        "SeqCst atomic fetch-add is not projected with exact ordering constants: {found:?}"
     );
 }
 
