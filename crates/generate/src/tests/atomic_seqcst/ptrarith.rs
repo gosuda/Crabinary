@@ -158,6 +158,26 @@ fn check_malformed_pointer_rmw_shapes_are_typed_refusals() {
     }
 }
 
+fn check_non_add_pointer_rmw_shapes_are_typed_refusals() {
+    for intrinsic in [
+        "atomic_and",
+        "atomic_or",
+        "atomic_xor",
+        "atomic_nand",
+        "atomic_umax",
+        "atomic_umin",
+        "atomic_max",
+        "atomic_min",
+    ] {
+        assert_eq!(
+            generate_raw(exact_pointer_rmw(intrinsic, X86_64_LINUX))
+                .expect_err("a non-add/sub pointer atomic RMW shape is refused")
+                .name(),
+            "atomics"
+        );
+    }
+}
+
 fn check_non_exact_pointer_rmw_orderings_are_typed_refusals() {
     for intrinsic in ["atomic_xadd", "atomic_xsub"] {
         for const_args in [
@@ -195,6 +215,11 @@ fn exact_pointer_xsub_matches_integer_object_oracle() {
 #[test]
 fn malformed_pointer_rmw_shapes_are_typed_refusals() {
     check_malformed_pointer_rmw_shapes_are_typed_refusals();
+}
+
+#[test]
+fn non_add_pointer_rmw_shapes_are_typed_refusals() {
+    check_non_add_pointer_rmw_shapes_are_typed_refusals();
 }
 
 #[test]
