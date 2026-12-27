@@ -17,6 +17,7 @@ mod minmax;
 mod nand;
 mod or;
 mod smax;
+mod smin;
 mod umax;
 mod umin;
 mod widths;

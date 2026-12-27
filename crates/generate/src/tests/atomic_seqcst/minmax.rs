@@ -5,6 +5,7 @@ pub(super) enum MinMax {
     UnsignedMin,
     UnsignedMax,
     SignedMax,
+    SignedMin,
 }
 
 impl MinMax {
@@ -13,6 +14,7 @@ impl MinMax {
             Self::UnsignedMin => "atomic_umin",
             Self::UnsignedMax => "atomic_umax",
             Self::SignedMax => "atomic_max",
+            Self::SignedMin => "atomic_min",
         }
     }
 
@@ -21,6 +23,7 @@ impl MinMax {
             Self::UnsignedMin => "umin",
             Self::UnsignedMax => "umax",
             Self::SignedMax => "smax",
+            Self::SignedMin => "smin",
         }
     }
 
@@ -29,6 +32,7 @@ impl MinMax {
             Self::UnsignedMin => 0x9a9a_337c,
             Self::UnsignedMax => 0x9a9a_837c,
             Self::SignedMax => 0x9a9a_c37c,
+            Self::SignedMin => 0x9a9a_b37c,
         }
     }
 
@@ -37,11 +41,12 @@ impl MinMax {
             Self::UnsignedMin => 0x46,
             Self::UnsignedMax => 0x43,
             Self::SignedMax => 0x4d,
+            Self::SignedMin => 0x4e,
         }
     }
 
     fn signed(self) -> bool {
-        matches!(self, Self::SignedMax)
+        matches!(self, Self::SignedMax | Self::SignedMin)
     }
 }
 
