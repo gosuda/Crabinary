@@ -79,6 +79,7 @@ fn integer_rmw_operation(name: &str) -> Option<AtomicRmwOp> {
         "atomic_xadd" => Some(AtomicRmwOp::Add),
         "atomic_xsub" => Some(AtomicRmwOp::Sub),
         "atomic_and" => Some(AtomicRmwOp::And),
+        "atomic_or" => Some(AtomicRmwOp::Or),
         _ => None,
     }
 }

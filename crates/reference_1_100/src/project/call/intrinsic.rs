@@ -98,6 +98,7 @@ fn push_generic_arg<'tcx>(
                         | "atomic_xadd"
                         | "atomic_xsub"
                         | "atomic_and"
+                        | "atomic_or"
                 );
             const_args.push(normalize_ordering(bits, ordering_argument)?);
         }
