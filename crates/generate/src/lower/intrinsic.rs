@@ -83,6 +83,7 @@ fn integer_rmw_operation(name: &str) -> Option<AtomicRmwOp> {
         "atomic_xor" => Some(AtomicRmwOp::Xor),
         "atomic_nand" => Some(AtomicRmwOp::Nand),
         "atomic_umax" => Some(AtomicRmwOp::Umax),
+        "atomic_umin" => Some(AtomicRmwOp::Umin),
         _ => None,
     }
 }
@@ -217,7 +218,7 @@ fn integer_rmw_type_layouts(
     else {
         return Err(atomic());
     };
-    if operation == AtomicRmwOp::Umax && signed {
+    if matches!(operation, AtomicRmwOp::Umin | AtomicRmwOp::Umax) && signed {
         return Err(atomic());
     }
     scalar_value_type(scalar).map(|ty| (ty, *result_layout, *amount_layout))
