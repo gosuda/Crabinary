@@ -59,6 +59,14 @@ pub(super) fn call(
             site.destination,
             site.target,
         ),
+        "atomic_xadd" => atomic_xadd(
+            lowerer,
+            type_args,
+            const_args,
+            site.args,
+            site.destination,
+            site.target,
+        ),
         _ => Err(atomic()),
     }
 }
@@ -156,7 +164,7 @@ fn atomic_fence(
     lowerer.goto(target)
 }
 
-fn exact_xchg_shape(const_args: &[u128], args: &[Operand]) -> bool {
+fn exact_binary_rmw_shape(const_args: &[u128], args: &[Operand]) -> bool {
     exact_seqcst_rmw(const_args) && args.len() == 2
 }
 
@@ -166,6 +174,27 @@ fn scalar_pointer_operand(lowerer: &Lowerer<'_>, operand: &Operand) -> Lowered<b
         lowerer.layout_of(layout)?.repr,
         Repr::Scalar(Scalar::Pointer)
     ))
+}
+
+fn xadd_type_layouts(
+    lowerer: &Lowerer<'_>,
+    type_args: &[LayoutId],
+) -> Lowered<(Type, LayoutId, LayoutId)> {
+    let [result_layout, amount_layout] = type_args else {
+        return Err(atomic());
+    };
+    if !lowerer
+        .body
+        .layouts
+        .compatible(*result_layout, *amount_layout)
+    {
+        return Err(atomic());
+    }
+    let layout = lowerer.layout_of(*result_layout)?;
+    let Repr::Scalar(scalar @ Scalar::Int { bits: 8..=64, .. }) = layout.repr else {
+        return Err(atomic());
+    };
+    scalar_value_type(scalar).map(|ty| (ty, *result_layout, *amount_layout))
 }
 
 fn xchg_shapes_compatible(
@@ -192,7 +221,7 @@ fn atomic_xchg(
     target: Option<BlockId>,
 ) -> Lowered<()> {
     let target = target.ok_or_else(atomic)?;
-    if !exact_xchg_shape(const_args, args) {
+    if !exact_binary_rmw_shape(const_args, args) {
         return Err(atomic());
     }
     let (ty, type_layout) = atomic_type(lowerer, type_args)?;
@@ -208,6 +237,49 @@ fn atomic_xchg(
         address,
         value,
     );
+    place::write_scalar_place(lowerer, destination, old)?;
+    lowerer.goto(target)
+}
+
+fn xadd_shapes_compatible(
+    lowerer: &Lowerer<'_>,
+    type_layout: LayoutId,
+    amount_layout: LayoutId,
+    args: &[Operand],
+    destination: &Place,
+) -> Lowered<bool> {
+    if !scalar_pointer_operand(lowerer, &args[0])? {
+        return Ok(false);
+    }
+    let value = lowerer.operand_layout(&args[1])?;
+    let destination = lowerer.place_layout(destination)?;
+    Ok(lowerer.body.layouts.compatible(amount_layout, value)
+        && lowerer.body.layouts.compatible(type_layout, destination))
+}
+
+fn atomic_xadd(
+    lowerer: &mut Lowerer<'_>,
+    type_args: &[LayoutId],
+    const_args: &[u128],
+    args: &[Operand],
+    destination: &Place,
+    target: Option<BlockId>,
+) -> Lowered<()> {
+    let target = target.ok_or_else(atomic)?;
+    if !exact_binary_rmw_shape(const_args, args) {
+        return Err(atomic());
+    }
+    let (ty, type_layout, amount_layout) = xadd_type_layouts(lowerer, type_args)?;
+    if !xadd_shapes_compatible(lowerer, type_layout, amount_layout, args, destination)? {
+        return Err(atomic());
+    }
+    let address = lowerer.typed_operand(&args[0], types::I64)?;
+    let value = lowerer.typed_operand(&args[1], ty)?;
+    let old =
+        lowerer
+            .builder
+            .ins()
+            .atomic_rmw(ty, MemFlagsData::new(), AtomicRmwOp::Add, address, value);
     place::write_scalar_place(lowerer, destination, old)?;
     lowerer.goto(target)
 }
