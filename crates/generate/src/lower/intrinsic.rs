@@ -1,6 +1,5 @@
 //! Exact bounded intrinsic lowerings.
 
-use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{AtomicRmwOp, InstBuilder, MemFlagsData, Type, types};
 use instance::layout::{LayoutId, Repr, Scalar};
 use instance::mir::{BlockId, Operand, Place};
@@ -8,7 +7,9 @@ use instance::terminator::{ATOMIC_ORDERING_SEQ_CST, Callee, UnwindAction};
 use receipt::capability::{Capability, capability_for_generate_construct};
 
 use super::terminator::CallSite;
-use super::{Lowered, Lowerer, memory, place, scalar_value_type, unsupported};
+
+mod cas;
+use super::{Lowered, Lowerer, place, scalar_value_type, unsupported};
 
 fn atomic() -> Capability {
     capability_for_generate_construct("atomic")
@@ -63,7 +64,7 @@ pub(super) fn call(
             site.destination,
             site.target,
         ),
-        "atomic_xchg" | "atomic_cxchg" => atomic_exchange(
+        "atomic_xchg" | "atomic_cxchg" => cas::atomic_exchange(
             lowerer,
             name,
             type_args,
@@ -279,98 +280,6 @@ fn atomic_xchg(
         value,
     );
     place::write_scalar_place(lowerer, destination, old)?;
-    lowerer.goto(target)
-}
-
-fn atomic_exchange(
-    lowerer: &mut Lowerer<'_>,
-    name: &str,
-    type_args: &[LayoutId],
-    const_args: &[u128],
-    args: &[Operand],
-    destination: &Place,
-    target: Option<BlockId>,
-) -> Lowered<()> {
-    if name == "atomic_xchg" {
-        return atomic_xchg(lowerer, type_args, const_args, args, destination, target);
-    }
-    atomic_cxchg(lowerer, type_args, const_args, args, destination, target)
-}
-
-fn integer_cas_type(
-    lowerer: &Lowerer<'_>,
-    type_args: &[LayoutId],
-) -> Lowered<(Type, LayoutId, Scalar)> {
-    let [layout_id] = type_args else {
-        return Err(atomic());
-    };
-    let layout = lowerer.layout_of(*layout_id)?;
-    let Repr::Scalar(
-        scalar @ Scalar::Int {
-            bits: 8..=64,
-            signed: _,
-        },
-    ) = layout.repr
-    else {
-        return Err(atomic());
-    };
-    scalar_value_type(scalar).map(|ty| (ty, *layout_id, scalar))
-}
-
-fn cas_shapes_compatible(
-    lowerer: &Lowerer<'_>,
-    type_layout: LayoutId,
-    scalar: Scalar,
-    args: &[Operand],
-    destination: &Place,
-) -> Lowered<bool> {
-    if !scalar_pointer_operand(lowerer, &args[0])? {
-        return Ok(false);
-    }
-    let expected = lowerer.operand_layout(&args[1])?;
-    let replacement = lowerer.operand_layout(&args[2])?;
-    let destination_layout = lowerer.layout_of(lowerer.place_layout(destination)?)?;
-    let Repr::ScalarPair(first, second) = destination_layout.repr else {
-        return Ok(false);
-    };
-    let boolean = matches!(
-        second,
-        Scalar::Int {
-            bits: 8,
-            signed: false
-        }
-    );
-    Ok(first == scalar
-        && boolean
-        && lowerer.body.layouts.compatible(type_layout, expected)
-        && lowerer.body.layouts.compatible(type_layout, replacement))
-}
-
-fn atomic_cxchg(
-    lowerer: &mut Lowerer<'_>,
-    type_args: &[LayoutId],
-    const_args: &[u128],
-    args: &[Operand],
-    destination: &Place,
-    target: Option<BlockId>,
-) -> Lowered<()> {
-    let target = target.ok_or_else(atomic)?;
-    if !exact_seqcst_cas(const_args) || args.len() != 3 {
-        return Err(atomic());
-    }
-    let (ty, type_layout, scalar) = integer_cas_type(lowerer, type_args)?;
-    if !cas_shapes_compatible(lowerer, type_layout, scalar, args, destination)? {
-        return Err(atomic());
-    }
-    let address = lowerer.typed_operand(&args[0], types::I64)?;
-    let expected = lowerer.typed_operand(&args[1], ty)?;
-    let replacement = lowerer.typed_operand(&args[2], ty)?;
-    let old = lowerer
-        .builder
-        .ins()
-        .atomic_cas(MemFlagsData::new(), address, expected, replacement);
-    let succeeded = lowerer.builder.ins().icmp(IntCC::Equal, old, expected);
-    memory::write_pair_place(lowerer, destination, (old, succeeded), (ty, types::I8))?;
     lowerer.goto(target)
 }
 
