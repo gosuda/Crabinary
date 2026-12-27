@@ -56,3 +56,19 @@ pub(super) fn aarch64_input_clobber_counterexample() -> Vec<u8> {
     bytes.splice(12..12, 0xaa1f_03f9_u32.to_le_bytes());
     bytes
 }
+
+pub(super) fn aarch64_entry_clobber_counterexample() -> Vec<u8> {
+    let mut bytes = 0xaa1f_03e0_u32.to_le_bytes().to_vec();
+    bytes.extend(aarch64_counterexample(
+        0xc85f_ff3b,
+        0xc818_ff3c,
+        0x9a9f_17e9,
+    ));
+    bytes
+}
+
+pub(super) fn aarch64_return_clobber_counterexample() -> Vec<u8> {
+    let mut bytes = aarch64_counterexample(0xc85f_ff3b, 0xc818_ff3c, 0x9a9f_17e9);
+    bytes.extend(0xaa1f_03e0_u32.to_le_bytes());
+    bytes
+}

@@ -1,7 +1,8 @@
 use super::super::*;
 use super::counterexamples::{
-    aarch64_counterexample, aarch64_input_clobber_counterexample,
-    aarch64_result_clobber_counterexample, aarch64_retry_skip_counterexample, x86_counterexample,
+    aarch64_counterexample, aarch64_entry_clobber_counterexample,
+    aarch64_input_clobber_counterexample, aarch64_result_clobber_counterexample,
+    aarch64_retry_skip_counterexample, aarch64_return_clobber_counterexample, x86_counterexample,
     x86_result_clobber_counterexample,
 };
 use super::harness::{self, exact_cas, exact_signed_cas};
@@ -344,6 +345,8 @@ pub(super) fn check_cas_object_matcher_counterexamples_are_rejected() {
         ("retry-skips-load", aarch64_retry_skip_counterexample()),
         ("result-clobber", aarch64_result_clobber_counterexample()),
         ("input-clobber", aarch64_input_clobber_counterexample()),
+        ("entry-clobber", aarch64_entry_clobber_counterexample()),
+        ("return-clobber", aarch64_return_clobber_counterexample()),
     ];
     let accepted_aarch64: Vec<_> = aarch64_cases
         .into_iter()
