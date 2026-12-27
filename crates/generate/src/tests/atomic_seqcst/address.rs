@@ -166,6 +166,23 @@ fn constant_address_cases(len: usize, align: u64, mutable: bool, addend: i64) ->
         .collect()
 }
 
+fn small_constant_address_cases() -> Vec<RawInstance> {
+    [
+        raw(false, X86_64_LINUX, U8, vec![ATOMIC_ORDERING_SEQ_CST, 0]),
+        raw(true, X86_64_LINUX, U8, vec![ATOMIC_ORDERING_SEQ_CST, 0]),
+        xchg::xchg_raw(X86_64_LINUX, U8, vec![ATOMIC_ORDERING_SEQ_CST]),
+        integer::integer_rmw_raw(
+            "atomic_xadd",
+            X86_64_LINUX,
+            U8,
+            vec![ATOMIC_ORDERING_SEQ_CST],
+        ),
+    ]
+    .into_iter()
+    .map(|raw| constant_address_raw(raw, 2, 4, true, 1))
+    .collect()
+}
+
 fn check_constant_allocation_accepts(cases: Vec<RawInstance>, label: &str) {
     for (index, raw) in cases.into_iter().enumerate() {
         generate_raw(raw).unwrap_or_else(|error| {
@@ -186,6 +203,7 @@ pub(super) fn check_atomic_constant_allocations_are_checked() {
         vec![constant_address_raw(load_raw(), 8, 8, false, 0)],
         "valid immutable load",
     );
+    check_constant_allocation_accepts(small_constant_address_cases(), "valid small-width");
     for (len, align, mutable, addend) in [
         (1, 8, true, 0),
         (16, 8, true, 1),
