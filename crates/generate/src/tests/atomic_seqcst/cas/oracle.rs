@@ -132,11 +132,8 @@ fn assert_aarch64_cas_loop(text: &[u8], load_base: u32, store_base: u32, compare
     };
     let output = aarch64_output_shape(width);
     let output_compare = retry.and_then(|retry| {
-        words
-            .iter()
-            .skip(retry + 1)
-            .position(|word| *word == output.compare)
-            .map(|position| retry + 1 + position)
+        let position = retry + 1 + usize::from(output.extension.is_some());
+        (words.get(position) == Some(&output.compare)).then_some(position)
     });
     let output_ordered = output_compare.is_some_and(|compare_position| {
         let extension_ordered = match output.extension {
@@ -197,19 +194,18 @@ fn assert_x86_cas_shape(text: &[u8], width: u64) {
                 && tail[shape.compare.len()..].starts_with(&[0x41, 0x0f, 0x94, 0xc1])
         })
     });
-    let first_store =
-        compare_start.and_then(|start| sequence_position(text, shape.first_store, start));
-    let bool_store = first_store.and_then(|start| sequence_position(text, shape.bool_store, start));
-    let first_return =
-        bool_store.and_then(|start| sequence_position(text, shape.first_return, start));
-    let second_return =
-        first_return.and_then(|start| sequence_position(text, shape.second_return, start));
-    let outputs_ordered = match (first_store, bool_store, first_return, second_return) {
-        (Some(first), Some(boolean), Some(first_load), Some(second_load)) => {
-            first < boolean && boolean < first_load && first_load < second_load
-        }
-        _ => false,
-    };
+    let output_bytes = [
+        shape.first_store,
+        shape.bool_store,
+        shape.first_return,
+        shape.second_return,
+    ]
+    .concat();
+    let outputs_contiguous = compare_start.is_some_and(|start| {
+        let output_start = start + shape.compare.len() + 4;
+        text.get(output_start..)
+            .is_some_and(|tail| tail.starts_with(&output_bytes))
+    });
     let instruction_offset = match width {
         8 | 32 => 4,
         16 | 64 => 5,
@@ -222,7 +218,7 @@ fn assert_x86_cas_shape(text: &[u8], width: u64) {
     let single = positions.len() == 1;
     let no_retry = cmpxchg.is_some_and(|position| !super::super::x86::retry_after(text, position));
     assert!(
-        single && no_retry && operand_order && compare_and_setcc && outputs_ordered,
+        single && no_retry && operand_order && compare_and_setcc && outputs_contiguous,
         "x86 {width}-bit strong SeqCst CAS does not pin expected/replacement dataflow, one lock cmpxchg, equality materialization, or pair output bytes: {text:02x?}"
     );
 }
