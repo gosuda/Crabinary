@@ -12,6 +12,7 @@ use receipt::keys::Pin;
 
 mod fence;
 mod widths;
+mod xadd;
 mod xchg;
 
 use super::cast_abi::single;
