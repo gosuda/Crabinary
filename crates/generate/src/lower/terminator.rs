@@ -15,7 +15,7 @@ use receipt::capability::capability_for_generate_construct;
 
 use self::call_args::checked_call_values;
 use super::value::mask_bits;
-use super::{Lowered, Lowerer, cast_abi, memory, place, unsupported};
+use super::{Lowered, Lowerer, cast_abi, intrinsic, memory, place, unsupported};
 use crate::abi::{CallSignature, Passing};
 
 /// The parts of one call terminator that do not name the callee.
@@ -144,10 +144,7 @@ impl Lowerer<'_> {
             Callee::Intrinsic { name, .. } if name == "catch_unwind" => {
                 self.emit_catch_unwind_intrinsic(site, unwind)
             }
-            Callee::Intrinsic { name, .. } if name.starts_with("atomic_") => {
-                Err(capability_for_generate_construct("atomic"))
-            }
-            Callee::Intrinsic { .. } => Err(unsupported()),
+            Callee::Intrinsic { .. } => intrinsic::call(self, callee, unwind, site),
         }
     }
 
