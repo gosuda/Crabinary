@@ -239,15 +239,13 @@ fn assert_aarch64_nand_loop(
             .position(|word| word & 0xffe0_fc00 == base)
     };
     let retry = words.iter().any(|word| word & 0x7f00_0000 == 0x3500_0000);
+    let operations = load.zip(store).and_then(|(load, store)| {
+        position_between(load, store, and_base).zip(position_between(load, store, not_base))
+    });
+    let ordered = load.zip(store).is_some_and(|(load, store)| load < store)
+        && operations.is_some_and(|(and, not)| and < not);
     assert!(
-        load.is_some_and(|load| {
-            store.is_some_and(|store| {
-                load < store
-                    && position_between(load, store, and_base).is_some_and(|and| {
-                        position_between(load, store, not_base).is_some_and(|not| and < not)
-                    })
-            })
-        }) && retry,
+        ordered && retry,
         "AArch64 {width}-bit SeqCst atomic-nand is not a load-acquire/and-not/store-release exclusive retry loop: {text:02x?}"
     );
 }
@@ -272,7 +270,7 @@ fn assert_x86_nand_loop(text: &[u8], width: u64) {
             && window[2] & 0x38 == 0x10)
             .then_some(index)
     });
-    let ordered = and.is_some_and(|and| not.is_some_and(|not| and < not));
+    let ordered = and.zip(not).is_some_and(|(and, not)| and < not);
     assert!(
         ordered && super::x86::retry_after(text, position),
         "x86 {width}-bit SeqCst atomic-nand is not a wide-and-not lock-cmpxchg retry loop: {text:02x?}"
