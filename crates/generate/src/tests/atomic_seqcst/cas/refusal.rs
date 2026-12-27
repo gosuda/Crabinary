@@ -288,7 +288,15 @@ fn unsupported_cas_type_cases() -> [RawInstance; 2] {
             },
             16,
         ),
-        unsupported_type_raw(PTR, PTR, Scalar::Pointer, 8),
+        unsupported_type_raw(
+            UNIT,
+            U128,
+            Scalar::Int {
+                bits: 128,
+                signed: false,
+            },
+            16,
+        ),
     ]
 }
 

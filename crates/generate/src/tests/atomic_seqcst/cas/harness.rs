@@ -4,6 +4,8 @@ pub(super) const U8_PAIR: LayoutId = LayoutId(11);
 pub(super) const U16_PAIR: LayoutId = LayoutId(12);
 pub(super) const U32_PAIR: LayoutId = LayoutId(13);
 pub(super) const U64_PAIR: LayoutId = LayoutId(14);
+pub(super) const PTR_PAIR: LayoutId = LayoutId(15);
+pub(super) const PTR_PTR: LayoutId = LayoutId(16);
 
 pub(super) fn pair_layout(width: u64, first: LayoutId) -> Layout {
     let bits = u16::try_from(width * 8).expect("the atomic width fits u16");
@@ -53,6 +55,18 @@ pub(super) fn cas_layouts() -> LayoutTable {
         pair_layout(2, U16),
         pair_layout(4, U32),
         pair_layout(8, U64),
+        pair_layout_for(8, PTR, Scalar::Pointer),
+        Layout {
+            size: 8,
+            align: 8,
+            repr: Repr::Scalar(Scalar::Pointer),
+            fields: Fields::Primitive,
+            variants: Variants::Single {
+                index: 0,
+                discriminant: 0,
+            },
+            pointee: None,
+        },
     ]);
     layouts
 }
@@ -169,6 +183,25 @@ pub(super) fn exact_signed_cas(
         panic!("the signed cas destination layout has field offsets")
     };
     fields[0].layout = value_layout;
+    generate_raw(raw)
+}
+
+pub(super) fn exact_pointer_cas(
+    triple: &str,
+) -> Result<crate::CodeRecord, receipt::capability::Capability> {
+    let mut raw = cas_raw(
+        triple,
+        PTR,
+        PTR_PAIR,
+        vec![ATOMIC_ORDERING_SEQ_CST, ATOMIC_ORDERING_SEQ_CST],
+    );
+    raw.body.layouts.0[PTR.0 as usize].pointee = Some(U64);
+    raw.body.layouts.0[PTR_PTR.0 as usize].pointee = Some(PTR);
+    let BodyKind::Function(code) = &mut raw.body.kind else {
+        panic!("the cas test body is a function")
+    };
+    code.locals[1] = PTR_PTR;
+    raw.abis.0[0].args[0].layout = PTR_PTR;
     generate_raw(raw)
 }
 

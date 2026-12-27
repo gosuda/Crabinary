@@ -13,6 +13,11 @@ fn exact_signed_cas_widths_match_object_oracles() {
 }
 
 #[test]
+fn exact_pointer_cas_matches_object_oracles() {
+    oracle::check_exact_pointer_cas_matches_object_oracles();
+}
+
+#[test]
 fn non_exact_cas_orderings_are_typed_refusals() {
     refusal::check_non_exact_cas_orderings_are_typed_refusals();
 }
