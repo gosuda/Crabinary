@@ -33,6 +33,19 @@ fn address_cases(pointee: Option<LayoutId>) -> Vec<RawInstance> {
         .collect()
 }
 
+fn with_address_layout(mut raw: RawInstance, size: u64, align: u64) -> RawInstance {
+    raw.body.layouts.0[PTR.0 as usize].size = size;
+    raw.body.layouts.0[PTR.0 as usize].align = align;
+    raw
+}
+
+fn address_layout_cases(size: u64, align: u64) -> Vec<RawInstance> {
+    [load_raw(), store_raw(), exchange_raw(), rmw_raw()]
+        .into_iter()
+        .map(|raw| with_address_layout(raw, size, align))
+        .collect()
+}
+
 fn with_value_layout(mut raw: RawInstance, size: u64, align: u64) -> RawInstance {
     raw.body.layouts.0[U64.0 as usize].size = size;
     raw.body.layouts.0[U64.0 as usize].align = align;
@@ -99,6 +112,8 @@ pub(super) fn check_atomic_address_pointees_are_checked() {
     check_refusals(address_cases(None), "missing pointee");
     check_refusals(address_cases(Some(U32)), "mismatched pointee");
     check_refusals(projected_address_cases(), "projected address");
+    check_refusals(address_layout_cases(1, 8), "undersized address");
+    check_refusals(address_layout_cases(8, 1), "underaligned address");
 }
 
 pub(super) fn check_atomic_value_layouts_are_checked() {

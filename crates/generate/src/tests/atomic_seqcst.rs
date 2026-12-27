@@ -108,11 +108,10 @@ fn atomic_address_layout(value_layout: LayoutId) -> LayoutId {
 
 fn pointee_corrected_layouts(value_layout: LayoutId) -> LayoutTable {
     let mut table = layouts();
-    table.0[PTR.0 as usize].pointee = Some(if value_layout == PTR {
-        U64
-    } else {
-        value_layout
-    });
+    table.0[PTR.0 as usize].pointee = Some(value_layout);
+    if value_layout == PTR {
+        table.0[PTR.0 as usize].pointee = Some(U64);
+    }
     table
 }
 
