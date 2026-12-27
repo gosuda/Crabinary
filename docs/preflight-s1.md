@@ -420,3 +420,41 @@ Every other acceptance case now has a measured line above; Grantable capabilitie
 2. `crates/gate/measurements/s1.toml` needs the `depot-ubuntu-24.04` host class that the plan fixes, so it needs a push and a CI run.
 
 3. The required-check list and the promoting `gate-full` need the owner's yes, and the promoting run needs item 1.
+
+## Proposed CI changes, waiting on the owner
+
+Four gaps block the S1 rows on the hosted runner, and each is a CI change that needs the owner's yes. The target-cache restore is pull-request only in all seven jobs (`check.yml:105,186,276,340,430,702,760`), so the push path runs every row cold. The `full` job has no restore step at all and runs only `gate-build cost`, never the `gate-full` row. No job warms a build profile before its rows. No S1 stage record step exists; the floor job's stage gate names `s0` and PR 63 only.
+
+```yaml
+# In `full`, before "Rows gate-build cost":
+      - name: "Restore target cache"
+        uses: "actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9"
+        with:
+          path: "target"
+          key: "target-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml', '.github/workflows/check.yml') }}"
+      - name: "Warm the rows"
+        timeout-minutes: 20
+        run: |
+          scripts/offline cargo test --workspace --exclude reference_1_100 --all-features --locked --offline --no-run
+      - name: "Rows gate-full"
+        timeout-minutes: 60
+        run: |
+          scripts/offline ./scripts/check gate-full
+# In every job that times a row, drop the `if:` on "Restore target cache" so a push also restores.
+# In `full`, after "Require measured_at", three S1 steps mirroring the S0 trio:
+      - name: "Record S1 measurement"
+        if: "needs.floor.outputs.stage_gate_s1 == 'true'"
+        run: |
+          scripts/offline ./scripts/measure_build record s1
+      - name: "Require S1 measured_at"
+        if: "needs.floor.outputs.stage_gate_s1 == 'true'"
+        run: |
+          sed -n '/^\[clean_check\]$/,/^\[/p' crates/gate/measurements/s1.toml \
+            | grep -Eq '^measured_at = "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"$' \
+            || { echo "failed: clean_check.measured_at is missing or invalid" >&2; exit 1; }
+      - name: "Upload S1 measurement"
+        if: "needs.floor.outputs.stage_gate_s1 == 'true'"
+        uses: "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9"
+        with:
+          name: "measurement-s1"
+```
