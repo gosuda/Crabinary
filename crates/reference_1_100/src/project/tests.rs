@@ -323,7 +323,7 @@ fn assert_projected_ordering(found: &[(&str, &[u128])], name: &str, args: &[u128
 
 fn check_atomic_seqcst_intrinsic_projection() {
     let source = r"
-        use std::sync::atomic::{AtomicU64, Ordering, fence};
+        use std::sync::atomic::{AtomicI64, AtomicU64, Ordering, fence};
 
         #[unsafe(no_mangle)]
         pub fn load_atomic(value: &AtomicU64) -> u64 {
@@ -341,22 +341,23 @@ fn check_atomic_seqcst_intrinsic_projection() {
         }
 
         macro_rules! rmw {
-            ($name:ident, $method:ident) => {
+            ($name:ident, $method:ident, $atomic:ty, $value:ty) => {
                 #[unsafe(no_mangle)]
-                pub fn $name(value: &AtomicU64, next: u64) -> u64 {
+                pub fn $name(value: &$atomic, next: $value) -> $value {
                     value.$method(next, Ordering::SeqCst)
                 }
             };
         }
-        rmw!(swap_atomic, swap);
-        rmw!(add_atomic, fetch_add);
-        rmw!(sub_atomic, fetch_sub);
-        rmw!(and_atomic, fetch_and);
-        rmw!(or_atomic, fetch_or);
-        rmw!(xor_atomic, fetch_xor);
-        rmw!(nand_atomic, fetch_nand);
-        rmw!(umax_atomic, fetch_max);
-        rmw!(umin_atomic, fetch_min);
+        rmw!(swap_atomic, swap, AtomicU64, u64);
+        rmw!(add_atomic, fetch_add, AtomicU64, u64);
+        rmw!(sub_atomic, fetch_sub, AtomicU64, u64);
+        rmw!(and_atomic, fetch_and, AtomicU64, u64);
+        rmw!(or_atomic, fetch_or, AtomicU64, u64);
+        rmw!(xor_atomic, fetch_xor, AtomicU64, u64);
+        rmw!(nand_atomic, fetch_nand, AtomicU64, u64);
+        rmw!(umax_atomic, fetch_max, AtomicU64, u64);
+        rmw!(umin_atomic, fetch_min, AtomicU64, u64);
+        rmw!(smax_atomic, fetch_max, AtomicI64, i64);
     ";
     let projected =
         compile_and_project(source, &["-Copt-level=3"]).expect("atomic projection succeeds");
@@ -381,6 +382,7 @@ fn check_atomic_seqcst_intrinsic_projection() {
     assert_projected_ordering(&found, "atomic_nand", &[ATOMIC_ORDERING_SEQ_CST]);
     assert_projected_ordering(&found, "atomic_umax", &[ATOMIC_ORDERING_SEQ_CST]);
     assert_projected_ordering(&found, "atomic_umin", &[ATOMIC_ORDERING_SEQ_CST]);
+    assert_projected_ordering(&found, "atomic_max", &[ATOMIC_ORDERING_SEQ_CST]);
 }
 
 #[test]

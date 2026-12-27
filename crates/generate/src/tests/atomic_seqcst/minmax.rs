@@ -1,38 +1,47 @@
 use super::*;
 
 #[derive(Clone, Copy)]
-pub(super) enum UnsignedMinMax {
-    Min,
-    Max,
+pub(super) enum MinMax {
+    UnsignedMin,
+    UnsignedMax,
+    SignedMax,
 }
 
-impl UnsignedMinMax {
+impl MinMax {
     pub(super) fn intrinsic(self) -> &'static str {
         match self {
-            Self::Min => "atomic_umin",
-            Self::Max => "atomic_umax",
+            Self::UnsignedMin => "atomic_umin",
+            Self::UnsignedMax => "atomic_umax",
+            Self::SignedMax => "atomic_max",
         }
     }
 
     fn label(self) -> &'static str {
         match self {
-            Self::Min => "umin",
-            Self::Max => "umax",
+            Self::UnsignedMin => "umin",
+            Self::UnsignedMax => "umax",
+            Self::SignedMax => "smax",
         }
     }
 
     fn aarch64_select(self) -> u32 {
         match self {
-            Self::Min => 0x9a9a_337c,
-            Self::Max => 0x9a9a_837c,
+            Self::UnsignedMin => 0x9a9a_337c,
+            Self::UnsignedMax => 0x9a9a_837c,
+            Self::SignedMax => 0x9a9a_c37c,
         }
     }
 
     fn x86_select(self) -> u8 {
         match self {
-            Self::Min => 0x46,
-            Self::Max => 0x43,
+            Self::UnsignedMin => 0x46,
+            Self::UnsignedMax => 0x43,
+            Self::SignedMax => 0x4d,
         }
+    }
+
+    fn signed(self) -> bool {
+        matches!(self, Self::SignedMax)
     }
 }
 
@@ -51,7 +60,7 @@ fn assert_aarch64_minmax_loop(
     store_base: u32,
     compare: u32,
     width: u64,
-    operation: UnsignedMinMax,
+    operation: MinMax,
 ) {
     let select_encoding = operation.aarch64_select();
     let words = aarch64_minmax_words(text);
@@ -72,9 +81,21 @@ fn assert_aarch64_minmax_loop(
             load < compare && compare < select && select < store
         });
     let retry = words.iter().any(|word| word & 0x7f00_0000 == 0x3500_0000);
+    let extension = match (operation.signed(), width) {
+        (true, 8) => Some(0x1300_1f7b),
+        (true, 16) => Some(0x1300_3f7b),
+        _ => None,
+    };
+    let extension_ordered = match (extension, load, compare_position) {
+        (Some(encoding), Some(load), Some(compare)) => words
+            .iter()
+            .position(|word| *word == encoding)
+            .is_some_and(|position| load < position && position < compare),
+        _ => true,
+    };
     assert!(
-        ordered && retry,
-        "AArch64 {width}-bit SeqCst atomic-{label} is not a load-acquire/unsigned-compare-select/store-release exclusive retry loop: {text:02x?}"
+        ordered && retry && extension_ordered,
+        "AArch64 {width}-bit SeqCst atomic-{label} is not a load-acquire/compare-select/store-release exclusive retry loop: {text:02x?}"
     );
 }
 
@@ -144,7 +165,7 @@ fn select_position(text: &[u8], select_opcode: u8) -> Option<usize> {
     })
 }
 
-fn assert_x86_minmax_loop(text: &[u8], width: u64, operation: UnsignedMinMax) {
+fn assert_x86_minmax_loop(text: &[u8], width: u64, operation: MinMax) {
     let label = operation.label();
     let position = super::x86::cmpxchg_position(text, width).unwrap_or_else(|| {
         panic!(
@@ -157,17 +178,26 @@ fn assert_x86_minmax_loop(text: &[u8], width: u64, operation: UnsignedMinMax) {
         .is_some_and(|(compare, select)| compare < select);
     assert!(
         ordered && super::x86::retry_after(text, position),
-        "x86 {width}-bit SeqCst atomic-{label} is not a width-compare/unsigned-select lock-cmpxchg retry loop: {text:02x?}"
+        "x86 {width}-bit SeqCst atomic-{label} is not a width-compare/select lock-cmpxchg retry loop: {text:02x?}"
     );
 }
 
-pub(super) fn check_exact_widths_match_object_oracles(operation: UnsignedMinMax) {
-    let shapes = [
-        (U8, 0x085f_fc00, 0x0818_fc00, 0x6b3a_037f, 8),
-        (U16, 0x485f_fc00, 0x4818_fc00, 0x6b3a_237f, 16),
-        (U32, 0x885f_fc00, 0x8818_fc00, 0x6b1a_037f, 32),
-        (U64, 0xc85f_fc00, 0xc818_fc00, 0xeb1a_037f, 64),
-    ];
+pub(super) fn check_exact_widths_match_object_oracles(operation: MinMax) {
+    let shapes = if operation.signed() {
+        [
+            (I8, 0x085f_fc00, 0x0818_fc00, 0x6b3a_837f, 8),
+            (I16, 0x485f_fc00, 0x4818_fc00, 0x6b3a_a37f, 16),
+            (I32, 0x885f_fc00, 0x8818_fc00, 0x6b1a_037f, 32),
+            (I64, 0xc85f_fc00, 0xc818_fc00, 0xeb1a_037f, 64),
+        ]
+    } else {
+        [
+            (U8, 0x085f_fc00, 0x0818_fc00, 0x6b3a_037f, 8),
+            (U16, 0x485f_fc00, 0x4818_fc00, 0x6b3a_237f, 16),
+            (U32, 0x885f_fc00, 0x8818_fc00, 0x6b1a_037f, 32),
+            (U64, 0xc85f_fc00, 0xc818_fc00, 0xeb1a_037f, 64),
+        ]
+    };
     for (layout, load_base, store_base, compare, width) in shapes {
         let x86 = super::integer::exact_integer_rmw(operation.intrinsic(), X86_64_LINUX, layout)
             .expect("x86 SeqCst min/max generation succeeds");
@@ -186,13 +216,25 @@ pub(super) fn check_exact_widths_match_object_oracles(operation: UnsignedMinMax)
     }
 }
 
-pub(super) fn check_signed_type_is_a_typed_refusal(operation: UnsignedMinMax) {
+pub(super) fn check_signed_type_is_a_typed_refusal(operation: MinMax) {
     let raw = super::integer::signed_integer_rmw(operation.intrinsic());
     let pin = raw.pin;
     let (body, abis) = verify(raw, &pin).expect("signed atomic min/max fixture verifies");
     assert_eq!(
         generate(body, abis, options())
             .expect_err("a signed atomic min/max type is refused")
+            .name(),
+        "atomics"
+    );
+}
+
+pub(super) fn check_unsigned_type_is_a_typed_refusal(operation: MinMax) {
+    let raw = super::integer::unsigned_integer_rmw(operation.intrinsic());
+    let pin = raw.pin;
+    let (body, abis) = verify(raw, &pin).expect("unsigned atomic min/max fixture verifies");
+    assert_eq!(
+        generate(body, abis, options())
+            .expect_err("an unsigned atomic signed-min/max type is refused")
             .name(),
         "atomics"
     );

@@ -74,18 +74,22 @@ pub(super) fn call(
     }
 }
 
+const INTEGER_RMW_OPERATIONS: [(&str, AtomicRmwOp); 9] = [
+    ("atomic_xadd", AtomicRmwOp::Add),
+    ("atomic_xsub", AtomicRmwOp::Sub),
+    ("atomic_and", AtomicRmwOp::And),
+    ("atomic_or", AtomicRmwOp::Or),
+    ("atomic_xor", AtomicRmwOp::Xor),
+    ("atomic_nand", AtomicRmwOp::Nand),
+    ("atomic_umax", AtomicRmwOp::Umax),
+    ("atomic_umin", AtomicRmwOp::Umin),
+    ("atomic_max", AtomicRmwOp::Smax),
+];
+
 fn integer_rmw_operation(name: &str) -> Option<AtomicRmwOp> {
-    match name {
-        "atomic_xadd" => Some(AtomicRmwOp::Add),
-        "atomic_xsub" => Some(AtomicRmwOp::Sub),
-        "atomic_and" => Some(AtomicRmwOp::And),
-        "atomic_or" => Some(AtomicRmwOp::Or),
-        "atomic_xor" => Some(AtomicRmwOp::Xor),
-        "atomic_nand" => Some(AtomicRmwOp::Nand),
-        "atomic_umax" => Some(AtomicRmwOp::Umax),
-        "atomic_umin" => Some(AtomicRmwOp::Umin),
-        _ => None,
-    }
+    INTEGER_RMW_OPERATIONS
+        .iter()
+        .find_map(|(intrinsic, operation)| (*intrinsic == name).then_some(*operation))
 }
 
 fn exact_seqcst_memory(const_args: &[u128]) -> bool {
@@ -219,6 +223,9 @@ fn integer_rmw_type_layouts(
         return Err(atomic());
     };
     if matches!(operation, AtomicRmwOp::Umin | AtomicRmwOp::Umax) && signed {
+        return Err(atomic());
+    }
+    if operation == AtomicRmwOp::Smax && !signed {
         return Err(atomic());
     }
     scalar_value_type(scalar).map(|ty| (ty, *result_layout, *amount_layout))
