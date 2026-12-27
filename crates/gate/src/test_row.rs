@@ -13,6 +13,8 @@ mod supervise;
 use std::collections::BTreeSet;
 use std::io::Read;
 use std::process::ExitStatus;
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::failure::Failure;
 use parse::Executable;
@@ -41,11 +43,100 @@ enum Rank {
 fn run_stream(input: &[u8]) -> Result<(), Failure> {
     let mut executables = parse::parse_stream(input)?;
     environment::apply(&mut executables)?;
+    let rank = run_executables(&executables)?;
+    finish(rank)
+}
+
+fn run_executables(executables: &[Executable]) -> Result<Rank, Failure> {
+    let workers = std::thread::available_parallelism()
+        .map_or(1, std::num::NonZeroUsize::get)
+        .min(4)
+        .min(executables.len())
+        .max(1);
+    if workers == 1 {
+        return run_executables_serial(executables);
+    }
+    let next = AtomicUsize::new(0);
+    let rank = Mutex::new(Rank::Pass);
+    let first_error = Mutex::new(None);
+    let panicked = std::thread::scope(|scope| {
+        let mut handles = Vec::new();
+        for _ in 0..workers {
+            handles.push(spawn_test_worker(
+                scope,
+                executables,
+                &next,
+                &rank,
+                &first_error,
+            ));
+        }
+        handles.into_iter().any(|handle| handle.join().is_err())
+    });
+    if panicked {
+        set_first_error(&first_error, parse::tool());
+    }
+    if let Some(error) = first_error.lock().unwrap_or_else(poisoned_lock).take() {
+        return Err(error);
+    }
+    Ok(*rank.lock().unwrap_or_else(poisoned_lock))
+}
+
+fn spawn_test_worker<'scope, 'env>(
+    scope: &'scope std::thread::Scope<'scope, 'env>,
+    executables: &'env [Executable],
+    next: &'env AtomicUsize,
+    rank: &'env Mutex<Rank>,
+    first_error: &'env Mutex<Option<Failure>>,
+) -> std::thread::ScopedJoinHandle<'scope, ()> {
+    scope.spawn(|| run_worker(executables, next, rank, first_error))
+}
+
+fn run_executables_serial(executables: &[Executable]) -> Result<Rank, Failure> {
     let mut rank = Rank::Pass;
-    for exe in &executables {
+    for exe in executables {
         rank = merge(rank, run_executable(exe)?);
     }
-    finish(rank)
+    Ok(rank)
+}
+
+fn run_worker(
+    executables: &[Executable],
+    next: &AtomicUsize,
+    rank: &Mutex<Rank>,
+    first_error: &Mutex<Option<Failure>>,
+) {
+    loop {
+        if first_error.lock().unwrap_or_else(poisoned_lock).is_some() {
+            return;
+        }
+        let index = next.fetch_add(1, Ordering::Relaxed);
+        let Some(exe) = executables.get(index) else {
+            return;
+        };
+        match run_executable(exe) {
+            Ok(found) => merge_shared_rank(rank, found),
+            Err(error) => {
+                set_first_error(first_error, error);
+                return;
+            }
+        }
+    }
+}
+
+fn merge_shared_rank(rank: &Mutex<Rank>, found: Rank) {
+    let mut guard = rank.lock().unwrap_or_else(poisoned_lock);
+    *guard = merge(*guard, found);
+}
+
+fn set_first_error(first_error: &Mutex<Option<Failure>>, error: Failure) {
+    let mut guard = first_error.lock().unwrap_or_else(poisoned_lock);
+    if guard.is_none() {
+        *guard = Some(error);
+    }
+}
+
+fn poisoned_lock<T>(poisoned: std::sync::PoisonError<T>) -> T {
+    poisoned.into_inner()
 }
 
 fn merge(left: Rank, right: Rank) -> Rank {
@@ -238,6 +329,8 @@ impl Run {
 
 fn print_output(run: &Run) {
     use std::io::Write;
+    static PRINT_LOCK: Mutex<()> = Mutex::new(());
+    let _guard = PRINT_LOCK.lock().unwrap_or_else(poisoned_lock);
     let _ = std::io::stdout().lock().write_all(&run.stdout);
     let _ = std::io::stderr().lock().write_all(&run.stderr);
 }
