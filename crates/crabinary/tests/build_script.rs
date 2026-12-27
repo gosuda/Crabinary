@@ -110,25 +110,6 @@ fn write_cargo_config(repository: &Path, fixture: &Path) -> io::Result<()> {
     Ok(())
 }
 
-fn clear_pin_output(fixture: &Path) -> io::Result<()> {
-    let build = fixture.join("target/debug/build");
-    let Ok(units) = fs::read_dir(&build) else {
-        return Ok(());
-    };
-    for unit in units {
-        let path = unit?.path();
-        let named = path
-            .file_name()
-            .unwrap_or_default()
-            .to_string_lossy()
-            .starts_with("crabinary-");
-        if named {
-            fs::remove_dir_all(&path)?;
-        }
-    }
-    Ok(())
-}
-
 fn write_fixture(root: &Path) -> io::Result<PathBuf> {
     let repository = repository()?;
     let fixture = root.join("home-cache");
@@ -136,14 +117,17 @@ fn write_fixture(root: &Path) -> io::Result<PathBuf> {
     write_package(&repository, &fixture.join("crates/crabinary"))?;
     write_cargo_config(&repository, &fixture)?;
     copy_corpus(&repository, &fixture)?;
-    clear_pin_output(&fixture)?;
     Ok(fixture)
 }
 
 fn build(fixture: &Path, home: &Path) -> io::Result<Output> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     Command::new(cargo)
-        .args(["build", "--offline"])
+        .args([
+            "build",
+            "--offline",
+            "--message-format=json-render-diagnostics",
+        ])
         .current_dir(fixture.join("crates/crabinary"))
         .env("HOME", home)
         .env("CARGO_NET_OFFLINE", "true")
@@ -153,24 +137,33 @@ fn build(fixture: &Path, home: &Path) -> io::Result<Output> {
         .output()
 }
 
-fn package_binding(package: &Path) -> io::Result<Option<PathBuf>> {
-    for unit in fs::read_dir(package)? {
-        let binding = unit?.path().join("out/binding.rs");
-        if binding.is_file() {
-            return Ok(Some(binding));
-        }
-    }
-    Ok(None)
+#[derive(serde::Deserialize)]
+struct BuildMessage {
+    reason: String,
+    out_dir: Option<PathBuf>,
 }
 
-fn binding_text(fixture: &Path) -> io::Result<String> {
-    let build = fixture.join("target/debug/build");
-    for package in fs::read_dir(&build)? {
-        if let Some(binding) = package_binding(&package?.path())? {
-            return fs::read_to_string(binding);
+fn binding_text(messages: &[u8]) -> io::Result<String> {
+    let mut binding = None;
+    for line in messages
+        .split(|byte| *byte == b'\n')
+        .filter(|line| !line.is_empty())
+    {
+        let message: BuildMessage = sonic_rs::from_slice(line).map_err(io::Error::other)?;
+        if message.reason != "build-script-executed" {
+            continue;
+        }
+        let directory = message
+            .out_dir
+            .ok_or_else(|| io::Error::other("build script without out_dir"))?;
+        let path = directory.join("binding.rs");
+        if path.try_exists()? && binding.replace(path).is_some() {
+            return Err(io::Error::other(
+                "multiple generated bindings in this build",
+            ));
         }
     }
-    Err(io::Error::other("no generated binding.rs"))
+    fs::read_to_string(binding.ok_or_else(|| io::Error::other("no generated binding.rs"))?)
 }
 
 fn pin_digest(source: &str) -> io::Result<&str> {
@@ -186,7 +179,7 @@ fn build_digest(fixture: &Path, home: &Path) -> io::Result<String> {
     let output = build(fixture, home)?;
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{stderr}");
-    Ok(pin_digest(&binding_text(fixture)?)?.to_owned())
+    Ok(pin_digest(&binding_text(&output.stdout)?)?.to_owned())
 }
 
 fn check_a_changed_home_rebuilds_the_embedded_pin() -> io::Result<()> {
