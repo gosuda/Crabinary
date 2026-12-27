@@ -1,3 +1,4 @@
+mod constant;
 mod harness;
 mod oracle;
 mod pointer_refusal;
@@ -31,6 +32,11 @@ fn malformed_cas_shapes_are_typed_refusals() {
 #[test]
 fn malformed_pointer_cas_shapes_are_typed_refusals() {
     pointer_refusal::check_malformed_pointer_cas_shapes_are_typed_refusals();
+}
+
+#[test]
+fn constant_cas_allocations_are_checked() {
+    constant::check_constant_cas_allocations_are_checked();
 }
 
 #[test]

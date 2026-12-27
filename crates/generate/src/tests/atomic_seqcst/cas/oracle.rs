@@ -324,6 +324,18 @@ fn aarch64_retry_skip_counterexample() -> Vec<u8> {
     bytes
 }
 
+fn x86_result_clobber_counterexample() -> Vec<u8> {
+    let mut bytes = x86_counterexample("4889f0f0480fb117");
+    bytes.splice(15..15, [0x45, 0x31, 0xc9]);
+    bytes
+}
+
+fn aarch64_result_clobber_counterexample() -> Vec<u8> {
+    let mut bytes = aarch64_counterexample(0xc85f_ff3b, 0xc818_ff3c, 0x9a9f_17e9);
+    bytes.splice(32..32, 0xaa1a_03fb_u32.to_le_bytes());
+    bytes
+}
+
 fn x86_shape_accepts(bytes: &[u8]) -> bool {
     std::panic::catch_unwind(|| assert_x86_cas_shape(bytes, 64)).is_ok()
 }
@@ -337,14 +349,24 @@ fn aarch64_shape_accepts(bytes: &[u8]) -> bool {
 
 pub(super) fn check_cas_object_matcher_counterexamples_are_rejected() {
     let x86_cases = [
-        ("missing-lock", "4889f0480fb117"),
-        ("wrong-modrm-replacement", "4889f0f0480fb137"),
-        ("rex-extended-replacement", "4889f0f04c0fb117"),
-        ("rex-extended-address", "4889f0f0490fb117"),
+        ("missing-lock", x86_counterexample("4889f0480fb117")),
+        (
+            "wrong-modrm-replacement",
+            x86_counterexample("4889f0f0480fb137"),
+        ),
+        (
+            "rex-extended-replacement",
+            x86_counterexample("4889f0f04c0fb117"),
+        ),
+        (
+            "rex-extended-address",
+            x86_counterexample("4889f0f0490fb117"),
+        ),
+        ("result-clobber", x86_result_clobber_counterexample()),
     ];
     let accepted_x86: Vec<_> = x86_cases
         .into_iter()
-        .filter(|(_, prefix)| x86_shape_accepts(&x86_counterexample(prefix)))
+        .filter(|(_, bytes)| x86_shape_accepts(bytes))
         .map(|(name, _)| name)
         .collect();
     let aarch64_cases = [
@@ -361,6 +383,7 @@ pub(super) fn check_cas_object_matcher_counterexamples_are_rejected() {
             aarch64_counterexample(0xc85f_ff3b, 0xc818_ff3c, 0x9a9f_17e8),
         ),
         ("retry-skips-load", aarch64_retry_skip_counterexample()),
+        ("result-clobber", aarch64_result_clobber_counterexample()),
     ];
     let accepted_aarch64: Vec<_> = aarch64_cases
         .into_iter()
