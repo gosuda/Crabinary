@@ -91,13 +91,15 @@ pub(super) fn cas_raw(
     pair_layout: LayoutId,
     const_args: Vec<u128>,
 ) -> RawInstance {
+    let mut layout_table = cas_layouts();
+    layout_table.0[PTR.0 as usize].pointee = Some(value_layout);
     let body = Body {
         kind: BodyKind::Function(cas_call(value_layout, pair_layout, const_args)),
         symbol: "atomiccas".to_owned(),
         linkage: Linkage::External,
         visibility: Visibility::Hidden,
         section: None,
-        layouts: cas_layouts(),
+        layouts: layout_table,
         constants: Vec::new(),
         allocations: Vec::new(),
         symbols: Vec::<Symbol>::new(),

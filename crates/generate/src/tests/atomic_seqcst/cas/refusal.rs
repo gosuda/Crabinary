@@ -101,6 +101,41 @@ fn primitive_pair_cas_destination() -> RawInstance {
     raw
 }
 
+fn projected_cas_destination() -> RawInstance {
+    let mut raw = harness::exact_raw();
+    let parent_layout =
+        LayoutId(u32::try_from(raw.body.layouts.0.len()).expect("the cas layout count fits u32"));
+    raw.body.layouts.0.push(Layout {
+        size: 1,
+        align: 8,
+        repr: Repr::Memory(Tail::Sized),
+        fields: Fields::Offsets(vec![instance::layout::Field {
+            offset: 0,
+            layout: harness::U64_PAIR,
+        }]),
+        variants: Variants::Single {
+            index: 0,
+            discriminant: 0,
+        },
+        pointee: None,
+    });
+    let mut raw = scratch_destination(raw, parent_layout);
+    let TerminatorKind::Call { destination, .. } = harness::mutate_cas_call(&mut raw) else {
+        panic!("the cas test starts with a call")
+    };
+    destination.projection.push(instance::mir::Projection {
+        kind: instance::mir::ProjectionKind::Field(0),
+        layout: harness::U64_PAIR,
+    });
+    raw
+}
+
+fn mismatched_cas_pointee() -> RawInstance {
+    let mut raw = harness::exact_raw();
+    raw.body.layouts.0[PTR.0 as usize].pointee = Some(U32);
+    raw
+}
+
 fn missing_cas_target() -> RawInstance {
     let mut raw = harness::exact_raw();
     let TerminatorKind::Call { target, .. } = harness::mutate_cas_call(&mut raw) else {
@@ -222,6 +257,8 @@ pub(super) fn check_malformed_cas_shapes_are_typed_refusals() {
         undersized_cas_destination(),
         misplaced_cas_destination(),
         primitive_pair_cas_destination(),
+        projected_cas_destination(),
+        mismatched_cas_pointee(),
         missing_cas_target(),
         missing_cas_argument(),
         extra_cas_argument(),
