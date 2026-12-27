@@ -37,6 +37,35 @@ pub(super) fn atomic_type(
     scalar_value_type(scalar).map(|ty| (ty, *layout_id, width))
 }
 
+pub(super) fn pointer_rmw_type_layouts(
+    lowerer: &Lowerer<'_>,
+    result_layout: LayoutId,
+    amount_layout: LayoutId,
+) -> Lowered<(Type, LayoutId, LayoutId, u64)> {
+    let pointer = lowerer.layout_of(result_layout)?;
+    if !matches!(pointer.repr, Repr::Scalar(Scalar::Pointer)) {
+        return Err(atomic());
+    }
+    let Some(width) = scalar_width(Scalar::Pointer) else {
+        return Err(atomic());
+    };
+    if pointer.size != width || pointer.align != width {
+        return Err(atomic());
+    }
+    let amount = lowerer.layout_of(amount_layout)?;
+    let Repr::Scalar(Scalar::Int {
+        bits,
+        signed: false,
+    }) = amount.repr
+    else {
+        return Err(atomic());
+    };
+    if u64::from(bits) != width * 8 || amount.size != width || amount.align != width {
+        return Err(atomic());
+    }
+    scalar_value_type(Scalar::Pointer).map(|ty| (ty, result_layout, amount_layout, width))
+}
+
 const MAX_CONSTANT_ATOMIC_ALIGNMENT: u64 = 4096;
 
 fn allocation_address_compatible(
