@@ -88,8 +88,11 @@ fn push_generic_arg<'tcx>(
             let mono = cx.tables.monomorphize(cx.instance, ct);
             let bits = intrinsic_const_bits(mono)
                 .ok_or_else(|| ProjectionError::unknown("non-scalar intrinsic const generic"))?;
-            let ordering_argument =
-                const_args.is_empty() && matches!(intrinsic_name, "atomic_load" | "atomic_store");
+            let ordering_argument = const_args.is_empty()
+                && matches!(
+                    intrinsic_name,
+                    "atomic_load" | "atomic_store" | "atomic_fence"
+                );
             const_args.push(normalize_ordering(bits, ordering_argument)?);
         }
         GenericArgKind::Lifetime(_) => {}
