@@ -131,10 +131,7 @@ fn check_refusals(cases: Vec<RawInstance>, label: &str) {
 }
 
 fn constant_value_address_raw(mut raw: RawInstance, value: ConstValue) -> RawInstance {
-    raw.body.constants.push(Constant {
-        layout: PTR,
-        value,
-    });
+    raw.body.constants.push(Constant { layout: PTR, value });
     let BodyKind::Function(code) = &mut raw.body.kind else {
         panic!("the atomic test body is a function")
     };
@@ -192,10 +189,7 @@ fn small_constant_address_cases() -> Vec<RawInstance> {
 }
 
 fn integer_constant_address_raw(raw: RawInstance) -> RawInstance {
-    constant_value_address_raw(
-        raw,
-        ConstValue::Scalar(ConstScalar::Int(0x1000)),
-    )
+    constant_value_address_raw(raw, ConstValue::Scalar(ConstScalar::Int(0x1000)))
 }
 
 fn symbol_constant_address_raw(mut raw: RawInstance) -> RawInstance {

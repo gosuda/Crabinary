@@ -103,7 +103,11 @@ pub(super) fn check_nonallocation_constant_cas_addresses_are_checked() {
         {
             let error = generate_checked(raw)
                 .expect_err("a non-allocation constant CAS address is refused");
-            assert_eq!(error.name(), "atomics", "non-allocation constant case {index}");
+            assert_eq!(
+                error.name(),
+                "atomics",
+                "non-allocation constant case {index}"
+            );
         }
     }
 }
