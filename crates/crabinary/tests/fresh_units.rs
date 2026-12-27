@@ -4,15 +4,17 @@
 //! `rustdoc` cannot read the pinned compiler's proc-macro metadata (`E0786`), so the doctest step
 //! must run the pinned one. In the second run Cargo reports every unit fresh, so each unit must
 //! still resolve its receipt. Each run keeps standard output in one file and standard error in a
-//! separate file named in failure messages. The driver duplicates the standard-output open file
+//! separate file during the run; both are captured in memory. The driver duplicates the standard-output open file
 //! description onto descriptor 3, so the writer test's GNU `make` descendant sets `O_APPEND` on
 //! that description while `crab` forwards Cargo's output, which must not stop the copy.
+
+mod scratch;
 
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::PermissionsExt as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Command, ExitStatus};
 use std::sync::LazyLock;
 
@@ -43,7 +45,6 @@ struct Run {
     status: ExitStatus,
     stdout: String,
     stderr: String,
-    stderr_path: PathBuf,
 }
 
 /// The runs into `first` and then `second`, made once for all tests.
@@ -52,9 +53,7 @@ static RUNS: LazyLock<io::Result<[Run; 2]>> = LazyLock::new(run_twice);
 /// A library with a build script that derives from a path proc-macro, unit tests and doctests of
 /// the derived item, and the writer test target. `path/rustdoc` runs the rustup default toolchain's `rustdoc`, which fails with
 /// `E0786` when that is not the pin; a default equal to the pin is stood in for by a failure.
-fn derived_package() -> io::Result<PathBuf> {
-    let package = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fresh-units");
-    let _ = fs::remove_dir_all(&package);
+fn derived_package(package: &Path) -> io::Result<()> {
     for dir in ["src", "tests", "derive/src", "path"] {
         fs::create_dir_all(package.join(dir))?;
     }
@@ -103,7 +102,7 @@ fn derived_package() -> io::Result<PathBuf> {
         package.join("path/rustdoc"),
         fs::Permissions::from_mode(0o755),
     )?;
-    Ok(package)
+    Ok(())
 }
 
 fn crab_test(package: &Path, path: &OsStr, target: &str) -> io::Result<Run> {
@@ -133,6 +132,7 @@ fn crab_test(package: &Path, path: &OsStr, target: &str) -> io::Result<Run> {
         .env("CARGO_TARGET_DIR", package.join(target))
         .env("CRABINARY_STORE", package.join("store"))
         .env("XDG_STATE_HOME", package.join("state"))
+        .env("TMPDIR", package)
         .stdout(stdout_file)
         .stderr(stderr_file)
         .status()?;
@@ -140,29 +140,24 @@ fn crab_test(package: &Path, path: &OsStr, target: &str) -> io::Result<Run> {
         status,
         stdout: fs::read_to_string(&stdout_path)?,
         stderr: fs::read_to_string(&stderr_path)?,
-        stderr_path,
     })
 }
 
 fn describe(run: &Run) -> String {
-    format!(
-        "stdout {} bytes; {}: {}",
-        run.stdout.len(),
-        run.stderr_path.display(),
-        run.stderr
-    )
+    format!("stdout {} bytes; stderr: {}", run.stdout.len(), run.stderr)
 }
 
 fn run_twice() -> io::Result<[Run; 2]> {
-    let package = derived_package()?;
+    let package = scratch::directory("fresh-units")?;
+    derived_package(package.as_path())?;
     let mut path = package.join("path").into_os_string();
     if let Some(inherited) = std::env::var_os("PATH") {
         path.push(":");
         path.push(inherited);
     }
     Ok([
-        crab_test(&package, &path, "first")?,
-        crab_test(&package, &path, "second")?,
+        crab_test(package.as_path(), &path, "first")?,
+        crab_test(package.as_path(), &path, "second")?,
     ])
 }
 
