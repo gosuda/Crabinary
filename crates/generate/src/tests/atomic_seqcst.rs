@@ -12,6 +12,8 @@ use receipt::keys::Pin;
 
 mod bitand;
 mod fence;
+mod integer;
+mod nand;
 mod or;
 mod widths;
 mod x86;

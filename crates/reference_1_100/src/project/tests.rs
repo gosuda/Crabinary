@@ -340,35 +340,21 @@ fn check_atomic_seqcst_intrinsic_projection() {
             fence(Ordering::SeqCst);
         }
 
-        #[unsafe(no_mangle)]
-        pub fn swap_atomic(value: &AtomicU64, next: u64) -> u64 {
-            value.swap(next, Ordering::SeqCst)
+        macro_rules! rmw {
+            ($name:ident, $method:ident) => {
+                #[unsafe(no_mangle)]
+                pub fn $name(value: &AtomicU64, next: u64) -> u64 {
+                    value.$method(next, Ordering::SeqCst)
+                }
+            };
         }
-
-        #[unsafe(no_mangle)]
-        pub fn add_atomic(value: &AtomicU64, next: u64) -> u64 {
-            value.fetch_add(next, Ordering::SeqCst)
-        }
-
-        #[unsafe(no_mangle)]
-        pub fn sub_atomic(value: &AtomicU64, next: u64) -> u64 {
-            value.fetch_sub(next, Ordering::SeqCst)
-        }
-
-        #[unsafe(no_mangle)]
-        pub fn and_atomic(value: &AtomicU64, next: u64) -> u64 {
-            value.fetch_and(next, Ordering::SeqCst)
-        }
-
-        #[unsafe(no_mangle)]
-        pub fn or_atomic(value: &AtomicU64, next: u64) -> u64 {
-            value.fetch_or(next, Ordering::SeqCst)
-        }
-
-        #[unsafe(no_mangle)]
-        pub fn xor_atomic(value: &AtomicU64, next: u64) -> u64 {
-            value.fetch_xor(next, Ordering::SeqCst)
-        }
+        rmw!(swap_atomic, swap);
+        rmw!(add_atomic, fetch_add);
+        rmw!(sub_atomic, fetch_sub);
+        rmw!(and_atomic, fetch_and);
+        rmw!(or_atomic, fetch_or);
+        rmw!(xor_atomic, fetch_xor);
+        rmw!(nand_atomic, fetch_nand);
     ";
     let projected =
         compile_and_project(source, &["-Copt-level=3"]).expect("atomic projection succeeds");
@@ -390,6 +376,7 @@ fn check_atomic_seqcst_intrinsic_projection() {
     assert_projected_ordering(&found, "atomic_and", &[ATOMIC_ORDERING_SEQ_CST]);
     assert_projected_ordering(&found, "atomic_or", &[ATOMIC_ORDERING_SEQ_CST]);
     assert_projected_ordering(&found, "atomic_xor", &[ATOMIC_ORDERING_SEQ_CST]);
+    assert_projected_ordering(&found, "atomic_nand", &[ATOMIC_ORDERING_SEQ_CST]);
 }
 
 #[test]
