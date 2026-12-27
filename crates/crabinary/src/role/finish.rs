@@ -13,7 +13,7 @@ use receipt::keys::UnitKey;
 use super::callbacks::{self, CrashInfo, Outcome};
 use super::loader::{CapturedStderr, LoadError};
 use super::report::{self, ErrorReport};
-use super::staging::{self, Staging};
+use super::staging::Staging;
 use super::{exit_code, receipts};
 
 /// The launch facts that decide how an attempt ends.
@@ -232,11 +232,7 @@ fn typed_error(launch: &Launch, name: &str, error: &str) -> u8 {
     effect_failed(launch, &diagnostic)
 }
 
-fn report_done(args: &[OsString], launch: &Launch, outcome: &Outcome) -> u8 {
-    let outputs = match staging::outputs(args) {
-        Ok(outputs) => outputs,
-        Err(path) => return store_write_failed(launch, &path),
-    };
+fn report_done(outputs: &[(PathBuf, Digest)], launch: &Launch, outcome: &Outcome) -> u8 {
     let generation = if launch.lane == 0 {
         "ProductCode"
     } else {
@@ -246,7 +242,7 @@ fn report_done(args: &[OsString], launch: &Launch, outcome: &Outcome) -> u8 {
         "ReferenceFront",
         generation,
         &outcome.used,
-        &outputs,
+        outputs,
         launch.unit_key,
     );
     if report::write_report(launch.report_fd, &line) {
@@ -276,28 +272,35 @@ fn record_receipt(args: &[OsString], launch: &Launch, elapsed_us: u64) -> u8 {
     }
 }
 
+fn discard_failed(launch: &Launch, path: &Path, capture: Option<CapturedStderr>) -> u8 {
+    if let Some(capture) = capture {
+        capture.discard();
+    }
+    store_write_failed(launch, path)
+}
+
 /// Publishes the outputs, then the held diagnostics, then the report or receipt.
 fn publish(args: &[OsString], launch: &Launch, outcome: &Outcome, attempt: Attempt) -> u8 {
-    let published = if attempt.status == 0 {
-        attempt.staging.publish()
-    } else {
-        Ok(())
-    };
-    drop(attempt.staging);
-    if let Err(path) = published {
-        if let Some(capture) = attempt.capture {
-            capture.discard();
+    let published = match (attempt.status, launch.report_fd >= 0) {
+        (0, true) => attempt.staging.publish_report(),
+        (0, false) => attempt.staging.publish().map(|()| Vec::new()),
+        _ => {
+            drop(attempt.staging);
+            Ok(Vec::new())
         }
-        return store_write_failed(launch, &path);
-    }
-    if let Some(capture) = attempt.capture {
+    };
+    let (outputs, capture) = match published {
+        Ok(outputs) => (outputs, attempt.capture),
+        Err(path) => return discard_failed(launch, &path, attempt.capture),
+    };
+    if let Some(capture) = capture {
         capture.flush();
     }
     if attempt.status != 0 {
         return attempt.status;
     }
     if launch.report_fd >= 0 {
-        return report_done(args, launch, outcome);
+        return report_done(&outputs, launch, outcome);
     }
     if launch.forced {
         return 0;

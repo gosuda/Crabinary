@@ -165,16 +165,17 @@ fn report_descriptor() -> c_int {
         .unwrap_or(-1)
 }
 
-/// Only an unforced `ProductCode` attempt under pinned Cargo stages its own
-/// outputs; `gate` and the coordinator give private directories themselves.
+/// Forced attempts can write dependency files before capability detection finishes.
 fn stage(args: &[OsString], launch: &Launch) -> std::io::Result<Staging> {
-    if launch.lane == 0 && !launch.forced && launch.report_fd < 0 {
-        Staging::new(args)
-    } else if launch.forced {
-        Ok(Staging::forced(args))
+    let mut staging = if launch.forced || (launch.lane == 0 && launch.report_fd < 0) {
+        Staging::new(args)?
     } else {
-        Ok(Staging::none(args))
+        Staging::none(args)
+    };
+    if launch.forced {
+        staging.retain_objects();
     }
+    Ok(staging)
 }
 
 fn attempt_role(args: &[OsString], launch: &Launch) -> u8 {
