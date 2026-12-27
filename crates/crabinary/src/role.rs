@@ -15,7 +15,7 @@ use std::ffi::{OsStr, OsString, c_int};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use env::{invocation_args, needs_reexec, reexec, target_of, version_status};
+use env::{invocation_args, needs_reexec, query_status, reexec, target_of, version_status};
 use loader::Adapter;
 use receipt::candidate::{CandidateView, decode_candidate};
 use receipt::capability::{Capability, generate_named_capability};
@@ -203,6 +203,9 @@ fn select_unforced_lane(
 /// Runs the compiler role for `args` and returns its exit status.
 pub fn run(args: &[OsString]) -> u8 {
     if let Some(status) = version_status(args) {
+        return status;
+    }
+    if let Some(status) = query_status(args) {
         return status;
     }
     if needs_reexec() {

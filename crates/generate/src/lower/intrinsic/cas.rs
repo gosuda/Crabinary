@@ -1,29 +1,37 @@
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Type, types};
+use instance::constant::{ConstScalar, ConstValue, RelocTarget};
 use instance::layout::{Fields, LayoutId, LayoutTable, Repr, Scalar};
 use instance::mir::{BlockId, Operand, Place};
 
 use super::super::{Lowered, Lowerer, memory, scalar_value_type};
 use super::{atomic, exact_seqcst_cas};
 
-fn integer_cas_type(
-    lowerer: &Lowerer<'_>,
-    type_args: &[LayoutId],
-) -> Lowered<(Type, LayoutId, Scalar)> {
+const MAX_CONSTANT_ATOMIC_ALIGNMENT: u64 = 4096;
+
+fn scalar_width(scalar: Scalar) -> Option<u64> {
+    match scalar {
+        Scalar::Int {
+            bits: bits @ 8..=64,
+            ..
+        } => Some(u64::from(bits) / 8),
+        Scalar::Pointer => Some(u64::from(types::I64.bytes())),
+        _ => None,
+    }
+}
+
+fn cas_type(lowerer: &Lowerer<'_>, type_args: &[LayoutId]) -> Lowered<(Type, LayoutId, Scalar)> {
     let [layout_id] = type_args else {
         return Err(atomic());
     };
     let layout = lowerer.layout_of(*layout_id)?;
-    let Repr::Scalar(
-        scalar @ Scalar::Int {
-            bits: bits @ 8..=64,
-            signed: _,
-        },
-    ) = layout.repr
-    else {
+    let Repr::Scalar(scalar) = layout.repr else {
         return Err(atomic());
     };
-    if layout.size != u64::from(bits / 8) {
+    let Some(width) = scalar_width(scalar) else {
+        return Err(atomic());
+    };
+    if layout.size != width || layout.align != width {
         return Err(atomic());
     }
     scalar_value_type(scalar).map(|ty| (ty, *layout_id, scalar))
@@ -61,10 +69,9 @@ fn cas_pair_fields_compatible(
     scalar: Scalar,
     layout: &instance::layout::Layout,
 ) -> bool {
-    let Scalar::Int { bits, .. } = scalar else {
+    let Some(width) = scalar_width(scalar) else {
         return false;
     };
-    let width = u64::from(bits / 8);
     let Fields::Offsets(fields) = &layout.fields else {
         return false;
     };
@@ -97,10 +104,48 @@ fn cas_destination_compatible(
     first == scalar && boolean && cas_pair_fields_compatible(lowerer, type_layout, scalar, layout)
 }
 
+fn allocation_address_compatible(
+    memory: &instance::constant::Allocation,
+    addend: i64,
+    width: u64,
+) -> bool {
+    let Ok(offset) = u64::try_from(addend) else {
+        return false;
+    };
+    let length = u64::try_from(memory.bytes.len()).unwrap_or(u64::MAX);
+    memory.mutable
+        && memory.align != 0
+        && memory.align <= MAX_CONSTANT_ATOMIC_ALIGNMENT
+        && memory.align.is_power_of_two()
+        && memory.align.is_multiple_of(width)
+        && offset.is_multiple_of(width)
+        && offset.checked_add(width).is_some_and(|end| end <= length)
+}
+
+fn constant_address_compatible(
+    lowerer: &Lowerer<'_>,
+    operand: &Operand,
+    width: u64,
+) -> Lowered<bool> {
+    let Operand::Constant(id) = operand else {
+        return Ok(true);
+    };
+    let constant = lowerer.body.constant(*id).ok_or_else(atomic)?;
+    let ConstValue::Scalar(ConstScalar::Pointer { target, addend }) = &constant.value else {
+        return Ok(true);
+    };
+    let RelocTarget::Alloc(allocation) = target else {
+        return Ok(true);
+    };
+    let memory = lowerer.body.allocation(*allocation).ok_or_else(atomic)?;
+    Ok(allocation_address_compatible(memory, *addend, width))
+}
+
 fn cas_address_compatible(
     lowerer: &Lowerer<'_>,
     operand: &Operand,
     type_layout: LayoutId,
+    width: u64,
 ) -> Lowered<bool> {
     let layout = lowerer.layout_of(lowerer.operand_layout(operand)?)?;
     if !matches!(layout.repr, Repr::Scalar(Scalar::Pointer)) {
@@ -109,9 +154,13 @@ fn cas_address_compatible(
     if layout.size != u64::from(types::I64.bytes()) {
         return Ok(false);
     }
-    Ok(layout
+    if !layout
         .pointee
-        .is_some_and(|pointee| lowerer.body.layouts.compatible(pointee, type_layout)))
+        .is_some_and(|pointee| lowerer.body.layouts.compatible(pointee, type_layout))
+    {
+        return Ok(false);
+    }
+    constant_address_compatible(lowerer, operand, width)
 }
 
 fn operand_unprojected(operand: &Operand) -> bool {
@@ -134,7 +183,10 @@ fn cas_shapes_compatible(
     if !args.iter().all(operand_unprojected) {
         return Ok(false);
     }
-    if !cas_address_compatible(lowerer, &args[0], type_layout)? {
+    let Some(width) = scalar_width(scalar) else {
+        return Err(atomic());
+    };
+    if !cas_address_compatible(lowerer, &args[0], type_layout, width)? {
         return Ok(false);
     }
     let values = cas_values_compatible(lowerer, type_layout, args)?;
@@ -158,7 +210,7 @@ pub(super) fn atomic_cxchg(
     if !cas_shape(const_args, args) {
         return Err(atomic());
     }
-    let (ty, type_layout, scalar) = integer_cas_type(lowerer, type_args)?;
+    let (ty, type_layout, scalar) = cas_type(lowerer, type_args)?;
     if !cas_shapes_compatible(lowerer, type_layout, scalar, args, destination)? {
         return Err(atomic());
     }

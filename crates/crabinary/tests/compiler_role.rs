@@ -48,6 +48,36 @@ const INLINE_ASM_REFERENCE_CANDIDATE: &str = concat!(
     "\"lane\":\"ReferenceCode\"}\n",
 );
 
+fn check_print_query_matches_the_pinned_rustc_without_loading_the_adapter() -> io::Result<()> {
+    let cwd = role_temp_dir("role-print-query")?;
+    let receipts_dir = cwd.join("receipts");
+    fs::create_dir_all(&receipts_dir)?;
+    let damaged = cwd.join("damaged-adapter.so");
+    fs::write(&damaged, b"tampered")?;
+    let args = ["--print=cfg"];
+    let output = Command::new(env!("CARGO_BIN_EXE_crab"))
+        .args(args)
+        .current_dir(&cwd)
+        .env("CRABINARY_ROLE", "compiler")
+        .env("CRABINARY_ADAPTER_COPY", &damaged)
+        .env("CRABINARY_RECEIPTS", &receipts_dir)
+        .output()?;
+    let pinned =
+        platform::artifact::toolchain_executable(&platform::host::pin_directory(), "rustc");
+    let reference = Command::new(pinned).args(args).output()?;
+    assert_eq!(output.status.code(), reference.status.code());
+    assert_eq!(output.stdout, reference.stdout);
+    assert_eq!(output.stderr, reference.stderr);
+    assert_ne!(output.stdout.as_slice(), b"");
+    assert!(fs::read_dir(&receipts_dir)?.next().is_none());
+    Ok(())
+}
+
+#[test]
+fn print_query_matches_the_pinned_rustc_without_loading_the_adapter() -> io::Result<()> {
+    check_print_query_matches_the_pinned_rustc_without_loading_the_adapter()
+}
+
 fn check_unforced_role_rejects_candidate_descriptor() -> io::Result<()> {
     let cwd = role_temp_dir("role-unforced-candidate-fd")?;
     let source_path = cwd.join("lib.rs");

@@ -32,6 +32,22 @@ pub(super) fn reexec(args: &[OsString]) -> u8 {
     }
 }
 
+pub(super) fn query_status(args: &[OsString]) -> Option<u8> {
+    if !super::unit_args::is_query_invocation(args) {
+        return None;
+    }
+    let output = std::process::Command::new(pin_rustc()?)
+        .args(args)
+        .status()
+        .ok()?;
+    Some(
+        output
+            .code()
+            .and_then(|code| u8::try_from(code).ok())
+            .unwrap_or(101),
+    )
+}
+
 pub(super) fn target_of(args: &[OsString]) -> String {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {

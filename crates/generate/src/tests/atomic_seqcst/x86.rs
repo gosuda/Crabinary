@@ -9,14 +9,23 @@ fn cmpxchg_shape(width: u64) -> (u8, bool, bool) {
 }
 
 pub(super) fn cmpxchg_width_matches(text: &[u8], index: usize, width: u64) -> bool {
-    let rex = index > 0 && (0x40..=0x4f).contains(&text[index - 1]);
-    let wide = rex && text[index - 1] & 8 == 8;
-    let prefix_end = index - usize::from(rex);
-    let prefixes = &text[prefix_end.saturating_sub(4)..prefix_end];
-    let (opcode, operand_size, expected_wide) = cmpxchg_shape(width);
+    let mut cursor = index;
+    let rex = if cursor > 0 && (0x40..=0x4f).contains(&text[cursor - 1]) {
+        cursor -= 1;
+        Some(text[cursor])
+    } else {
+        None
+    };
+    let operand_size = cursor > 0 && text[cursor - 1] == 0x66;
+    if operand_size {
+        cursor -= 1;
+    }
+    let locked = cursor > 0 && text[cursor - 1] == 0xf0;
+    let wide = rex.is_some_and(|rex| rex & 8 == 8);
+    let (opcode, expected_operand_size, expected_wide) = cmpxchg_shape(width);
     text[index + 1] == opcode
-        && prefixes.contains(&0xf0)
-        && prefixes.contains(&0x66) == operand_size
+        && locked
+        && operand_size == expected_operand_size
         && wide == expected_wide
 }
 
