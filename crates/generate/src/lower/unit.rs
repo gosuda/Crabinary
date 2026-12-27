@@ -258,7 +258,7 @@ fn referenced_symbol_index(
 }
 
 /// The index of the symbol with this name, adding an import when it is new.
-fn symbol_index(symbols: &mut Vec<SymbolRecord>, name: &str) -> Lowered<usize> {
+pub(super) fn symbol_index(symbols: &mut Vec<SymbolRecord>, name: &str) -> Lowered<usize> {
     if let Some(index) = symbols.iter().position(|symbol| symbol.name == name) {
         let existing = &symbols[index];
         if existing.linkage == SymbolLinkage::Import && existing.kind == SymbolKind::Function {

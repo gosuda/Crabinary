@@ -12,6 +12,7 @@ use gimli::write::{
 };
 
 use self::lsda::{LandingKind, LandingSite, encode_lsda};
+use super::unit::symbol_index;
 use super::{Lowered, unsupported};
 use crate::record::{
     RelocKind, RelocationRecord, SectionKind, SectionRecord, SymbolKind, SymbolLinkage,
@@ -163,7 +164,7 @@ fn append_personality_ref(
     symbols: &mut Vec<SymbolRecord>,
     relocations: &mut Vec<RelocationRecord>,
 ) -> Lowered<usize> {
-    let import_idx = intern_function_import(symbols, PERSONALITY_SYMBOL)?;
+    let import_idx = symbol_index(symbols, PERSONALITY_SYMBOL)?;
     let sec_idx = sections.len();
     sections.push(SectionRecord {
         name: PERSONALITY_REF_SECTION.to_owned(),
@@ -185,25 +186,6 @@ fn append_personality_ref(
         symbol: import_idx,
         kind: RelocKind::Abs8,
         addend: 0,
-    });
-    Ok(symbols.len() - 1)
-}
-
-fn intern_function_import(symbols: &mut Vec<SymbolRecord>, name: &str) -> Lowered<usize> {
-    if let Some(index) = symbols.iter().position(|sym| sym.name == name) {
-        let existing = &symbols[index];
-        if existing.linkage == SymbolLinkage::Import && existing.kind == SymbolKind::Function {
-            return Ok(index);
-        }
-        return Err(unsupported());
-    }
-    symbols.push(SymbolRecord {
-        name: name.to_owned(),
-        kind: SymbolKind::Function,
-        linkage: SymbolLinkage::Import,
-        section: None,
-        offset: 0,
-        size: 0,
     });
     Ok(symbols.len() - 1)
 }
