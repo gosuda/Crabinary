@@ -1,6 +1,8 @@
 use receipt::digest::Digest;
+use receipt::keys::Pin;
 
-use super::{Mode, Request, prepare};
+use super::{Lane, Mode, Outcome, OutcomeKind, Pair, Request, judge, prepare, reduce_groups};
+use crate::failure::Failure;
 use crate::fixture::{Scratch, case, population};
 
 const OUTCOME: &str =
@@ -11,6 +13,12 @@ fn fixture(scratch: &Scratch, directory: &str, capability: &str, seeds: u64) {
     let digest = scratch
         .write(&format!("{directory}outcome.json"), OUTCOME)
         .to_hex();
+    let reference_digest = scratch
+        .write(
+            &format!("{directory}reference.json"),
+            &OUTCOME.replace("ProductCode", "ReferenceCode"),
+        )
+        .to_hex();
     let ids: Vec<String> = (0..seeds)
         .map(|seed| format!("generated/{seed}.rs"))
         .collect();
@@ -19,9 +27,10 @@ fn fixture(scratch: &Scratch, directory: &str, capability: &str, seeds: u64) {
         .map(|id| case(scratch, directory, id, capability))
         .collect();
     let listed = format!(r#"{{"digest":"{digest}","path":"outcome.json"}}"#);
+    let reference = format!(r#"{{"digest":"{reference_digest}","path":"reference.json"}}"#);
     let outcomes: Vec<String> = ids
         .iter()
-        .map(|id| format!(r#""{id}":{{"candidate":{listed},"reference":{listed}}}"#))
+        .map(|id| format!(r#""{id}":{{"candidate":{listed},"reference":{reference}}}"#))
         .collect();
     let manifest = format!(
         r#"{{"cases":[{}],"outcomes":{{{}}}}}"#,
@@ -104,6 +113,30 @@ fn check_outcomes_are_refused_beside_the_shipped_table_from_any_root() {
 }
 
 #[test]
+fn a_manifest_aliased_at_the_shipped_location_is_refused() {
+    check_a_manifest_aliased_at_the_shipped_location_is_refused();
+}
+
+fn check_a_manifest_aliased_at_the_shipped_location_is_refused() {
+    let scratch = Scratch::new();
+    fixture(&scratch, "", "syntax.fixture", 1);
+    let shipped = scratch.path().join("crates/gate");
+    std::fs::create_dir_all(&shipped).unwrap();
+    std::os::unix::fs::symlink(scratch.path(), shipped.join("corpus")).unwrap();
+    let request = Request {
+        manifest: shipped.join("corpus/manifest.json"),
+        ..request(&scratch, "", "syntax.fixture")
+    };
+    let failure = prepare(&request).unwrap_err();
+    assert_eq!(failure.code, 2);
+    assert!(
+        failure.message.contains("fixture run"),
+        "{}",
+        failure.message
+    );
+}
+
+#[test]
 fn a_changed_outcome_file_is_refused() {
     check_a_changed_outcome_file_is_refused();
 }
@@ -123,4 +156,83 @@ fn check_a_changed_outcome_file_is_refused() {
         "{}",
         failure.message
     );
+}
+
+fn pair(id: &str, stdout: &str) -> Pair {
+    Pair {
+        id: id.to_string(),
+        candidate: Outcome {
+            exit_status: 0,
+            kind: OutcomeKind::Ok,
+            lane: Lane::ProductCode,
+            panic: None,
+            stdout: stdout.to_string(),
+        },
+        reference: Outcome {
+            exit_status: 0,
+            kind: OutcomeKind::Ok,
+            lane: Lane::ReferenceCode,
+            panic: None,
+            stdout: String::new(),
+        },
+    }
+}
+
+#[test]
+fn groups_after_a_failure_still_run_at_the_strongest_code() {
+    check_groups_after_a_failure_still_run_at_the_strongest_code();
+}
+
+fn check_groups_after_a_failure_still_run_at_the_strongest_code() {
+    let groups = [
+        Err(Failure::finding("initial discrepancy")),
+        Err(Failure::tool("missing object")),
+        Ok(vec![pair("generated/1.rs", "differing stdout")]),
+        Err(Failure::tool("later fault")),
+    ];
+    let failure = reduce_groups("generate.core", groups).unwrap_err();
+    assert_eq!(failure.code, 2);
+    assert!(failure.message.starts_with("generate.core: missing object"));
+    assert!(failure.message.contains("difference generated/1.rs stdout"));
+    let findings = [
+        Err(Failure::finding("first case")),
+        Err(Failure::finding("second case")),
+    ];
+    let failure = reduce_groups("generate.core", findings).unwrap_err();
+    assert_eq!(failure.code, 1);
+    assert!(failure.message.contains("first case"));
+    let pairs = reduce_groups(
+        "generate.core",
+        [
+            Ok(vec![pair("generated/2.rs", "")]),
+            Ok(vec![pair("generated/1.rs", "")]),
+        ],
+    )
+    .unwrap();
+    let ids: Vec<_> = pairs.iter().map(|pair| pair.id.as_str()).collect();
+    assert_eq!(ids, ["generated/1.rs", "generated/2.rs"]);
+}
+
+#[test]
+fn a_promoted_fixture_replaces_its_table_without_truncating_a_hard_link() {
+    check_a_promoted_fixture_replaces_its_table_without_truncating_a_hard_link();
+}
+
+fn check_a_promoted_fixture_replaces_its_table_without_truncating_a_hard_link() {
+    let scratch = Scratch::new();
+    let capability = "syntax.fixture";
+    fixture(&scratch, "", capability, 1);
+    let grants = scratch.path().join("grants.json");
+    scratch.write("grants.json", "sentinel grants\n");
+    let alias = scratch.path().join("grants.alias.json");
+    std::fs::hard_link(&grants, &alias).unwrap();
+    let request = Request {
+        mode: Mode::Promote,
+        ..request(&scratch, "", capability)
+    };
+    let prepared = prepare(&request).unwrap();
+    judge(&request, &prepared, || Ok(Pin::new(Digest::of(b"pin")))).unwrap();
+    assert_eq!(std::fs::read(&alias).unwrap(), b"sentinel grants\n");
+    let promoted = std::fs::read_to_string(&grants).unwrap();
+    assert!(promoted.contains(capability), "{promoted}");
 }

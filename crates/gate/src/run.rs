@@ -15,6 +15,7 @@ use crate::generate::execution;
 use crate::manifest::{Case, Kind, Listed, Manifest, Population, listed};
 use crate::{promote, reconcile};
 
+mod fixture;
 #[cfg(test)]
 mod tests;
 
@@ -90,9 +91,23 @@ pub(crate) struct Prepared {
     directory: PathBuf,
     /// Whether the manifest is the shipped corpus of the tree.
     shipped: bool,
+    /// A live i128 run also needs the cross-lane comparison before it can pass.
+    check_mixed_abi: bool,
 }
 
 impl Prepared {
+    fn check_matrix(&self) -> Result<(), Failure> {
+        if !self.check_mixed_abi {
+            return Ok(());
+        }
+        execution::mixed_abi(&execution::Tools::detect()?).map_err(|mut failure| {
+            let mut found = differences(&self.pairs);
+            found.push(failure.message);
+            failure.message = found.join("\n");
+            failure
+        })
+    }
+
     pub(crate) fn lines(&self, capability: &Capability) -> Vec<String> {
         let name = String::from(capability.clone());
         let slice = self
@@ -153,6 +168,36 @@ fn fixture_pairs(manifest: &Manifest, selected: &[&Case]) -> Result<Vec<Pair>, F
     selected.iter().map(load).collect()
 }
 
+/// Drain all capability sets. A tool error takes precedence over a difference.
+fn reduce_groups(
+    name: &str,
+    groups: impl IntoIterator<Item = Result<Vec<Pair>, Failure>>,
+) -> Result<Vec<Pair>, Failure> {
+    let mut pairs = Vec::new();
+    let mut retained: Option<Failure> = None;
+    for group in groups {
+        match group {
+            Ok(mut found) => pairs.append(&mut found),
+            Err(error)
+                if retained
+                    .as_ref()
+                    .is_none_or(|first| error.code > first.code) =>
+            {
+                retained = Some(error);
+            }
+            Err(_) => {}
+        }
+    }
+    pairs.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+    let Some(mut failure) = retained else {
+        return Ok(pairs);
+    };
+    let mut messages = vec![format!("{name}: {}", failure.message)];
+    messages.extend(differences(&pairs));
+    failure.message = messages.join("\n");
+    Err(failure)
+}
+
 /// The outcomes of the crate and generated cases of a shipped corpus, observed in both
 /// lanes of a forced run through the compiler role (S1 task 17). The permitted
 /// set of each case is the set of capabilities that it declares (D20).
@@ -164,6 +209,8 @@ fn live_pairs(
     if selected.is_empty() {
         return Ok(Vec::new());
     }
+    let name = String::from(request.capability.clone());
+    let tools = execution::Tools::detect()?;
     let mut groups: BTreeMap<Vec<Capability>, Vec<&Case>> = BTreeMap::new();
     for case in selected {
         let mut permitted = case.capabilities.clone();
@@ -171,21 +218,17 @@ fn live_pairs(
         permitted.dedup();
         groups.entry(permitted).or_default().push(*case);
     }
-    let tools = execution::Tools::detect()?;
-    let name = String::from(request.capability.clone());
-    let mut pairs = Vec::with_capacity(selected.len());
-    for (permitted, cases) in &groups {
-        let candidate = execution::Candidate {
-            tested: &request.capability,
-            permitted,
-            corpus,
-        };
-        let group = execution::pairs(&tools, cases, &candidate, request.results.as_deref())
-            .map_err(|failure| Failure::tool(format!("{name}: {}", failure.message)))?;
-        pairs.extend(group);
-    }
-    pairs.sort_unstable_by(|left, right| left.id.cmp(&right.id));
-    Ok(pairs)
+    reduce_groups(
+        &name,
+        groups.iter().map(|(permitted, cases)| {
+            let candidate = execution::Candidate {
+                tested: &request.capability,
+                permitted,
+                corpus,
+            };
+            execution::pairs(&tools, cases, &candidate, request.results.as_deref())
+        }),
+    )
 }
 
 fn outcomes(
@@ -202,37 +245,6 @@ fn outcomes(
     }
 }
 
-/// Whether `path` is in the shipped corpus or beside the shipped grant table.
-fn is_shipped(path: &Path) -> bool {
-    path.ancestors().any(|ancestor| {
-        ancestor.ends_with("crates/gate/corpus") || ancestor.ends_with("crates/crabinary")
-    })
-}
-
-fn resolved(path: &Path) -> Result<PathBuf, Failure> {
-    path.canonicalize()
-        .map_err(|error| Failure::at(path, error))
-}
-
-/// The `outcomes` mapping belongs to fixtures, never to the shipped corpus. The
-/// paths decide alone, so the working directory cannot lift the refusal.
-/// A link can put the manifest, its directory or the scratch table elsewhere, so each is resolved.
-fn refuse_shipped_mapping(request: &Request<'_>, manifest: &Manifest) -> Result<(), Failure> {
-    if manifest.outcomes.is_none() {
-        return Ok(());
-    }
-    let directory = Path::new(".").join(manifest.directory());
-    let table = directory.join(SCRATCH_TABLE);
-    let mut paths = vec![resolved(&request.manifest)?, resolved(&directory)?];
-    if table.is_symlink() {
-        paths.push(resolved(&table)?);
-    }
-    if paths.iter().any(|path| is_shipped(path)) {
-        return Err(Failure::tool("outcomes are refused outside a fixture run"));
-    }
-    Ok(())
-}
-
 fn population(request: &Request<'_>, manifest: &Manifest) -> Result<Population, Failure> {
     let name = String::from(request.capability.clone());
     let file = format!("population/{name}.json");
@@ -241,9 +253,16 @@ fn population(request: &Request<'_>, manifest: &Manifest) -> Result<Population, 
     Ok(population)
 }
 
+fn needs_mixed_abi(request: &Request<'_>, manifest: &Manifest, selected: &[&Case]) -> bool {
+    manifest.outcomes.is_none()
+        && !selected.is_empty()
+        && request.capability.owner() == Owner::Generate
+        && request.capability.name() == "abi-i128"
+}
+
 pub(crate) fn prepare(request: &Request<'_>) -> Result<Prepared, Failure> {
     let manifest = Manifest::load(&request.manifest)?;
-    refuse_shipped_mapping(request, &manifest)?;
+    let shipped = fixture::classify(request, &manifest)?;
     let population = population(request, &manifest)?;
     let qualifying: Vec<&Case> = population
         .cases
@@ -259,6 +278,7 @@ pub(crate) fn prepare(request: &Request<'_>) -> Result<Prepared, Failure> {
     };
     selected.sort_unstable_by(|left, right| left.id.cmp(&right.id));
     Ok(Prepared {
+        check_mixed_abi: needs_mixed_abi(request, &manifest, &selected),
         pairs: outcomes(request, &manifest, &selected)?,
         sliced_from: sliced.then_some(qualifying.len()),
         corpus: Corpus {
@@ -270,8 +290,7 @@ pub(crate) fn prepare(request: &Request<'_>) -> Result<Prepared, Failure> {
                 .collect(),
         },
         directory: manifest.directory().to_path_buf(),
-        shipped: request.root.join(SHIPPED).canonicalize().ok()
-            == Some(resolved(&request.manifest)?),
+        shipped,
     })
 }
 
@@ -304,9 +323,10 @@ pub(crate) fn judge(
     prepared: &Prepared,
     pin: impl FnOnce() -> Result<Pin, Failure>,
 ) -> Result<(), Failure> {
+    prepared.check_matrix()?;
     match (request.mode, prepared.shipped) {
         (Mode::NoPromote, _) => no_difference(prepared),
-        (Mode::Promote, false) => write_scratch_table(request, prepared, pin()?),
+        (Mode::Promote, false) => fixture::write_scratch_table(request, prepared, pin()?),
         (Mode::VerifyAuthority, false) => verify_authority(request, prepared, pin()?),
         (mode, true) => promote::shipped(request, prepared, pin()?, mode == Mode::VerifyAuthority),
     }
@@ -318,16 +338,6 @@ fn no_difference(prepared: &Prepared) -> Result<(), Failure> {
         return Ok(());
     }
     Err(Failure::finding(found.join("\n")))
-}
-
-fn write_scratch_table(
-    request: &Request<'_>,
-    prepared: &Prepared,
-    pin: Pin,
-) -> Result<(), Failure> {
-    let table = fixture_pass(request, prepared, pin)?.table()?;
-    let path = prepared.directory.join(SCRATCH_TABLE);
-    std::fs::write(&path, table).map_err(|error| Failure::at(&path, error))
 }
 
 fn verify_authority(request: &Request<'_>, prepared: &Prepared, pin: Pin) -> Result<(), Failure> {

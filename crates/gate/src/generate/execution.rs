@@ -22,6 +22,8 @@ use crate::run::{Lane, Outcome, OutcomeKind, Pair};
 use cache::Shared;
 
 mod cache;
+mod mixed;
+pub(crate) use mixed::mixed_abi;
 #[cfg(test)]
 mod tests;
 
@@ -112,9 +114,21 @@ struct Descriptor<'a> {
     lane: &'a str,
 }
 
+/// The wire name of a generation lane.
+fn lane_name(lane: Lane) -> &'static str {
+    match lane {
+        Lane::ProductCode => "ProductCode",
+        Lane::ReferenceCode => "ReferenceCode",
+    }
+}
+
 impl Candidate<'_> {
     /// The one canonical line of the candidate descriptor.
     fn line(&self) -> Result<Vec<u8>, Failure> {
+        self.line_for(Lane::ProductCode)
+    }
+
+    pub(crate) fn line_for(&self, lane: Lane) -> Result<Vec<u8>, Failure> {
         if !self.permitted.windows(2).all(|pair| pair[0] < pair[1]) {
             return Err(Failure::tool("candidate capabilities are not increasing"));
         }
@@ -122,7 +136,7 @@ impl Candidate<'_> {
             capabilities: self.permitted,
             capability: self.tested,
             front: "ReferenceFront",
-            lane: "ProductCode",
+            lane: lane_name(lane),
         })
         .map_err(|error| Failure::tool(error.to_string()))
     }
