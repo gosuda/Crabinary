@@ -66,6 +66,19 @@ fn wrong_pair_cas_destination() -> RawInstance {
     )
 }
 
+fn mismatched_cas_pair_first() -> RawInstance {
+    let mut raw = harness::exact_raw();
+    let Repr::ScalarPair(first, _) = &mut raw.body.layouts.0[harness::U64_PAIR.0 as usize].repr
+    else {
+        panic!("the cas destination layout is a scalar pair")
+    };
+    *first = Scalar::Int {
+        bits: 32,
+        signed: false,
+    };
+    raw
+}
+
 fn undersized_cas_destination() -> RawInstance {
     let mut raw = harness::exact_raw();
     raw.body.layouts.0[harness::U64_PAIR.0 as usize].size = 8;
@@ -205,6 +218,7 @@ pub(super) fn check_malformed_cas_shapes_are_typed_refusals() {
         mismatched_cas_replacement(),
         mismatched_cas_destination(),
         wrong_pair_cas_destination(),
+        mismatched_cas_pair_first(),
         undersized_cas_destination(),
         misplaced_cas_destination(),
         primitive_pair_cas_destination(),
