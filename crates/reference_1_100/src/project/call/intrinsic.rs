@@ -101,6 +101,7 @@ fn push_generic_arg<'tcx>(
                         | "atomic_or"
                         | "atomic_xor"
                         | "atomic_nand"
+                        | "atomic_umax"
                 );
             const_args.push(normalize_ordering(bits, ordering_argument)?);
         }
