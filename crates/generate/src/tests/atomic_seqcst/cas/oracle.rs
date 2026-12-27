@@ -311,6 +311,10 @@ pub(super) fn check_cas_object_matcher_counterexamples_are_rejected() {
             x86_counterexample("4889f0f0490fb117"),
         ),
         ("result-clobber", x86_result_clobber_counterexample()),
+        (
+            "zero-replacement",
+            x86_counterexample("4831d24889f0f0480fb117"),
+        ),
     ];
     let accepted_x86: Vec<_> = x86_cases
         .into_iter()
