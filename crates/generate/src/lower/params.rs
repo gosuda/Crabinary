@@ -44,7 +44,9 @@ fn define_param(
             memory::write_pair_place(lowerer, &target, (first, second), (first_ty, second_ty))
         }
         Passing::Cast(plan) => define_cast_param(lowerer, params, index, plan),
-        Passing::Indirect { .. } => define_indirect_param(lowerer, params, index),
+        Passing::Indirect { .. } | Passing::StackArgument { .. } => {
+            define_indirect_param(lowerer, params, index)
+        }
     }
 }
 
@@ -101,8 +103,10 @@ pub(super) fn indirect_memory_local(signature: &CallSignature, local_index: usiz
     if local_index == 0 {
         return matches!(signature.ret, Passing::Indirect { .. });
     }
-    signature
-        .args
-        .get(local_index - 1)
-        .is_some_and(|passing| matches!(passing, Passing::Indirect { .. }))
+    signature.args.get(local_index - 1).is_some_and(|passing| {
+        matches!(
+            passing,
+            Passing::Indirect { .. } | Passing::StackArgument { .. }
+        )
+    })
 }
