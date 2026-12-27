@@ -313,7 +313,7 @@ fn assert_x86_shape_rejected(bytes: &[u8]) {
 fn assert_aarch64_shape_rejected(bytes: &[u8]) {
     assert!(
         std::panic::catch_unwind(|| {
-            assert_aarch64_cas_loop(bytes, 0xc85f_fc00, 0xc818_fc00, 0xeb1a_037f, 64)
+            assert_aarch64_cas_loop(bytes, 0xc85f_fc00, 0xc818_fc00, 0xeb1a_037f, 64);
         })
         .is_err(),
         "the AArch64 object matcher accepted a broken compare-exchange shape"
