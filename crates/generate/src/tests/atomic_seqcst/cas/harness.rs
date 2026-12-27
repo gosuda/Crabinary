@@ -1,11 +1,11 @@
 use super::super::*;
 
-pub(super) const U8_PAIR: LayoutId = LayoutId(11);
-pub(super) const U16_PAIR: LayoutId = LayoutId(12);
-pub(super) const U32_PAIR: LayoutId = LayoutId(13);
-pub(super) const U64_PAIR: LayoutId = LayoutId(14);
-pub(super) const PTR_PAIR: LayoutId = LayoutId(15);
-pub(super) const PTR_PTR: LayoutId = LayoutId(16);
+pub(super) const U8_PAIR: LayoutId = LayoutId(12);
+pub(super) const U16_PAIR: LayoutId = LayoutId(13);
+pub(super) const U32_PAIR: LayoutId = LayoutId(14);
+pub(super) const U64_PAIR: LayoutId = LayoutId(15);
+pub(super) const PTR_PAIR: LayoutId = LayoutId(16);
+pub(super) const PTR_PTR: LayoutId = LayoutId(17);
 
 pub(super) fn pair_layout(width: u64, first: LayoutId) -> Layout {
     let bits = u16::try_from(width * 8).expect("the atomic width fits u16");

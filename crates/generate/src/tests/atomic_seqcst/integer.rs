@@ -14,13 +14,17 @@ fn integer_rmw_call(intrinsic: &str, result_layout: LayoutId, const_args: Vec<u1
     });
     Code {
         abi: AbiId(0),
-        locals: vec![result_layout, PTR, result_layout],
+        locals: vec![
+            result_layout,
+            atomic_address_layout(result_layout),
+            result_layout,
+        ],
         arg_count: 2,
         blocks: vec![call, block(TerminatorKind::Return)],
     }
 }
 
-fn integer_rmw_raw(
+pub(super) fn integer_rmw_raw(
     intrinsic: &str,
     triple: &str,
     result_layout: LayoutId,
@@ -32,7 +36,7 @@ fn integer_rmw_raw(
         linkage: Linkage::External,
         visibility: Visibility::Hidden,
         section: None,
-        layouts: layouts(),
+        layouts: pointee_corrected_layouts(result_layout),
         constants: Vec::new(),
         allocations: Vec::new(),
         symbols: Vec::<Symbol>::new(),
@@ -49,7 +53,10 @@ fn integer_rmw_raw(
         pin: Pin::new(Digest::of(intrinsic.as_bytes())),
         body,
         abis: AbiRecords(vec![abi(
-            vec![direct(PTR), direct(result_layout)],
+            vec![
+                direct(atomic_address_layout(result_layout)),
+                direct(result_layout),
+            ],
             direct(result_layout),
         )]),
     }
@@ -300,6 +307,9 @@ pub(super) fn check_non_exact_orderings_and_types_are_typed_refusals_with_layout
         );
     }
     for layout in [U128, PTR] {
+        if layout == PTR && matches!(intrinsic, "atomic_xadd" | "atomic_xsub") {
+            continue;
+        }
         assert_eq!(
             exact_integer_rmw(intrinsic, X86_64_LINUX, layout)
                 .expect_err("an unsupported SeqCst atomic RMW type is refused")

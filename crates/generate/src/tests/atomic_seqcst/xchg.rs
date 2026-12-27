@@ -14,20 +14,28 @@ fn xchg_call(result_layout: LayoutId, const_args: Vec<u128>) -> Code {
     });
     Code {
         abi: AbiId(0),
-        locals: vec![result_layout, PTR, result_layout],
+        locals: vec![
+            result_layout,
+            atomic_address_layout(result_layout),
+            result_layout,
+        ],
         arg_count: 2,
         blocks: vec![call, block(TerminatorKind::Return)],
     }
 }
 
-fn xchg_raw(triple: &str, result_layout: LayoutId, const_args: Vec<u128>) -> RawInstance {
+pub(super) fn xchg_raw(
+    triple: &str,
+    result_layout: LayoutId,
+    const_args: Vec<u128>,
+) -> RawInstance {
     let body = Body {
         kind: BodyKind::Function(xchg_call(result_layout, const_args)),
         symbol: "atomicxchg".to_owned(),
         linkage: Linkage::External,
         visibility: Visibility::Hidden,
         section: None,
-        layouts: layouts(),
+        layouts: pointee_corrected_layouts(result_layout),
         constants: Vec::new(),
         allocations: Vec::new(),
         symbols: Vec::<Symbol>::new(),
@@ -44,7 +52,10 @@ fn xchg_raw(triple: &str, result_layout: LayoutId, const_args: Vec<u128>) -> Raw
         pin: Pin::new(Digest::of(b"crab generate seqcst xchg test")),
         body,
         abis: AbiRecords(vec![abi(
-            vec![direct(PTR), direct(result_layout)],
+            vec![
+                direct(atomic_address_layout(result_layout)),
+                direct(result_layout),
+            ],
             direct(result_layout),
         )]),
     }

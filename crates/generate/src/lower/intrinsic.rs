@@ -9,7 +9,9 @@ use receipt::capability::{Capability, capability_for_generate_construct};
 use super::terminator::CallSite;
 
 mod cas;
+mod shape;
 use super::{Lowered, Lowerer, place, scalar_value_type, unsupported};
+use shape::{atomic_type, constant_address_compatible, pointer_rmw_type_layouts, scalar_width};
 
 fn atomic() -> Capability {
     capability_for_generate_construct("atomic")
@@ -72,7 +74,7 @@ pub(super) fn call(
             site.destination,
             site.target,
         ),
-        "atomic_cxchg" => cas::atomic_cxchg(
+        "atomic_cxchg" | "atomic_cxchgweak" => cas::atomic_cxchg(
             lowerer,
             type_args,
             const_args,
@@ -119,19 +121,35 @@ fn exact_seqcst_cas(const_args: &[u128]) -> bool {
     const_args == [ATOMIC_ORDERING_SEQ_CST, ATOMIC_ORDERING_SEQ_CST]
 }
 
-fn atomic_type(lowerer: &Lowerer<'_>, type_args: &[LayoutId]) -> Lowered<(Type, LayoutId)> {
-    let [layout_id] = type_args else {
-        return Err(atomic());
+fn atomic_address_compatible(
+    lowerer: &Lowerer<'_>,
+    operand: &Operand,
+    type_layout: LayoutId,
+    width: u64,
+    requires_mutable: bool,
+) -> Lowered<bool> {
+    let unprojected = match operand {
+        Operand::Copy(place) | Operand::Move(place) => place.projection.is_empty(),
+        Operand::Constant(_) => true,
     };
-    let layout = lowerer.layout_of(*layout_id)?;
-    let Repr::Scalar(scalar) = layout.repr else {
-        return Err(atomic());
-    };
-    match scalar {
-        Scalar::Int { bits: 8..=64, .. } => scalar_value_type(scalar).map(|ty| (ty, *layout_id)),
-        Scalar::Pointer => Ok((types::I64, *layout_id)),
-        Scalar::Int { .. } | Scalar::Float { .. } => Err(atomic()),
+    if !unprojected {
+        return Ok(false);
     }
+    let layout = lowerer.layout_of(lowerer.operand_layout(operand)?)?;
+    let pointer_width = u64::from(types::I64.bytes());
+    if !matches!(layout.repr, Repr::Scalar(Scalar::Pointer))
+        || layout.size != pointer_width
+        || layout.align != pointer_width
+    {
+        return Ok(false);
+    }
+    if !layout
+        .pointee
+        .is_some_and(|pointee| lowerer.body.layouts.compatible(pointee, type_layout))
+    {
+        return Ok(false);
+    }
+    constant_address_compatible(lowerer, operand, width, requires_mutable)
 }
 
 fn atomic_address_value(
@@ -140,16 +158,13 @@ fn atomic_address_value(
     const_args: &[u128],
     args: &[Operand],
     value_count: usize,
+    requires_mutable: bool,
 ) -> Lowered<(Type, LayoutId, cranelift_codegen::ir::Value)> {
     if !exact_seqcst_memory(const_args) || args.len() != value_count {
         return Err(atomic());
     }
-    let (ty, type_layout) = atomic_type(lowerer, type_args)?;
-    let address_layout = lowerer.operand_layout(&args[0])?;
-    if !matches!(
-        lowerer.layout_of(address_layout)?.repr,
-        Repr::Scalar(Scalar::Pointer)
-    ) {
+    let (ty, type_layout, width) = atomic_type(lowerer, type_args)?;
+    if !atomic_address_compatible(lowerer, &args[0], type_layout, width, requires_mutable)? {
         return Err(atomic());
     }
     let address = lowerer.typed_operand(&args[0], types::I64)?;
@@ -165,7 +180,8 @@ fn atomic_load(
     target: Option<BlockId>,
 ) -> Lowered<()> {
     let target = target.ok_or_else(atomic)?;
-    let (ty, type_layout, address) = atomic_address_value(lowerer, type_args, const_args, args, 1)?;
+    let (ty, type_layout, address) =
+        atomic_address_value(lowerer, type_args, const_args, args, 1, false)?;
     if !lowerer
         .body
         .layouts
@@ -204,19 +220,11 @@ fn exact_binary_rmw_shape(const_args: &[u128], args: &[Operand]) -> bool {
     exact_seqcst_rmw(const_args) && args.len() == 2
 }
 
-fn scalar_pointer_operand(lowerer: &Lowerer<'_>, operand: &Operand) -> Lowered<bool> {
-    let layout = lowerer.operand_layout(operand)?;
-    Ok(matches!(
-        lowerer.layout_of(layout)?.repr,
-        Repr::Scalar(Scalar::Pointer)
-    ))
-}
-
 fn integer_rmw_type_layouts(
     lowerer: &Lowerer<'_>,
     type_args: &[LayoutId],
     operation: AtomicRmwOp,
-) -> Lowered<(Type, LayoutId, LayoutId)> {
+) -> Lowered<(Type, LayoutId, LayoutId, u64)> {
     let [result_layout, amount_layout] = type_args else {
         return Err(atomic());
     };
@@ -225,7 +233,7 @@ fn integer_rmw_type_layouts(
         .layouts
         .compatible(*result_layout, *amount_layout)
     {
-        return Err(atomic());
+        return pointer_rmw_type_layouts(lowerer, *result_layout, *amount_layout, operation);
     }
     let layout = lowerer.layout_of(*result_layout)?;
     let Repr::Scalar(
@@ -237,22 +245,29 @@ fn integer_rmw_type_layouts(
     else {
         return Err(atomic());
     };
+    let Some(width) = scalar_width(scalar) else {
+        return Err(atomic());
+    };
+    if layout.size != width || layout.align != width {
+        return Err(atomic());
+    }
     if matches!(operation, AtomicRmwOp::Umin | AtomicRmwOp::Umax) && signed {
         return Err(atomic());
     }
     if matches!(operation, AtomicRmwOp::Smin | AtomicRmwOp::Smax) && !signed {
         return Err(atomic());
     }
-    scalar_value_type(scalar).map(|ty| (ty, *result_layout, *amount_layout))
+    scalar_value_type(scalar).map(|ty| (ty, *result_layout, *amount_layout, width))
 }
 
 fn xchg_shapes_compatible(
     lowerer: &Lowerer<'_>,
     type_layout: LayoutId,
+    width: u64,
     args: &[Operand],
     destination: &Place,
 ) -> Lowered<bool> {
-    if !scalar_pointer_operand(lowerer, &args[0])? {
+    if !atomic_address_compatible(lowerer, &args[0], type_layout, width, true)? {
         return Ok(false);
     }
     let value = lowerer.operand_layout(&args[1])?;
@@ -273,8 +288,8 @@ fn atomic_xchg(
     if !exact_binary_rmw_shape(const_args, args) {
         return Err(atomic());
     }
-    let (ty, type_layout) = atomic_type(lowerer, type_args)?;
-    if !xchg_shapes_compatible(lowerer, type_layout, args, destination)? {
+    let (ty, type_layout, width) = atomic_type(lowerer, type_args)?;
+    if !xchg_shapes_compatible(lowerer, type_layout, width, args, destination)? {
         return Err(atomic());
     }
     let address = lowerer.typed_operand(&args[0], types::I64)?;
@@ -294,10 +309,11 @@ fn integer_rmw_shapes_compatible(
     lowerer: &Lowerer<'_>,
     type_layout: LayoutId,
     amount_layout: LayoutId,
+    width: u64,
     args: &[Operand],
     destination: &Place,
 ) -> Lowered<bool> {
-    if !scalar_pointer_operand(lowerer, &args[0])? {
+    if !atomic_address_compatible(lowerer, &args[0], type_layout, width, true)? {
         return Ok(false);
     }
     let value = lowerer.operand_layout(&args[1])?;
@@ -319,8 +335,16 @@ fn atomic_integer_rmw(
     if !exact_binary_rmw_shape(const_args, args) {
         return Err(atomic());
     }
-    let (ty, type_layout, amount_layout) = integer_rmw_type_layouts(lowerer, type_args, operation)?;
-    if !integer_rmw_shapes_compatible(lowerer, type_layout, amount_layout, args, destination)? {
+    let (ty, type_layout, amount_layout, width) =
+        integer_rmw_type_layouts(lowerer, type_args, operation)?;
+    if !integer_rmw_shapes_compatible(
+        lowerer,
+        type_layout,
+        amount_layout,
+        width,
+        args,
+        destination,
+    )? {
         return Err(atomic());
     }
     let address = lowerer.typed_operand(&args[0], types::I64)?;
@@ -341,7 +365,8 @@ fn atomic_store(
     target: Option<BlockId>,
 ) -> Lowered<()> {
     let target = target.ok_or_else(atomic)?;
-    let (ty, type_layout, address) = atomic_address_value(lowerer, type_args, const_args, args, 2)?;
+    let (ty, type_layout, address) =
+        atomic_address_value(lowerer, type_args, const_args, args, 2, true)?;
     if !lowerer
         .body
         .layouts
