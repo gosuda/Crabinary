@@ -77,6 +77,15 @@ pub(super) fn call(
             site.target,
             AtomicRmwOp::Sub,
         ),
+        "atomic_and" => atomic_integer_rmw(
+            lowerer,
+            type_args,
+            const_args,
+            site.args,
+            site.destination,
+            site.target,
+            AtomicRmwOp::And,
+        ),
         _ => Err(atomic()),
     }
 }
