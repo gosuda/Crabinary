@@ -192,7 +192,7 @@ fn check_constant_allocation_accepts(cases: Vec<RawInstance>, label: &str) {
 }
 
 pub(super) fn check_atomic_constant_allocations_are_checked() {
-    for valid in [(8, 8, true, 0), (16, 16, true, 8)] {
+    for valid in [(8, 8, true, 0), (16, 16, true, 8), (8, 4096, true, 0)] {
         let (len, align, mutable, addend) = valid;
         check_constant_allocation_accepts(
             constant_address_cases(len, align, mutable, addend),
@@ -207,6 +207,7 @@ pub(super) fn check_atomic_constant_allocations_are_checked() {
     for (len, align, mutable, addend) in [
         (1, 8, true, 0),
         (16, 8, true, 1),
+        (8, 0, true, 0),
         (8, 4, true, 0),
         (8, 24, true, 0),
         (8, 8192, true, 0),
