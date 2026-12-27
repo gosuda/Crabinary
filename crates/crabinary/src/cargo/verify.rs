@@ -191,7 +191,7 @@ fn resolve_output_unit_key(
 ) -> Result<(UnitKey, Digest, Option<VerifiedArtifactFile>), String> {
     let mut file = platform::fs::open_library(file_path).map_err(|_| display_name.to_owned())?;
     let meta = file.metadata().map_err(|_| display_name.to_owned())?;
-    platform::fs::ensure_trusted_artifact(&meta).map_err(|_| display_name.to_owned())?;
+    platform::fs::ensure_trusted_artifact(file_path, &meta).map_err(|_| display_name.to_owned())?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
         .map_err(|_| display_name.to_owned())?;

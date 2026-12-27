@@ -1,4 +1,4 @@
-//! Compiler role CLI flags, `-vV` policy output and glibc TLS re-execution helpers.
+//! Compiler role `-vV` policy output, query passthrough, and glibc TLS re-execution helpers.
 
 use std::ffi::{OsStr, OsString};
 use std::io::Write as _;
@@ -33,7 +33,7 @@ pub(super) fn reexec(args: &[OsString]) -> u8 {
 }
 
 pub(super) fn query_status(args: &[OsString]) -> Option<u8> {
-    if !super::unit_args::is_query_invocation(args) {
+    if !crate::compiler_1_101::is_query_invocation(args) {
         return None;
     }
     let output = std::process::Command::new(pin_rustc()?)
@@ -46,24 +46,6 @@ pub(super) fn query_status(args: &[OsString]) -> Option<u8> {
             .and_then(|code| u8::try_from(code).ok())
             .unwrap_or(101),
     )
-}
-
-pub(super) fn target_of(args: &[OsString]) -> String {
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        let Some(text) = arg.to_str() else {
-            continue;
-        };
-        if text == "--target"
-            && let Some(next) = iter.next().and_then(|val| val.to_str())
-        {
-            return next.to_owned();
-        }
-        if let Some(value) = text.strip_prefix("--target=") {
-            return value.to_owned();
-        }
-    }
-    platform::host::HOST_TRIPLE.to_owned()
 }
 
 pub(super) fn invocation_args(args: &[OsString]) -> Vec<OsString> {

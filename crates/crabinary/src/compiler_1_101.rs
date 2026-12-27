@@ -1,24 +1,35 @@
-//! Adapter for pinned Rust 1.101.0 CLI queries, `rustdoc` flags, stderr JSON messages, and output discovery (D3, D51, D53).
+//! Adapter for pinned Rust 1.101.0 CLI queries, `rustdoc` flags, unit argument decoding, stderr JSON messages, and output discovery (D3, D51, D53).
 
 mod cli;
+mod unit_args;
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use receipt::capability::{LtoRequested, lto_requested};
 use serde::Deserialize;
 
 pub(crate) use cli::{is_query_invocation, is_rustdoc_invocation, rewrite_rustdoc_args};
+pub(crate) use unit_args::{
+    preclassified_emit_kind, step_codegen_arg, target_triple, unit_debuginfo,
+};
 
-use crate::role::unit_args;
-
-/// Version-independent output and source-input facts decoded for one compiled unit.
+/// Version-independent unit facts decoded from compiler arguments, stderr messages, and dep-info outputs.
 pub(crate) struct CompilerUnitFacts {
     /// Resolved existing output files produced by the unit.
     pub(crate) output_paths: Vec<PathBuf>,
     /// Resolved non-secret source input files referenced by the unit.
     pub(crate) source_paths: Vec<PathBuf>,
+    /// Requested LTO mode when the finalized `--emit` set requires code generation (D22).
+    pub(crate) requested_lto: Option<LtoRequested>,
+    /// Whether effective debuginfo asks for more than line tables (D19).
+    pub(crate) asks_more_than_line_tables: bool,
+    /// Configured linker name (`-C linker=...` or `-fuse-ld=...`), or `"default"` (D26).
+    pub(crate) selected_linker: String,
+    /// Crate name from `--crate-name`, if present.
+    pub(crate) crate_name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -28,7 +39,7 @@ struct WireCompilerArtifactLine {
     artifact: Option<String>,
 }
 
-/// Decodes compiler stderr messages and discovers compiler-generated output and dep-info source paths.
+/// Decodes compiler CLI flags, stderr messages, and compiler-generated output and dep-info source paths.
 #[must_use]
 pub(crate) fn collect_unit_facts(
     args: &[OsString],
@@ -38,10 +49,26 @@ pub(crate) fn collect_unit_facts(
 ) -> CompilerUnitFacts {
     let output_paths = discover_unit_outputs(args, cwd, expected_outputs, captured_stderr);
     let source_paths = discover_source_paths(args, cwd, &output_paths);
+    let effective_debuginfo = unit_args::unit_debuginfo(args);
     CompilerUnitFacts {
         output_paths,
         source_paths,
+        requested_lto: compute_requested_lto(args),
+        asks_more_than_line_tables: unit_args::asks_more_than_line_tables(&effective_debuginfo),
+        selected_linker: unit_args::selected_linker(args),
+        crate_name: unit_args::crate_name(args),
     }
+}
+
+fn compute_requested_lto(args: &[OsString]) -> Option<LtoRequested> {
+    if !unit_args::needs_codegen(args) {
+        return None;
+    }
+    let string_args: Vec<String> = args
+        .iter()
+        .map(|arg| arg.to_string_lossy().into_owned())
+        .collect();
+    Some(lto_requested(&string_args))
 }
 
 fn discover_unit_outputs(

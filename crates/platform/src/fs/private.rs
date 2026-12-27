@@ -1,10 +1,14 @@
 //! Owner-private filesystem operations.
 
+mod artifact;
+
+use std::fs::File;
 #[cfg(unix)]
 use std::fs::OpenOptions;
-use std::fs::{File, Metadata};
 use std::io;
 use std::path::Path;
+
+pub use artifact::ensure_trusted_artifact;
 
 /// Creates `path` recursively as a private directory of its current effective user.
 ///
@@ -50,65 +54,6 @@ pub fn ensure_owned_private_directory(path: &Path) -> io::Result<()> {
 pub fn ensure_owned_private_directory(path: &Path) -> io::Result<()> {
     let _ = path;
     Err(unsupported())
-}
-
-/// Verifies that an opened build artifact is owned by the effective user and not world-writable.
-///
-/// # Errors
-///
-/// Returns `PermissionDenied` when another user owns the artifact or all host users can modify it,
-/// or `Unsupported` if Linux effective user identity cannot be established.
-#[cfg(target_os = "linux")]
-pub fn ensure_trusted_artifact(metadata: &Metadata) -> io::Result<()> {
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
-
-    let effective = effective_uid().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::Unsupported,
-            "effective user identity is unavailable",
-        )
-    })?;
-    if metadata.uid() != effective {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "artifact owner differs from the effective user",
-        ));
-    }
-    reject_world_writable(metadata.permissions().mode())
-}
-
-/// Verifies that an opened build artifact is not world-writable.
-///
-/// # Errors
-///
-/// Returns `PermissionDenied` when all host users can modify the artifact.
-#[cfg(all(unix, not(target_os = "linux")))]
-pub fn ensure_trusted_artifact(metadata: &Metadata) -> io::Result<()> {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    reject_world_writable(metadata.permissions().mode())
-}
-
-/// Verifies that an opened build artifact passes host permission checks.
-///
-/// # Errors
-///
-/// Always succeeds on non-Unix hosts where [`super::open_library`] locks write sharing.
-#[cfg(not(unix))]
-pub fn ensure_trusted_artifact(metadata: &Metadata) -> io::Result<()> {
-    let _ = metadata;
-    Ok(())
-}
-
-#[cfg(unix)]
-fn reject_world_writable(mode: u32) -> io::Result<()> {
-    if mode & 0o002 != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "artifact is writable by all host users",
-        ));
-    }
-    Ok(())
 }
 
 /// Opens `path` for reading and writing, creating it as a private file when absent.
@@ -201,21 +146,36 @@ pub fn sync_directory(path: &Path) -> io::Result<()> {
 pub(super) fn effective_uid() -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
 
+    parse_proc_status_id("Uid:").or_else(|| {
+        std::fs::metadata("/proc/self")
+            .ok()
+            .map(|metadata| metadata.uid())
+    })
+}
+
+#[cfg(target_os = "linux")]
+pub(super) fn effective_gid() -> Option<u32> {
+    use std::os::unix::fs::MetadataExt;
+
+    parse_proc_status_id("Gid:").or_else(|| {
+        std::fs::metadata("/proc/self")
+            .ok()
+            .map(|metadata| metadata.gid())
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_status_id(prefix: &str) -> Option<u32> {
     std::fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|status| {
             status.lines().find_map(|line| {
-                line.strip_prefix("Uid:")?
+                line.strip_prefix(prefix)?
                     .split_whitespace()
                     .nth(1)?
                     .parse()
                     .ok()
             })
-        })
-        .or_else(|| {
-            std::fs::metadata("/proc/self")
-                .ok()
-                .map(|metadata| metadata.uid())
         })
 }
 

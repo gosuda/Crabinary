@@ -1,8 +1,12 @@
 use std::ffi::OsString;
 use std::fs;
+#[cfg(unix)]
+use std::path::PathBuf;
 
 use super::Fixture;
-use crate::cargo_1_101::{ResolvedRunner, configured_runner_for_target, configured_rustdoc};
+use crate::cargo_1_101::{
+    ResolvedRunner, configured_runner_for_target, configured_rustdoc, configured_target_dir,
+};
 
 fn args(words: &[&str]) -> Vec<OsString> {
     words.iter().map(OsString::from).collect()
@@ -120,4 +124,55 @@ fn check_cli_config_file_relative_runner_and_rustdoc() {
     .unwrap()
     .unwrap();
     assert_eq!(rustdoc, shared.join("tools/doc_wrap").into_os_string());
+}
+
+#[cfg(unix)]
+fn write_symlinked_cfg_fixture(fixture: &Fixture) -> PathBuf {
+    let ext = fixture.root.join("external_cfg");
+    fs::create_dir_all(ext.join("nested")).unwrap();
+    fs::create_dir_all(ext.join(".cargo")).unwrap();
+    std::os::unix::fs::symlink(ext.join("nested"), fixture.project.join("cfg_link")).unwrap();
+    let cfg_file = ext.join(".cargo/custom.toml");
+    fs::write(
+        &cfg_file,
+        "[build]\ntarget = \"x86_64-unknown-linux-gnu\"\ntarget-dir = \"custom_out\"\nrustflags = [\"--cfg\", \"crab_cfg_runner_gate\"]\n[target.'cfg(crab_cfg_runner_gate)']\nrunner = \"./tools/gated_runner\"\n",
+    )
+    .unwrap();
+    cfg_file
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_parent_cli_config_path_and_effective_rustflags_resolve_runners() {
+    check_symlinked_parent_cli_config_and_rustflags();
+}
+
+#[cfg(unix)]
+fn check_symlinked_parent_cli_config_and_rustflags() {
+    let fixture = Fixture::new();
+    let cfg_file = write_symlinked_cfg_fixture(&fixture);
+    let rel = "cfg_link/../.cargo/custom.toml";
+    assert_eq!(
+        fixture.targets(&["run", "--config", rel], None).unwrap(),
+        vec![String::from("x86_64-unknown-linux-gnu")],
+    );
+    let canonical = cfg_file.to_string_lossy().into_owned();
+    assert!(
+        fixture
+            .targets(&["run", "--config", rel, "--config", &canonical], None)
+            .is_err()
+    );
+    let base = fixture.project.join("cfg_link/..");
+    let expected = base.join("./tools/gated_runner").to_string_lossy().into();
+    assert_eq!(
+        runner_for_linux(&fixture, &["run", "--config", rel]),
+        ResolvedRunner::Selected {
+            words: vec![expected],
+            exact_string_toml: false,
+        },
+    );
+    assert_eq!(
+        configured_target_dir(&args(&["run", "--config", rel]), &fixture.project),
+        Some(base.join("custom_out")),
+    );
 }

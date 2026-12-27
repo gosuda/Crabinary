@@ -12,6 +12,7 @@ mod includes;
 mod paths;
 mod runner;
 mod rustdoc;
+mod rustflags;
 mod target_dir;
 mod toml;
 
@@ -38,6 +39,11 @@ pub(crate) struct Include {
 
 fn invalid(message: impl Into<String>) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, message.into())
+}
+
+pub(super) fn file_cycle_key(path: &Path) -> PathBuf {
+    path.canonicalize()
+        .unwrap_or_else(|_| paths::normalize(path))
 }
 
 fn config_file(directory: &Path) -> Option<PathBuf> {
@@ -163,8 +169,7 @@ fn append_file(
     entries: &mut Vec<TargetEntry>,
     seen: &mut HashSet<PathBuf>,
 ) -> io::Result<()> {
-    let identity = path.to_path_buf();
-    if !seen.insert(identity) {
+    if !seen.insert(file_cycle_key(path)) {
         return Err(invalid(format!(
             "cargo config include cycle at {}",
             path.display()
@@ -218,7 +223,7 @@ fn append_cli_config(
     if argument.is_empty() {
         return Err(invalid("cargo --config argument is empty"));
     }
-    let path = paths::normalize(&cwd.join(argument));
+    let path = cwd.join(argument);
     if path.exists() {
         return append_file(&path, true, entries, seen);
     }

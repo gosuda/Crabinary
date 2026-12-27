@@ -10,12 +10,17 @@ pub(super) struct TargetCfgFacts {
 }
 
 impl TargetCfgFacts {
-    pub(super) fn query(triple: &str) -> Self {
+    pub(super) fn query(triple: &str, extra_flags: &[String]) -> Self {
         let mut facts = Self {
             flags: HashSet::new(),
             pairs: HashSet::new(),
         };
-        if let Some(stdout) = query_rustc_cfg(triple) {
+        let queried = query_rustc_cfg(triple, extra_flags).or_else(|| {
+            (!extra_flags.is_empty())
+                .then(|| query_rustc_cfg(triple, &[]))
+                .flatten()
+        });
+        if let Some(stdout) = queried {
             ingest_cfg_output(&mut facts, &stdout);
             return facts;
         }
@@ -89,9 +94,10 @@ fn ingest_cfg_line(facts: &mut TargetCfgFacts, line: &str) {
     }
 }
 
-fn query_rustc_cfg(triple: &str) -> Option<String> {
+fn query_rustc_cfg(triple: &str, extra_flags: &[String]) -> Option<String> {
     let mut cmd = Command::new(pinned_rustc_executable());
     cmd.args(["--print=cfg", "--target", triple])
+        .args(extra_flags)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());

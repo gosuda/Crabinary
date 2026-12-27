@@ -9,7 +9,7 @@ use receipt::receipt::UnitProfile;
 pub(crate) fn extract_unit_profile(profile_name: String, args: &[OsString]) -> UnitProfile {
     let prefix = profile_args_prefix(args);
     UnitProfile {
-        debuginfo: crate::role::unit_args::unit_debuginfo(prefix),
+        debuginfo: crate::compiler_1_101::unit_debuginfo(prefix),
         name: profile_name,
         opt_level: prefix_opt_level(prefix),
         test: prefix_test_mode(prefix),
@@ -54,7 +54,7 @@ fn prefix_opt_level(prefix: &[OsString]) -> String {
         };
         if text == "-O" {
             level = String::from("2");
-        } else if let Some(opt) = crate::role::unit_args::step_codegen_arg(text, &mut iter)
+        } else if let Some(opt) = crate::compiler_1_101::step_codegen_arg(text, &mut iter)
             && let Some(val) = opt.strip_prefix("opt-level=")
         {
             val.clone_into(&mut level);

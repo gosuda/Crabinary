@@ -6,7 +6,6 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
-use receipt::capability::lto::lto_requested;
 use receipt::capability::{Capability, Uses, generate_named_capability};
 use receipt::keys::Pin;
 use receipt::lane::{FrontLane, GenerationLane, LaneReason};
@@ -15,9 +14,8 @@ use receipt::snapshot::{Saved, Snapshot};
 
 use super::env::request_policy;
 use super::state::RoleState;
-use super::unit_args;
 use crate::cargo_1_101;
-use crate::compiler_1_101::CompilerUnitFacts;
+use crate::compiler_1_101::{self, CompilerUnitFacts};
 use crate::receipt_io::{OutputIndexEntry, index_entry_name, write_canonical_json};
 use discover::{IndexedOutput, hash_and_stat_outputs, snapshot_source_inputs};
 
@@ -49,7 +47,7 @@ pub struct UnitAttempt<'a> {
     pub origin: &'a ReferenceOrigin,
     /// Final role callback state.
     pub state: &'a RoleState,
-    /// Normalized output, input, and linked standard-library facts from the compiler adapter.
+    /// Normalized compiler output, input, LTO, debuginfo, and linker facts from the compiler adapter.
     pub facts: &'a CompilerUnitFacts,
     /// Wall-clock compile duration in microseconds.
     pub elapsed_us: u64,
@@ -62,7 +60,7 @@ pub fn should_persist(args: &[OsString]) -> bool {
         return false;
     }
     let has_receipts_dir = std::env::var_os("CRABINARY_RECEIPTS").is_some_and(|v| !v.is_empty());
-    has_receipts_dir && !unit_args::is_query_invocation(args)
+    has_receipts_dir && !compiler_1_101::is_query_invocation(args)
 }
 
 /// Persists the unit receipt and output index entries under `CRABINARY_RECEIPTS`.
@@ -99,7 +97,13 @@ fn build_unit_receipt(
     };
     let generation = resolve_generation_lane(attempt.eff_lane, attempt.origin)?;
     let linked_stdlib = attempt.state.standard_library().map(<[String]>::to_vec);
-    let meta = build_unit_metadata(attempt.args, &generation, indexed, linked_stdlib);
+    let meta = build_unit_metadata(
+        attempt.args,
+        attempt.facts,
+        &generation,
+        indexed,
+        linked_stdlib,
+    );
     let grants = Uses::new(attempt.state.sorted_used_grants());
     let mut store_hits = attempt.state.store_hits().to_vec();
     store_hits.sort();
@@ -121,36 +125,23 @@ fn build_unit_receipt(
     )
 }
 
-fn compute_lto_pair(
-    args: &[OsString],
-    generation: &GenerationLane,
-) -> (Option<String>, Option<String>) {
-    if !unit_args::needs_codegen(args) {
-        return (None, None);
-    }
-    let string_args: Vec<String> = args
-        .iter()
-        .map(|arg| arg.to_string_lossy().into_owned())
-        .collect();
-    let req = lto_requested(&string_args);
-    let perf = req.performed(generation);
-    (
-        Some(req.as_str().to_owned()),
-        Some(perf.as_str().to_owned()),
-    )
-}
-
 fn build_unit_metadata(
     args: &[OsString],
+    facts: &CompilerUnitFacts,
     generation: &GenerationLane,
     indexed: &[IndexedOutput],
     standard_library: Option<Vec<String>>,
 ) -> UnitMetadata {
-    let (lto_req, lto_perf) = compute_lto_pair(args, generation);
-    let effective_debuginfo = unit_args::unit_debuginfo(args);
+    let (lto_req, lto_perf) = match facts.requested_lto {
+        Some(req) => (
+            Some(req.as_str().to_owned()),
+            Some(req.performed(generation).as_str().to_owned()),
+        ),
+        None => (None, None),
+    };
     let debug = (matches!(generation, GenerationLane::ProductCode)
-        && unit_args::asks_more_than_line_tables(&effective_debuginfo))
-    .then(|| String::from("lines"));
+        && facts.asks_more_than_line_tables)
+        .then(|| String::from("lines"));
     let profile_name = std::env::var("CRABINARY_PROFILE").unwrap_or_default();
     let profile = Some(cargo_1_101::extract_unit_profile(profile_name, args));
     let outputs = indexed
@@ -162,7 +153,7 @@ fn build_unit_metadata(
         .collect();
     UnitMetadata {
         debug,
-        linker: Some(unit_args::selected_linker(args)),
+        linker: Some(facts.selected_linker.clone()),
         lto: lto_perf,
         lto_requested: lto_req,
         manifest_dir: env_nonempty("CARGO_MANIFEST_DIR"),
@@ -171,7 +162,7 @@ fn build_unit_metadata(
         policy: request_policy(),
         profile,
         standard_library,
-        target: unit_args::crate_name(args),
+        target: facts.crate_name.clone(),
     }
 }
 

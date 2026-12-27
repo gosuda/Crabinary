@@ -5,7 +5,6 @@ mod adapter_io;
 mod env;
 mod report;
 mod state;
-pub(crate) mod unit_args;
 mod unit_receipt;
 mod wire_json;
 
@@ -15,7 +14,7 @@ use std::ffi::{OsStr, OsString, c_int};
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use env::{invocation_args, needs_reexec, query_status, reexec, target_of, version_status};
+use env::{invocation_args, needs_reexec, query_status, reexec, version_status};
 use loader::Adapter;
 use receipt::candidate::{CandidateView, decode_candidate};
 use receipt::capability::{Capability, generate_named_capability};
@@ -184,7 +183,7 @@ fn select_unforced_lane(
     if authority_failed_closed {
         return (1, ReferenceOrigin::AuthorityUnavailable);
     }
-    if let Some(kind) = unit_args::preclassified_emit_kind(args) {
+    if let Some(kind) = crate::compiler_1_101::preclassified_emit_kind(args) {
         return (1, ReferenceOrigin::Preclassified(kind));
     }
     if let Some(root) = store_root {
@@ -227,6 +226,29 @@ pub fn run(args: &[OsString]) -> u8 {
     execute_role(args, pin, unit_key, report_fd, launch, &adapter)
 }
 
+fn resolve_authority_and_lane(
+    args: &[OsString],
+    pin: Pin,
+    unit_key: UnitKey,
+    launch: Launch,
+    store_root: Option<&Path>,
+) -> (AuthorityView, u8, ReferenceOrigin) {
+    let (initial_lane, forced, candidate_views) = launch;
+    let (authority, failed_closed) = if let Some(views) = candidate_views {
+        (AuthorityView::Candidate(views), false)
+    } else {
+        let target = crate::compiler_1_101::target_triple(args);
+        let (grants, closed) = crate::live_grants_lookup_for_target(pin, &target);
+        (AuthorityView::Grants(grants), closed)
+    };
+    if forced {
+        return (authority, initial_lane, ReferenceOrigin::None);
+    }
+    let (lane, origin) =
+        select_unforced_lane(initial_lane, args, unit_key, store_root, failed_closed);
+    (authority, lane, origin)
+}
+
 fn execute_role(
     args: &[OsString],
     pin: Pin,
@@ -236,28 +258,13 @@ fn execute_role(
     adapter: &Adapter,
 ) -> u8 {
     let started = Instant::now();
-    let (initial_lane, forced, candidate_views) = launch;
+    let forced = launch.1;
     let no_store = std::env::var_os("CRABINARY_ADAPTER_COPY").is_some();
     let store_root = (!forced && !no_store)
         .then(platform::fs::store_directory)
         .flatten();
-    let (authority, failed_closed) = if let Some(views) = candidate_views {
-        (AuthorityView::Candidate(views), false)
-    } else {
-        let (grants, closed) = crate::live_grants_lookup_for_target(pin, &target_of(args));
-        (AuthorityView::Grants(grants), closed)
-    };
-    let (lane, origin) = if forced {
-        (initial_lane, ReferenceOrigin::None)
-    } else {
-        select_unforced_lane(
-            initial_lane,
-            args,
-            unit_key,
-            store_root.as_deref(),
-            failed_closed,
-        )
-    };
+    let (authority, lane, origin) =
+        resolve_authority_and_lane(args, pin, unit_key, launch, store_root.as_deref());
     let mut state = RoleState::new(pin, unit_key, authority, store_root.clone());
     let (exit_code, captured_stderr) =
         adapter.invoke_role(&invocation_args(args), lane, &mut state, report_fd);
@@ -284,8 +291,9 @@ mod tests {
 
     use super::{
         INVALID_FORCE_LANE, LaunchPlan, UNFORCED_CANDIDATE_FD, classify_launch,
-        forced_reference_lane, unit_args,
+        forced_reference_lane,
     };
+    use crate::compiler_1_101::preclassified_emit_kind;
 
     #[test]
     fn unforced_launches_select_product_or_restart_reference_lane() {
@@ -357,18 +365,13 @@ mod tests {
     }
 
     fn check_reference_only_emit_kinds_are_preclassified() {
-        assert!(
-            unit_args::preclassified_emit_kind(&[OsString::from("--emit=link,dep-info")]).is_none()
-        );
+        assert!(preclassified_emit_kind(&[OsString::from("--emit=link,dep-info")]).is_none());
         assert_eq!(
-            unit_args::preclassified_emit_kind(&[OsString::from("--emit=llvm-ir")]),
+            preclassified_emit_kind(&[OsString::from("--emit=llvm-ir")]),
             Some("llvm-ir")
         );
         assert_eq!(
-            unit_args::preclassified_emit_kind(&[
-                OsString::from("--emit"),
-                OsString::from("metadata,obj")
-            ]),
+            preclassified_emit_kind(&[OsString::from("--emit"), OsString::from("metadata,obj")]),
             Some("obj")
         );
     }

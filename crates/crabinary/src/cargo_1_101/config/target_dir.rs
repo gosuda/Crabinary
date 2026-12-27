@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use super::rustdoc::config_definition_root;
 use super::toml::{self, Value};
 use super::{
-    cli_config_arguments, configuration_files, include_paths, parse_document, paths, single_value,
+    cli_config_arguments, configuration_files, file_cycle_key, include_paths, parse_document,
+    paths, single_value,
 };
 
 struct TargetDirEntry {
@@ -58,7 +59,7 @@ fn collect_cli_target_dir(
     entries: &mut Vec<TargetDirEntry>,
     seen: &mut HashSet<PathBuf>,
 ) -> io::Result<()> {
-    let candidate = paths::normalize(&cwd.join(argument));
+    let candidate = cwd.join(argument);
     if candidate.exists() {
         return collect_file_target_dir(&candidate, cwd, true, entries, seen);
     }
@@ -73,7 +74,7 @@ fn collect_file_target_dir(
     entries: &mut Vec<TargetDirEntry>,
     seen: &mut HashSet<PathBuf>,
 ) -> io::Result<()> {
-    if !seen.insert(path.to_path_buf()) {
+    if !seen.insert(file_cycle_key(path)) {
         return Ok(());
     }
     let text = std::fs::read_to_string(path)?;

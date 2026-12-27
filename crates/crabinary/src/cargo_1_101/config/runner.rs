@@ -8,8 +8,11 @@ use std::path::{Path, PathBuf};
 
 use super::cfg_expr::TargetCfgFacts;
 use super::rustdoc::{config_definition_root, resolve_executable_str};
+use super::rustflags::effective_target_rustflags;
 use super::toml::{self, KeyValueRef, Value};
-use super::{cli_config_arguments, configuration_files, include_paths, parse_document, paths};
+use super::{
+    cli_config_arguments, configuration_files, file_cycle_key, include_paths, parse_document, paths,
+};
 
 /// Effective Cargo runner resolution for one target triple.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,6 +36,13 @@ struct RawRunnerLayer {
     string_toml: bool,
 }
 
+struct RunnerContext<'a> {
+    args: &'a [OsString],
+    triple: &'a str,
+    cwd: &'a Path,
+    cargo_home: &'a Path,
+}
+
 /// Resolves Cargo 1.101.0's effective `target.<triple>.runner` (or matching `target.'cfg(...)'.runner`).
 pub(crate) fn configured_runner_for_target(
     args: &[OsString],
@@ -48,21 +58,27 @@ pub(crate) fn configured_runner_for_target(
     for argument in cli_config_arguments(args)? {
         collect_cli_runners(&argument, cwd, &mut layers, &mut seen)?;
     }
-    Ok(select_effective_runner(triple, cwd, &layers))
+    let ctx = RunnerContext {
+        args,
+        triple,
+        cwd,
+        cargo_home,
+    };
+    Ok(select_effective_runner(&ctx, &layers))
 }
 
-fn select_effective_runner(triple: &str, cwd: &Path, layers: &[RawRunnerLayer]) -> ResolvedRunner {
+fn select_effective_runner(ctx: &RunnerContext<'_>, layers: &[RawRunnerLayer]) -> ResolvedRunner {
     let exact_string_toml = layers
         .iter()
-        .any(|layer| layer.key == triple && layer.string_toml);
-    let merged = merge_layers_with_env(triple, cwd, layers);
-    if let Some(words) = merged.get(triple) {
+        .any(|layer| layer.key == ctx.triple && layer.string_toml);
+    let merged = merge_layers_with_env(ctx.triple, ctx.cwd, layers);
+    if let Some(words) = merged.get(ctx.triple) {
         return ResolvedRunner::Selected {
             words: words.clone(),
             exact_string_toml,
         };
     }
-    select_cfg_runner(triple, exact_string_toml, &merged)
+    select_cfg_runner(ctx, exact_string_toml, &merged)
 }
 
 fn merge_layers_with_env(
@@ -84,7 +100,7 @@ fn merge_layers_with_env(
 }
 
 fn select_cfg_runner(
-    triple: &str,
+    ctx: &RunnerContext<'_>,
     exact_string_toml: bool,
     merged: &BTreeMap<String, Vec<String>>,
 ) -> ResolvedRunner {
@@ -97,7 +113,8 @@ fn select_cfg_runner(
             exact_string_toml,
         };
     }
-    let facts = TargetCfgFacts::query(triple);
+    let extra_flags = effective_target_rustflags(ctx.args, ctx.triple, ctx.cwd, ctx.cargo_home);
+    let facts = TargetCfgFacts::query(ctx.triple, &extra_flags);
     let mut matched: Vec<&Vec<String>> = merged
         .iter()
         .filter(|(key, words)| !words.is_empty() && facts.matches_table_key(key))
@@ -137,7 +154,7 @@ fn collect_cli_runners(
     layers: &mut Vec<RawRunnerLayer>,
     seen: &mut HashSet<PathBuf>,
 ) -> io::Result<()> {
-    let candidate = paths::normalize(&cwd.join(argument));
+    let candidate = cwd.join(argument);
     if candidate.exists() {
         return collect_file_runners(&candidate, cwd, true, layers, seen);
     }
@@ -152,7 +169,7 @@ fn collect_file_runners(
     layers: &mut Vec<RawRunnerLayer>,
     seen: &mut HashSet<PathBuf>,
 ) -> io::Result<()> {
-    if !seen.insert(path.to_path_buf()) {
+    if !seen.insert(file_cycle_key(path)) {
         return Ok(());
     }
     let text = std::fs::read_to_string(path)?;

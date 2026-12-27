@@ -100,9 +100,8 @@ fn build_chained_command(
     artifact_arg: &OsString,
     program_args: &[OsString],
 ) -> ChainOutcome {
-    let Ok((verified_fd, pinned)) =
-        lookup_verified_descriptor(control_dir, Path::new(artifact_arg))
-    else {
+    let artifact_path = Path::new(artifact_arg);
+    let Ok((verified_fd, pinned)) = lookup_verified_descriptor(control_dir, artifact_path) else {
         return ChainOutcome::Failed;
     };
     if runner_words.is_empty() {
@@ -117,16 +116,37 @@ fn build_chained_command(
             _pinned_file: pinned,
         });
     }
+    let Ok(chained_pin) = pin_verified_pathname_for_runner(artifact_path, verified_fd.as_deref())
+    else {
+        return ChainOutcome::Failed;
+    };
     let executable = runner_words.remove(0);
-    let target_word = verified_fd.map_or_else(|| artifact_arg.clone(), PathBuf::into_os_string);
-    runner_words.push(target_word);
+    runner_words.push(artifact_arg.clone());
     runner_words.extend_from_slice(program_args);
     ChainOutcome::Ready(PreparedCommand {
         executable,
         arg0_override: None,
         args: runner_words,
-        _pinned_file: pinned,
+        _pinned_file: Some(chained_pin),
     })
+}
+
+fn pin_verified_pathname_for_runner(
+    artifact_path: &Path,
+    verified_fd: Option<&Path>,
+) -> Result<File, ()> {
+    let file = platform::fs::open_library(artifact_path).map_err(|_| ())?;
+    let current_meta = file.metadata().map_err(|_| ())?;
+    platform::fs::ensure_trusted_artifact(artifact_path, &current_meta).map_err(|_| ())?;
+    if let Some(fd_path) = verified_fd {
+        let pinned_meta = fs::metadata(fd_path).map_err(|_| ())?;
+        let current_id = platform::artifact::file_identity(&current_meta).map_err(|_| ())?;
+        let pinned_id = platform::artifact::file_identity(&pinned_meta).map_err(|_| ())?;
+        if current_id != pinned_id {
+            return Err(());
+        }
+    }
+    Ok(file)
 }
 
 fn lookup_verified_descriptor(
@@ -154,7 +174,7 @@ fn open_pinned_doctest_target(artifact_path: &Path) -> Result<(Option<PathBuf>, 
     }
     let file = platform::fs::open_library(artifact_path).map_err(|_| ())?;
     let meta = file.metadata().map_err(|_| ())?;
-    platform::fs::ensure_trusted_artifact(&meta).map_err(|_| ())?;
+    platform::fs::ensure_trusted_artifact(artifact_path, &meta).map_err(|_| ())?;
     let pid = platform::process::current_process_id();
     match platform::process::process_descriptor_path(pid, &file) {
         Ok(fd_path) => Ok((Some(fd_path), Some(file))),

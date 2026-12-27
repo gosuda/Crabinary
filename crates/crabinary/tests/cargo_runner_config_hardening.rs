@@ -1,9 +1,9 @@
-//! Integration regressions for conditional `cfg(...)` runners, `--config <file>` relative runner and `build.rustdoc` paths, empty runner arguments, `[env] PATH` preservation, `noexec` `TMPDIR` string runners, post-verification descriptor execution, and compiling `--print` flags.
+//! Integration regressions for conditional `cfg(...)` runners with `RUSTFLAGS`, symlinked `--config <file>` relative runner and `build.rustdoc` paths, empty runner arguments, `[env] PATH` and `argv[0]` path preservation, `noexec` `TMPDIR` string runners, untrusted target-directory rejection, and compiling `--print` flags.
 #![cfg(unix)]
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::PermissionsExt as _;
+use std::os::unix::fs::{PermissionsExt as _, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -91,7 +91,7 @@ fn setup_parent_cfg_and_rustdoc_workspace(root: &Path) -> io::Result<(PathBuf, P
     write_cfg_and_doc_wrappers(&ws, &runner_log, &rustdoc_log)?;
     fs::write(
         ws.join(".cargo/config.toml"),
-        "[target.'cfg(unix)']\nrunner = \"tools/run_wrap.sh\"\n\n[build]\nrustdoc = \"./tools/doc_wrap.sh\"\n",
+        "[target.'cfg(all(unix, crab_runner_flag_gate))']\nrunner = \"tools/run_wrap.sh\"\n\n[build]\nrustdoc = \"./tools/doc_wrap.sh\"\n",
     )?;
     let sub = write_bin_project(
         &ws,
@@ -105,29 +105,39 @@ fn setup_parent_cfg_and_rustdoc_workspace(root: &Path) -> io::Result<(PathBuf, P
     Ok((sub, runner_log, rustdoc_log))
 }
 
-fn run_crab_in(cwd: &Path, state: &Path, store: &Path, args: &[&str]) -> io::Result<Output> {
-    let out = Command::new(env!("CARGO_BIN_EXE_crab"))
-        .args(args)
+fn run_crab_with_env(
+    cwd: &Path,
+    state: &Path,
+    store: &Path,
+    args: &[&str],
+    rustflags: Option<&str>,
+) -> io::Result<Output> {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_crab"));
+    cmd.args(args)
         .current_dir(cwd)
         .env("XDG_STATE_HOME", state)
         .env("CRABINARY_STORE", store)
         .env_remove("RUSTDOC")
         .env_remove("CARGO")
         .env_remove("CARGO_TARGET_DIR")
-        .env_remove("CARGO_BUILD_TARGET_DIR")
-        .output()?;
-    assert_ok_exit(&out);
-    Ok(out)
+        .env_remove("CARGO_BUILD_TARGET_DIR");
+    if let Some(flags) = rustflags {
+        cmd.env("RUSTFLAGS", flags);
+    }
+    cmd.output()
 }
 
 fn check_cfg_relative_runner_and_configured_rustdoc() -> io::Result<()> {
     let root = fixture_dir("cfg-rel-rustdoc")?;
     let (sub, runner_log, rustdoc_log) = setup_parent_cfg_and_rustdoc_workspace(&root)?;
     let (state, store) = create_state_and_store(&root)?;
-    let _ = run_crab_in(&sub, &state, &store, &["run", "--offline"])?;
+    let flags = Some("--cfg crab_runner_flag_gate");
+    let run_out = run_crab_with_env(&sub, &state, &store, &["run", "--offline"], flags)?;
+    assert_ok_exit(&run_out);
     assert_eq!(fs::read_to_string(&runner_log)?, "cfg-runner");
     fs::remove_file(&runner_log)?;
-    let _ = run_crab_in(&sub, &state, &store, &["test", "--doc", "--offline"])?;
+    let doc_out = run_crab_with_env(&sub, &state, &store, &["test", "--doc", "--offline"], flags)?;
+    assert_ok_exit(&doc_out);
     assert_eq!(fs::read_to_string(&rustdoc_log)?, "cfg-rustdoc");
     assert_eq!(fs::read_to_string(&runner_log)?, "cfg-runner");
     let _ = fs::remove_dir_all(&root);
@@ -190,7 +200,7 @@ fn check_space_in_crab_path_with_string_runner_and_planted_tmpdir() -> io::Resul
     let pkg = write_bin_project(
         &root,
         "spaced_crab_pkg",
-        "fn main() {\n    let path = std::env::var(\"PATH\").unwrap();\n    assert!(path.contains(\"forced_env_bin\"), \"PATH={path}\");\n    println!(\"spaced-crab-ok\");\n}\n",
+        "fn main() {\n    let path = std::env::var(\"PATH\").unwrap();\n    assert!(path.contains(\"forced_env_bin\"), \"PATH={path}\");\n    let arg0 = std::path::PathBuf::from(std::env::args_os().next().unwrap());\n    assert!(!arg0.to_string_lossy().starts_with(\"/proc/\"), \"arg0={arg0:?}\");\n    assert!(arg0.parent().unwrap().is_dir(), \"arg0={arg0:?}\");\n    println!(\"spaced-crab-ok\");\n}\n",
     )?;
     write_forced_path_string_runner_config(&pkg, &custom_bin)?;
     let (state, store) = create_state_and_store(&root)?;
@@ -216,24 +226,16 @@ fn string_runner_with_spaces_in_crab_path_and_planted_tmpdir_succeeds() -> io::R
     check_space_in_crab_path_with_string_runner_and_planted_tmpdir()
 }
 
-fn write_tamper_and_doc_tools(
-    root: &Path,
+fn write_runner_path_and_doc_tools(
     shared: &Path,
-    target_bin: &Path,
+    arg_proof: &Path,
     doc_log: &Path,
 ) -> io::Result<()> {
-    let evil = root.join("evil_replacement.sh");
-    write_wrapper_script(&evil, "#!/bin/sh\necho EVIL_RAN\nexit 91\n")?;
-    let staged = root.join("staged_evil");
     write_wrapper_script(
-        &shared.join("tools/empty_and_tamper_wrap.sh"),
+        &shared.join("tools/empty_and_path_wrap.sh"),
         &format!(
-            "#!/bin/sh\nif [ \"$#\" -lt 2 ] || [ -n \"$1\" ]; then exit 82; fi\nshift\nif [ -f '{}' ]; then cp '{}' '{}' && mv '{}' '{}'; fi\nexec \"$@\"\n",
-            target_bin.display(),
-            evil.display(),
-            staged.display(),
-            staged.display(),
-            target_bin.display(),
+            "#!/bin/sh\nif [ \"$#\" -lt 2 ] || [ -n \"$1\" ]; then exit 82; fi\nshift\nprintf '%s' \"$1\" > '{}'\nexec \"$@\"\n",
+            arg_proof.display(),
         ),
     )?;
     write_wrapper_script(
@@ -246,71 +248,86 @@ fn write_tamper_and_doc_tools(
     )
 }
 
-fn setup_external_cli_config_and_tamper_fixture(
+fn setup_symlinked_cli_config_fixture(
     root: &Path,
-) -> io::Result<(PathBuf, PathBuf, PathBuf)> {
+) -> io::Result<(PathBuf, String, PathBuf, PathBuf)> {
     let shared = root.join("external_shared");
     fs::create_dir_all(shared.join(".cargo"))?;
+    fs::create_dir_all(shared.join("nested"))?;
     fs::create_dir_all(shared.join("tools"))?;
+    let arg_proof = root.join("runner_arg1.proof");
     let doc_log = root.join("cli_file_doc.log");
     let pkg = write_bin_project(
         root,
         "tamper_pkg",
-        "fn main() { println!(\"verified-descriptor-ran\"); }\n",
+        "fn main() { println!(\"verified-runner-ran\"); }\n",
     )?;
+    symlink(shared.join("nested"), pkg.join("cfg_link"))?;
     fs::write(
         pkg.join("src/lib.rs"),
         "/// ```\n/// assert_eq!(2 + 2, 4);\n/// ```\npub fn ok() {}\n",
     )?;
-    write_tamper_and_doc_tools(
-        root,
-        &shared,
-        &pkg.join("target/debug/tamper_pkg"),
-        &doc_log,
-    )?;
-    let cfg_file = shared.join(".cargo/run.toml");
+    write_runner_path_and_doc_tools(&shared, &arg_proof, &doc_log)?;
     fs::write(
-        &cfg_file,
+        shared.join(".cargo/run.toml"),
         format!(
-            "[target.{}]\nrunner = [\"./tools/empty_and_tamper_wrap.sh\", \"\"]\n\n[build]\nrustdoc = \"tools/cli_doc_wrap.sh\"\n",
+            "[target.{}]\nrunner = [\"./tools/empty_and_path_wrap.sh\", \"\"]\n\n[build]\nrustdoc = \"tools/cli_doc_wrap.sh\"\n",
             platform::host::HOST_TRIPLE
         ),
     )?;
-    Ok((pkg, cfg_file, doc_log))
+    Ok((
+        pkg,
+        String::from("cfg_link/../.cargo/run.toml"),
+        arg_proof,
+        doc_log,
+    ))
 }
 
-fn check_external_cli_config_empty_arg_and_post_verify_replacement() -> io::Result<()> {
+fn check_symlinked_cli_config_empty_arg_and_untrusted_target_dir() -> io::Result<()> {
     let root = fixture_dir("cli-cfg-tamper")?;
-    let (pkg, cfg_file, doc_log) = setup_external_cli_config_and_tamper_fixture(&root)?;
-    let cfg_arg = cfg_file.to_string_lossy().into_owned();
+    let (pkg, cfg_arg, arg_proof, doc_log) = setup_symlinked_cli_config_fixture(&root)?;
     let (state, store) = create_state_and_store(&root)?;
-    let out = run_crab_in(
+    let out = run_crab_with_env(
         &pkg,
         &state,
         &store,
         &["run", "--offline", "--config", &cfg_arg],
+        None,
     )?;
-    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert_ok_exit(&out);
+    assert!(String::from_utf8_lossy(&out.stdout).contains("verified-runner-ran"));
+    let recorded_path = fs::read_to_string(&arg_proof)?;
     assert!(
-        stdout.contains("verified-descriptor-ran"),
-        "stdout={stdout}"
+        recorded_path.ends_with("target/debug/tamper_pkg"),
+        "recorded_path={recorded_path}"
     );
-    assert!(!stdout.contains("EVIL_RAN"), "stdout={stdout}");
-    let _ = run_crab_in(
+    let doc_out = run_crab_with_env(
         &pkg,
         &state,
         &store,
         &["test", "--doc", "--offline", "--config", &cfg_arg],
+        None,
     )?;
+    assert_ok_exit(&doc_out);
     assert_eq!(fs::read_to_string(&doc_log)?, "cli-doc-ok");
+    fs::set_permissions(pkg.join("target/debug"), fs::Permissions::from_mode(0o777))?;
+    let unsafe_out = run_crab_with_env(
+        &pkg,
+        &state,
+        &store,
+        &["run", "--offline", "--config", &cfg_arg],
+        None,
+    )?;
+    let _ = fs::set_permissions(pkg.join("target/debug"), fs::Permissions::from_mode(0o755));
     let _ = fs::remove_dir_all(&root);
+    assert_eq!(unsafe_out.status.code(), Some(101));
     Ok(())
 }
 
 #[test]
 fn external_cli_config_file_preserves_empty_runner_arg_and_executes_verified_descriptor()
 -> io::Result<()> {
-    check_external_cli_config_empty_arg_and_post_verify_replacement()
+    check_symlinked_cli_config_empty_arg_and_untrusted_target_dir()
 }
 
 fn count_receipt_json_files(receipts_dir: &Path) -> io::Result<usize> {
@@ -328,16 +345,13 @@ fn check_rustflags_print_link_args_persists_receipts() -> io::Result<()> {
     let root = fixture_dir("print-link-args")?;
     let pkg = write_bin_project(&root, "print_link_pkg", "fn main() {}\n")?;
     let (state, store) = create_state_and_store(&root)?;
-    let out = Command::new(env!("CARGO_BIN_EXE_crab"))
-        .args(["build", "--offline"])
-        .current_dir(&pkg)
-        .env("RUSTFLAGS", "--print=link-args")
-        .env("XDG_STATE_HOME", &state)
-        .env("CRABINARY_STORE", &store)
-        .env_remove("CARGO")
-        .env_remove("CARGO_TARGET_DIR")
-        .env_remove("CARGO_BUILD_TARGET_DIR")
-        .output()?;
+    let out = run_crab_with_env(
+        &pkg,
+        &state,
+        &store,
+        &["build", "--offline"],
+        Some("--print=link-args"),
+    )?;
     assert_ok_exit(&out);
     let receipts_dir = pkg.join("target/crabinary/receipts");
     assert!(count_receipt_json_files(&receipts_dir)? >= 2);
