@@ -338,6 +338,7 @@ impl AdapterCallbacks {
 
 impl rustc_driver::Callbacks for AdapterCallbacks {
     fn config(&mut self, config: &mut Config) {
+        rustc_driver::Callbacks::config(&mut rustc_driver::TimePassesCallbacks::default(), config);
         apply_config(self.kind, config, self.fns, self.args.clone());
     }
 
