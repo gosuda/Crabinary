@@ -226,12 +226,15 @@ fn assert_aarch64_or_loop(text: &[u8], load_base: u32, store_base: u32, or_base:
     let store = words
         .iter()
         .position(|word| word & 0xffff_fc00 == store_base);
-    let or = words.iter().position(|word| word & 0xffe0_fc00 == or_base);
+    let between = |low: usize, high: usize| {
+        words[low + 1..high]
+            .iter()
+            .any(|word| word & 0xffe0_fc00 == or_base)
+    };
     let retry = words.iter().any(|word| word & 0x7f00_0000 == 0x3500_0000);
     assert!(
-        load.is_some_and(
-            |load| or.is_some_and(|or| store.is_some_and(|store| load < or && or < store))
-        ) && retry,
+        load.is_some_and(|load| store.is_some_and(|store| load < store && between(load, store)))
+            && retry,
         "AArch64 {width}-bit SeqCst atomic-or is not a load-acquire/or/store-release exclusive retry loop: {text:02x?}"
     );
 }
