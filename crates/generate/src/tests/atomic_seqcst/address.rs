@@ -1,3 +1,7 @@
+use instance::constant::{
+    AllocId, Allocation, ConstId, ConstScalar, ConstValue, Constant, RelocTarget,
+};
+
 use super::*;
 
 fn with_address_pointee(mut raw: RawInstance, pointee: Option<LayoutId>) -> RawInstance {
@@ -125,6 +129,105 @@ fn check_refusals(cases: Vec<RawInstance>, label: &str) {
     }
 }
 
+fn constant_address_raw(
+    mut raw: RawInstance,
+    len: usize,
+    align: u64,
+    mutable: bool,
+    addend: i64,
+) -> RawInstance {
+    raw.body.allocations.push(Allocation {
+        bytes: vec![0; len],
+        align,
+        mutable,
+        relocations: Vec::new(),
+    });
+    raw.body.constants.push(Constant {
+        layout: PTR,
+        value: ConstValue::Scalar(ConstScalar::Pointer {
+            target: RelocTarget::Alloc(AllocId(0)),
+            addend,
+        }),
+    });
+    let BodyKind::Function(code) = &mut raw.body.kind else {
+        panic!("the atomic test body is a function")
+    };
+    let TerminatorKind::Call { args, .. } = &mut code.blocks[0].terminator.kind else {
+        panic!("the atomic test entry is a call")
+    };
+    args[0] = Operand::Constant(ConstId(0));
+    raw
+}
+
+fn constant_address_cases(len: usize, align: u64, mutable: bool, addend: i64) -> Vec<RawInstance> {
+    [load_raw(), store_raw(), exchange_raw(), rmw_raw()]
+        .into_iter()
+        .map(|raw| constant_address_raw(raw, len, align, mutable, addend))
+        .collect()
+}
+
+fn small_constant_address_cases() -> Vec<RawInstance> {
+    [
+        raw(false, X86_64_LINUX, U8, vec![ATOMIC_ORDERING_SEQ_CST, 0]),
+        raw(true, X86_64_LINUX, U8, vec![ATOMIC_ORDERING_SEQ_CST, 0]),
+        xchg::xchg_raw(X86_64_LINUX, U8, vec![ATOMIC_ORDERING_SEQ_CST]),
+        integer::integer_rmw_raw(
+            "atomic_xadd",
+            X86_64_LINUX,
+            U8,
+            vec![ATOMIC_ORDERING_SEQ_CST],
+        ),
+    ]
+    .into_iter()
+    .map(|raw| constant_address_raw(raw, 2, 4, true, 1))
+    .collect()
+}
+
+fn check_constant_allocation_accepts(cases: Vec<RawInstance>, label: &str) {
+    for (index, raw) in cases.into_iter().enumerate() {
+        generate_raw(raw).unwrap_or_else(|error| {
+            panic!("{label} constant allocation case {index} lowers: {error:?}")
+        });
+    }
+}
+
+pub(super) fn check_atomic_constant_allocations_are_checked() {
+    for valid in [(8, 8, true, 0), (16, 16, true, 8), (8, 4096, true, 0)] {
+        let (len, align, mutable, addend) = valid;
+        check_constant_allocation_accepts(
+            constant_address_cases(len, align, mutable, addend),
+            "valid mutable",
+        );
+    }
+    check_constant_allocation_accepts(
+        vec![constant_address_raw(load_raw(), 8, 8, false, 0)],
+        "valid immutable load",
+    );
+    check_constant_allocation_accepts(small_constant_address_cases(), "valid small-width");
+    for (len, align, mutable, addend) in [
+        (1, 8, true, 0),
+        (16, 8, true, 1),
+        (8, 0, true, 0),
+        (8, 4, true, 0),
+        (8, 24, true, 0),
+        (8, 8192, true, 0),
+        (8, 8, true, 8),
+        (16, 8, true, -8),
+    ] {
+        check_refusals(
+            constant_address_cases(len, align, mutable, addend),
+            "invalid constant allocation",
+        );
+    }
+    check_refusals(
+        constant_address_cases(8, 8, false, 0)
+            .into_iter()
+            .skip(1)
+            .collect(),
+        "immutable write",
+    );
+}
+
 pub(super) fn check_atomic_address_pointees_are_checked() {
     check_refusals(address_cases(None), "missing pointee");
     check_refusals(address_cases(Some(U32)), "mismatched pointee");
@@ -148,4 +251,9 @@ fn atomic_address_pointees_are_checked() {
 #[test]
 fn atomic_value_layouts_are_checked() {
     check_atomic_value_layouts_are_checked();
+}
+
+#[test]
+fn atomic_constant_allocations_are_checked() {
+    check_atomic_constant_allocations_are_checked();
 }
