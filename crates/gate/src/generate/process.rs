@@ -3,6 +3,7 @@
 
 use std::collections::VecDeque;
 use std::io::Read;
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
@@ -39,7 +40,14 @@ impl Scratch {
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let path =
             std::env::temp_dir().join(format!("gate-generated-{}-{tag}-{n}", std::process::id()));
-        std::fs::create_dir_all(&path).map_err(|error| Failure::at(&path, error))?;
+        Self::acquire(path)
+    }
+
+    fn acquire(path: PathBuf) -> Result<Scratch, Failure> {
+        std::fs::DirBuilder::new()
+            .mode(0o700)
+            .create(&path)
+            .map_err(|error| Failure::at(&path, error))?;
         Ok(Scratch(path))
     }
 }

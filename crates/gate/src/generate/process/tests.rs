@@ -6,7 +6,7 @@ use std::thread::sleep;
 use std::time::Duration;
 use std::time::Instant;
 
-use super::{bounded, run_within};
+use super::{Scratch, bounded, run_within};
 use crate::failure::Failure;
 
 #[test]
@@ -57,4 +57,19 @@ fn check_a_timed_out_unit_returns_within_its_grace() {
     assert!(!output.status.success());
     assert_eq!(output.stdout, Vec::<u8>::new());
     assert_eq!(output.stderr, Vec::<u8>::new());
+}
+
+#[test]
+fn a_colliding_acquire_leaves_the_stale_file_unchanged() {
+    check_a_colliding_acquire_leaves_the_stale_file_unchanged();
+}
+
+fn check_a_colliding_acquire_leaves_the_stale_file_unchanged() {
+    let root = Scratch::new("collision-root").unwrap();
+    let leaf = root.0.join("stale-leaf");
+    std::fs::create_dir(&leaf).unwrap();
+    let contents: &[u8] = b"stale object bytes";
+    std::fs::write(leaf.join("stale.o"), contents).unwrap();
+    assert!(Scratch::acquire(leaf.clone()).is_err());
+    assert_eq!(std::fs::read(leaf.join("stale.o")).unwrap(), contents);
 }
