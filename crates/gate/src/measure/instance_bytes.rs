@@ -19,7 +19,9 @@ struct Footprint {
 
 pub(super) fn command(args: &[String]) -> Result<(), Failure> {
     let [path] = args else {
-        return Err(Failure::tool("usage: gate measure instance-bytes <snapshot>"));
+        return Err(Failure::tool(
+            "usage: gate measure instance-bytes <snapshot>",
+        ));
     };
     let result = measure(Path::new(path))?;
     println!("files={}", result.files);
