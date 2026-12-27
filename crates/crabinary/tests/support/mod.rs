@@ -14,23 +14,19 @@ pub(crate) fn empty_directory(name: &str) -> io::Result<PathBuf> {
     Ok(directory)
 }
 
-pub(crate) fn write_executable(path: &Path, text: &str) -> io::Result<()> {
-    fs::write(path, text)?;
-    let mut permissions = fs::metadata(path)?.permissions();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        permissions.set_mode(0o755);
-    }
-    fs::set_permissions(path, permissions)
-}
-
 pub(crate) fn fake_cargo(cwd: &Path, variable: &str) -> io::Result<PathBuf> {
-    let cargo = cwd.join("cargo");
-    write_executable(
-        &cargo,
-        &format!("#!/bin/sh\nprintf started > \"${variable}\"\n"),
-    )?;
+    #[cfg(unix)]
+    let (cargo, script) = (
+        cwd.join("cargo"),
+        format!("#!/bin/sh\nprintf started > \"${variable}\"\n"),
+    );
+    #[cfg(windows)]
+    let (cargo, script) = (
+        cwd.join("cargo.cmd"),
+        format!("@<nul set /p \"=started\" > \"%{variable}%\"\r\n@exit /b 0\r\n"),
+    );
+    fs::write(&cargo, script)?;
+    platform::fs::mark_executable(&cargo)?;
     Ok(cargo)
 }
 

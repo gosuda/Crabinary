@@ -7,10 +7,6 @@ mod report;
 mod state;
 mod wire_json;
 
-#[cfg(unix)]
-pub mod loader;
-#[cfg(not(unix))]
-#[path = "role/loader_unsupported.rs"]
 pub mod loader;
 
 use std::ffi::{OsStr, OsString, c_int};
