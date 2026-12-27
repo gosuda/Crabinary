@@ -156,6 +156,33 @@ fn atomic_fence(
     lowerer.goto(target)
 }
 
+fn exact_xchg_shape(const_args: &[u128], args: &[Operand]) -> bool {
+    exact_seqcst_rmw(const_args) && args.len() == 2
+}
+
+fn scalar_pointer_operand(lowerer: &Lowerer<'_>, operand: &Operand) -> Lowered<bool> {
+    let layout = lowerer.operand_layout(operand)?;
+    Ok(matches!(
+        lowerer.layout_of(layout)?.repr,
+        Repr::Scalar(Scalar::Pointer)
+    ))
+}
+
+fn xchg_shapes_compatible(
+    lowerer: &Lowerer<'_>,
+    type_layout: LayoutId,
+    args: &[Operand],
+    destination: &Place,
+) -> Lowered<bool> {
+    if !scalar_pointer_operand(lowerer, &args[0])? {
+        return Ok(false);
+    }
+    let value = lowerer.operand_layout(&args[1])?;
+    let destination = lowerer.place_layout(destination)?;
+    Ok(lowerer.body.layouts.compatible(type_layout, value)
+        && lowerer.body.layouts.compatible(type_layout, destination))
+}
+
 fn atomic_xchg(
     lowerer: &mut Lowerer<'_>,
     type_args: &[LayoutId],
@@ -165,22 +192,11 @@ fn atomic_xchg(
     target: Option<BlockId>,
 ) -> Lowered<()> {
     let target = target.ok_or_else(atomic)?;
-    if !exact_seqcst_rmw(const_args) || args.len() != 2 {
+    if !exact_xchg_shape(const_args, args) {
         return Err(atomic());
     }
     let (ty, type_layout) = atomic_type(lowerer, type_args)?;
-    if !matches!(
-        lowerer.layout_of(lowerer.operand_layout(&args[0])?)?.repr,
-        Repr::Scalar(Scalar::Pointer)
-    ) || !lowerer
-        .body
-        .layouts
-        .compatible(type_layout, lowerer.operand_layout(&args[1])?)
-        || !lowerer
-            .body
-            .layouts
-            .compatible(type_layout, lowerer.place_layout(destination)?)
-    {
+    if !xchg_shapes_compatible(lowerer, type_layout, args, destination)? {
         return Err(atomic());
     }
     let address = lowerer.typed_operand(&args[0], types::I64)?;
