@@ -74,13 +74,15 @@ impl Digest {
         let mut hasher = Sha256::new();
         let mut buffer = [0_u8; 16 * 1024];
         loop {
-            match reader.read(&mut buffer) {
-                Ok(0) => return Ok(Digest(hasher.finalize().into())),
-                Ok(count) => hasher.update(&buffer[..count]),
-                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            let count = match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
                 Err(error) => return Err(error),
-            }
+            };
+            hasher.update(&buffer[..count]);
         }
+        Ok(Digest(hasher.finalize().into()))
     }
 
     /// Returns the digest as 64 lowercase hexadecimal characters.
