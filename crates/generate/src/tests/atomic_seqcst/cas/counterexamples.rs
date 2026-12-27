@@ -7,7 +7,7 @@ pub(super) fn hex_bytes(hex: &str) -> Vec<u8> {
 
 pub(super) fn x86_counterexample(prefix: &str) -> Vec<u8> {
     hex_bytes(&format!(
-        "{prefix}483bc6410f94c14889042444884c2408488b0424480fb6542408c3"
+        "554889e54883ec10{prefix}483bc6410f94c14889042444884c2408488b0424480fb65424084883c4104889ec5dc3"
     ))
 }
 
@@ -41,7 +41,7 @@ pub(super) fn aarch64_retry_skip_counterexample() -> Vec<u8> {
 
 pub(super) fn x86_result_clobber_counterexample() -> Vec<u8> {
     let mut bytes = x86_counterexample("4889f0f0480fb117");
-    bytes.splice(15..15, [0x45, 0x31, 0xc9]);
+    bytes.splice(23..23, [0x45, 0x31, 0xc9]);
     bytes
 }
 

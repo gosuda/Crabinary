@@ -204,18 +204,20 @@ fn assert_x86_cas_shape(text: &[u8], width: u64) {
         shape.bool_store,
         shape.first_return,
         shape.second_return,
+        &[0x48, 0x83, 0xc4, 0x10, 0x48, 0x89, 0xec, 0x5d, 0xc3],
     ]
     .concat();
     let outputs_contiguous = compare_start.is_some_and(|start| {
         let output_start = start + shape.compare.len() + 4;
-        text.get(output_start..)
-            .is_some_and(|tail| tail.starts_with(&output_bytes))
+        text.get(output_start..) == Some(output_bytes.as_slice())
     });
     let instruction_offset = match width {
         8 | 32 => 4,
         16 | 64 => 5,
         _ => unreachable!("the integer atomic widths are 8, 16, 32, or 64 bits"),
     };
+    let entry_ordered = text.starts_with(&[0x55, 0x48, 0x89, 0xe5, 0x48, 0x83, 0xec, 0x10])
+        && expected_move == Some(8);
     let operand_order = match (expected_move, cmpxchg) {
         (Some(expected), Some(cmpxchg)) => expected + instruction_offset == cmpxchg,
         _ => false,
@@ -223,7 +225,12 @@ fn assert_x86_cas_shape(text: &[u8], width: u64) {
     let single = positions.len() == 1;
     let no_retry = cmpxchg.is_some_and(|position| !super::super::x86::retry_after(text, position));
     assert!(
-        single && no_retry && operand_order && compare_and_setcc && outputs_contiguous,
+        single
+            && no_retry
+            && entry_ordered
+            && operand_order
+            && compare_and_setcc
+            && outputs_contiguous,
         "x86 {width}-bit strong SeqCst CAS does not pin expected/replacement dataflow, one lock cmpxchg, equality materialization, or pair output bytes: {text:02x?}"
     );
 }
