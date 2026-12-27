@@ -367,6 +367,8 @@ Ungranted capabilities and Intrinsic without a grant. The fixture `crates/gate/c
 
 Both cases are grant-blocked, not defective. With an empty grant table no unit attempts `ProductCode`, so the adapter never reports a capability and the receipt names the unwind rule that decided the lane. `crates/crabinary/build.rs` embeds `grants.json`, and only `gate run` writes it, so the three clauses of these cases can be read only after the promoting run writes a `generate.unwind` row. `crates/reference_1_100/src/detect.rs` already derives lto and coverage from the finalized arguments, and `crates/reference_1_100/src/project/mod.rs:113` refuses a `global_asm` item during projection, which precedes generation.
 
+execution_differential panic control. `crates/gate/src/compare/tests.rs` `a_changed_panic_column_is_a_difference` builds a pair whose only difference is the candidate panic column, from `x.rs 1 10` to `x.rs 1 11`, and asserts that the comparator reports exactly one difference, the `panic` line. The full case still needs the promoting run that item 1 below gates.
+
 ## Current S1 state
 
 Three items block the S1 exit, and none is a lowering gap. Two of them are owner authorizations in the plan's own list: "before each `gate-full` run that can write tracked grants or epochs, obtain explicit owner approval for the candidate revision or frozen candidate digest, selected capabilities and withdrawals", and, under authority rule 9, each push of a work branch.
