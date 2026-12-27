@@ -1,5 +1,6 @@
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Type, types};
+use instance::constant::{ConstScalar, ConstValue, RelocTarget};
 use instance::layout::{Fields, LayoutId, LayoutTable, Repr, Scalar};
 use instance::mir::{BlockId, Operand, Place};
 
@@ -101,10 +102,46 @@ fn cas_destination_compatible(
     first == scalar && boolean && cas_pair_fields_compatible(lowerer, type_layout, scalar, layout)
 }
 
+fn allocation_address_compatible(
+    memory: &instance::constant::Allocation,
+    addend: i64,
+    width: u64,
+) -> bool {
+    let Ok(offset) = u64::try_from(addend) else {
+        return false;
+    };
+    let length = u64::try_from(memory.bytes.len()).unwrap_or(u64::MAX);
+    memory.mutable
+        && memory.align != 0
+        && memory.align % width == 0
+        && offset % width == 0
+        && offset.checked_add(width).is_some_and(|end| end <= length)
+}
+
+fn constant_address_compatible(
+    lowerer: &Lowerer<'_>,
+    operand: &Operand,
+    width: u64,
+) -> Lowered<bool> {
+    let Operand::Constant(id) = operand else {
+        return Ok(true);
+    };
+    let constant = lowerer.body.constant(*id).ok_or_else(atomic)?;
+    let ConstValue::Scalar(ConstScalar::Pointer { target, addend }) = &constant.value else {
+        return Ok(true);
+    };
+    let RelocTarget::Alloc(allocation) = target else {
+        return Ok(true);
+    };
+    let memory = lowerer.body.allocation(*allocation).ok_or_else(atomic)?;
+    Ok(allocation_address_compatible(memory, *addend, width))
+}
+
 fn cas_address_compatible(
     lowerer: &Lowerer<'_>,
     operand: &Operand,
     type_layout: LayoutId,
+    width: u64,
 ) -> Lowered<bool> {
     let layout = lowerer.layout_of(lowerer.operand_layout(operand)?)?;
     if !matches!(layout.repr, Repr::Scalar(Scalar::Pointer)) {
@@ -113,9 +150,13 @@ fn cas_address_compatible(
     if layout.size != u64::from(types::I64.bytes()) {
         return Ok(false);
     }
-    Ok(layout
+    if !layout
         .pointee
-        .is_some_and(|pointee| lowerer.body.layouts.compatible(pointee, type_layout)))
+        .is_some_and(|pointee| lowerer.body.layouts.compatible(pointee, type_layout))
+    {
+        return Ok(false);
+    }
+    constant_address_compatible(lowerer, operand, width)
 }
 
 fn operand_unprojected(operand: &Operand) -> bool {
@@ -138,7 +179,10 @@ fn cas_shapes_compatible(
     if !args.iter().all(operand_unprojected) {
         return Ok(false);
     }
-    if !cas_address_compatible(lowerer, &args[0], type_layout)? {
+    let Some(width) = scalar_width(scalar) else {
+        return Err(atomic());
+    };
+    if !cas_address_compatible(lowerer, &args[0], type_layout, width)? {
         return Ok(false);
     }
     let values = cas_values_compatible(lowerer, type_layout, args)?;
