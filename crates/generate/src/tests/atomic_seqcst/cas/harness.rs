@@ -163,6 +163,10 @@ pub(super) fn exact_signed_cas(
         panic!("the signed cas destination first scalar is an integer")
     };
     *first = Scalar::Int { bits, signed: true };
+    let Fields::Offsets(fields) = &mut raw.body.layouts.0[pair_layout.0 as usize].fields else {
+        panic!("the signed cas destination layout has field offsets")
+    };
+    fields[0].layout = value_layout;
     generate_raw(raw)
 }
 
