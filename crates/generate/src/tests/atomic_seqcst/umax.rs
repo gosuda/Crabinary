@@ -56,13 +56,25 @@ fn compare_position(text: &[u8], width: u64) -> Option<usize> {
                     .get(*index + 1)
                     .is_some_and(|byte| register_mode(*byte))
         }),
-        16 => (0..text.len().saturating_sub(2)).find(|index| {
-            text[*index] == 0x66
-                && text[*index + 1] == 0x39
-                && text
-                    .get(*index + 2)
-                    .is_some_and(|byte| register_mode(*byte))
-        }),
+        16 => (0..text.len().saturating_sub(2))
+            .find(|index| {
+                text[*index] == 0x66
+                    && text[*index + 1] == 0x39
+                    && text
+                        .get(*index + 2)
+                        .is_some_and(|byte| register_mode(*byte))
+            })
+            .map(|index| index + 1)
+            .or_else(|| {
+                (0..text.len().saturating_sub(3)).find_map(|index| {
+                    (text[index] == 0x66
+                        && (0x40..=0x4f).contains(&text[index + 1])
+                        && !wide_rex(text[index + 1])
+                        && text[index + 2] == 0x39
+                        && text.get(index + 3).is_some_and(|byte| register_mode(*byte)))
+                    .then_some(index + 2)
+                })
+            }),
         32 => (0..text.len().saturating_sub(1)).find(|index| {
             text[*index] == 0x39
                 && text
