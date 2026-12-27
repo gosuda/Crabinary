@@ -46,6 +46,23 @@ fn address_layout_cases(size: u64, align: u64) -> Vec<RawInstance> {
         .collect()
 }
 
+fn integer_address_with_pointee(mut raw: RawInstance) -> RawInstance {
+    raw.body.layouts.0[U64.0 as usize].pointee = Some(U64);
+    let BodyKind::Function(code) = &mut raw.body.kind else {
+        panic!("the atomic test body is a function")
+    };
+    code.locals[1] = U64;
+    raw.abis.0[0].args[0].layout = U64;
+    raw
+}
+
+fn integer_address_cases() -> Vec<RawInstance> {
+    [load_raw(), store_raw(), exchange_raw(), rmw_raw()]
+        .into_iter()
+        .map(integer_address_with_pointee)
+        .collect()
+}
+
 fn with_value_layout(mut raw: RawInstance, size: u64, align: u64) -> RawInstance {
     raw.body.layouts.0[U64.0 as usize].size = size;
     raw.body.layouts.0[U64.0 as usize].align = align;
@@ -114,6 +131,7 @@ pub(super) fn check_atomic_address_pointees_are_checked() {
     check_refusals(projected_address_cases(), "projected address");
     check_refusals(address_layout_cases(1, 8), "undersized address");
     check_refusals(address_layout_cases(8, 1), "underaligned address");
+    check_refusals(integer_address_cases(), "integer address");
 }
 
 pub(super) fn check_atomic_value_layouts_are_checked() {
