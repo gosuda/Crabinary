@@ -26,7 +26,7 @@ fn write_minimal_lib(root: &Path) -> io::Result<PathBuf> {
     fs::create_dir_all(pkg.join("src"))?;
     fs::write(
         pkg.join("Cargo.toml"),
-        "[package]\nname = \"mini\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        "[package]\nname = \"mini\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
     )?;
     fs::write(pkg.join("src/lib.rs"), "pub fn seven() -> i32 { 7 }\n")?;
     Ok(pkg)
