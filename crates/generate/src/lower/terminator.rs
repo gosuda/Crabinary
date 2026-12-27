@@ -12,16 +12,14 @@ use instance::terminator::{Callee, SwitchCase, TerminatorKind, UnwindAction};
 use receipt::capability::capability_for_generate_construct;
 
 use super::value::mask_bits;
-use super::{
-    Lowered, Lowerer, cast_abi, intrinsic, memory, place, temporary_memory_address, unsupported,
-};
+use super::{Lowered, Lowerer, cast_abi, memory, place, temporary_memory_address, unsupported};
 use crate::abi::{CallSignature, Passing};
 
 /// The parts of one call terminator that do not name the callee.
-pub(super) struct CallSite<'a> {
-    pub(super) args: &'a [Operand],
-    pub(super) destination: &'a Place,
-    pub(super) target: Option<BlockId>,
+struct CallSite<'a> {
+    args: &'a [Operand],
+    destination: &'a Place,
+    target: Option<BlockId>,
 }
 
 impl Lowerer<'_> {
@@ -60,7 +58,7 @@ impl Lowerer<'_> {
         self.blocks.get(index).copied().ok_or_else(unsupported)
     }
 
-    pub(super) fn goto(&mut self, id: BlockId) -> Lowered<()> {
+    fn goto(&mut self, id: BlockId) -> Lowered<()> {
         let target = self.block_of(id)?;
         self.builder.ins().jump(target, &[]);
         Ok(())
@@ -133,7 +131,10 @@ impl Lowerer<'_> {
         match callee {
             Callee::Direct { symbol, abi } => self.direct_call(*symbol, *abi, unwind, site),
             Callee::Indirect { pointer, abi } => self.indirect_call(pointer, *abi, unwind, site),
-            Callee::Intrinsic { .. } => intrinsic::call(self, callee, unwind, site),
+            Callee::Intrinsic { name, .. } if name.starts_with("atomic_") => {
+                Err(capability_for_generate_construct("atomic"))
+            }
+            Callee::Intrinsic { .. } => Err(unsupported()),
         }
     }
 
