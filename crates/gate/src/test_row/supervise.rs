@@ -1,9 +1,8 @@
-//! Supervised invocation of test executables.
-//!
-//! Launches a child process, records its process group and descendants
-//! while it runs, and reports any survivors left behind after it exits.
+//! Supervised invocation of test executables, launching a child process and recording
+//! its process group and descendants, and reporting any survivors left behind after it exits.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::io::Read as _;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -35,33 +34,23 @@ pub(super) fn invoke_timed(exe: &Executable, args: &[String]) -> Result<Run, Fai
 
 fn invoke(exe: &Executable, args: &[String], launch: Launch) -> Result<Run, Failure> {
     let run_dir = fresh_run_dir();
-    std::fs::create_dir_all(&run_dir).map_err(|error| Failure::at(&run_dir, error))?;
+    std::fs::create_dir(&run_dir).map_err(|error| Failure::at(&run_dir, error))?;
     let mut command = launch_command(exe, args, launch, &run_dir);
     let mut child = command
         .spawn()
         .map_err(|error| Failure::at(Path::new(command.get_program()), error))?;
     let stdout = take_pipe(child.stdout.take());
     let stderr = take_pipe(child.stderr.take());
-    let (status, recorded) = wait_child(&mut child)?;
-    let left = reap_survivors(&run_dir, &recorded)?;
-    let done = Done {
+    let (status, mut recorded) = wait_child(&mut child)?;
+    let left = reap_survivors(&run_dir, &mut recorded)?;
+    let result = Run {
         status,
         stdout: join_pipe(stdout),
         stderr: join_pipe(stderr),
+        left,
     };
     let _ = std::fs::remove_dir_all(&run_dir);
-    Ok(Run {
-        status: done.status,
-        stdout: done.stdout,
-        stderr: done.stderr,
-        left,
-    })
-}
-
-struct Done {
-    status: ExitStatus,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
+    Ok(result)
 }
 
 fn temp_base() -> PathBuf {
@@ -135,32 +124,24 @@ impl Recorded {
             groups: BTreeSet::from([leader]),
         }
     }
+}
 
-    fn holds(&self, pid: i32, proc: &Proc) -> bool {
-        self.pids.get(&pid) == Some(&proc.start)
-    }
-
-    /// False once the group is empty or its id names another process.
-    fn group_lives(&self, group: i32, table: &BTreeMap<i32, Proc>) -> bool {
-        let reused = table
-            .get(&group)
-            .is_some_and(|proc| self.pids.contains_key(&group) && !self.holds(group, proc));
-        !reused && table.values().any(|proc| proc.pgrp == group)
-    }
+fn group_reused(group: i32, table: &BTreeMap<i32, Proc>, pids: &BTreeMap<i32, u64>) -> bool {
+    pids.get(&group)
+        .is_some_and(|start| table.get(&group).is_some_and(|proc| proc.start != *start))
 }
 
 fn wait_child(child: &mut Child) -> Result<(ExitStatus, Recorded), Failure> {
     let leader = i32::try_from(child.id()).unwrap_or(i32::MAX);
     let mut recorded = Recorded::new(leader);
     let mut last_scan = Instant::now();
-    record_scan(leader, &mut recorded)?;
+    record_roots(Some(leader), &proc_table()?, &mut recorded);
     loop {
         if let Some(status) = child.try_wait().map_err(|_| tool())? {
-            record_scan(leader, &mut recorded)?;
             return Ok((status, recorded));
         }
         if last_scan.elapsed() >= SCAN_INTERVAL {
-            record_scan(leader, &mut recorded)?;
+            record_roots(Some(leader), &proc_table()?, &mut recorded);
             last_scan = Instant::now();
         }
         std::thread::sleep(POLL_INTERVAL);
@@ -172,57 +153,86 @@ pub(super) struct Proc {
     pub(super) ppid: i32,
     pub(super) pgrp: i32,
     pub(super) start: u64,
-    pub(super) uid: Option<u32>,
 }
 
-fn record_scan(leader: i32, recorded: &mut Recorded) -> Result<(), Failure> {
-    record(leader, &proc_table()?, recorded);
-    Ok(())
+pub(super) fn record_post_exit(table: &BTreeMap<i32, Proc>, recorded: &mut Recorded) {
+    record_roots(None, table, recorded);
 }
 
-/// Records each descendant of the leader and each member of a recorded group.
-/// A group is recorded when a recorded process or a descendant leads it.
-pub(super) fn record(leader: i32, table: &BTreeMap<i32, Proc>, recorded: &mut Recorded) {
-    let mut groups = std::mem::take(&mut recorded.groups);
-    groups.retain(|group| recorded.group_lives(*group, table));
-    let led = table.iter().filter(|(pid, proc)| {
-        proc.pgrp == **pid && (recorded.holds(**pid, proc) || reached(**pid, leader, table))
-    });
-    groups.extend(led.map(|(pid, _)| *pid));
-    let members = table
-        .iter()
-        .filter(|(pid, proc)| groups.contains(&proc.pgrp) || reached(**pid, leader, table));
+pub(super) fn record_roots(
+    leader: Option<i32>,
+    table: &BTreeMap<i32, Proc>,
+    recorded: &mut Recorded,
+) {
+    let live: BTreeSet<i32> = table.values().map(|proc| proc.pgrp).collect();
     recorded
-        .pids
-        .extend(members.map(|(pid, proc)| (*pid, proc.start)));
-    recorded.groups = groups;
+        .groups
+        .retain(|group| live.contains(group) && !group_reused(*group, table, &recorded.pids));
+    let reached = reached_set(leader, table, recorded);
+    let led = reached
+        .iter()
+        .copied()
+        .filter(|pid| table[pid].pgrp == *pid);
+    recorded.groups.extend(led);
+    for pid in reached {
+        recorded.pids.insert(pid, table[&pid].start);
+    }
 }
 
-fn reached(mut pid: i32, leader: i32, table: &BTreeMap<i32, Proc>) -> bool {
-    for _ in 0..256 {
-        if pid == leader {
-            return true;
-        }
-        match table.get(&pid) {
-            Some(proc) if pid != 0 => pid = proc.ppid,
-            _ => return false,
-        }
-        if pid == 0 {
-            return false;
+fn process_edges(table: &BTreeMap<i32, Proc>) -> BTreeMap<i32, Vec<i32>> {
+    let mut edges: BTreeMap<i32, Vec<i32>> = BTreeMap::new();
+    for (&pid, proc) in table {
+        edges.entry(proc.ppid).or_default().push(pid);
+        let group = proc.pgrp;
+        if group != pid && group != proc.ppid && table.get(&group).is_some_and(|p| p.pgrp == group)
+        {
+            edges.entry(group).or_default().push(pid);
         }
     }
-    false
+    edges
+}
+
+fn reached_set(
+    leader: Option<i32>,
+    table: &BTreeMap<i32, Proc>,
+    recorded: &Recorded,
+) -> BTreeSet<i32> {
+    let mut stack: Vec<i32> = table
+        .iter()
+        .filter_map(|(&pid, proc)| {
+            let owned = match recorded.pids.get(&pid) {
+                Some(start) => *start == proc.start,
+                None => leader == Some(pid),
+            };
+            (owned || recorded.groups.contains(&proc.pgrp)).then_some(pid)
+        })
+        .collect();
+    if stack.is_empty() {
+        return BTreeSet::new();
+    }
+    let edges = process_edges(table);
+    let mut seen: BTreeSet<i32> = BTreeSet::new();
+    while let Some(pid) = stack.pop() {
+        if !seen.insert(pid) {
+            continue;
+        }
+        if let Some(related) = edges.get(&pid) {
+            stack.extend(related.iter().copied());
+        }
+    }
+    seen
 }
 
 fn proc_table() -> Result<BTreeMap<i32, Proc>, Failure> {
     let entries = std::fs::read_dir("/proc").map_err(|_| tool())?;
     let mut table = BTreeMap::new();
+    let mut bytes = Vec::with_capacity(4096);
     for entry in entries {
         let entry = entry.map_err(|_| tool())?;
         let Some(pid) = parse_pid(&entry) else {
             continue;
         };
-        if let Some(proc) = read_proc(pid, &entry.path()) {
+        if let Some(proc) = read_proc(&entry.path(), &mut bytes) {
             table.insert(pid, proc);
         }
     }
@@ -230,51 +240,78 @@ fn proc_table() -> Result<BTreeMap<i32, Proc>, Failure> {
 }
 
 fn parse_pid(entry: &std::fs::DirEntry) -> Option<i32> {
-    entry.file_name().to_string_lossy().parse::<i32>().ok()
+    std::str::from_utf8(entry.file_name().as_encoded_bytes())
+        .ok()?
+        .parse::<i32>()
+        .ok()
 }
 
-fn read_proc(pid: i32, dir: &Path) -> Option<Proc> {
-    let _ = pid;
-    let stat = std::fs::read_to_string(dir.join("stat")).ok()?;
-    let close = stat.rfind(')')?;
-    let fields: Vec<&str> = stat[close + 2..].split_whitespace().collect();
-    if fields.len() < 20 {
-        return None;
-    }
-    Some(Proc {
-        ppid: fields[1].parse().ok()?,
-        pgrp: fields[2].parse().ok()?,
-        start: fields[19].parse().ok()?,
-        uid: read_uid(dir),
-    })
+fn read_into(path: &Path, bytes: &mut Vec<u8>) -> Option<()> {
+    bytes.clear();
+    std::fs::File::open(path).ok()?.read_to_end(bytes).ok()?;
+    Some(())
 }
 
-fn read_uid(dir: &Path) -> Option<u32> {
-    let status = std::fs::read_to_string(dir.join("status")).ok()?;
-    status.lines().find_map(|line| {
-        line.strip_prefix("Uid:")
-            .and_then(|rest| rest.split_whitespace().next())
-            .and_then(|uid| uid.parse().ok())
-    })
+fn read_proc(dir: &Path, bytes: &mut Vec<u8>) -> Option<Proc> {
+    read_into(&dir.join("stat"), bytes)?;
+    parse_stat(bytes)
+}
+
+pub(super) fn parse_stat(bytes: &[u8]) -> Option<Proc> {
+    let close = bytes.iter().rposition(|byte| *byte == b')')?;
+    let mut tokens = bytes[close + 1..]
+        .split(u8::is_ascii_whitespace)
+        .filter(|token| !token.is_empty());
+    let _ = tokens.next()?;
+    let ppid: i32 = parse_field(tokens.next()?)?;
+    let pgrp: i32 = parse_field(tokens.next()?)?;
+    let start: u64 = parse_field(tokens.nth(16)?)?;
+    Some(Proc { ppid, pgrp, start })
+}
+
+fn parse_field<T: std::str::FromStr>(token: &[u8]) -> Option<T> {
+    std::str::from_utf8(token).ok()?.parse().ok()
+}
+
+pub(super) fn parse_uid(status: &[u8]) -> Option<u32> {
+    let line = status
+        .split(|byte| *byte == b'\n')
+        .find(|line| line.starts_with(b"Uid:"))?;
+    let rest = &line[4..];
+    let token = rest
+        .split(u8::is_ascii_whitespace)
+        .find(|token| !token.is_empty())?;
+    parse_field(token)
+}
+
+fn uid_of(pid: i32, bytes: &mut Vec<u8>) -> Option<u32> {
+    let text = format!("/proc/{pid}/status");
+    read_into(Path::new(&text), bytes)?;
+    parse_uid(bytes)
 }
 
 fn self_uid() -> Option<u32> {
-    read_uid(Path::new("/proc/self"))
+    parse_uid(&std::fs::read("/proc/self/status").ok()?)
 }
 
 pub(super) fn start_of(pid: i32) -> Option<u64> {
     let text = format!("/proc/{pid}");
-    read_proc(pid, Path::new(&text)).map(|proc| proc.start)
+    read_proc(Path::new(&text), &mut Vec::with_capacity(4096)).map(|proc| proc.start)
 }
 
 /// Waits for the processes of the run to end, then kills each one left.
 /// Returns every process that needed a kill.
-fn reap_survivors(run_dir: &Path, recorded: &Recorded) -> Result<Vec<i32>, Failure> {
+fn reap_survivors(run_dir: &Path, recorded: &mut Recorded) -> Result<Vec<i32>, Failure> {
     let deadline = Instant::now() + SURVIVOR_DEADLINE;
-    let mut found = find_survivors(run_dir, recorded)?;
+    let own_uid = self_uid();
+    let mut scan = || {
+        let table = proc_table()?;
+        find_survivors_in(run_dir, recorded, table, own_uid)
+    };
+    let mut found = scan()?;
     while !found.is_empty() && Instant::now() < deadline {
         std::thread::sleep(POLL_INTERVAL * 2);
-        found = find_survivors(run_dir, recorded)?;
+        found = scan()?;
     }
     let mut left = BTreeSet::new();
     for _ in 0..KILL_ROUNDS {
@@ -286,29 +323,34 @@ fn reap_survivors(run_dir: &Path, recorded: &Recorded) -> Result<Vec<i32>, Failu
             left.insert(pid);
         }
         std::thread::sleep(POLL_INTERVAL * 2);
-        found = find_survivors(run_dir, recorded)?;
+        found = scan()?;
     }
     Ok(left.into_iter().collect())
 }
 
-/// Each live survivor with the start time it had when it was discovered.
-fn find_survivors(run_dir: &Path, recorded: &Recorded) -> Result<BTreeMap<i32, u64>, Failure> {
+pub(super) fn find_survivors_in(
+    run_dir: &Path,
+    recorded: &mut Recorded,
+    table: BTreeMap<i32, Proc>,
+    own_uid: Option<u32>,
+) -> Result<BTreeMap<i32, u64>, Failure> {
+    let own = own_uid.ok_or_else(tool)?;
+    record_post_exit(&table, recorded);
     let mut found: BTreeMap<i32, u64> = recorded
         .pids
         .iter()
-        .filter(|(pid, start)| start_of(**pid) == Some(**start))
+        .filter(|(pid, start)| table.get(*pid).is_some_and(|proc| proc.start == **start))
         .map(|(pid, start)| (*pid, *start))
         .collect();
-    let own_uid = self_uid();
-    let others = proc_table()?
-        .into_iter()
-        .filter(|(_, proc)| own_uid.is_none() || proc.uid == own_uid)
-        .filter(|(pid, _)| touches_run(*pid, run_dir));
+    let mut bytes = Vec::with_capacity(4096);
+    let others = table.into_iter().filter(|(pid, _)| {
+        uid_of(*pid, &mut bytes) == Some(own) && touches_run(*pid, run_dir, &mut bytes)
+    });
     found.extend(others.map(|(pid, proc)| (pid, proc.start)));
     Ok(found)
 }
 
-fn touches_run(pid: i32, run_dir: &Path) -> bool {
+fn touches_run(pid: i32, run_dir: &Path, bytes: &mut Vec<u8>) -> bool {
     let text = format!("/proc/{pid}");
     let dir = Path::new(&text);
     if let Ok(cwd) = std::fs::read_link(dir.join("cwd"))
@@ -316,10 +358,8 @@ fn touches_run(pid: i32, run_dir: &Path) -> bool {
     {
         return true;
     }
-    match std::fs::read(dir.join("environ")) {
-        Ok(env) => names_run_dir(&env, run_dir.as_os_str().as_encoded_bytes()),
-        Err(_) => false,
-    }
+    read_into(&dir.join("environ"), bytes).is_some()
+        && names_run_dir(bytes, run_dir.as_os_str().as_encoded_bytes())
 }
 
 pub(super) fn names_run_dir(env: &[u8], dir: &[u8]) -> bool {

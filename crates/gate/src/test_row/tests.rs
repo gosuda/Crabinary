@@ -294,14 +294,14 @@ fn members_of_a_recorded_group_are_recorded() {
 fn check_group_members() {
     let mut recorded = super::supervise::Recorded::new(100);
     let first = table(&[(100, 1, 100), (200, 100, 200)]);
-    super::supervise::record(100, &first, &mut recorded);
+    super::supervise::record_roots(Some(100), &first, &mut recorded);
     let orphaned = table(&[(150, 1, 200), (300, 1, 300)]);
-    super::supervise::record(100, &orphaned, &mut recorded);
+    super::supervise::record_roots(Some(100), &orphaned, &mut recorded);
     assert!(recorded.pids.contains_key(&150));
     assert!(!recorded.pids.contains_key(&300));
-    super::supervise::record(100, &table(&[]), &mut recorded);
+    super::supervise::record_roots(Some(100), &table(&[]), &mut recorded);
     let reused = table(&[(400, 1, 200)]);
-    super::supervise::record(100, &reused, &mut recorded);
+    super::supervise::record_roots(Some(100), &reused, &mut recorded);
     assert!(!recorded.pids.contains_key(&400));
 }
 
@@ -312,9 +312,27 @@ fn table(rows: &[(i32, i32, i32)]) -> std::collections::BTreeMap<i32, super::sup
                 ppid,
                 pgrp,
                 start: u64::from(pid.unsigned_abs()),
-                uid: None,
             };
             (pid, proc)
         })
         .collect()
 }
+
+#[test]
+fn stat_parser_ignores_a_name_with_parens_and_non_utf8_bytes() {
+    check_stat_parser();
+}
+
+fn check_stat_parser() {
+    let mut stat = Vec::new();
+    stat.extend_from_slice(b"4242 (fake ) S 999 888 777 ");
+    stat.push(0xFF);
+    stat.extend_from_slice(b" name) S 111 222 333 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 4444 0 0\n");
+    let parsed = super::supervise::parse_stat(&stat).unwrap();
+    assert_eq!(parsed.ppid, 111);
+    assert_eq!(parsed.pgrp, 222);
+    assert_eq!(parsed.start, 4444);
+    assert!(super::supervise::parse_stat(b"4242 (fake) S 111 222").is_none());
+}
+
+mod supervise_identities;
