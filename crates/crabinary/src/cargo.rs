@@ -12,7 +12,7 @@ mod no_store;
 mod request;
 mod verify;
 
-pub(crate) const REMOVED_VARIABLES: [&str; 7] = [
+pub(crate) const REMOVED_VARIABLES: [&str; 8] = [
     "CRABINARY_FORCE_LANE",
     "CRABINARY_CANDIDATE_FD",
     "CRABINARY_RESTART",
@@ -20,6 +20,7 @@ pub(crate) const REMOVED_VARIABLES: [&str; 7] = [
     "CRABINARY_REPORT_FD",
     "CRABINARY_REQUEST_POLICY",
     "CRABINARY_UNIT_KEY",
+    "CRABINARY_NO_STORE_RUN",
 ];
 
 /// Cargo's exact `CARGO_BUILD_TARGET` environment value.

@@ -1,12 +1,13 @@
 //! S1 Cargo coordinator: policy freshness, `--no-store`, unit receipt validation, and live revocation retry (D20, D21, D46, D51).
 
 mod outcome;
+mod terminal;
 
 use std::ffi::OsString;
 use std::io::{self, BufReader, Write as _};
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
-use std::time::Instant;
+use std::time::{Instant, SystemTime};
 
 use receipt::capability::Uses;
 use receipt::grant::Grant;
@@ -33,6 +34,9 @@ use outcome::{
 pub fn execute(pin: Pin, grants: &[Grant], args: &[OsString]) -> io::Result<u8> {
     let started = Instant::now();
     let req = CargoRequest::resolve(pin, args)?;
+    if !req.json_stream {
+        return run_informational(&req);
+    }
     let store_dir = platform::fs::store_directory();
     if !req.no_store && store_dir.is_none() {
         return finish_with_error(&req, grants, started, &CoordinatorFailure::StoreMissing);
@@ -43,6 +47,16 @@ pub fn execute(pin: Pin, grants: &[Grant], args: &[OsString]) -> io::Result<u8> 
     };
     let adapter_copy = no_store_guard.as_ref().map(NoStoreGuard::adapter_copy);
     run_with_single_revocation_retry(&req, grants, store_dir.as_deref(), adapter_copy, started)
+}
+
+fn run_informational(req: &CargoRequest) -> io::Result<u8> {
+    let mut cmd = Command::new(resolve_cargo_executable());
+    cmd.args(&req.cargo_args);
+    for name in REMOVED_VARIABLES {
+        cmd.env_remove(name);
+    }
+    let status = cmd.status()?;
+    Ok(u8::try_from(status.code().unwrap_or(101)).unwrap_or(101))
 }
 
 fn prepare_optional_no_store(
@@ -140,15 +154,20 @@ fn resolve_cargo_executable() -> OsString {
 
 fn build_cargo_command(
     req: &CargoRequest,
+    cargo_args: &[OsString],
     crab: &Path,
     policy_hex: &str,
     store_dir: Option<&Path>,
     adapter_copy: Option<&Path>,
+    pipe_stdout: bool,
 ) -> Command {
     let mut cmd = Command::new(resolve_cargo_executable());
-    cmd.args(&req.cargo_args)
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
+    cmd.args(cargo_args).stderr(Stdio::inherit());
+    if pipe_stdout {
+        cmd.stdout(Stdio::piped());
+    } else {
+        cmd.stdout(Stdio::inherit());
+    }
     for name in REMOVED_VARIABLES {
         cmd.env_remove(name);
     }
@@ -164,19 +183,47 @@ fn build_cargo_command(
     };
     if let Some(copy) = adapter_copy {
         cmd.env("CRABINARY_ADAPTER_COPY", copy);
+        cmd.env("CRABINARY_NO_STORE_RUN", no_store_run_nonce());
     }
     cmd
 }
 
+fn no_store_run_nonce() -> &'static str {
+    use std::sync::OnceLock;
+
+    static NONCE: OnceLock<String> = OnceLock::new();
+    NONCE.get_or_init(|| {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        format!("{}-{nanos}", platform::process::current_process_id())
+    })
+}
+
 fn spawn_cargo_with_stdout(
     req: &CargoRequest,
+    cargo_args: &[OsString],
     policy_hex: &str,
     store_dir: Option<&Path>,
     adapter_copy: Option<&Path>,
 ) -> Result<(Child, BufReader<ChildStdout>), CoordinatorFailure> {
     let crab = platform::process::current_executable()
         .map_err(|err| CoordinatorFailure::StdoutForwardFailed(err.to_string()))?;
-    let mut cmd = build_cargo_command(req, &crab, policy_hex, store_dir, adapter_copy);
+    let mut cmd = build_cargo_command(
+        req,
+        cargo_args,
+        &crab,
+        policy_hex,
+        store_dir,
+        adapter_copy,
+        true,
+    );
+    #[cfg(unix)]
+    if platform::process::isolate_child(&mut cmd).is_err() {
+        return Err(CoordinatorFailure::StoreWriteFailed(
+            req.receipts_dir.clone(),
+        ));
+    }
     let mut child = cmd
         .spawn()
         .map_err(|_| CoordinatorFailure::StoreWriteFailed(req.receipts_dir.clone()))?;
@@ -221,8 +268,11 @@ fn spawn_verify_and_stream(
     store_dir: Option<&Path>,
     adapter_copy: Option<&Path>,
 ) -> Result<Option<(u8, VerifiedUnits)>, CoordinatorFailure> {
+    if terminal::use_direct_terminal_runtime(req) {
+        return terminal::spawn_direct_terminal_runtime(req, policy_hex, store_dir, adapter_copy);
+    }
     let (mut child, mut reader) =
-        spawn_cargo_with_stdout(req, policy_hex, store_dir, adapter_copy)?;
+        spawn_cargo_with_stdout(req, &req.cargo_args, policy_hex, store_dir, adapter_copy)?;
     let (buffered_stdout, verified) =
         read_and_verify_build(req, policy_hex, &mut child, &mut reader)?;
     if used_grants_revoked(&verified.grants) {
@@ -265,6 +315,20 @@ fn forward_live_runtime_stdout(
 }
 
 fn kill_and_reap(child: &mut Child) {
+    terminate_process_group(child);
     let _ = child.kill();
     let _ = child.wait();
+}
+
+#[cfg(unix)]
+fn terminate_process_group(child: &Child) {
+    let group = format!("-{}", child.id());
+    let _ = Command::new("sh")
+        .args(["-c", "kill -KILL \"$1\"", "sh", &group])
+        .status();
+}
+
+#[cfg(not(unix))]
+fn terminate_process_group(child: &Child) {
+    let _ = child;
 }

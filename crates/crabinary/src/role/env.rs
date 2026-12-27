@@ -100,6 +100,17 @@ fn print_version() -> Option<u8> {
         stdout.write_all(b"\n").ok()?;
     }
     writeln!(stdout, "crabinary-policy: {policy}").ok()?;
+    write_no_store_run(&mut stdout)?;
     stdout.flush().ok()?;
     Some(0)
+}
+
+fn write_no_store_run(stdout: &mut impl std::io::Write) -> Option<()> {
+    let Ok(run) = std::env::var("CRABINARY_NO_STORE_RUN") else {
+        return Some(());
+    };
+    if run.is_empty() {
+        return Some(());
+    }
+    writeln!(stdout, "crabinary-no-store-run: {run}").ok()
 }

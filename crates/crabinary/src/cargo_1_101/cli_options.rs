@@ -111,11 +111,98 @@ fn short_has_release(rest: &str) -> bool {
     false
 }
 
+/// Returns the selected manifest path for Cargo 1.101.0 `--manifest-path` or clustered `-m` forms.
+#[must_use]
+pub(crate) fn manifest_path(before_dash: &[OsString]) -> Option<OsString> {
+    let mut found = None;
+    let mut idx = 0;
+    while idx < before_dash.len() {
+        let Some(text) = before_dash[idx].to_str() else {
+            idx += 1;
+            continue;
+        };
+        if text == "--" {
+            break;
+        }
+        if let Some((value, step)) = manifest_at(before_dash, idx) {
+            found = Some(value);
+            idx += step;
+            continue;
+        }
+        idx += option_step(text);
+    }
+    found
+}
+
+/// Arguments forwarded to Cargo metadata, with all supported manifest spellings normalized.
+#[must_use]
+pub(crate) fn metadata_args(before_dash: &[OsString]) -> Vec<OsString> {
+    let mut out = Vec::new();
+    let mut idx = 0;
+    while idx < before_dash.len() {
+        if let Some((value, step)) = manifest_at(before_dash, idx) {
+            out.push(OsString::from("--manifest-path"));
+            out.push(value);
+            idx += step;
+            continue;
+        }
+        idx += forward_non_manifest_arg(before_dash, idx, &mut out);
+    }
+    out
+}
+
+fn manifest_at(before_dash: &[OsString], idx: usize) -> Option<(OsString, usize)> {
+    let text = before_dash[idx].to_str()?;
+    if text == "--manifest-path" {
+        return before_dash.get(idx + 1).map(|value| (value.clone(), 2));
+    }
+    if let Some(value) = text.strip_prefix("--manifest-path=") {
+        return Some((OsString::from(value), 1));
+    }
+    let rest = text.strip_prefix('-').filter(|_| !text.starts_with("--"))?;
+    for (pos, ch) in rest.char_indices() {
+        if !SHORT_VALUE_FLAGS.contains(&ch) {
+            continue;
+        }
+        if ch != 'm' {
+            return None;
+        }
+        let after = &rest[pos + ch.len_utf8()..];
+        if !after.is_empty() {
+            return Some((OsString::from(after), 1));
+        }
+        return before_dash.get(idx + 1).map(|value| (value.clone(), 2));
+    }
+    None
+}
+
+fn forward_non_manifest_arg(
+    before_dash: &[OsString],
+    idx: usize,
+    out: &mut Vec<OsString>,
+) -> usize {
+    let Some(text) = before_dash[idx].to_str() else {
+        return 1;
+    };
+    if matches!(text, "--config" | "-Z") {
+        if let Some(val) = before_dash.get(idx + 1) {
+            out.push(before_dash[idx].clone());
+            out.push(val.clone());
+            return 2;
+        }
+        return 1;
+    }
+    if text.starts_with("--config=") || (text.starts_with("-Z") && text.len() > 2) {
+        out.push(before_dash[idx].clone());
+    }
+    1
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
 
-    use super::{has_no_run_flag, has_release_flag};
+    use super::{has_no_run_flag, has_release_flag, manifest_path, metadata_args};
 
     fn os_args(items: &[&str]) -> Vec<OsString> {
         items.iter().map(OsString::from).collect()
@@ -178,9 +265,57 @@ mod tests {
         assert!(!has_no_run_flag(&os_args(&["--", "--no-run"])));
     }
 
+    fn check_manifest_path_handles_short_and_clustered_forms() {
+        assert_eq!(
+            manifest_path(&os_args(&["-m", "one/Cargo.toml"])),
+            Some(OsString::from("one/Cargo.toml"))
+        );
+        assert_eq!(
+            manifest_path(&os_args(&["-qmtwo/Cargo.toml"])),
+            Some(OsString::from("two/Cargo.toml"))
+        );
+        assert_eq!(
+            manifest_path(&os_args(&["-qm", "three/Cargo.toml"])),
+            Some(OsString::from("three/Cargo.toml"))
+        );
+        assert_eq!(
+            manifest_path(&os_args(&["-p", "-m", "-m", "real/Cargo.toml"])),
+            Some(OsString::from("real/Cargo.toml"))
+        );
+        assert_eq!(manifest_path(&os_args(&["-mr"])), Some(OsString::from("r")));
+    }
+
+    fn check_metadata_args_normalize_manifest_spellings() {
+        let args = metadata_args(&os_args(&[
+            "-qm",
+            "one/Cargo.toml",
+            "--config",
+            "net.offline=true",
+        ]));
+        assert_eq!(
+            args,
+            os_args(&[
+                "--manifest-path",
+                "one/Cargo.toml",
+                "--config",
+                "net.offline=true"
+            ])
+        );
+    }
+
     #[test]
     fn release_flag_handles_clusters_and_skips_values() {
         check_release_flag_handles_clusters_and_skips_values();
+    }
+
+    #[test]
+    fn manifest_path_handles_short_and_clustered_forms() {
+        check_manifest_path_handles_short_and_clustered_forms();
+    }
+
+    #[test]
+    fn metadata_args_normalize_manifest_spellings() {
+        check_metadata_args_normalize_manifest_spellings();
     }
 
     #[test]

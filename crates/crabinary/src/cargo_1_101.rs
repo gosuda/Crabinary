@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 use crate::cargo::REMOVED_VARIABLES;
 
-pub(crate) use cli_options::{has_no_run_flag, has_release_flag};
+pub(crate) use cli_options::{has_no_run_flag, has_release_flag, manifest_path, metadata_args};
 pub(crate) use unit_profile::extract_unit_profile;
 
 /// Version-independent unit artifact facts normalized from a pinned Cargo build message.
@@ -210,7 +210,7 @@ pub(crate) fn query_workspace_and_target_dir(
             "--no-deps",
             "--offline",
         ])
-        .args(forwarded_metadata_args(before_dash))
+        .args(metadata_args(before_dash))
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
@@ -241,36 +241,6 @@ fn pinned_cargo_executable() -> PathBuf {
     } else {
         PathBuf::from("cargo")
     }
-}
-
-fn forwarded_metadata_args(before_dash: &[OsString]) -> Vec<OsString> {
-    let mut out = Vec::new();
-    let mut idx = 0;
-    while idx < before_dash.len() {
-        idx += forward_one_arg(before_dash, idx, &mut out);
-    }
-    out
-}
-
-fn forward_one_arg(before_dash: &[OsString], idx: usize, out: &mut Vec<OsString>) -> usize {
-    let Some(text) = before_dash[idx].to_str() else {
-        return 1;
-    };
-    if matches!(text, "--manifest-path" | "--config" | "-Z") {
-        if let Some(val) = before_dash.get(idx + 1) {
-            out.push(before_dash[idx].clone());
-            out.push(val.clone());
-            return 2;
-        }
-        return 1;
-    }
-    if text.starts_with("--manifest-path=")
-        || text.starts_with("--config=")
-        || (text.starts_with("-Z") && text.len() > 2)
-    {
-        out.push(before_dash[idx].clone());
-    }
-    1
 }
 
 #[cfg(test)]

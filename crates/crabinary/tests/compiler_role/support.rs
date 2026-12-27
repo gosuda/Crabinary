@@ -84,6 +84,40 @@ pub(crate) fn run_with_stdin(command: &mut Command, input: Option<&[u8]>) -> io:
     child.wait_with_output()
 }
 
+pub(crate) fn adapter_output_command(
+    cwd: &Path,
+    source_path: &Path,
+    out_dir: &Path,
+    receipts_dir: &Path,
+) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_crab"));
+    command
+        .args([
+            "--crate-name",
+            "sample",
+            "--crate-type",
+            "rlib",
+            "--edition",
+            "2024",
+            "-C",
+            "panic=abort",
+            "-C",
+            "embed-bitcode=no",
+            "-C",
+            "extra-filename=-current",
+            "--out-dir",
+        ])
+        .arg(out_dir)
+        .arg(source_path)
+        .current_dir(cwd)
+        .env("CRABINARY_ROLE", "compiler")
+        .env("CRABINARY_RECEIPTS", receipts_dir);
+    for variable in CONTROL_VARIABLES {
+        command.env_remove(variable);
+    }
+    command
+}
+
 #[cfg(any(target_os = "linux", target_os = "macos", windows))]
 pub(crate) fn first_file(directory: &Path) -> io::Result<PathBuf> {
     for entry in fs::read_dir(directory)? {

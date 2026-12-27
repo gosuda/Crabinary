@@ -87,7 +87,10 @@ pub(super) fn collect_input_snapshots(
     }
     candidates
         .into_iter()
-        .filter(|path| !is_secret_path(path))
+        .filter(|path| {
+            let resolved = path.canonicalize().unwrap_or_else(|_| path.clone());
+            !is_secret_path(&resolved)
+        })
         .filter_map(|path| {
             let bytes = fs::read(&path).ok()?;
             Some(Snapshot::new(

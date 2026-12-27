@@ -13,8 +13,8 @@ use receipt::snapshot::Saved;
 mod compiler_role_support;
 
 use compiler_role_support::{
-    CONTROL_VARIABLES, check_damaged_adapter_copy_is_not_repaired, first_file, role_command,
-    role_command_with_panic, role_temp_dir, run_with_stdin,
+    CONTROL_VARIABLES, adapter_output_command, check_damaged_adapter_copy_is_not_repaired,
+    first_file, role_command, role_command_with_panic, role_temp_dir, run_with_stdin,
 };
 
 const MISMATCHED_CANDIDATE: &str = concat!(
@@ -106,40 +106,6 @@ fn write_adapter_output_fixture(cwd: &Path) -> io::Result<(PathBuf, PathBuf, Pat
     fs::write(&source_path, b"pub fn answer() -> u32 { 42 }\n")?;
     fs::write(out_dir.join("libsample-current.rmeta"), b"stale metadata")?;
     Ok((source_path, out_dir, receipts_dir))
-}
-
-fn adapter_output_command(
-    cwd: &Path,
-    source_path: &Path,
-    out_dir: &Path,
-    receipts_dir: &Path,
-) -> Command {
-    let mut command = Command::new(env!("CARGO_BIN_EXE_crab"));
-    command
-        .args([
-            "--crate-name",
-            "sample",
-            "--crate-type",
-            "rlib",
-            "--edition",
-            "2024",
-            "-C",
-            "panic=abort",
-            "-C",
-            "embed-bitcode=no",
-            "-C",
-            "extra-filename=-current",
-            "--out-dir",
-        ])
-        .arg(out_dir)
-        .arg(source_path)
-        .current_dir(cwd)
-        .env("CRABINARY_ROLE", "compiler")
-        .env("CRABINARY_RECEIPTS", receipts_dir);
-    for variable in CONTROL_VARIABLES {
-        command.env_remove(variable);
-    }
-    command
 }
 
 fn read_first_receipt_paths(receipts_dir: &Path) -> io::Result<Vec<String>> {

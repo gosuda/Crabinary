@@ -256,3 +256,106 @@ fn check_early_stdout_close_terminates_without_deadlock() -> io::Result<()> {
 fn early_stdout_consumer_close_terminates_without_deadlock() -> io::Result<()> {
     check_early_stdout_close_terminates_without_deadlock()
 }
+
+fn write_side_effect_test_project(root: &Path) -> io::Result<PathBuf> {
+    let pkg = root.join("side_effect_pkg");
+    fs::create_dir_all(pkg.join("src"))?;
+    fs::create_dir_all(pkg.join("tests"))?;
+    fs::write(
+        pkg.join("Cargo.toml"),
+        concat!(
+            "[package]\n",
+            "name = \"side_effect_pkg\"\n",
+            "version = \"0.1.0\"\n",
+            "edition = \"2024\"\n\n",
+            "[workspace]\n",
+        ),
+    )?;
+    fs::write(pkg.join("src/lib.rs"), "pub fn one() -> u8 { 1 }\n")?;
+    fs::write(
+        pkg.join("tests/forever.rs"),
+        concat!(
+            "use std::io::Write as _;\n",
+            "#[test]\n",
+            "fn forever() {\n",
+            "    let path = std::env::var(\"EFFECT_FILE\").unwrap();\n",
+            "    for idx in 0_u32..1_000_000 {\n",
+            "        let mut file = std::fs::OpenOptions::new()\n",
+            "            .create(true)\n",
+            "            .append(true)\n",
+            "            .open(&path)\n",
+            "            .unwrap();\n",
+            "        writeln!(file, \"{idx}\").unwrap();\n",
+            "        writeln!(std::io::stdout().lock(), \"tick\").ok();\n",
+            "        std::thread::sleep(std::time::Duration::from_millis(5));\n",
+            "    }\n",
+            "}\n",
+        ),
+    )?;
+    Ok(pkg)
+}
+
+fn wait_for_effect_lines(path: &Path, minimum: usize) -> io::Result<usize> {
+    let start = Instant::now();
+    loop {
+        let count = fs::read_to_string(path).map_or(0, |text| text.lines().count());
+        if count >= minimum {
+            return Ok(count);
+        }
+        if start.elapsed() > Duration::from_secs(15) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "test executable did not start writing side effects",
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn warm_side_effect_test(pkg: &Path, state: &Path, store: &Path) -> io::Result<()> {
+    let warm =
+        run_crab_with_rustflags(pkg, state, store, &["test", "--offline", "--no-run"], None)?;
+    assert_ok_exit(&warm);
+    Ok(())
+}
+
+fn assert_effects_stopped(effect: &Path) -> io::Result<()> {
+    let stopped = fs::read_to_string(effect)?.lines().count();
+    std::thread::sleep(Duration::from_millis(200));
+    let later = fs::read_to_string(effect)?.lines().count();
+    assert_eq!(later, stopped);
+    Ok(())
+}
+
+fn check_broken_pipe_stops_spawned_test_executable() -> io::Result<()> {
+    let root = fixture_dir("broken-pipe-test-child")?;
+    let pkg = write_side_effect_test_project(&root)?;
+    let (state, store) = create_state_and_store(&root)?;
+    let effect = root.join("effect.log");
+    warm_side_effect_test(&pkg, &state, &store)?;
+    let mut child = Command::new(env!("CARGO_BIN_EXE_crab"))
+        .args(["test", "--offline", "--", "--nocapture"])
+        .current_dir(&pkg)
+        .env("XDG_STATE_HOME", &state)
+        .env("CRABINARY_STORE", &store)
+        .env("EFFECT_FILE", &effect)
+        .env_remove("CARGO")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()?;
+    wait_for_effect_lines(&effect, 2)?;
+    drop(child.stdout.take());
+    let status = wait_with_deadline(&mut child, Duration::from_secs(5))?;
+    assert_eq!(status.code(), Some(101));
+    assert_effects_stopped(&effect)?;
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn broken_pipe_stops_spawned_test_executable() -> io::Result<()> {
+    check_broken_pipe_stops_spawned_test_executable()
+}

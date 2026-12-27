@@ -23,6 +23,10 @@ pub enum ExecutionKind {
 pub struct CargoRequest {
     /// Arguments passed to the pinned Cargo child (with `--no-store` removed and JSON format injected).
     pub cargo_args: Vec<OsString>,
+    /// Compile-only JSON arguments used to validate a terminal runtime command before direct execution.
+    pub validation_args: Vec<OsString>,
+    /// Original runtime arguments with `--no-store` removed, used when terminal stdout can be inherited directly.
+    pub terminal_args: Vec<OsString>,
     /// Whether `--no-store` was requested before `--`.
     pub no_store: bool,
     /// Whether `--message-format=json...` is active on Cargo's stdout.
@@ -63,6 +67,11 @@ impl CargoRequest {
         let execution = execution_kind(&command, before_dash);
         let (cargo_args, json_stream, user_wants_json_stdout) =
             build_cargo_args(&command, before_dash, dash_tail);
+        let (validation_command, validation_before_dash) =
+            compile_only_command_args(&command, before_dash);
+        let (validation_args, _, _) =
+            build_cargo_args(&validation_command, &validation_before_dash, &[]);
+        let terminal_args = direct_runtime_args(&command, before_dash, dash_tail);
         let (workspace, target_dir) =
             resolve_workspace_and_target_dir(before_dash, &cwd, json_stream);
         let request_digest = RequestDigest::of(&CommandRequest {
@@ -77,6 +86,8 @@ impl CargoRequest {
         let receipts_dir = target_dir.join("crabinary").join("receipts");
         Ok(CargoRequest {
             cargo_args,
+            validation_args,
+            terminal_args,
             no_store,
             json_stream,
             user_wants_json_stdout,
@@ -141,6 +152,36 @@ fn consume_one_before_dash(
     }
     out.args.push(before_dash[idx].clone());
     1
+}
+
+fn compile_only_command_args(command: &str, before_dash: &[OsString]) -> (String, Vec<OsString>) {
+    let mut compile_before = before_dash.to_vec();
+    let compile_command = if command == "run" {
+        String::from("build")
+    } else {
+        if (command == "test" || command == "bench") && !cargo_1_101::has_no_run_flag(before_dash) {
+            compile_before.insert(0, OsString::from("--no-run"));
+        }
+        command.to_owned()
+    };
+    (compile_command, compile_before)
+}
+
+fn direct_runtime_args(
+    command: &str,
+    before_dash: &[OsString],
+    dash_tail: &[OsString],
+) -> Vec<OsString> {
+    let mut out = Vec::with_capacity(before_dash.len() + dash_tail.len() + 1);
+    out.push(OsString::from(command));
+    out.extend(
+        before_dash
+            .iter()
+            .filter(|arg| arg.to_str() != Some("--no-store"))
+            .cloned(),
+    );
+    out.extend_from_slice(dash_tail);
+    out
 }
 
 fn build_cargo_args(
@@ -228,8 +269,8 @@ fn resolve_workspace_and_target_dir(
 }
 
 fn fallback_workspace_dir(before_dash: &[OsString], cwd: &Path) -> PathBuf {
-    explicit_flag_path(before_dash, "--manifest-path", "--manifest-path=")
-        .map(|path| resolve_path(cwd, &path))
+    cargo_1_101::manifest_path(before_dash)
+        .map(|path| resolve_path(cwd, Path::new(&path)))
         .and_then(|manifest| manifest.parent().map(Path::to_path_buf))
         .unwrap_or_else(|| cwd.to_path_buf())
 }

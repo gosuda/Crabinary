@@ -145,6 +145,55 @@ fn no_store_extracts_adapter_sweeps_unlocked_siblings_and_refuses_missing_store(
     check_no_store_sweeps_siblings_and_missing_store_is_refused()
 }
 
+fn check_no_store_after_cached_build_reruns_the_compiler() -> io::Result<()> {
+    let root = fixture_dir("cached-validation")?;
+    let pkg = write_minimal_lib(&root)?;
+    let (state, store) = create_two_dirs(&root, "state", "store")?;
+    let normal = Command::new(env!("CARGO_BIN_EXE_crab"))
+        .args(["build", "--offline"])
+        .current_dir(&pkg)
+        .env("XDG_STATE_HOME", &state)
+        .env("CRABINARY_STORE", &store)
+        .env_remove("CARGO")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .output()?;
+    assert_eq!(
+        normal.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&normal.stderr)
+    );
+    fs::remove_dir_all(pkg.join("target/crabinary/receipts"))?;
+    let validating = Command::new(env!("CARGO_BIN_EXE_crab"))
+        .args(["build", "--offline", "--no-store"])
+        .current_dir(&pkg)
+        .env("XDG_STATE_HOME", &state)
+        .env("CRABINARY_STORE", &store)
+        .env_remove("CARGO")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .output()?;
+    assert_eq!(
+        validating.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&validating.stderr)
+    );
+    assert!(
+        fs::read_dir(pkg.join("target/crabinary/receipts"))?
+            .next()
+            .is_some()
+    );
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn no_store_after_cached_build_reruns_the_compiler() -> io::Result<()> {
+    check_no_store_after_cached_build_reruns_the_compiler()
+}
+
 fn plant_blocking_receipt_dir(pkg: &Path) -> io::Result<()> {
     let os_args = [std::ffi::OsString::from("--offline")];
     let target_dir = pkg.join("target");
