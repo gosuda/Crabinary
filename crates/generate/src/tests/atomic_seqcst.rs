@@ -14,6 +14,7 @@ mod fence;
 mod widths;
 mod xadd;
 mod xchg;
+mod xsub;
 
 use super::cast_abi::single;
 use super::{AARCH64_LINUX, X86_64_LINUX, block, cpu_for_triple, object_bytes, options, place};
