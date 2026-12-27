@@ -2,6 +2,7 @@
 
 use std::collections::BTreeMap;
 use std::collections::hash_map::RandomState;
+use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::hash::{BuildHasher as _, Hasher as _};
 use std::io::{self, Write as _};
@@ -21,18 +22,24 @@ const WINDOWS_LAUNCHER_NAME: &str = "crab-capture-gate.exe";
 pub(super) struct RunnerEnvPatch {
     pub(super) capture_bin: Option<String>,
     pub(super) prepended_path_dir: Option<PathBuf>,
+    pub(super) has_user_runner: bool,
 }
 
 pub(super) struct CaptureControl {
     dir: PathBuf,
     hold: Option<File>,
+    staged_locks: Vec<File>,
 }
 
 impl CaptureControl {
     pub(super) fn start() -> io::Result<Self> {
         let root = platform::fs::temporary_root()?;
         let dir = allocate_unguessable_private_dir(&root)?;
-        let mut control = Self { dir, hold: None };
+        let mut control = Self {
+            dir,
+            hold: None,
+            staged_locks: Vec::new(),
+        };
         let hold = open_control_file(&control.dir.join("hold"))?;
         hold.lock()?;
         control.hold = Some(hold);
@@ -56,13 +63,13 @@ impl CaptureControl {
     }
 
     pub(super) fn write_verified_executables(
-        &self,
+        &mut self,
         files: &[VerifiedArtifactFile],
     ) -> io::Result<()> {
-        let Some(hold) = self.hold.as_ref() else {
+        if self.hold.is_none() {
             return Ok(());
-        };
-        publish_verified_executables(&self.dir, hold, files)
+        }
+        publish_verified_executables(&self.dir, &mut self.staged_locks, files)
     }
 
     pub(super) fn release(&mut self) -> io::Result<()> {
@@ -87,6 +94,7 @@ impl CaptureControl {
 impl Drop for CaptureControl {
     fn drop(&mut self) {
         drop(self.hold.take());
+        self.staged_locks.clear();
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
@@ -171,48 +179,102 @@ fn spaced_string_runner_command(
 
 fn publish_verified_executables(
     control_dir: &Path,
-    hold: &File,
+    staged_locks: &mut Vec<File>,
     files: &[VerifiedArtifactFile],
 ) -> io::Result<()> {
     let pid = platform::process::current_process_id();
-    if let Err(err) = platform::process::process_descriptor_path(pid, hold) {
-        if err.kind() == io::ErrorKind::Unsupported {
-            return Ok(());
-        }
-        return Err(err);
-    }
     let cwd = platform::process::working_directory()?;
     let mut out = open_control_file(&control_dir.join("verified-execs"))?;
-    out.write_all(b"VEXEC1\0")?;
-    for item in files {
-        let fd_path = platform::process::process_descriptor_path(pid, &item.file)?;
-        write_verified_aliases(&mut out, &cwd, &item.path, &fd_path)?;
+    out.write_all(b"VEXEC2\0")?;
+    for (slot, item) in files.iter().enumerate() {
+        let exec_path = resolve_or_stage_exec(control_dir, pid, slot, item, staged_locks)?;
+        let identity = item
+            .file
+            .metadata()
+            .ok()
+            .and_then(|meta| platform::artifact::file_identity(&meta).ok())
+            .map(|id| (id.device(), id.node()));
+        write_verified_aliases(&mut out, &cwd, &item.path, &exec_path, identity)?;
     }
     out.flush()
+}
+
+fn resolve_or_stage_exec(
+    control_dir: &Path,
+    pid: u32,
+    slot: usize,
+    item: &VerifiedArtifactFile,
+    staged_locks: &mut Vec<File>,
+) -> io::Result<PathBuf> {
+    if file_is_owner_immutable(&item.file) {
+        match platform::process::process_descriptor_path(pid, &item.file) {
+            Ok(fd_path) => return Ok(fd_path),
+            Err(err) if err.kind() == io::ErrorKind::Unsupported => {}
+            Err(err) => return Err(err),
+        }
+    }
+    stage_verified_copy(control_dir, slot, item, staged_locks)
+}
+
+fn stage_verified_copy(
+    control_dir: &Path,
+    slot: usize,
+    item: &VerifiedArtifactFile,
+    staged_locks: &mut Vec<File>,
+) -> io::Result<PathBuf> {
+    let dir = control_dir.join(format!("bin-{slot}"));
+    create_private_dir(&dir)?;
+    let staged = dir.join(item.path.file_name().unwrap_or_else(|| OsStr::new("bin")));
+    let mut writer = open_control_file(&staged)?;
+    writer.write_all(&item.bytes)?;
+    writer.flush()?;
+    drop(writer);
+    platform::fs::mark_executable(&staged)?;
+    staged_locks.push(platform::fs::open_library(&staged)?);
+    Ok(staged)
+}
+
+fn file_is_owner_immutable(file: &File) -> bool {
+    file.metadata()
+        .is_ok_and(|meta| platform::fs::is_owner_only_writable(&meta))
 }
 
 fn write_verified_aliases(
     out: &mut File,
     cwd: &Path,
     artifact_path: &Path,
-    fd_path: &Path,
+    exec_path: &Path,
+    identity: Option<(u64, u64)>,
 ) -> io::Result<()> {
     let lexical = normalize_lexical_path(&cwd.join(artifact_path));
-    write_path_pair(out, &lexical, fd_path)?;
+    write_verified_record(out, &lexical, exec_path, identity)?;
     if let (Some(parent), Some(name)) = (lexical.parent(), lexical.file_name())
         && let Ok(canon_parent) = parent.canonicalize()
     {
         let canon = canon_parent.join(name);
         if canon != lexical {
-            write_path_pair(out, &canon, fd_path)?;
+            write_verified_record(out, &canon, exec_path, identity)?;
         }
     }
     Ok(())
 }
 
-fn write_path_pair(out: &mut File, key: &Path, value: &Path) -> io::Result<()> {
+fn write_verified_record(
+    out: &mut File,
+    key: &Path,
+    value: &Path,
+    identity: Option<(u64, u64)>,
+) -> io::Result<()> {
     write_length_prefixed_path(out, key)?;
-    write_length_prefixed_path(out, value)
+    write_length_prefixed_path(out, value)?;
+    match identity {
+        Some((dev, ino)) => {
+            out.write_all(&[1])?;
+            out.write_all(&dev.to_le_bytes())?;
+            out.write_all(&ino.to_le_bytes())
+        }
+        None => out.write_all(&[0; 17]),
+    }
 }
 
 fn write_length_prefixed_path(out: &mut File, path: &Path) -> io::Result<()> {

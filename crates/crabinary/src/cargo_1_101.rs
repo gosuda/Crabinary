@@ -11,7 +11,7 @@ use std::process::{Command, Stdio};
 
 use serde::Deserialize;
 
-use crate::cargo::REMOVED_VARIABLES;
+use crate::policy::REMOVED_VARIABLES;
 
 pub(crate) use cli_flags::{
     ExecutionKind, execution_kind, explicit_flag_path, has_help_or_version, selected_profile,

@@ -6,12 +6,12 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
-use super::cfg_expr::TargetCfgFacts;
 use super::rustdoc::{config_definition_root, resolve_executable_str};
-use super::rustflags::effective_target_rustflags;
+use super::rustflags::resolve_target_cfg_facts;
 use super::toml::{self, KeyValueRef, Value};
 use super::{
-    cli_config_arguments, configuration_files, file_cycle_key, include_paths, parse_document, paths,
+    MAX_INCLUDE_DEPTH, cli_config_arguments, configuration_files, file_cycle_key, include_paths,
+    parse_document, paths,
 };
 
 /// Effective Cargo runner resolution for one target triple.
@@ -52,7 +52,7 @@ pub(crate) fn configured_runner_for_target(
 ) -> io::Result<ResolvedRunner> {
     let mut layers = Vec::new();
     for file in configuration_files(cwd, cargo_home) {
-        collect_file_runners(&file, cwd, false, &mut layers, &mut HashSet::new())?;
+        collect_file_runners(&file, cwd, false, 0, &mut layers, &mut HashSet::new())?;
     }
     let mut seen = HashSet::new();
     for argument in cli_config_arguments(args)? {
@@ -113,8 +113,7 @@ fn select_cfg_runner(
             exact_string_toml,
         };
     }
-    let extra_flags = effective_target_rustflags(ctx.args, ctx.triple, ctx.cwd, ctx.cargo_home);
-    let facts = TargetCfgFacts::query(ctx.triple, &extra_flags);
+    let facts = resolve_target_cfg_facts(ctx.args, ctx.triple, ctx.cwd, ctx.cargo_home);
     let mut matched: Vec<&Vec<String>> = merged
         .iter()
         .filter(|(key, words)| !words.is_empty() && facts.matches_table_key(key))
@@ -156,27 +155,28 @@ fn collect_cli_runners(
 ) -> io::Result<()> {
     let candidate = cwd.join(argument);
     if candidate.exists() {
-        return collect_file_runners(&candidate, cwd, true, layers, seen);
+        return collect_file_runners(&candidate, cwd, true, 0, layers, seen);
     }
     let doc = parse_document(argument, Path::new("--config"))?;
-    collect_doc_runners(&doc, cwd, cwd, true, layers, &mut HashSet::new())
+    collect_doc_runners(&doc, cwd, cwd, true, 0, layers, &mut HashSet::new())
 }
 
 fn collect_file_runners(
     path: &Path,
     cwd: &Path,
     cli: bool,
+    depth: usize,
     layers: &mut Vec<RawRunnerLayer>,
     seen: &mut HashSet<PathBuf>,
 ) -> io::Result<()> {
-    if !seen.insert(file_cycle_key(path)) {
+    if depth > MAX_INCLUDE_DEPTH || !seen.insert(file_cycle_key(path)) {
         return Ok(());
     }
     let text = std::fs::read_to_string(path)?;
     let doc = parse_document(&text, path)?;
     let include_base = path.parent().unwrap_or_else(|| Path::new(""));
     let value_base = config_definition_root(path, cwd);
-    collect_doc_runners(&doc, include_base, value_base, cli, layers, seen)
+    collect_doc_runners(&doc, include_base, value_base, cli, depth, layers, seen)
 }
 
 fn collect_doc_runners(
@@ -184,6 +184,7 @@ fn collect_doc_runners(
     include_base: &Path,
     value_base: &Path,
     cli: bool,
+    depth: usize,
     layers: &mut Vec<RawRunnerLayer>,
     seen: &mut HashSet<PathBuf>,
 ) -> io::Result<()> {
@@ -193,7 +194,7 @@ fn collect_doc_runners(
         if include.optional && !next.exists() {
             continue;
         }
-        collect_file_runners(&next, value_base, cli, layers, seen)?;
+        collect_file_runners(&next, value_base, cli, depth + 1, layers, seen)?;
     }
     append_target_runners(&flattened, value_base, cli, layers);
     Ok(())

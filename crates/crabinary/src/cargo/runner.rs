@@ -1,12 +1,15 @@
 //! Internal Cargo runner handoff used after compile validation.
 
+mod verified;
+
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 
-use super::REMOVED_VARIABLES;
+use crate::policy::REMOVED_VARIABLES;
+use verified::{lookup_verified_target, open_pinned_doctest_target, pin_verified_pathname};
 
 pub(crate) const CAPTURE_INVOCATION: &str = "__crabinary_capture_runner";
 
@@ -54,10 +57,10 @@ pub(crate) fn capture_runner(args: &[OsString]) -> io::Result<u8> {
 
 fn expand_chained_argv(control_dir: &Path, tail: &[OsString]) -> ChainOutcome {
     let Some(head_str) = tail.first().and_then(|val| val.to_str()) else {
-        return direct_tail_command(tail);
+        return direct_tail_command(control_dir, tail);
     };
     if !head_str.starts_with("chain-") {
-        return direct_tail_command(tail);
+        return direct_tail_command(control_dir, tail);
     }
     let (Some(artifact_arg), Ok(bytes)) = (tail.get(1), fs::read(control_dir.join(head_str)))
     else {
@@ -77,20 +80,18 @@ fn expand_chained_argv(control_dir: &Path, tail: &[OsString]) -> ChainOutcome {
     )
 }
 
-fn direct_tail_command(tail: &[OsString]) -> ChainOutcome {
+fn direct_tail_command(control_dir: &Path, tail: &[OsString]) -> ChainOutcome {
     let Some((first, rest)) = tail.split_first() else {
         return ChainOutcome::Failed;
     };
-    let (executable, arg0_override, pinned) = match open_pinned_doctest_target(Path::new(first)) {
-        Ok((Some(fd_path), file)) => (fd_path.into_os_string(), Some(first.clone()), file),
-        Ok((None, file)) => (first.clone(), None, file),
-        Err(()) => return ChainOutcome::Failed,
+    let Ok(target) = open_pinned_doctest_target(control_dir, Path::new(first)) else {
+        return ChainOutcome::Failed;
     };
     ChainOutcome::Ready(PreparedCommand {
-        executable,
-        arg0_override,
+        executable: target.exec_path.into_os_string(),
+        arg0_override: Some(first.clone()),
         args: rest.to_vec(),
-        _pinned_file: pinned,
+        _pinned_file: target.pinned_file,
     })
 }
 
@@ -101,23 +102,18 @@ fn build_chained_command(
     program_args: &[OsString],
 ) -> ChainOutcome {
     let artifact_path = Path::new(artifact_arg);
-    let Ok((verified_fd, pinned)) = lookup_verified_descriptor(control_dir, artifact_path) else {
+    let Ok(target) = lookup_verified_target(control_dir, artifact_path) else {
         return ChainOutcome::Failed;
     };
     if runner_words.is_empty() {
-        let (executable, arg0_override) = match verified_fd {
-            Some(fd_path) => (fd_path.into_os_string(), Some(artifact_arg.clone())),
-            None => (artifact_arg.clone(), None),
-        };
         return ChainOutcome::Ready(PreparedCommand {
-            executable,
-            arg0_override,
+            executable: target.exec_path.into_os_string(),
+            arg0_override: Some(artifact_arg.clone()),
             args: program_args.to_vec(),
-            _pinned_file: pinned,
+            _pinned_file: target.pinned_file,
         });
     }
-    let Ok(chained_pin) = pin_verified_pathname_for_runner(artifact_path, verified_fd.as_deref())
-    else {
+    let Ok(chained_pin) = pin_verified_pathname(artifact_path, target.identity) else {
         return ChainOutcome::Failed;
     };
     let executable = runner_words.remove(0);
@@ -129,94 +125,6 @@ fn build_chained_command(
         args: runner_words,
         _pinned_file: Some(chained_pin),
     })
-}
-
-fn pin_verified_pathname_for_runner(
-    artifact_path: &Path,
-    verified_fd: Option<&Path>,
-) -> Result<File, ()> {
-    let file = platform::fs::open_library(artifact_path).map_err(|_| ())?;
-    let current_meta = file.metadata().map_err(|_| ())?;
-    platform::fs::ensure_trusted_artifact(artifact_path, &current_meta).map_err(|_| ())?;
-    if let Some(fd_path) = verified_fd {
-        let pinned_meta = fs::metadata(fd_path).map_err(|_| ())?;
-        let current_id = platform::artifact::file_identity(&current_meta).map_err(|_| ())?;
-        let pinned_id = platform::artifact::file_identity(&pinned_meta).map_err(|_| ())?;
-        if current_id != pinned_id {
-            return Err(());
-        }
-    }
-    Ok(file)
-}
-
-fn lookup_verified_descriptor(
-    control_dir: &Path,
-    artifact_path: &Path,
-) -> Result<(Option<PathBuf>, Option<File>), ()> {
-    let table_path = control_dir.join("verified-execs");
-    if !table_path.exists() {
-        return Ok((None, None));
-    }
-    let bytes = fs::read(&table_path).map_err(|_| ())?;
-    let entries = parse_verified_table(&bytes).ok_or(())?;
-    if let Some(fd_path) = resolve_verified_entry(&entries, artifact_path) {
-        return Ok((Some(fd_path), None));
-    }
-    if std::env::var_os("CRABINARY_RUSTDOC_DOCTEST").as_deref() == Some(OsStr::new("1")) {
-        return open_pinned_doctest_target(artifact_path);
-    }
-    Err(())
-}
-
-fn open_pinned_doctest_target(artifact_path: &Path) -> Result<(Option<PathBuf>, Option<File>), ()> {
-    if std::env::var_os("CRABINARY_RUSTDOC_DOCTEST").as_deref() != Some(OsStr::new("1")) {
-        return Ok((None, None));
-    }
-    let file = platform::fs::open_library(artifact_path).map_err(|_| ())?;
-    let meta = file.metadata().map_err(|_| ())?;
-    platform::fs::ensure_trusted_artifact(artifact_path, &meta).map_err(|_| ())?;
-    let pid = platform::process::current_process_id();
-    match platform::process::process_descriptor_path(pid, &file) {
-        Ok(fd_path) => Ok((Some(fd_path), Some(file))),
-        Err(err) if err.kind() == io::ErrorKind::Unsupported => Ok((None, Some(file))),
-        Err(_) => Err(()),
-    }
-}
-
-fn parse_verified_table(bytes: &[u8]) -> Option<Vec<(PathBuf, PathBuf)>> {
-    let mut rest = bytes.strip_prefix(b"VEXEC1\0")?;
-    let mut out = Vec::new();
-    while !rest.is_empty() {
-        let (key, after_key) = read_length_prefixed_path(rest)?;
-        let (val, after_val) = read_length_prefixed_path(after_key)?;
-        out.push((key, val));
-        rest = after_val;
-    }
-    Some(out)
-}
-
-fn read_length_prefixed_path(bytes: &[u8]) -> Option<(PathBuf, &[u8])> {
-    let (len_bytes, tail) = bytes.split_first_chunk::<4>()?;
-    let len = usize::try_from(u32::from_le_bytes(*len_bytes)).ok()?;
-    if tail.len() < len {
-        return None;
-    }
-    let (raw_path, rest) = tail.split_at(len);
-    Some((platform::fs::decode_path(raw_path)?, rest))
-}
-
-fn resolve_verified_entry(entries: &[(PathBuf, PathBuf)], artifact_path: &Path) -> Option<PathBuf> {
-    let cwd = platform::process::working_directory().ok()?;
-    let lexical = normalize_lexical_path(&cwd.join(artifact_path));
-    if let Some((_, fd_path)) = entries.iter().find(|(key, _)| key == &lexical) {
-        return Some(fd_path.clone());
-    }
-    let (parent, name) = (lexical.parent()?, lexical.file_name()?);
-    let canon = parent.canonicalize().ok()?.join(name);
-    entries
-        .iter()
-        .find(|(key, _)| key == &canon)
-        .map(|(_, fd_path)| fd_path.clone())
 }
 
 pub(crate) fn normalize_lexical_path(path: &Path) -> PathBuf {

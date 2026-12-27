@@ -138,6 +138,7 @@ fn write_symlinked_cfg_fixture(fixture: &Fixture) -> PathBuf {
         "[build]\ntarget = \"x86_64-unknown-linux-gnu\"\ntarget-dir = \"custom_out\"\nrustflags = [\"--cfg\", \"crab_cfg_runner_gate\"]\n[target.'cfg(crab_cfg_runner_gate)']\nrunner = \"./tools/gated_runner\"\n",
     )
     .unwrap();
+    std::os::unix::fs::symlink(&cfg_file, fixture.project.join("alias.toml")).unwrap();
     cfg_file
 }
 
@@ -152,14 +153,27 @@ fn check_symlinked_parent_cli_config_and_rustflags() {
     let fixture = Fixture::new();
     let cfg_file = write_symlinked_cfg_fixture(&fixture);
     let rel = "cfg_link/../.cargo/custom.toml";
+    let canonical = cfg_file.to_string_lossy().into_owned();
     assert_eq!(
-        fixture.targets(&["run", "--config", rel], None).unwrap(),
+        fixture
+            .targets(
+                &[
+                    "run",
+                    "--config",
+                    rel,
+                    "--config",
+                    "alias.toml",
+                    "--config",
+                    &canonical,
+                ],
+                None
+            )
+            .unwrap(),
         vec![String::from("x86_64-unknown-linux-gnu")],
     );
-    let canonical = cfg_file.to_string_lossy().into_owned();
     assert!(
         fixture
-            .targets(&["run", "--config", rel, "--config", &canonical], None)
+            .targets(&["run", "--config", rel, "--config", rel], None)
             .is_err()
     );
     let base = fixture.project.join("cfg_link/..");
@@ -174,5 +188,37 @@ fn check_symlinked_parent_cli_config_and_rustflags() {
     assert_eq!(
         configured_target_dir(&args(&["run", "--config", rel]), &fixture.project),
         Some(base.join("custom_out")),
+    );
+}
+
+#[test]
+fn two_step_conditional_rustflags_and_alphabetical_cfg_order_match_cargo() {
+    check_two_step_conditional_rustflags_and_alphabetical_cfg_order();
+}
+
+fn check_two_step_conditional_rustflags_and_alphabetical_cfg_order() {
+    let two_step = Fixture::new();
+    two_step.write_project_config(
+        "work/team/app",
+        "[target.x86_64-unknown-linux-gnu]\nrustflags = [\"--cfg\", \"runner_gate\"]\n[target.'cfg(runner_gate)']\nrustflags = [\"-C\", \"panic=abort\"]\n[target.'cfg(all(runner_gate, panic = \"unwind\"))']\nrunner = \"wrong-unwind-runner\"\n",
+    );
+    assert_eq!(
+        runner_for_linux(&two_step, &["run"]),
+        ResolvedRunner::Selected {
+            words: Vec::new(),
+            exact_string_toml: false,
+        },
+    );
+    let ordering = Fixture::new();
+    ordering.write_project_config(
+        "work/team/app",
+        "[target.'cfg(unix)']\nrustflags = [\"-C\", \"panic=unwind\"]\n[target.'cfg(all(unix))']\nrustflags = [\"-C\", \"panic=abort\"]\n[target.'cfg(panic = \"abort\")']\nrunner = \"wrong-abort-runner\"\n",
+    );
+    assert_eq!(
+        runner_for_linux(&ordering, &["run"]),
+        ResolvedRunner::Selected {
+            words: Vec::new(),
+            exact_string_toml: false,
+        },
     );
 }

@@ -7,8 +7,8 @@ use std::path::{Path, PathBuf};
 
 use super::toml::{self, Value};
 use super::{
-    cli_config_arguments, configuration_files, file_cycle_key, include_paths, parse_document,
-    paths, single_value,
+    MAX_INCLUDE_DEPTH, cli_config_arguments, configuration_files, file_cycle_key, include_paths,
+    parse_document, paths, single_value,
 };
 
 struct RustdocEntry {
@@ -29,7 +29,7 @@ pub(crate) fn configured_rustdoc(
     }
     let mut entries = Vec::new();
     for file in configuration_files(cwd, cargo_home) {
-        collect_file_rustdoc(&file, cwd, false, &mut entries, &mut HashSet::new())?;
+        collect_file_rustdoc(&file, cwd, false, 0, &mut entries, &mut HashSet::new())?;
     }
     let mut seen = HashSet::new();
     for argument in cli_config_arguments(args)? {
@@ -52,27 +52,28 @@ fn collect_cli_rustdoc(
 ) -> io::Result<()> {
     let candidate = cwd.join(argument);
     if candidate.exists() {
-        return collect_file_rustdoc(&candidate, cwd, true, entries, seen);
+        return collect_file_rustdoc(&candidate, cwd, true, 0, entries, seen);
     }
     let doc = parse_document(argument, Path::new("--config"))?;
-    collect_doc_rustdoc(&doc, cwd, cwd, true, entries, &mut HashSet::new())
+    collect_doc_rustdoc(&doc, cwd, cwd, true, 0, entries, &mut HashSet::new())
 }
 
 fn collect_file_rustdoc(
     path: &Path,
     cwd: &Path,
     cli: bool,
+    depth: usize,
     entries: &mut Vec<RustdocEntry>,
     seen: &mut HashSet<PathBuf>,
 ) -> io::Result<()> {
-    if !seen.insert(file_cycle_key(path)) {
+    if depth > MAX_INCLUDE_DEPTH || !seen.insert(file_cycle_key(path)) {
         return Ok(());
     }
     let text = std::fs::read_to_string(path)?;
     let doc = parse_document(&text, path)?;
     let include_base = path.parent().unwrap_or_else(|| Path::new(""));
     let value_base = config_definition_root(path, cwd);
-    collect_doc_rustdoc(&doc, include_base, value_base, cli, entries, seen)
+    collect_doc_rustdoc(&doc, include_base, value_base, cli, depth, entries, seen)
 }
 
 fn collect_doc_rustdoc(
@@ -80,6 +81,7 @@ fn collect_doc_rustdoc(
     include_base: &Path,
     value_base: &Path,
     cli: bool,
+    depth: usize,
     entries: &mut Vec<RustdocEntry>,
     seen: &mut HashSet<PathBuf>,
 ) -> io::Result<()> {
@@ -89,7 +91,7 @@ fn collect_doc_rustdoc(
         if include.optional && !next.exists() {
             continue;
         }
-        collect_file_rustdoc(&next, value_base, cli, entries, seen)?;
+        collect_file_rustdoc(&next, value_base, cli, depth + 1, entries, seen)?;
     }
     if let Some(Value::String(raw)) = single_value(&flattened, &["build", "rustdoc"])?
         && !raw.is_empty()

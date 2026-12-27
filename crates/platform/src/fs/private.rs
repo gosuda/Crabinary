@@ -8,7 +8,7 @@ use std::fs::OpenOptions;
 use std::io;
 use std::path::Path;
 
-pub use artifact::ensure_trusted_artifact;
+pub use artifact::{ensure_trusted_artifact, is_owner_only_writable};
 
 /// Creates `path` recursively as a private directory of its current effective user.
 ///
@@ -153,15 +153,24 @@ pub(super) fn effective_uid() -> Option<u32> {
     })
 }
 
-#[cfg(target_os = "linux")]
-pub(super) fn effective_gid() -> Option<u32> {
-    use std::os::unix::fs::MetadataExt;
+#[cfg(all(unix, not(target_os = "linux")))]
+pub(super) fn effective_uid() -> Option<u32> {
+    static EUID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *EUID.get_or_init(query_unix_effective_uid)
+}
 
-    parse_proc_status_id("Gid:").or_else(|| {
-        std::fs::metadata("/proc/self")
-            .ok()
-            .map(|metadata| metadata.gid())
-    })
+#[cfg(all(unix, not(target_os = "linux")))]
+fn query_unix_effective_uid() -> Option<u32> {
+    for tool in ["/usr/bin/id", "id"] {
+        if let Ok(out) = std::process::Command::new(tool).arg("-u").output()
+            && out.status.success()
+            && let Ok(text) = std::str::from_utf8(&out.stdout)
+            && let Ok(uid) = text.trim().parse::<u32>()
+        {
+            return Some(uid);
+        }
+    }
+    None
 }
 
 #[cfg(target_os = "linux")]

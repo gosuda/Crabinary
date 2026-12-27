@@ -224,26 +224,15 @@ fn resolve_path(cwd: &Path, path: &Path) -> PathBuf {
 }
 
 fn normalize_absolute(path: &Path) -> PathBuf {
-    let cleaned = clean_components(path);
-    let mut suffix = Vec::new();
-    let mut cursor = cleaned.as_path();
-    while !cursor.exists() {
-        let Some(name) = cursor.file_name() else {
-            break;
-        };
-        suffix.push(name.to_os_string());
-        let Some(parent) = cursor.parent() else {
-            break;
-        };
-        cursor = parent;
+    let comps: Vec<Component<'_>> = path.components().collect();
+    for split in (1..=comps.len()).rev() {
+        let prefix: PathBuf = comps[..split].iter().collect();
+        if let Ok(mut base) = prefix.canonicalize() {
+            base.extend(comps[split..].iter().copied().map(Component::as_os_str));
+            return clean_components(&base);
+        }
     }
-    let mut base = cursor
-        .canonicalize()
-        .unwrap_or_else(|_| clean_components(cursor));
-    for part in suffix.into_iter().rev() {
-        base.push(part);
-    }
-    clean_components(&base)
+    clean_components(path)
 }
 
 fn clean_components(path: &Path) -> PathBuf {

@@ -21,6 +21,8 @@ pub(crate) use runner::{ResolvedRunner, configured_runner_for_target};
 pub(crate) use rustdoc::configured_rustdoc;
 pub(crate) use target_dir::configured_target_dir;
 
+pub(super) const MAX_INCLUDE_DEPTH: usize = 64;
+
 enum TargetEntry {
     One(String, bool),
     Many(Vec<(String, bool)>),
@@ -42,8 +44,7 @@ fn invalid(message: impl Into<String>) -> io::Error {
 }
 
 pub(super) fn file_cycle_key(path: &Path) -> PathBuf {
-    path.canonicalize()
-        .unwrap_or_else(|_| paths::normalize(path))
+    path.to_path_buf()
 }
 
 fn config_file(directory: &Path) -> Option<PathBuf> {
@@ -146,6 +147,7 @@ fn append_document(
     document: &[toml::KeyValue],
     base: &Path,
     cli: bool,
+    depth: usize,
     entries: &mut Vec<TargetEntry>,
     seen: &mut HashSet<PathBuf>,
 ) -> io::Result<()> {
@@ -155,7 +157,7 @@ fn append_document(
         if include.optional && !path.exists() {
             continue;
         }
-        append_file(&path, cli, entries, seen)?;
+        append_file(&path, cli, depth + 1, entries, seen)?;
     }
     if let Some(entry) = target_entry(&flattened, cli)? {
         entries.push(entry);
@@ -166,10 +168,11 @@ fn append_document(
 fn append_file(
     path: &Path,
     cli: bool,
+    depth: usize,
     entries: &mut Vec<TargetEntry>,
     seen: &mut HashSet<PathBuf>,
 ) -> io::Result<()> {
-    if !seen.insert(file_cycle_key(path)) {
+    if depth > MAX_INCLUDE_DEPTH || !seen.insert(file_cycle_key(path)) {
         return Err(invalid(format!(
             "cargo config include cycle at {}",
             path.display()
@@ -178,7 +181,7 @@ fn append_file(
     let text = std::fs::read_to_string(path)?;
     let document = parse_document(&text, path)?;
     let base = path.parent().unwrap_or_else(|| Path::new(""));
-    append_document(&document, base, cli, entries, seen)
+    append_document(&document, base, cli, depth, entries, seen)
 }
 
 pub(super) fn cli_config_arguments(args: &[OsString]) -> io::Result<Vec<String>> {
@@ -225,10 +228,10 @@ fn append_cli_config(
     }
     let path = cwd.join(argument);
     if path.exists() {
-        return append_file(&path, true, entries, seen);
+        return append_file(&path, true, 0, entries, seen);
     }
     let document = parse_document(argument, Path::new("--config"))?;
-    append_document(&document, cwd, true, entries, &mut HashSet::new())
+    append_document(&document, cwd, true, 0, entries, &mut HashSet::new())
 }
 
 fn resolve_entries(entries: Vec<TargetEntry>) -> io::Result<ConfiguredTarget> {
@@ -314,7 +317,7 @@ pub(crate) fn configured_targets(
     }
     let mut entries = Vec::new();
     for path in configuration_files(cwd, cargo_home) {
-        append_file(&path, false, &mut entries, &mut HashSet::new())?;
+        append_file(&path, false, 0, &mut entries, &mut HashSet::new())?;
     }
     let mut seen = HashSet::new();
     for argument in cli_config_arguments(args)? {

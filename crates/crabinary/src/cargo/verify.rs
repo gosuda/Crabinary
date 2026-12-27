@@ -20,27 +20,20 @@ use crate::receipt_io::{OutputIndexEntry, index_entry_name};
 
 type FileDigestPair<'a> = (&'a str, Digest);
 
-/// Open read-only handle to a verified build output retained across runtime execution.
+/// Open read-only handle and verified bytes of a build output retained across runtime execution.
 pub(crate) struct VerifiedArtifactFile {
-    /// Reported artifact path from Cargo's build stream.
     pub(crate) path: PathBuf,
-    /// Verified open file description pinned for runtime execution.
     pub(crate) file: File,
+    pub(crate) bytes: Vec<u8>,
 }
 
 /// Aggregated unit facts verified across all reported artifacts of one Cargo run.
 pub(crate) struct VerifiedUnits {
-    /// Ordered distinct `UnitKey`s of all units in the request.
     pub(crate) unit_keys: Vec<UnitKey>,
-    /// Sorted distinct non-secret input snapshots across all units.
     pub(crate) inputs: Vec<Snapshot<Saved>>,
-    /// Representative front and generation lanes (`None` when zero units ran).
     pub(crate) lanes: Option<(FrontLane, GenerationLane)>,
-    /// Union of used grants across all units (including `fresh` units, D51).
     pub(crate) grants: Uses,
-    /// Sorted distinct store hit digests across all units.
     pub(crate) store_hits: Vec<Digest>,
-    /// Retained open handles for verified runtime artifacts.
     pub(crate) executable_files: Vec<VerifiedArtifactFile>,
 }
 
@@ -115,10 +108,6 @@ struct ExpectedArtifact<'a> {
 }
 
 /// Validates every normalized unit artifact against `<receipts_dir>/outputs/` and `<unit_key>.json`.
-///
-/// # Errors
-///
-/// Returns the offending file path string on any `ReceiptMissing` condition (D21, D51).
 pub(crate) fn verify_artifacts(
     artifacts: &[ReportedArtifact],
     receipts_dir: &Path,
@@ -189,9 +178,11 @@ fn resolve_output_unit_key(
     receipts_dir: &Path,
     expected: &ExpectedArtifact<'_>,
 ) -> Result<(UnitKey, Digest, Option<VerifiedArtifactFile>), String> {
+    if !fs::symlink_metadata(file_path).is_ok_and(|m| !m.file_type().is_symlink()) {
+        return Err(display_name.to_owned());
+    }
     let mut file = platform::fs::open_library(file_path).map_err(|_| display_name.to_owned())?;
     let meta = file.metadata().map_err(|_| display_name.to_owned())?;
-    platform::fs::ensure_trusted_artifact(file_path, &meta).map_err(|_| display_name.to_owned())?;
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
         .map_err(|_| display_name.to_owned())?;
@@ -200,6 +191,7 @@ fn resolve_output_unit_key(
     let retained = retain_runtime_handle(file_path).then(|| VerifiedArtifactFile {
         path: file_path.to_path_buf(),
         file,
+        bytes,
     });
     Ok((key, actual_digest, retained))
 }

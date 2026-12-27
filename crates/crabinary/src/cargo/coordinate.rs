@@ -2,6 +2,7 @@
 
 mod capture;
 mod outcome;
+mod runner_cfg;
 mod terminal;
 
 use std::ffi::OsString;
@@ -14,14 +15,13 @@ use receipt::capability::Uses;
 use receipt::grant::Grant;
 use receipt::keys::Pin;
 
-use super::REMOVED_VARIABLES;
 use super::messages::{read_build_phase, stream_remaining_stdout};
 use super::no_store::{NoStoreError, NoStoreGuard};
 use super::request::CargoRequest;
 use super::verify::{VerifiedUnits, verify_artifacts};
 use crate::authority_host::PLATFORM_AUTHORITY_HOST;
 use crate::cargo_1_101::ExecutionKind;
-use crate::policy;
+use crate::policy::{self, REMOVED_VARIABLES};
 use crate::receipt_io::write_atomic_bytes;
 use capture::terminate_descendants_of;
 use outcome::{

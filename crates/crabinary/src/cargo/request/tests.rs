@@ -1,6 +1,8 @@
 use std::ffi::OsString;
+#[cfg(unix)]
+use std::fs;
 
-use super::build_cargo_args;
+use super::{build_cargo_args, normalize_absolute};
 use crate::cargo_1_101::{ExecutionKind, execution_kind, selected_profile};
 
 fn os_args(items: &[&str]) -> Vec<OsString> {
@@ -102,4 +104,23 @@ fn check_run_double_dash_before_a_program_argument_still_separates_cargo_options
             "input.txt",
         ])
     );
+}
+
+#[cfg(unix)]
+fn check_symlinked_target_dir_resolves_link_before_parent() {
+    let root = crate::cargo::tests::fixture_root();
+    let project_src = root.join("project/src");
+    fs::create_dir_all(&project_src).unwrap();
+    let link = root.join("link");
+    std::os::unix::fs::symlink(&project_src, &link).unwrap();
+    let resolved = normalize_absolute(&link.join("../out"));
+    let expected = root.join("project").canonicalize().unwrap().join("out");
+    let _ = fs::remove_dir_all(&root);
+    assert_eq!(resolved, expected);
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_target_dir_resolves_link_before_parent_components() {
+    check_symlinked_target_dir_resolves_link_before_parent();
 }

@@ -8,8 +8,8 @@ use std::path::{Path, PathBuf};
 use super::rustdoc::config_definition_root;
 use super::toml::{self, Value};
 use super::{
-    cli_config_arguments, configuration_files, file_cycle_key, include_paths, parse_document,
-    paths, single_value,
+    MAX_INCLUDE_DEPTH, cli_config_arguments, configuration_files, file_cycle_key, include_paths,
+    parse_document, paths, single_value,
 };
 
 struct TargetDirEntry {
@@ -29,7 +29,7 @@ fn resolve_configured_target_dir(
 ) -> io::Result<Option<PathBuf>> {
     let mut entries = Vec::new();
     for file in configuration_files(cwd, cargo_home) {
-        collect_file_target_dir(&file, cwd, false, &mut entries, &mut HashSet::new())?;
+        collect_file_target_dir(&file, cwd, false, 0, &mut entries, &mut HashSet::new())?;
     }
     let mut seen = HashSet::new();
     for argument in cli_config_arguments(args)? {
@@ -61,27 +61,28 @@ fn collect_cli_target_dir(
 ) -> io::Result<()> {
     let candidate = cwd.join(argument);
     if candidate.exists() {
-        return collect_file_target_dir(&candidate, cwd, true, entries, seen);
+        return collect_file_target_dir(&candidate, cwd, true, 0, entries, seen);
     }
     let doc = parse_document(argument, Path::new("--config"))?;
-    collect_doc_target_dir(&doc, cwd, cwd, true, entries, &mut HashSet::new())
+    collect_doc_target_dir(&doc, cwd, cwd, true, 0, entries, &mut HashSet::new())
 }
 
 fn collect_file_target_dir(
     path: &Path,
     cwd: &Path,
     cli: bool,
+    depth: usize,
     entries: &mut Vec<TargetDirEntry>,
     seen: &mut HashSet<PathBuf>,
 ) -> io::Result<()> {
-    if !seen.insert(file_cycle_key(path)) {
+    if depth > MAX_INCLUDE_DEPTH || !seen.insert(file_cycle_key(path)) {
         return Ok(());
     }
     let text = std::fs::read_to_string(path)?;
     let doc = parse_document(&text, path)?;
     let include_base = path.parent().unwrap_or_else(|| Path::new(""));
     let target_base = config_definition_root(path, cwd);
-    collect_doc_target_dir(&doc, include_base, target_base, cli, entries, seen)
+    collect_doc_target_dir(&doc, include_base, target_base, cli, depth, entries, seen)
 }
 
 fn collect_doc_target_dir(
@@ -89,6 +90,7 @@ fn collect_doc_target_dir(
     include_base: &Path,
     target_base: &Path,
     cli: bool,
+    depth: usize,
     entries: &mut Vec<TargetDirEntry>,
     seen: &mut HashSet<PathBuf>,
 ) -> io::Result<()> {
@@ -98,7 +100,7 @@ fn collect_doc_target_dir(
         if include.optional && !next.exists() {
             continue;
         }
-        collect_file_target_dir(&next, target_base, cli, entries, seen)?;
+        collect_file_target_dir(&next, target_base, cli, depth + 1, entries, seen)?;
     }
     if let Some(Value::String(raw)) = single_value(&flattened, &["build", "target-dir"])? {
         entries.push(TargetDirEntry {

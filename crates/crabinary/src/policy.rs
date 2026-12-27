@@ -1,4 +1,4 @@
-//! The request policy value (D51).
+//! The request policy value (D51) and internal role environment hygiene.
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -6,6 +6,33 @@ use std::path::Path;
 use receipt::canonical;
 use receipt::digest::Digest;
 use receipt::grant::Grant;
+
+/// Internal `CRABINARY_*` environment variables scrubbed before launching child processes.
+pub(crate) const REMOVED_VARIABLES: [&str; 23] = [
+    "CRABINARY_CAPTURE_BIN",
+    "CRABINARY_CAPTURE_DIR",
+    "CRABINARY_CAPTURE_MODE",
+    "CRABINARY_CAPTURE_PATH_ENTRY",
+    "CRABINARY_CAPTURE_RUNNER",
+    "CRABINARY_CAPTURE_SOCKET",
+    "CRABINARY_CAPTURE_TTY",
+    "CRABINARY_ORIG_RUSTC",
+    "CRABINARY_ORIG_RUSTDOC",
+    "CRABINARY_RUSTDOC_DOCTEST",
+    "CRABINARY_RUSTDOC_REAL",
+    "CRABINARY_FORCE_LANE",
+    "CRABINARY_PROFILE",
+    "CRABINARY_RECEIPTS",
+    "CRABINARY_REQUEST_POLICY",
+    "CRABINARY_ROLE",
+    "CRABINARY_STORE",
+    "CRABINARY_CANDIDATE_FD",
+    "CRABINARY_RESTART",
+    "CRABINARY_ADAPTER_COPY",
+    "CRABINARY_REPORT_FD",
+    "CRABINARY_UNIT_KEY",
+    "CRABINARY_NO_STORE_RUN",
+];
 
 /// Computes the policy value: the SHA-256 digest of the canonical JSON
 /// object with sorted keys `adapter`, `forced_lane`, `generator`,

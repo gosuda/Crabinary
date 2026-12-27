@@ -5,7 +5,7 @@ use std::io;
 use std::path::PathBuf;
 use std::process::Command;
 
-use super::REMOVED_VARIABLES;
+use crate::policy::REMOVED_VARIABLES;
 
 /// Executes the real rustdoc with doctest runs delegated to the capture runner.
 ///

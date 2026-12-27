@@ -1,6 +1,6 @@
-//! Cargo 1.101.0 effective target `rustflags` resolution feeding `target.'cfg(...)'.runner` probes.
+//! Cargo 1.101.0 two-step target `rustflags` and `rustc --print=cfg` probe sequence.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -8,7 +8,8 @@ use std::path::{Path, PathBuf};
 use super::cfg_expr::TargetCfgFacts;
 use super::toml::{self, KeyValueRef, Value};
 use super::{
-    cli_config_arguments, configuration_files, file_cycle_key, include_paths, parse_document, paths,
+    MAX_INCLUDE_DEPTH, cli_config_arguments, configuration_files, file_cycle_key, include_paths,
+    parse_document, paths,
 };
 
 #[derive(Clone, PartialEq, Eq)]
@@ -25,52 +26,49 @@ struct RawFlagLayer {
     cli: bool,
 }
 
-pub(super) fn effective_target_rustflags(
+pub(super) fn resolve_target_cfg_facts(
     args: &[OsString],
     triple: &str,
     cwd: &Path,
     cargo_home: &Path,
-) -> Vec<String> {
+) -> TargetCfgFacts {
+    if let Some(env_override) = global_env_rustflags() {
+        return TargetCfgFacts::query(triple, &env_override);
+    }
+    let layers = collect_config_flag_layers(args, cwd, cargo_home).unwrap_or_default();
+    probe_two_step_cfg_facts(triple, &layers)
+}
+
+fn global_env_rustflags() -> Option<Vec<String>> {
     if let Some(encoded) = std::env::var_os("CARGO_ENCODED_RUSTFLAGS") {
         let text = encoded.to_string_lossy();
-        return if text.is_empty() {
+        let flags = if text.is_empty() {
             Vec::new()
         } else {
             text.split('\x1f').map(str::to_owned).collect()
         };
+        return Some(flags);
     }
-    if let Some(plain) = std::env::var_os("RUSTFLAGS") {
-        return split_ws(&plain.to_string_lossy());
-    }
-    collect_and_resolve_config_rustflags(args, triple, cwd, cargo_home).unwrap_or_default()
+    std::env::var_os("RUSTFLAGS").map(|plain| split_ws(&plain.to_string_lossy()))
 }
 
-fn collect_and_resolve_config_rustflags(
+fn collect_config_flag_layers(
     args: &[OsString],
-    triple: &str,
     cwd: &Path,
     cargo_home: &Path,
-) -> io::Result<Vec<String>> {
+) -> io::Result<Vec<RawFlagLayer>> {
     let mut layers = Vec::new();
     for file in configuration_files(cwd, cargo_home) {
-        collect_file_flags(&file, false, &mut layers, &mut HashSet::new())?;
+        collect_file_flags(&file, false, 0, &mut layers, &mut HashSet::new())?;
     }
     let mut seen = HashSet::new();
     for argument in cli_config_arguments(args)? {
         collect_cli_flags(&argument, cwd, &mut layers, &mut seen)?;
     }
-    if let Some(target_flags) = resolve_target_tier_flags(triple, &layers) {
-        return Ok(target_flags);
-    }
-    Ok(resolve_scope_flags(
-        &layers,
-        &FlagScope::Build,
-        env_words("CARGO_BUILD_RUSTFLAGS"),
-    )
-    .unwrap_or_default())
+    Ok(layers)
 }
 
-fn resolve_target_tier_flags(triple: &str, layers: &[RawFlagLayer]) -> Option<Vec<String>> {
+fn probe_two_step_cfg_facts(triple: &str, layers: &[RawFlagLayer]) -> TargetCfgFacts {
     let env_key = format!(
         "CARGO_TARGET_{}_RUSTFLAGS",
         triple.to_ascii_uppercase().replace(['-', '.'], "_")
@@ -80,33 +78,53 @@ fn resolve_target_tier_flags(triple: &str, layers: &[RawFlagLayer]) -> Option<Ve
         &FlagScope::Target(triple.to_owned()),
         env_words(&env_key),
     );
-    let cfg_keys = distinct_cfg_flag_keys(layers);
+    let build = resolve_scope_flags(
+        layers,
+        &FlagScope::Build,
+        env_words("CARGO_BUILD_RUSTFLAGS"),
+    )
+    .unwrap_or_default();
+    let initial_flags = exact.clone().unwrap_or_else(|| build.clone());
+    let initial_facts = TargetCfgFacts::query(triple, &initial_flags);
+    let cfg_keys = sorted_cfg_flag_keys(layers);
     if cfg_keys.is_empty() {
-        return exact;
+        return initial_facts;
     }
-    let base_facts = TargetCfgFacts::query(triple, &[]);
+    let final_flags = resolve_conditional_flags(&initial_facts, exact, build, &cfg_keys, layers);
+    if final_flags == initial_flags {
+        initial_facts
+    } else {
+        TargetCfgFacts::query(triple, &final_flags)
+    }
+}
+
+fn resolve_conditional_flags(
+    initial_facts: &TargetCfgFacts,
+    exact: Option<Vec<String>>,
+    build: Vec<String>,
+    cfg_keys: &BTreeSet<String>,
+    layers: &[RawFlagLayer],
+) -> Vec<String> {
     let mut matched_any = exact.is_some();
     let mut combined = exact.unwrap_or_default();
     for key in cfg_keys {
-        if base_facts.matches_table_key(&key)
-            && let Some(words) = resolve_scope_flags(layers, &FlagScope::Target(key), None)
+        if initial_facts.matches_table_key(key)
+            && let Some(words) = resolve_scope_flags(layers, &FlagScope::Target(key.clone()), None)
         {
             matched_any = true;
             combined.extend(words);
         }
     }
-    matched_any.then_some(combined)
+    if matched_any { combined } else { build }
 }
 
-fn distinct_cfg_flag_keys(layers: &[RawFlagLayer]) -> Vec<String> {
-    let mut seen = HashSet::new();
-    let mut keys = Vec::new();
+fn sorted_cfg_flag_keys(layers: &[RawFlagLayer]) -> BTreeSet<String> {
+    let mut keys = BTreeSet::new();
     for layer in layers {
         if let FlagScope::Target(key) = &layer.scope
             && key.trim().starts_with("cfg(")
-            && seen.insert(key.clone())
         {
-            keys.push(key.clone());
+            keys.insert(key.clone());
         }
     }
     keys
@@ -152,31 +170,33 @@ fn collect_cli_flags(
 ) -> io::Result<()> {
     let candidate = cwd.join(argument);
     if candidate.exists() {
-        return collect_file_flags(&candidate, true, layers, seen);
+        return collect_file_flags(&candidate, true, 0, layers, seen);
     }
     let doc = parse_document(argument, Path::new("--config"))?;
-    collect_doc_flags(&doc, cwd, true, layers, &mut HashSet::new())
+    collect_doc_flags(&doc, cwd, true, 0, layers, &mut HashSet::new())
 }
 
 fn collect_file_flags(
     path: &Path,
     cli: bool,
+    depth: usize,
     layers: &mut Vec<RawFlagLayer>,
     seen: &mut HashSet<PathBuf>,
 ) -> io::Result<()> {
-    if !seen.insert(file_cycle_key(path)) {
+    if depth > MAX_INCLUDE_DEPTH || !seen.insert(file_cycle_key(path)) {
         return Ok(());
     }
     let text = std::fs::read_to_string(path)?;
     let doc = parse_document(&text, path)?;
     let include_base = path.parent().unwrap_or_else(|| Path::new(""));
-    collect_doc_flags(&doc, include_base, cli, layers, seen)
+    collect_doc_flags(&doc, include_base, cli, depth, layers, seen)
 }
 
 fn collect_doc_flags(
     doc: &[toml::KeyValue],
     include_base: &Path,
     cli: bool,
+    depth: usize,
     layers: &mut Vec<RawFlagLayer>,
     seen: &mut HashSet<PathBuf>,
 ) -> io::Result<()> {
@@ -186,7 +206,7 @@ fn collect_doc_flags(
         if include.optional && !next.exists() {
             continue;
         }
-        collect_file_flags(&next, cli, layers, seen)?;
+        collect_file_flags(&next, cli, depth + 1, layers, seen)?;
     }
     for entry in &flattened {
         if let Some(layer) = flag_layer_from_entry(entry, cli) {

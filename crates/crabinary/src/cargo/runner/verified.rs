@@ -1,0 +1,200 @@
+//! Verified executable table lookup, doctest staging, and owner-exclusive runner pathname pinning.
+
+use std::ffi::OsStr;
+use std::fs::{self, File};
+use std::io::{self, Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use super::normalize_lexical_path;
+
+static DOCTEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+pub(super) type RawIdentity = (u64, u64);
+
+pub(super) struct VerifiedTarget {
+    pub(super) exec_path: PathBuf,
+    pub(super) identity: Option<RawIdentity>,
+    pub(super) pinned_file: Option<File>,
+}
+
+struct VerifiedRecord {
+    key: PathBuf,
+    exec_path: PathBuf,
+    identity: Option<RawIdentity>,
+}
+
+pub(super) fn lookup_verified_target(
+    control_dir: &Path,
+    artifact_path: &Path,
+) -> Result<VerifiedTarget, ()> {
+    let bytes = fs::read(control_dir.join("verified-execs")).map_err(|_| ())?;
+    let records = parse_verified_table(&bytes).ok_or(())?;
+    if let Some((exec_path, identity)) = resolve_verified_entry(&records, artifact_path) {
+        return Ok(VerifiedTarget {
+            exec_path,
+            identity,
+            pinned_file: None,
+        });
+    }
+    if std::env::var_os("CRABINARY_RUSTDOC_DOCTEST").as_deref() == Some(OsStr::new("1")) {
+        return open_pinned_doctest_target(control_dir, artifact_path);
+    }
+    Err(())
+}
+
+pub(super) fn open_pinned_doctest_target(
+    control_dir: &Path,
+    artifact_path: &Path,
+) -> Result<VerifiedTarget, ()> {
+    if std::env::var_os("CRABINARY_RUSTDOC_DOCTEST").as_deref() != Some(OsStr::new("1")) {
+        return Err(());
+    }
+    let mut file = platform::fs::open_library(artifact_path).map_err(|_| ())?;
+    let meta = file.metadata().map_err(|_| ())?;
+    platform::fs::ensure_trusted_artifact(artifact_path, &meta).map_err(|_| ())?;
+    let identity = platform::artifact::file_identity(&meta)
+        .ok()
+        .map(|id| (id.device(), id.node()));
+    let pid = platform::process::current_process_id();
+    match platform::process::process_descriptor_path(pid, &file) {
+        Ok(fd_path) => Ok(VerifiedTarget {
+            exec_path: fd_path,
+            identity,
+            pinned_file: Some(file),
+        }),
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+            stage_doctest_copy(control_dir, artifact_path, &mut file, identity)
+        }
+        Err(_) => Err(()),
+    }
+}
+
+fn stage_doctest_copy(
+    control_dir: &Path,
+    artifact_path: &Path,
+    source: &mut File,
+    identity: Option<RawIdentity>,
+) -> Result<VerifiedTarget, ()> {
+    let mut bytes = Vec::new();
+    source.read_to_end(&mut bytes).map_err(|_| ())?;
+    let seq = DOCTEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let pid = platform::process::current_process_id();
+    let dir = control_dir.join(format!("doctest-{pid}-{seq}"));
+    create_private_stage_dir(&dir).map_err(|_| ())?;
+    let name = artifact_path
+        .file_name()
+        .unwrap_or_else(|| OsStr::new("doctest"));
+    let staged = dir.join(name);
+    write_private_executable(&staged, &bytes).map_err(|_| ())?;
+    let lock = platform::fs::open_library(&staged).map_err(|_| ())?;
+    Ok(VerifiedTarget {
+        exec_path: staged,
+        identity,
+        pinned_file: Some(lock),
+    })
+}
+
+fn create_private_stage_dir(dir: &Path) -> io::Result<()> {
+    match platform::fs::ensure_owned_private_directory(dir) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
+            fs::create_dir(dir)?;
+            let _ = platform::fs::make_directory_private(dir);
+            Ok(())
+        }
+        Err(err) => Err(err),
+    }
+}
+
+fn write_private_executable(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    let mut out = match platform::fs::open_private_update_file(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::Unsupported => File::options()
+            .create(true)
+            .truncate(true)
+            .read(true)
+            .write(true)
+            .open(path)?,
+        Err(err) => return Err(err),
+    };
+    out.write_all(bytes)?;
+    out.flush()?;
+    drop(out);
+    platform::fs::mark_executable(path)
+}
+
+pub(super) fn pin_verified_pathname(
+    artifact_path: &Path,
+    expected_identity: Option<RawIdentity>,
+) -> Result<File, ()> {
+    let file = platform::fs::open_library(artifact_path).map_err(|_| ())?;
+    let current_meta = file.metadata().map_err(|_| ())?;
+    platform::fs::ensure_trusted_artifact(artifact_path, &current_meta).map_err(|_| ())?;
+    if let Some((expected_dev, expected_ino)) = expected_identity {
+        let current_id = platform::artifact::file_identity(&current_meta).map_err(|_| ())?;
+        if (current_id.device(), current_id.node()) != (expected_dev, expected_ino) {
+            return Err(());
+        }
+    }
+    Ok(file)
+}
+
+fn parse_verified_table(bytes: &[u8]) -> Option<Vec<VerifiedRecord>> {
+    let mut rest = bytes.strip_prefix(b"VEXEC2\0")?;
+    let mut out = Vec::new();
+    while !rest.is_empty() {
+        let (key, after_key) = read_length_prefixed_path(rest)?;
+        let (exec_path, after_val) = read_length_prefixed_path(after_key)?;
+        let (identity, after_id) = read_optional_identity(after_val)?;
+        out.push(VerifiedRecord {
+            key,
+            exec_path,
+            identity,
+        });
+        rest = after_id;
+    }
+    Some(out)
+}
+
+fn read_length_prefixed_path(bytes: &[u8]) -> Option<(PathBuf, &[u8])> {
+    let (len_bytes, tail) = bytes.split_first_chunk::<4>()?;
+    let len = usize::try_from(u32::from_le_bytes(*len_bytes)).ok()?;
+    if tail.len() < len {
+        return None;
+    }
+    let (raw_path, rest) = tail.split_at(len);
+    Some((platform::fs::decode_path(raw_path)?, rest))
+}
+
+fn read_optional_identity(bytes: &[u8]) -> Option<(Option<RawIdentity>, &[u8])> {
+    let (chunk, rest) = bytes.split_first_chunk::<17>()?;
+    if chunk[0] == 0 {
+        return Some((None, rest));
+    }
+    let mut dev = [0_u8; 8];
+    let mut ino = [0_u8; 8];
+    dev.copy_from_slice(&chunk[1..9]);
+    ino.copy_from_slice(&chunk[9..17]);
+    Some((
+        Some((u64::from_le_bytes(dev), u64::from_le_bytes(ino))),
+        rest,
+    ))
+}
+
+fn resolve_verified_entry(
+    records: &[VerifiedRecord],
+    artifact_path: &Path,
+) -> Option<(PathBuf, Option<RawIdentity>)> {
+    let cwd = platform::process::working_directory().ok()?;
+    let lexical = normalize_lexical_path(&cwd.join(artifact_path));
+    if let Some(rec) = records.iter().find(|item| item.key == lexical) {
+        return Some((rec.exec_path.clone(), rec.identity));
+    }
+    let (parent, name) = (lexical.parent()?, lexical.file_name()?);
+    let canon = parent.canonicalize().ok()?.join(name);
+    records
+        .iter()
+        .find(|item| item.key == canon)
+        .map(|rec| (rec.exec_path.clone(), rec.identity))
+}

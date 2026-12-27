@@ -101,7 +101,7 @@ fn query_rustc_cfg(triple: &str, extra_flags: &[String]) -> Option<String> {
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    for name in crate::cargo::REMOVED_VARIABLES {
+    for name in crate::policy::REMOVED_VARIABLES {
         cmd.env_remove(name);
     }
     let output = cmd.output().ok()?;
