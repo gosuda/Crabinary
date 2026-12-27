@@ -49,6 +49,12 @@ fn mismatched_pointer_cas_pair_first() -> RawInstance {
     raw
 }
 
+fn missing_pointer_cas_pointee() -> RawInstance {
+    let mut raw = harness::exact_pointer_raw(X86_64_LINUX);
+    raw.body.layouts.0[harness::PTR_PTR.0 as usize].pointee = None;
+    raw
+}
+
 fn mismatched_pointer_cas_pointee() -> RawInstance {
     let mut raw = harness::exact_pointer_raw(X86_64_LINUX);
     raw.body.layouts.0[harness::PTR_PTR.0 as usize].pointee = Some(U64);
@@ -63,6 +69,7 @@ pub(super) fn check_malformed_pointer_cas_shapes_are_typed_refusals() {
         mismatched_pointer_cas_expected(),
         mismatched_pointer_cas_replacement(),
         mismatched_pointer_cas_pair_first(),
+        missing_pointer_cas_pointee(),
         mismatched_pointer_cas_pointee(),
     ]
     .into_iter()
