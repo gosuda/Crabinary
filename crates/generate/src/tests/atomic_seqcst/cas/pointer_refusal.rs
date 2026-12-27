@@ -13,6 +13,12 @@ fn oversized_pointer_cas_value_layout() -> RawInstance {
     raw
 }
 
+fn underaligned_pointer_cas_value_layout() -> RawInstance {
+    let mut raw = harness::exact_pointer_raw(X86_64_LINUX);
+    raw.body.layouts.0[PTR.0 as usize].align = 1;
+    raw
+}
+
 fn mismatched_pointer_cas_expected() -> RawInstance {
     let mut raw = harness::exact_pointer_raw(X86_64_LINUX);
     let BodyKind::Function(code) = &mut raw.body.kind else {
@@ -53,6 +59,7 @@ pub(super) fn check_malformed_pointer_cas_shapes_are_typed_refusals() {
     for raw in [
         undersized_pointer_cas_value_layout(),
         oversized_pointer_cas_value_layout(),
+        underaligned_pointer_cas_value_layout(),
         mismatched_pointer_cas_expected(),
         mismatched_pointer_cas_replacement(),
         mismatched_pointer_cas_pair_first(),
