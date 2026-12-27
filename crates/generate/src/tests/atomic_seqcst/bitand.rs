@@ -242,21 +242,26 @@ fn assert_aarch64_bitand_loop(
     );
 }
 
+fn x86_cmpxchg_shape(width: u64) -> (u8, bool, bool) {
+    match width {
+        8 => (0xb0, false, false),
+        16 => (0xb1, true, false),
+        32 => (0xb1, false, false),
+        64 => (0xb1, false, true),
+        _ => unreachable!("the atomic-and widths are 8, 16, 32, or 64 bits"),
+    }
+}
+
 fn x86_cmpxchg_width_matches(text: &[u8], index: usize, width: u64) -> bool {
     let rex = index > 0 && (0x40..=0x4f).contains(&text[index - 1]);
     let wide = rex && text[index - 1] & 8 == 8;
-    let prefix_end = if rex { index - 1 } else { index };
+    let prefix_end = index - usize::from(rex);
     let prefixes = &text[prefix_end.saturating_sub(4)..prefix_end];
-    if !prefixes.contains(&0xf0) {
-        return false;
-    }
-    match width {
-        8 => text[index + 1] == 0xb0,
-        16 => text[index + 1] == 0xb1 && prefixes.contains(&0x66) && !wide,
-        32 => text[index + 1] == 0xb1 && !prefixes.contains(&0x66) && !wide,
-        64 => text[index + 1] == 0xb1 && !prefixes.contains(&0x66) && wide,
-        _ => unreachable!("the atomic-and widths are 8, 16, 32, or 64 bits"),
-    }
+    let (opcode, operand_size, expected_wide) = x86_cmpxchg_shape(width);
+    text[index + 1] == opcode
+        && prefixes.contains(&0xf0)
+        && prefixes.contains(&0x66) == operand_size
+        && wide == expected_wide
 }
 
 fn x86_cmpxchg_position(text: &[u8], width: u64) -> Option<usize> {
