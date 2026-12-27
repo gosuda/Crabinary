@@ -252,15 +252,9 @@ fn x86_cmpxchg_width_matches(text: &[u8], index: usize, width: u64) -> bool {
     }
     match width {
         8 => text[index + 1] == 0xb0,
-        16 => {
-            text[index + 1] == 0xb1 && prefixes.contains(&0x66) && !wide
-        }
-        32 => {
-            text[index + 1] == 0xb1 && !prefixes.contains(&0x66) && !wide
-        }
-        64 => {
-            text[index + 1] == 0xb1 && !prefixes.contains(&0x66) && wide
-        }
+        16 => text[index + 1] == 0xb1 && prefixes.contains(&0x66) && !wide,
+        32 => text[index + 1] == 0xb1 && !prefixes.contains(&0x66) && !wide,
+        64 => text[index + 1] == 0xb1 && !prefixes.contains(&0x66) && wide,
         _ => unreachable!("the atomic-and widths are 8, 16, 32, or 64 bits"),
     }
 }
@@ -306,7 +300,8 @@ fn check_exact_bitand_widths_match_object_oracles() {
         (U64, 0xc85f_fc00, 0xc818_fc00, 0x8a00_0000, 64),
     ];
     for (layout, load_base, store_base, and_base, width) in shapes {
-        let x86 = exact_bitand(X86_64_LINUX, layout).expect("x86 SeqCst bitand generation succeeds");
+        let x86 =
+            exact_bitand(X86_64_LINUX, layout).expect("x86 SeqCst bitand generation succeeds");
         assert_x86_bitand_loop(&text(&x86), width);
         let aarch64 =
             exact_bitand(AARCH64_LINUX, layout).expect("AArch64 SeqCst bitand generation succeeds");
