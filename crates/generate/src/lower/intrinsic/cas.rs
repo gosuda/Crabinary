@@ -7,6 +7,8 @@ use instance::mir::{BlockId, Operand, Place};
 use super::super::{Lowered, Lowerer, memory, scalar_value_type};
 use super::{atomic, exact_seqcst_cas};
 
+const MAX_CONSTANT_ATOMIC_ALIGNMENT: u64 = 4096;
+
 fn scalar_width(scalar: Scalar) -> Option<u64> {
     match scalar {
         Scalar::Int {
@@ -113,6 +115,8 @@ fn allocation_address_compatible(
     let length = u64::try_from(memory.bytes.len()).unwrap_or(u64::MAX);
     memory.mutable
         && memory.align != 0
+        && memory.align <= MAX_CONSTANT_ATOMIC_ALIGNMENT
+        && memory.align.is_power_of_two()
         && memory.align.is_multiple_of(width)
         && offset.is_multiple_of(width)
         && offset.checked_add(width).is_some_and(|end| end <= length)
