@@ -129,6 +129,7 @@ pub(crate) fn write_interactive_run_project(root: &Path) -> io::Result<PathBuf> 
     fs::write(
         pkg.join("src/main.rs"),
         concat!(
+            "use std::io::IsTerminal as _;\n",
             "fn main() {\n",
             "    let args = std::env::args().skip(1).collect::<Vec<_>>().join(\",\");\n",
             "    let stat = std::fs::read_to_string(\"/proc/self/stat\").unwrap();\n",
@@ -136,6 +137,7 @@ pub(crate) fn write_interactive_run_project(root: &Path) -> io::Result<PathBuf> 
             "    let fields = tail.split_whitespace().collect::<Vec<_>>();\n",
             "    println!(\"args:{args}\");\n",
             "    println!(\"jobcontrol:{}\", fields[2] == fields[5]);\n",
+            "    println!(\"tty:{}\", std::io::stdout().is_terminal());\n",
             "}\n",
         ),
     )?;

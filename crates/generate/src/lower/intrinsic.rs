@@ -7,6 +7,8 @@ use instance::terminator::{ATOMIC_ORDERING_SEQ_CST, Callee, UnwindAction};
 use receipt::capability::{Capability, capability_for_generate_construct};
 
 use super::terminator::CallSite;
+
+mod cas;
 use super::{Lowered, Lowerer, place, scalar_value_type, unsupported};
 
 fn atomic() -> Capability {
@@ -32,6 +34,17 @@ pub(super) fn call(
     }
     if unwind != UnwindAction::Unreachable {
         return Err(capability_for_generate_construct("unwind"));
+    }
+    if let Some(operation) = integer_rmw_operation(name) {
+        return atomic_integer_rmw(
+            lowerer,
+            type_args,
+            const_args,
+            site.args,
+            site.destination,
+            site.target,
+            operation,
+        );
     }
     match name.as_str() {
         "atomic_load" => atomic_load(
@@ -59,7 +72,7 @@ pub(super) fn call(
             site.destination,
             site.target,
         ),
-        "atomic_xadd" => atomic_xadd(
+        "atomic_cxchg" => cas::atomic_cxchg(
             lowerer,
             type_args,
             const_args,
@@ -69,6 +82,25 @@ pub(super) fn call(
         ),
         _ => Err(atomic()),
     }
+}
+
+const INTEGER_RMW_OPERATIONS: [(&str, AtomicRmwOp); 10] = [
+    ("atomic_xadd", AtomicRmwOp::Add),
+    ("atomic_xsub", AtomicRmwOp::Sub),
+    ("atomic_and", AtomicRmwOp::And),
+    ("atomic_or", AtomicRmwOp::Or),
+    ("atomic_xor", AtomicRmwOp::Xor),
+    ("atomic_nand", AtomicRmwOp::Nand),
+    ("atomic_umax", AtomicRmwOp::Umax),
+    ("atomic_umin", AtomicRmwOp::Umin),
+    ("atomic_max", AtomicRmwOp::Smax),
+    ("atomic_min", AtomicRmwOp::Smin),
+];
+
+fn integer_rmw_operation(name: &str) -> Option<AtomicRmwOp> {
+    INTEGER_RMW_OPERATIONS
+        .iter()
+        .find_map(|(intrinsic, operation)| (*intrinsic == name).then_some(*operation))
 }
 
 fn exact_seqcst_memory(const_args: &[u128]) -> bool {
@@ -81,6 +113,10 @@ fn exact_seqcst_fence(const_args: &[u128]) -> bool {
 
 fn exact_seqcst_rmw(const_args: &[u128]) -> bool {
     const_args == [ATOMIC_ORDERING_SEQ_CST]
+}
+
+fn exact_seqcst_cas(const_args: &[u128]) -> bool {
+    const_args == [ATOMIC_ORDERING_SEQ_CST, ATOMIC_ORDERING_SEQ_CST]
 }
 
 fn atomic_type(lowerer: &Lowerer<'_>, type_args: &[LayoutId]) -> Lowered<(Type, LayoutId)> {
@@ -176,9 +212,10 @@ fn scalar_pointer_operand(lowerer: &Lowerer<'_>, operand: &Operand) -> Lowered<b
     ))
 }
 
-fn xadd_type_layouts(
+fn integer_rmw_type_layouts(
     lowerer: &Lowerer<'_>,
     type_args: &[LayoutId],
+    operation: AtomicRmwOp,
 ) -> Lowered<(Type, LayoutId, LayoutId)> {
     let [result_layout, amount_layout] = type_args else {
         return Err(atomic());
@@ -191,9 +228,21 @@ fn xadd_type_layouts(
         return Err(atomic());
     }
     let layout = lowerer.layout_of(*result_layout)?;
-    let Repr::Scalar(scalar @ Scalar::Int { bits: 8..=64, .. }) = layout.repr else {
+    let Repr::Scalar(
+        scalar @ Scalar::Int {
+            bits: 8..=64,
+            signed,
+        },
+    ) = layout.repr
+    else {
         return Err(atomic());
     };
+    if matches!(operation, AtomicRmwOp::Umin | AtomicRmwOp::Umax) && signed {
+        return Err(atomic());
+    }
+    if matches!(operation, AtomicRmwOp::Smin | AtomicRmwOp::Smax) && !signed {
+        return Err(atomic());
+    }
     scalar_value_type(scalar).map(|ty| (ty, *result_layout, *amount_layout))
 }
 
@@ -241,7 +290,7 @@ fn atomic_xchg(
     lowerer.goto(target)
 }
 
-fn xadd_shapes_compatible(
+fn integer_rmw_shapes_compatible(
     lowerer: &Lowerer<'_>,
     type_layout: LayoutId,
     amount_layout: LayoutId,
@@ -257,29 +306,29 @@ fn xadd_shapes_compatible(
         && lowerer.body.layouts.compatible(type_layout, destination))
 }
 
-fn atomic_xadd(
+fn atomic_integer_rmw(
     lowerer: &mut Lowerer<'_>,
     type_args: &[LayoutId],
     const_args: &[u128],
     args: &[Operand],
     destination: &Place,
     target: Option<BlockId>,
+    operation: AtomicRmwOp,
 ) -> Lowered<()> {
     let target = target.ok_or_else(atomic)?;
     if !exact_binary_rmw_shape(const_args, args) {
         return Err(atomic());
     }
-    let (ty, type_layout, amount_layout) = xadd_type_layouts(lowerer, type_args)?;
-    if !xadd_shapes_compatible(lowerer, type_layout, amount_layout, args, destination)? {
+    let (ty, type_layout, amount_layout) = integer_rmw_type_layouts(lowerer, type_args, operation)?;
+    if !integer_rmw_shapes_compatible(lowerer, type_layout, amount_layout, args, destination)? {
         return Err(atomic());
     }
     let address = lowerer.typed_operand(&args[0], types::I64)?;
     let value = lowerer.typed_operand(&args[1], ty)?;
-    let old =
-        lowerer
-            .builder
-            .ins()
-            .atomic_rmw(ty, MemFlagsData::new(), AtomicRmwOp::Add, address, value);
+    let old = lowerer
+        .builder
+        .ins()
+        .atomic_rmw(ty, MemFlagsData::new(), operation, address, value);
     place::write_scalar_place(lowerer, destination, old)?;
     lowerer.goto(target)
 }

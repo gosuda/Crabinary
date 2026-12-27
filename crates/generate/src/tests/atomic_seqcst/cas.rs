@@ -1,0 +1,33 @@
+mod harness;
+mod oracle;
+mod refusal;
+
+#[test]
+fn exact_cas_widths_match_object_oracles() {
+    oracle::check_exact_cas_widths_match_object_oracles();
+}
+
+#[test]
+fn exact_signed_cas_widths_match_object_oracles() {
+    oracle::check_exact_signed_cas_widths_match_object_oracles();
+}
+
+#[test]
+fn non_exact_cas_orderings_are_typed_refusals() {
+    refusal::check_non_exact_cas_orderings_are_typed_refusals();
+}
+
+#[test]
+fn malformed_cas_shapes_are_typed_refusals() {
+    refusal::check_malformed_cas_shapes_are_typed_refusals();
+}
+
+#[test]
+fn unsupported_cas_types_are_typed_refusals() {
+    refusal::check_unsupported_cas_types_are_typed_refusals();
+}
+
+#[test]
+fn unwinding_cas_is_a_typed_refusal() {
+    refusal::check_unwinding_cas_is_a_typed_refusal();
+}

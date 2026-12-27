@@ -52,6 +52,30 @@ fn boundary_atomic_ordering(bits: u128) -> Option<u128> {
     })
 }
 
+const ORDERING_INTRINSICS: &[&str] = &[
+    "atomic_load",
+    "atomic_store",
+    "atomic_fence",
+    "atomic_xchg",
+    "atomic_xadd",
+    "atomic_xsub",
+    "atomic_and",
+    "atomic_or",
+    "atomic_xor",
+    "atomic_nand",
+    "atomic_umax",
+    "atomic_umin",
+    "atomic_max",
+    "atomic_min",
+];
+
+fn ordering_argument(name: &str, index: usize) -> bool {
+    if name == "atomic_cxchg" {
+        return index < 2;
+    }
+    index == 0 && ORDERING_INTRINSICS.contains(&name)
+}
+
 fn normalize_ordering(bits: u128, ordering_argument: bool) -> Result<u128, ProjectionError> {
     if !ordering_argument {
         return Ok(bits);
@@ -88,12 +112,8 @@ fn push_generic_arg<'tcx>(
             let mono = cx.tables.monomorphize(cx.instance, ct);
             let bits = intrinsic_const_bits(mono)
                 .ok_or_else(|| ProjectionError::unknown("non-scalar intrinsic const generic"))?;
-            let ordering_argument = const_args.is_empty()
-                && matches!(
-                    intrinsic_name,
-                    "atomic_load" | "atomic_store" | "atomic_fence" | "atomic_xchg" | "atomic_xadd"
-                );
-            const_args.push(normalize_ordering(bits, ordering_argument)?);
+            let ordering = ordering_argument(intrinsic_name, const_args.len());
+            const_args.push(normalize_ordering(bits, ordering)?);
         }
         GenericArgKind::Lifetime(_) => {}
     }

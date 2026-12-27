@@ -1,16 +1,15 @@
-//! Adapter for pinned Rust 1.101.0 stderr JSON messages, output path discovery, dep-info inputs, and linked standard-library archives (D3, D9, D51, D53).
+//! Adapter for pinned Rust 1.101.0 stderr JSON messages, output path discovery, and dep-info inputs (D3, D51, D53).
 
 use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use platform::artifact::DYNAMIC_LIBRARY_PREFIX;
 use serde::Deserialize;
 
 use crate::role::unit_args;
 
-/// Version-independent output, source input, and standard-library facts decoded for one compiled unit.
+/// Version-independent output and source-input facts decoded for one compiled unit.
 pub(crate) struct CompilerUnitFacts {
     /// Resolved existing output files produced by the unit.
     pub(crate) output_paths: Vec<PathBuf>,
@@ -25,7 +24,7 @@ struct WireCompilerArtifactLine {
     artifact: Option<String>,
 }
 
-/// Decodes compiler stderr messages, discovers compiler-generated output and dep-info source paths, and queries linked standard-library archives.
+/// Decodes compiler stderr messages and discovers compiler-generated output and dep-info source paths.
 #[must_use]
 pub(crate) fn collect_unit_facts(
     args: &[OsString],
@@ -56,11 +55,6 @@ fn discover_unit_outputs(
     }
     for path in unit_args::explicit_output_paths(args) {
         record_existing_file(cwd, &path, &mut set);
-    }
-    if let (Some(dir), Some(crate_name)) = (unit_args::out_dir(args), unit_args::crate_name(args)) {
-        let resolved_dir = resolve_against(cwd, &dir);
-        let extra = unit_args::extra_filename(args);
-        collect_matching_out_dir_files(&resolved_dir, &crate_name, &extra, &mut set);
     }
     set.into_iter().collect()
 }
@@ -96,41 +90,6 @@ fn decode_stderr_artifacts(captured_stderr: &[u8]) -> Vec<PathBuf> {
     paths
 }
 
-fn collect_matching_out_dir_files(
-    dir: &Path,
-    crate_name: &str,
-    extra: &str,
-    set: &mut BTreeSet<PathBuf>,
-) {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return;
-    };
-    let stem = format!("{crate_name}{extra}");
-    let lib_stem = format!("{DYNAMIC_LIBRARY_PREFIX}{crate_name}{extra}");
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path
-            .file_name()
-            .and_then(|name| name.to_str())
-            .is_some_and(|name| matches_unit_stem(name, &stem, &lib_stem))
-            && path.is_file()
-        {
-            set.insert(path);
-        }
-    }
-}
-
-fn matches_unit_stem(name: &str, stem: &str, lib_stem: &str) -> bool {
-    name == stem
-        || name == lib_stem
-        || name
-            .strip_prefix(stem)
-            .is_some_and(|rest| rest.starts_with('.'))
-        || name
-            .strip_prefix(lib_stem)
-            .is_some_and(|rest| rest.starts_with('.'))
-}
-
 fn discover_source_paths(args: &[OsString], cwd: &Path, outputs: &[PathBuf]) -> Vec<PathBuf> {
     let mut candidates: BTreeSet<PathBuf> = outputs
         .iter()
@@ -146,7 +105,10 @@ fn discover_source_paths(args: &[OsString], cwd: &Path, outputs: &[PathBuf]) -> 
     }
     candidates
         .into_iter()
-        .filter(|path| !is_secret_path(path))
+        .filter(|path| {
+            let resolved = path.canonicalize().unwrap_or_else(|_| path.clone());
+            !is_secret_path(&resolved)
+        })
         .collect()
 }
 

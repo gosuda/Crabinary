@@ -14,7 +14,7 @@ use std::os::unix::net::{UnixListener, UnixStream};
 #[cfg(unix)]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(unix)]
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 #[cfg(unix)]
 use std::thread::JoinHandle;
 #[cfg(unix)]
@@ -58,7 +58,7 @@ impl CaptureControl {
         let thread = {
             let state = Arc::clone(&state);
             let stop = Arc::clone(&stop);
-            std::thread::spawn(move || accept_capture_connections(listener, state, stop))
+            std::thread::spawn(move || accept_capture_connections(&listener, &state, &stop))
         };
         Ok(Self {
             dir,
@@ -89,31 +89,33 @@ impl Drop for CaptureControl {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
-        if let Ok(mut state) = self.state.lock() {
-            for stream in state.streams.drain(..) {
-                let _ = stream.shutdown(Shutdown::Both);
-            }
-        }
+        shutdown_streams(&self.state);
         let _ = fs::remove_dir_all(&self.dir);
     }
 }
 
 #[cfg(unix)]
 fn lock_state(state: &Mutex<CaptureState>) -> MutexGuard<'_, CaptureState> {
-    state
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+#[cfg(unix)]
+fn shutdown_streams(state: &Mutex<CaptureState>) {
+    let mut state = lock_state(state);
+    for stream in state.streams.drain(..) {
+        let _ = stream.shutdown(Shutdown::Both);
+    }
 }
 
 #[cfg(unix)]
 fn accept_capture_connections(
-    listener: UnixListener,
-    state: Arc<Mutex<CaptureState>>,
-    stop: Arc<AtomicBool>,
+    listener: &UnixListener,
+    state: &Arc<Mutex<CaptureState>>,
+    stop: &Arc<AtomicBool>,
 ) {
     while !stop.load(Ordering::Relaxed) {
         match listener.accept() {
-            Ok((stream, _)) => accept_one(stream, &state),
+            Ok((stream, _)) => accept_one(stream, state),
             Err(error) if error.kind() == io::ErrorKind::WouldBlock => {
                 std::thread::sleep(Duration::from_millis(2));
             }

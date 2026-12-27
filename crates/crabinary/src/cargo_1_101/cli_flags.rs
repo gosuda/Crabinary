@@ -111,25 +111,44 @@ fn match_short_path(
 ) -> Option<(usize, Option<PathBuf>)> {
     let wanted = target_short?;
     let cluster = short_cluster(text)?;
-    let mut chars = cluster.char_indices();
-    while let Some((pos, ch)) = chars.next() {
-        if ch == wanted {
-            let tail = &cluster[pos + ch.len_utf8()..];
-            if !tail.is_empty() {
-                return Some((
-                    1,
-                    Some(PathBuf::from(tail.strip_prefix('=').unwrap_or(tail))),
-                ));
-            }
-            return Some((2, before_dash.get(idx + 1).map(PathBuf::from)));
-        }
-        if is_short_value_option(ch) {
-            let tail = &cluster[pos + ch.len_utf8()..];
-            let step = if tail.is_empty() { 2 } else { 1 };
-            return Some((step, None));
+    for (pos, ch) in cluster.char_indices() {
+        if let Some(step) = short_option_step(before_dash, idx, cluster, pos, ch, wanted) {
+            return Some(step);
         }
     }
     None
+}
+
+fn short_option_step(
+    before_dash: &[OsString],
+    idx: usize,
+    cluster: &str,
+    pos: usize,
+    ch: char,
+    wanted: char,
+) -> Option<(usize, Option<PathBuf>)> {
+    let tail = &cluster[pos + ch.len_utf8()..];
+    if ch == wanted {
+        return Some(short_target_step(before_dash, idx, tail));
+    }
+    if is_short_value_option(ch) {
+        return Some((value_option_step(tail), None));
+    }
+    None
+}
+
+fn short_target_step(before_dash: &[OsString], idx: usize, tail: &str) -> (usize, Option<PathBuf>) {
+    if tail.is_empty() {
+        return (2, before_dash.get(idx + 1).map(PathBuf::from));
+    }
+    (
+        1,
+        Some(PathBuf::from(tail.strip_prefix('=').unwrap_or(tail))),
+    )
+}
+
+fn value_option_step(tail: &str) -> usize {
+    if tail.is_empty() { 2 } else { 1 }
 }
 
 fn default_profile(command: &str, release: bool) -> String {

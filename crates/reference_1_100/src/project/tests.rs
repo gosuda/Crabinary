@@ -312,9 +312,18 @@ fn intrinsic_shape(block: &instance::mir::Block) -> Option<(&str, &[u128])> {
     Some((name.as_str(), const_args.as_slice()))
 }
 
+fn assert_projected_ordering(found: &[(&str, &[u128])], name: &str, args: &[u128]) {
+    assert!(
+        found
+            .iter()
+            .any(|(found_name, found_args)| *found_name == name && *found_args == args),
+        "SeqCst {name} is not projected with exact ordering constants: {found:?}"
+    );
+}
+
 fn check_atomic_seqcst_intrinsic_projection() {
     let source = r"
-        use std::sync::atomic::{AtomicU64, Ordering, fence};
+        use std::sync::atomic::{AtomicI64, AtomicU64, Ordering, fence};
 
         #[unsafe(no_mangle)]
         pub fn load_atomic(value: &AtomicU64) -> u64 {
@@ -331,14 +340,28 @@ fn check_atomic_seqcst_intrinsic_projection() {
             fence(Ordering::SeqCst);
         }
 
-        #[unsafe(no_mangle)]
-        pub fn swap_atomic(value: &AtomicU64, next: u64) -> u64 {
-            value.swap(next, Ordering::SeqCst)
+        macro_rules! rmw {
+            ($name:ident, $method:ident, $atomic:ty, $value:ty) => {
+                #[unsafe(no_mangle)]
+                pub fn $name(value: &$atomic, next: $value) -> $value {
+                    value.$method(next, Ordering::SeqCst)
+                }
+            };
         }
-
+        rmw!(swap_atomic, swap, AtomicU64, u64);
+        rmw!(add_atomic, fetch_add, AtomicU64, u64);
+        rmw!(sub_atomic, fetch_sub, AtomicU64, u64);
+        rmw!(and_atomic, fetch_and, AtomicU64, u64);
+        rmw!(or_atomic, fetch_or, AtomicU64, u64);
+        rmw!(xor_atomic, fetch_xor, AtomicU64, u64);
+        rmw!(nand_atomic, fetch_nand, AtomicU64, u64);
+        rmw!(umax_atomic, fetch_max, AtomicU64, u64);
+        rmw!(umin_atomic, fetch_min, AtomicU64, u64);
+        rmw!(smax_atomic, fetch_max, AtomicI64, i64);
+        rmw!(smin_atomic, fetch_min, AtomicI64, i64);
         #[unsafe(no_mangle)]
-        pub fn add_atomic(value: &AtomicU64, next: u64) -> u64 {
-            value.fetch_add(next, Ordering::SeqCst)
+        pub fn cas_atomic(value: &AtomicU64, old: u64, next: u64) -> Result<u64, u64> {
+            value.compare_exchange(old, next, Ordering::SeqCst, Ordering::SeqCst)
         }
     ";
     let projected =
@@ -352,36 +375,22 @@ fn check_atomic_seqcst_intrinsic_projection() {
         .flat_map(|code| &code.blocks)
         .filter_map(intrinsic_shape)
         .collect();
-    assert!(
-        found
-            .iter()
-            .any(|(name, args)| *name == "atomic_load" && *args == [ATOMIC_ORDERING_SEQ_CST, 0]),
-        "SeqCst atomic load is not projected with exact ordering constants: {found:?}"
-    );
-    assert!(
-        found
-            .iter()
-            .any(|(name, args)| *name == "atomic_store" && *args == [ATOMIC_ORDERING_SEQ_CST, 0]),
-        "SeqCst atomic store is not projected with exact ordering constants: {found:?}"
-    );
-    assert!(
-        found
-            .iter()
-            .any(|(name, args)| *name == "atomic_fence" && *args == [ATOMIC_ORDERING_SEQ_CST]),
-        "SeqCst atomic fence is not projected with exact ordering constants: {found:?}"
-    );
-    assert!(
-        found
-            .iter()
-            .any(|(name, args)| *name == "atomic_xchg" && *args == [ATOMIC_ORDERING_SEQ_CST]),
-        "SeqCst atomic exchange is not projected with exact ordering constants: {found:?}"
-    );
-    assert!(
-        found
-            .iter()
-            .any(|(name, args)| *name == "atomic_xadd" && *args == [ATOMIC_ORDERING_SEQ_CST]),
-        "SeqCst atomic fetch-add is not projected with exact ordering constants: {found:?}"
-    );
+    let seq = ATOMIC_ORDERING_SEQ_CST;
+    assert_projected_ordering(&found, "atomic_load", &[ATOMIC_ORDERING_SEQ_CST, 0]);
+    assert_projected_ordering(&found, "atomic_store", &[ATOMIC_ORDERING_SEQ_CST, 0]);
+    assert_projected_ordering(&found, "atomic_fence", &[ATOMIC_ORDERING_SEQ_CST]);
+    assert_projected_ordering(&found, "atomic_xchg", &[ATOMIC_ORDERING_SEQ_CST]);
+    assert_projected_ordering(&found, "atomic_xadd", &[ATOMIC_ORDERING_SEQ_CST]);
+    assert_projected_ordering(&found, "atomic_xsub", &[ATOMIC_ORDERING_SEQ_CST]);
+    assert_projected_ordering(&found, "atomic_and", &[ATOMIC_ORDERING_SEQ_CST]);
+    assert_projected_ordering(&found, "atomic_or", &[ATOMIC_ORDERING_SEQ_CST]);
+    assert_projected_ordering(&found, "atomic_xor", &[ATOMIC_ORDERING_SEQ_CST]);
+    assert_projected_ordering(&found, "atomic_nand", &[ATOMIC_ORDERING_SEQ_CST]);
+    assert_projected_ordering(&found, "atomic_umax", &[ATOMIC_ORDERING_SEQ_CST]);
+    assert_projected_ordering(&found, "atomic_umin", &[ATOMIC_ORDERING_SEQ_CST]);
+    assert_projected_ordering(&found, "atomic_max", &[ATOMIC_ORDERING_SEQ_CST]);
+    assert_projected_ordering(&found, "atomic_min", &[ATOMIC_ORDERING_SEQ_CST]);
+    assert_projected_ordering(&found, "atomic_cxchg", &[seq, seq]);
 }
 
 #[test]

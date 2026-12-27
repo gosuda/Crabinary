@@ -86,14 +86,19 @@ fn assert_ok_exit(out: &Output) {
     );
 }
 
+fn unit_receipt_text(path: &Path) -> io::Result<Option<String>> {
+    if path.extension().is_none_or(|ext| ext != "json") {
+        return Ok(None);
+    }
+    let text = fs::read_to_string(path)?;
+    Ok(text.contains("\"kind\":\"unit\"").then_some(text))
+}
+
 fn find_first_unit_receipt_text(receipts_dir: &Path) -> io::Result<(PathBuf, String)> {
     for entry in fs::read_dir(receipts_dir)? {
         let path = entry?.path();
-        if path.extension().is_some_and(|ext| ext == "json") {
-            let text = fs::read_to_string(&path)?;
-            if text.contains("\"kind\":\"unit\"") {
-                return Ok((path, text));
-            }
+        if let Some(text) = unit_receipt_text(&path)? {
+            return Ok((path, text));
         }
     }
     Err(io::Error::other("missing unit receipt"))

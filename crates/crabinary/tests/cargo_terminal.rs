@@ -196,6 +196,39 @@ fn terminal_run_preserves_program_args_and_job_control() -> io::Result<()> {
     check_terminal_run_preserves_program_args_and_job_control()
 }
 
+fn check_redirected_terminal_run_preserves_job_control() -> io::Result<()> {
+    let root = fixture_dir("terminal-run-redirected")?;
+    let pkg = write_interactive_run_project(&root)?;
+    let (state, store) = create_state_and_store(&root)?;
+    let crab = shell_quote(env!("CARGO_BIN_EXE_crab"));
+    let command_line = format!("{crab} run --offline > redirected.out");
+    let out = Command::new("script")
+        .args(["-q", "-e", "-c", &command_line, "/dev/null"])
+        .current_dir(&pkg)
+        .env("XDG_STATE_HOME", &state)
+        .env("CRABINARY_STORE", &store)
+        .env_remove("CARGO")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .output()?;
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let redirected = fs::read_to_string(pkg.join("redirected.out"))?;
+    assert!(redirected.contains("jobcontrol:true"), "{redirected}");
+    assert!(redirected.contains("tty:false"), "{redirected}");
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn redirected_terminal_run_preserves_job_control() -> io::Result<()> {
+    check_redirected_terminal_run_preserves_job_control()
+}
+
 fn remove_unit_receipts(pkg: &Path) -> io::Result<()> {
     for entry in fs::read_dir(pkg.join("target/crabinary/receipts"))? {
         let path = entry?.path();

@@ -66,24 +66,6 @@ pub fn crate_name(args: &[OsString]) -> Option<String> {
     last_flag_value(args, "--crate-name", "--crate-name=")
 }
 
-/// Extracts the last `--out-dir` path.
-#[must_use]
-pub fn out_dir(args: &[OsString]) -> Option<PathBuf> {
-    last_flag_value(args, "--out-dir", "--out-dir=").map(PathBuf::from)
-}
-
-/// Extracts the last `-C extra-filename=...` suffix, or an empty string.
-#[must_use]
-pub fn extra_filename(args: &[OsString]) -> String {
-    let mut suffix = String::new();
-    for opt in codegen_options(args) {
-        if let Some(val) = opt.strip_prefix("extra-filename=") {
-            val.clone_into(&mut suffix);
-        }
-    }
-    suffix
-}
-
 /// Collects explicit output paths from `-o <path>` and `--emit=<kind>=<path>`.
 #[must_use]
 pub fn explicit_output_paths(args: &[OsString]) -> Vec<PathBuf> {
