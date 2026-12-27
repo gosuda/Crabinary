@@ -60,6 +60,52 @@ fn check_pointer_cas_layout(item: &RawInstance, value_layout: LayoutId) {
     );
 }
 
+fn exact_pointer_cas_count(item: &RawInstance) -> usize {
+    let BodyKind::Function(code) = &item.body.kind else {
+        return 0;
+    };
+    let mut count = 0;
+    for value_layout in code.blocks.iter().filter_map(exact_cas_type_arg) {
+        check_pointer_cas_layout(item, value_layout);
+        count += 1;
+    }
+    count
+}
+
+fn check_direct_atomic_pointer_cas_projection() {
+    let source = r"
+        #![feature(core_intrinsics)]
+        use core::intrinsics::{AtomicOrdering, atomic_cxchg};
+
+        #[unsafe(no_mangle)]
+        pub unsafe fn cas_pointer(
+            value: *mut *mut u64,
+            old: *mut u64,
+            next: *mut u64,
+        ) -> (*mut u64, bool) {
+            unsafe {
+                atomic_cxchg::<*mut u64, { AtomicOrdering::SeqCst }, { AtomicOrdering::SeqCst }>(
+                    value, old, next,
+                )
+            }
+        }
+    ";
+    let projected = compile_and_project(
+        source,
+        &["-Copt-level=3", "--crate-name", "reference_1_100"],
+    )
+    .expect("direct atomic pointer projection succeeds");
+    let body = projected
+        .iter()
+        .find(|item| item.body.symbol == "cas_pointer")
+        .expect("the direct pointer CAS body is projected");
+    assert_eq!(
+        exact_pointer_cas_count(body),
+        1,
+        "the direct pointer CAS body does not contain exactly one exact intrinsic"
+    );
+}
+
 fn check_atomic_pointer_cas_projection() {
     let source = r"
         use std::sync::atomic::{AtomicPtr, Ordering};
@@ -75,18 +121,9 @@ fn check_atomic_pointer_cas_projection() {
     ";
     let projected = compile_and_project(source, &["-Copt-level=3"])
         .expect("atomic pointer projection succeeds");
-    let mut matched = false;
-    for item in &projected {
-        let BodyKind::Function(code) = &item.body.kind else {
-            continue;
-        };
-        for value_layout in code.blocks.iter().filter_map(exact_cas_type_arg) {
-            check_pointer_cas_layout(item, value_layout);
-            matched = true;
-        }
-    }
+    let matched = projected.iter().map(exact_pointer_cas_count).sum::<usize>();
     assert!(
-        matched,
+        matched > 0,
         "no atomic_cxchg intrinsic was projected for AtomicPtr"
     );
 }
@@ -94,4 +131,9 @@ fn check_atomic_pointer_cas_projection() {
 #[test]
 fn atomic_pointer_cas_projection() {
     check_atomic_pointer_cas_projection();
+}
+
+#[test]
+fn direct_atomic_pointer_cas_projection() {
+    check_direct_atomic_pointer_cas_projection();
 }
