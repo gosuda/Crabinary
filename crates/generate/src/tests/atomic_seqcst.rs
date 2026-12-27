@@ -16,6 +16,7 @@ mod integer;
 mod minmax;
 mod nand;
 mod or;
+mod smax;
 mod umax;
 mod umin;
 mod widths;
@@ -36,6 +37,10 @@ const U128: LayoutId = LayoutId(3);
 const U8: LayoutId = LayoutId(4);
 const U16: LayoutId = LayoutId(5);
 const U32: LayoutId = LayoutId(6);
+const I64: LayoutId = LayoutId(7);
+const I8: LayoutId = LayoutId(8);
+const I16: LayoutId = LayoutId(9);
+const I32: LayoutId = LayoutId(10);
 
 fn direct(layout: LayoutId) -> ArgAbi {
     ArgAbi {
@@ -45,14 +50,11 @@ fn direct(layout: LayoutId) -> ArgAbi {
 }
 
 fn layouts() -> LayoutTable {
-    let int = |bits| {
+    let int = |bits, signed| {
         single(
             u64::from(bits / 8),
             u64::from(bits / 8),
-            Repr::Scalar(Scalar::Int {
-                bits,
-                signed: false,
-            }),
+            Repr::Scalar(Scalar::Int { bits, signed }),
             Fields::Primitive,
         )
     };
@@ -79,13 +81,17 @@ fn layouts() -> LayoutTable {
         pointee: None,
     };
     LayoutTable(vec![
-        int(64),
+        int(64, false),
         pointer,
         unit,
-        int(128),
-        int(8),
-        int(16),
-        int(32),
+        int(128, false),
+        int(8, false),
+        int(16, false),
+        int(32, false),
+        int(64, true),
+        int(8, true),
+        int(16, true),
+        int(32, true),
     ])
 }
 

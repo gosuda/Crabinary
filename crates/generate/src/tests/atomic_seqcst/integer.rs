@@ -100,71 +100,73 @@ fn call_type_args(raw: &mut RawInstance) -> &mut Vec<LayoutId> {
     type_args
 }
 
-fn mismatched_first_type_arg(intrinsic: &str) -> RawInstance {
-    let mut raw = integer_rmw_raw(intrinsic, X86_64_LINUX, U64, vec![ATOMIC_ORDERING_SEQ_CST]);
+fn mismatched_first_type_arg(intrinsic: &str, result_layout: LayoutId) -> RawInstance {
+    let mut raw = integer_rmw_raw(
+        intrinsic,
+        X86_64_LINUX,
+        result_layout,
+        vec![ATOMIC_ORDERING_SEQ_CST],
+    );
     call_type_args(&mut raw)[0] = U32;
     raw
 }
 
-fn mismatched_second_type_arg(intrinsic: &str) -> RawInstance {
-    let mut raw = integer_rmw_raw(intrinsic, X86_64_LINUX, U64, vec![ATOMIC_ORDERING_SEQ_CST]);
+fn mismatched_second_type_arg(intrinsic: &str, result_layout: LayoutId) -> RawInstance {
+    let mut raw = integer_rmw_raw(
+        intrinsic,
+        X86_64_LINUX,
+        result_layout,
+        vec![ATOMIC_ORDERING_SEQ_CST],
+    );
     call_type_args(&mut raw)[1] = U32;
     raw
 }
 
-fn missing_type_arg(intrinsic: &str) -> RawInstance {
-    let mut raw = integer_rmw_raw(intrinsic, X86_64_LINUX, U64, vec![ATOMIC_ORDERING_SEQ_CST]);
+fn missing_type_arg(intrinsic: &str, result_layout: LayoutId) -> RawInstance {
+    let mut raw = integer_rmw_raw(
+        intrinsic,
+        X86_64_LINUX,
+        result_layout,
+        vec![ATOMIC_ORDERING_SEQ_CST],
+    );
     call_type_args(&mut raw).pop();
     raw
 }
 
-fn extra_type_arg(intrinsic: &str) -> RawInstance {
-    let mut raw = integer_rmw_raw(intrinsic, X86_64_LINUX, U64, vec![ATOMIC_ORDERING_SEQ_CST]);
+fn extra_type_arg(intrinsic: &str, result_layout: LayoutId) -> RawInstance {
+    let mut raw = integer_rmw_raw(
+        intrinsic,
+        X86_64_LINUX,
+        result_layout,
+        vec![ATOMIC_ORDERING_SEQ_CST],
+    );
     call_type_args(&mut raw).push(U64);
     raw
 }
 
-fn signed_amount_type_mismatch(intrinsic: &str) -> RawInstance {
-    let mut raw = integer_rmw_raw(intrinsic, X86_64_LINUX, U64, vec![ATOMIC_ORDERING_SEQ_CST]);
-    raw.body.layouts.0.push(single(
-        8,
-        8,
-        Repr::Scalar(Scalar::Int {
-            bits: 64,
-            signed: true,
-        }),
-        Fields::Primitive,
-    ));
-    let signed = LayoutId(7);
-    call_type_args(&mut raw)[1] = signed;
-    let instance::body::BodyKind::Function(code) = &mut raw.body.kind else {
-        panic!("the integer-RMW test body is a function")
-    };
-    code.locals[2] = signed;
-    raw.abis.0[0].args[1].layout = signed;
+fn amount_type_mismatch(
+    intrinsic: &str,
+    result_layout: LayoutId,
+    mismatch_layout: LayoutId,
+) -> RawInstance {
+    let mut raw = integer_rmw_raw(
+        intrinsic,
+        X86_64_LINUX,
+        result_layout,
+        vec![ATOMIC_ORDERING_SEQ_CST],
+    );
+    call_type_args(&mut raw)[1] = mismatch_layout;
+    function_code(&mut raw).locals[2] = mismatch_layout;
+    raw.abis.0[0].args[1].layout = mismatch_layout;
     raw
 }
 
 pub(super) fn signed_integer_rmw(intrinsic: &str) -> RawInstance {
-    let mut raw = integer_rmw_raw(intrinsic, X86_64_LINUX, U64, vec![ATOMIC_ORDERING_SEQ_CST]);
-    raw.body.layouts.0.push(single(
-        8,
-        8,
-        Repr::Scalar(Scalar::Int {
-            bits: 64,
-            signed: true,
-        }),
-        Fields::Primitive,
-    ));
-    let signed = LayoutId(7);
-    let type_args = call_type_args(&mut raw);
-    type_args[0] = signed;
-    type_args[1] = signed;
-    function_code(&mut raw).locals[0] = signed;
-    function_code(&mut raw).locals[2] = signed;
-    raw.abis.0[0].ret.layout = signed;
-    raw.abis.0[0].args[1].layout = signed;
-    raw
+    integer_rmw_raw(intrinsic, X86_64_LINUX, I64, vec![ATOMIC_ORDERING_SEQ_CST])
+}
+
+pub(super) fn unsigned_integer_rmw(intrinsic: &str) -> RawInstance {
+    integer_rmw_raw(intrinsic, X86_64_LINUX, U64, vec![ATOMIC_ORDERING_SEQ_CST])
 }
 
 fn function_code(raw: &mut RawInstance) -> &mut Code {
@@ -174,22 +176,37 @@ fn function_code(raw: &mut RawInstance) -> &mut Code {
     code
 }
 
-fn mismatched_destination(intrinsic: &str) -> RawInstance {
-    let mut raw = integer_rmw_raw(intrinsic, X86_64_LINUX, U64, vec![ATOMIC_ORDERING_SEQ_CST]);
+fn mismatched_destination(intrinsic: &str, result_layout: LayoutId) -> RawInstance {
+    let mut raw = integer_rmw_raw(
+        intrinsic,
+        X86_64_LINUX,
+        result_layout,
+        vec![ATOMIC_ORDERING_SEQ_CST],
+    );
     function_code(&mut raw).locals[0] = U32;
     raw.abis.0[0].ret.layout = U32;
     raw
 }
 
-fn mismatched_value(intrinsic: &str) -> RawInstance {
-    let mut raw = integer_rmw_raw(intrinsic, X86_64_LINUX, U64, vec![ATOMIC_ORDERING_SEQ_CST]);
+fn mismatched_value(intrinsic: &str, result_layout: LayoutId) -> RawInstance {
+    let mut raw = integer_rmw_raw(
+        intrinsic,
+        X86_64_LINUX,
+        result_layout,
+        vec![ATOMIC_ORDERING_SEQ_CST],
+    );
     function_code(&mut raw).locals[2] = U32;
     raw.abis.0[0].args[1].layout = U32;
     raw
 }
 
-fn integer_address(intrinsic: &str) -> RawInstance {
-    let mut raw = integer_rmw_raw(intrinsic, X86_64_LINUX, U64, vec![ATOMIC_ORDERING_SEQ_CST]);
+fn integer_address(intrinsic: &str, result_layout: LayoutId) -> RawInstance {
+    let mut raw = integer_rmw_raw(
+        intrinsic,
+        X86_64_LINUX,
+        result_layout,
+        vec![ATOMIC_ORDERING_SEQ_CST],
+    );
     function_code(&mut raw).locals[1] = U64;
     raw.abis.0[0].args[0].layout = U64;
     raw
@@ -202,20 +219,35 @@ fn call_args(raw: &mut RawInstance) -> &mut Vec<Operand> {
     args
 }
 
-fn missing_value(intrinsic: &str) -> RawInstance {
-    let mut raw = integer_rmw_raw(intrinsic, X86_64_LINUX, U64, vec![ATOMIC_ORDERING_SEQ_CST]);
+fn missing_value(intrinsic: &str, result_layout: LayoutId) -> RawInstance {
+    let mut raw = integer_rmw_raw(
+        intrinsic,
+        X86_64_LINUX,
+        result_layout,
+        vec![ATOMIC_ORDERING_SEQ_CST],
+    );
     call_args(&mut raw).pop();
     raw
 }
 
-fn extra_argument(intrinsic: &str) -> RawInstance {
-    let mut raw = integer_rmw_raw(intrinsic, X86_64_LINUX, U64, vec![ATOMIC_ORDERING_SEQ_CST]);
+fn extra_argument(intrinsic: &str, result_layout: LayoutId) -> RawInstance {
+    let mut raw = integer_rmw_raw(
+        intrinsic,
+        X86_64_LINUX,
+        result_layout,
+        vec![ATOMIC_ORDERING_SEQ_CST],
+    );
     call_args(&mut raw).push(Operand::Copy(place(2)));
     raw
 }
 
-fn missing_target(intrinsic: &str) -> RawInstance {
-    let mut raw = integer_rmw_raw(intrinsic, X86_64_LINUX, U64, vec![ATOMIC_ORDERING_SEQ_CST]);
+fn missing_target(intrinsic: &str, result_layout: LayoutId) -> RawInstance {
+    let mut raw = integer_rmw_raw(
+        intrinsic,
+        X86_64_LINUX,
+        result_layout,
+        vec![ATOMIC_ORDERING_SEQ_CST],
+    );
     let TerminatorKind::Call { target, .. } = mutate_integer_rmw_call(&mut raw) else {
         panic!("the integer-RMW test starts with a call")
     };
@@ -223,23 +255,31 @@ fn missing_target(intrinsic: &str) -> RawInstance {
     raw
 }
 
-fn malformed_shapes(intrinsic: &str) -> Vec<RawInstance> {
+fn malformed_shapes(intrinsic: &str, result_layout: LayoutId) -> Vec<RawInstance> {
+    let mismatch_layout = if result_layout == I64 { U64 } else { I64 };
     vec![
-        mismatched_first_type_arg(intrinsic),
-        mismatched_second_type_arg(intrinsic),
-        missing_type_arg(intrinsic),
-        extra_type_arg(intrinsic),
-        signed_amount_type_mismatch(intrinsic),
-        mismatched_destination(intrinsic),
-        mismatched_value(intrinsic),
-        integer_address(intrinsic),
-        missing_value(intrinsic),
-        extra_argument(intrinsic),
-        missing_target(intrinsic),
+        mismatched_first_type_arg(intrinsic, result_layout),
+        mismatched_second_type_arg(intrinsic, result_layout),
+        missing_type_arg(intrinsic, result_layout),
+        extra_type_arg(intrinsic, result_layout),
+        amount_type_mismatch(intrinsic, result_layout, mismatch_layout),
+        mismatched_destination(intrinsic, result_layout),
+        mismatched_value(intrinsic, result_layout),
+        integer_address(intrinsic, result_layout),
+        missing_value(intrinsic, result_layout),
+        extra_argument(intrinsic, result_layout),
+        missing_target(intrinsic, result_layout),
     ]
 }
 
 pub(super) fn check_non_exact_orderings_and_types_are_typed_refusals(intrinsic: &str) {
+    check_non_exact_orderings_and_types_are_typed_refusals_with_layout(intrinsic, U64);
+}
+
+pub(super) fn check_non_exact_orderings_and_types_are_typed_refusals_with_layout(
+    intrinsic: &str,
+    result_layout: LayoutId,
+) {
     for const_args in [
         vec![0],
         vec![1],
@@ -253,7 +293,7 @@ pub(super) fn check_non_exact_orderings_and_types_are_typed_refusals(intrinsic: 
         vec![ATOMIC_ORDERING_SEQ_CST, 0, 0],
     ] {
         assert_eq!(
-            integer_rmw_record(intrinsic, X86_64_LINUX, U64, const_args)
+            integer_rmw_record(intrinsic, X86_64_LINUX, result_layout, const_args)
                 .expect_err("a non-exact atomic RMW ordering or shape is refused")
                 .name(),
             "atomics"
@@ -270,7 +310,17 @@ pub(super) fn check_non_exact_orderings_and_types_are_typed_refusals(intrinsic: 
 }
 
 pub(super) fn check_malformed_shapes_are_typed_refusals(intrinsic: &str) {
-    for (index, raw) in malformed_shapes(intrinsic).into_iter().enumerate() {
+    check_malformed_shapes_are_typed_refusals_with_layout(intrinsic, U64);
+}
+
+pub(super) fn check_malformed_shapes_are_typed_refusals_with_layout(
+    intrinsic: &str,
+    result_layout: LayoutId,
+) {
+    for (index, raw) in malformed_shapes(intrinsic, result_layout)
+        .into_iter()
+        .enumerate()
+    {
         let pin = raw.pin;
         let (body, abis) = verify(raw, &pin).unwrap_or_else(|error| {
             panic!("malformed integer-RMW case {index} verifies: {error:?}")
