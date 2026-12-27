@@ -1,5 +1,0 @@
-allow-panic-in-tests = true
-allow-unwrap-in-tests = true
-allow-expect-in-tests = true
-cognitive-complexity-threshold = 14
-excessive-nesting-threshold = 3
