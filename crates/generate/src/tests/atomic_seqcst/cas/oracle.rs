@@ -12,6 +12,7 @@ struct X86Shape {
 struct Aarch64OutputShape {
     extension: Option<u32>,
     compare: u32,
+    cset: u32,
     first_store: u32,
     bool_store: u32,
     first_load: u32,
@@ -57,6 +58,7 @@ fn aarch64_output_shape(width: u64) -> Aarch64OutputShape {
         8 => Aarch64OutputShape {
             extension: Some(0x5300_1f68),
             compare: 0x6b3a_011f,
+            cset: 0x9a9f_17eb,
             first_store: 0x3800_03fb,
             bool_store: 0x3800_13eb,
             first_load: 0x3840_03e0,
@@ -65,6 +67,7 @@ fn aarch64_output_shape(width: u64) -> Aarch64OutputShape {
         16 => Aarch64OutputShape {
             extension: Some(0x5300_3f68),
             compare: 0x6b3a_211f,
+            cset: 0x9a9f_17eb,
             first_store: 0x7800_03fb,
             bool_store: 0x3800_23eb,
             first_load: 0x7840_03e0,
@@ -73,6 +76,7 @@ fn aarch64_output_shape(width: u64) -> Aarch64OutputShape {
         32 => Aarch64OutputShape {
             extension: None,
             compare: 0x6b1a_037f,
+            cset: 0x9a9f_17e9,
             first_store: 0xb800_03fb,
             bool_store: 0x3800_43e9,
             first_load: 0xb840_03e0,
@@ -81,6 +85,7 @@ fn aarch64_output_shape(width: u64) -> Aarch64OutputShape {
         64 => Aarch64OutputShape {
             extension: None,
             compare: 0xeb1a_037f,
+            cset: 0x9a9f_17e9,
             first_store: 0xf800_03fb,
             bool_store: 0x3800_83e9,
             first_load: 0xf840_03e0,
@@ -103,14 +108,12 @@ fn assert_aarch64_cas_loop(text: &[u8], load_base: u32, store_base: u32, compare
     let address_move = word_position(0xaa00_03f9);
     let expected_move = word_position(0xaa01_03fa);
     let replacement_move = word_position(0xaa02_03fc);
-    let load = words
-        .iter()
-        .position(|word| word & 0xffff_fc00 == load_base);
+    let exact_load = load_base | 0x0000_033b;
+    let exact_store = store_base | 0x0000_033c;
+    let load = words.iter().position(|word| *word == exact_load);
     let compare_position = words.iter().position(|word| *word == compare);
     let mismatch_branch = word_position(0x5400_0061);
-    let store = words
-        .iter()
-        .position(|word| word & 0xffff_fc00 == store_base);
+    let store = words.iter().position(|word| *word == exact_store);
     let retry = word_position(0xb5ff_ff98);
     let inputs_ordered = match (address_move, expected_move, replacement_move, load) {
         (Some(address), Some(expected), Some(replacement), Some(load)) => {
@@ -143,17 +146,13 @@ fn assert_aarch64_cas_loop(text: &[u8], load_base: u32, store_base: u32, compare
             *cursor += 1;
             matched
         };
-        extension_ordered
-            && words
-                .get(cursor)
-                .is_some_and(|word| word & 0xffff_ffe0 == 0x9a9f_17e0)
-            && {
-                cursor += 1;
-                ordered_word(output.first_store, &mut cursor)
-                    && ordered_word(output.bool_store, &mut cursor)
-                    && ordered_word(output.first_load, &mut cursor)
-                    && ordered_word(output.second_load, &mut cursor)
-            }
+        extension_ordered && words.get(cursor).is_some_and(|word| *word == output.cset) && {
+            cursor += 1;
+            ordered_word(output.first_store, &mut cursor)
+                && ordered_word(output.bool_store, &mut cursor)
+                && ordered_word(output.first_load, &mut cursor)
+                && ordered_word(output.second_load, &mut cursor)
+        }
     });
     assert!(
         inputs_ordered && loop_ordered && output_ordered,
@@ -164,7 +163,9 @@ fn assert_aarch64_cas_loop(text: &[u8], load_base: u32, store_base: u32, compare
 fn x86_cmpxchg_positions(text: &[u8], width: u64) -> Vec<usize> {
     (0..text.len().saturating_sub(2))
         .filter(|index| {
-            text[*index] == 0x0f && super::super::x86::cmpxchg_width_matches(text, *index, width)
+            text[*index] == 0x0f
+                && super::super::x86::cmpxchg_width_matches(text, *index, width)
+                && text.get(*index + 2) == Some(&0x17)
         })
         .collect()
 }
@@ -194,8 +195,13 @@ fn assert_x86_cas_shape(text: &[u8], width: u64) {
         }
         _ => false,
     };
+    let instruction_offset = match width {
+        8 | 32 => 4,
+        16 | 64 => 5,
+        _ => unreachable!("the integer atomic widths are 8, 16, 32, or 64 bits"),
+    };
     let operand_order = match (expected_move, cmpxchg) {
-        (Some(expected), Some(cmpxchg)) => expected < cmpxchg,
+        (Some(expected), Some(cmpxchg)) => expected + instruction_offset == cmpxchg,
         _ => false,
     };
     let single = positions.len() == 1;
