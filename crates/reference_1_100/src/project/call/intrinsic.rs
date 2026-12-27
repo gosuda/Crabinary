@@ -70,7 +70,7 @@ const ORDERING_INTRINSICS: &[&str] = &[
 ];
 
 fn ordering_argument(name: &str, index: usize) -> bool {
-    if name == "atomic_cxchg" {
+    if matches!(name, "atomic_cxchg" | "atomic_cxchgweak") {
         return index < 2;
     }
     index == 0 && ORDERING_INTRINSICS.contains(&name)
