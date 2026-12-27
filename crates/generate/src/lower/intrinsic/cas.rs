@@ -6,24 +6,29 @@ use instance::mir::{BlockId, Operand, Place};
 use super::super::{Lowered, Lowerer, memory, scalar_value_type};
 use super::{atomic, exact_seqcst_cas};
 
-fn integer_cas_type(
-    lowerer: &Lowerer<'_>,
-    type_args: &[LayoutId],
-) -> Lowered<(Type, LayoutId, Scalar)> {
+fn scalar_width(scalar: Scalar) -> Option<u64> {
+    match scalar {
+        Scalar::Int {
+            bits: bits @ 8..=64,
+            ..
+        } => Some(u64::from(bits) / 8),
+        Scalar::Pointer => Some(u64::from(types::I64.bytes())),
+        _ => None,
+    }
+}
+
+fn cas_type(lowerer: &Lowerer<'_>, type_args: &[LayoutId]) -> Lowered<(Type, LayoutId, Scalar)> {
     let [layout_id] = type_args else {
         return Err(atomic());
     };
     let layout = lowerer.layout_of(*layout_id)?;
-    let Repr::Scalar(
-        scalar @ Scalar::Int {
-            bits: bits @ 8..=64,
-            signed: _,
-        },
-    ) = layout.repr
-    else {
+    let Repr::Scalar(scalar) = layout.repr else {
         return Err(atomic());
     };
-    if layout.size != u64::from(bits / 8) {
+    let Some(width) = scalar_width(scalar) else {
+        return Err(atomic());
+    };
+    if layout.size != width {
         return Err(atomic());
     }
     scalar_value_type(scalar).map(|ty| (ty, *layout_id, scalar))
@@ -61,10 +66,9 @@ fn cas_pair_fields_compatible(
     scalar: Scalar,
     layout: &instance::layout::Layout,
 ) -> bool {
-    let Scalar::Int { bits, .. } = scalar else {
+    let Some(width) = scalar_width(scalar) else {
         return false;
     };
-    let width = u64::from(bits / 8);
     let Fields::Offsets(fields) = &layout.fields else {
         return false;
     };
@@ -158,7 +162,7 @@ pub(super) fn atomic_cxchg(
     if !cas_shape(const_args, args) {
         return Err(atomic());
     }
-    let (ty, type_layout, scalar) = integer_cas_type(lowerer, type_args)?;
+    let (ty, type_layout, scalar) = cas_type(lowerer, type_args)?;
     if !cas_shapes_compatible(lowerer, type_layout, scalar, args, destination)? {
         return Err(atomic());
     }
