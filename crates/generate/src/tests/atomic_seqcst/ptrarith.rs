@@ -143,22 +143,23 @@ fn malformed_pointer_rmw_shapes(intrinsic: &str) -> Vec<RawInstance> {
     ]
 }
 
+fn malformed_pointer_error(raw: RawInstance, index: usize) -> String {
+    let pin = raw.pin;
+    let (body, abis) = verify(raw, &pin)
+        .unwrap_or_else(|error| panic!("malformed pointer-RMW case {index} verifies: {error:?}"));
+    generate(body, abis, options())
+        .expect_err("a malformed pointer atomic RMW shape is refused")
+        .name()
+        .to_owned()
+}
+
 fn check_malformed_pointer_rmw_shapes_are_typed_refusals() {
     for intrinsic in ["atomic_xadd", "atomic_xsub"] {
         for (index, raw) in malformed_pointer_rmw_shapes(intrinsic)
             .into_iter()
             .enumerate()
         {
-            let pin = raw.pin;
-            let (body, abis) = verify(raw, &pin).unwrap_or_else(|error| {
-                panic!("malformed pointer-RMW case {index} verifies: {error:?}")
-            });
-            assert_eq!(
-                generate(body, abis, options())
-                    .expect_err("a malformed pointer atomic RMW shape is refused")
-                    .name(),
-                "atomics"
-            );
+            assert_eq!(malformed_pointer_error(raw, index), "atomics");
         }
     }
 }
