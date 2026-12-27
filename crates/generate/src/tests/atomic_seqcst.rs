@@ -17,6 +17,7 @@ mod widths;
 mod x86;
 mod xadd;
 mod xchg;
+mod xor;
 mod xsub;
 
 use super::cast_abi::single;

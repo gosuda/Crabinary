@@ -364,6 +364,11 @@ fn check_atomic_seqcst_intrinsic_projection() {
         pub fn or_atomic(value: &AtomicU64, next: u64) -> u64 {
             value.fetch_or(next, Ordering::SeqCst)
         }
+
+        #[unsafe(no_mangle)]
+        pub fn xor_atomic(value: &AtomicU64, next: u64) -> u64 {
+            value.fetch_xor(next, Ordering::SeqCst)
+        }
     ";
     let projected =
         compile_and_project(source, &["-Copt-level=3"]).expect("atomic projection succeeds");
@@ -384,6 +389,7 @@ fn check_atomic_seqcst_intrinsic_projection() {
     assert_projected_ordering(&found, "atomic_xsub", &[ATOMIC_ORDERING_SEQ_CST]);
     assert_projected_ordering(&found, "atomic_and", &[ATOMIC_ORDERING_SEQ_CST]);
     assert_projected_ordering(&found, "atomic_or", &[ATOMIC_ORDERING_SEQ_CST]);
+    assert_projected_ordering(&found, "atomic_xor", &[ATOMIC_ORDERING_SEQ_CST]);
 }
 
 #[test]
