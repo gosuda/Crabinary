@@ -1,4 +1,5 @@
 mod constant;
+mod counterexamples;
 mod harness;
 mod oracle;
 mod pointer_refusal;
