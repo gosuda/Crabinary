@@ -458,3 +458,5 @@ Four gaps block the S1 rows on the hosted runner, and each is a CI change that n
         with:
           name: "measurement-s1"
 ```
+
+The `cost` row cannot pass on this host, and that is a host-class fact rather than a product one. `scripts/check cost` calls `scripts/measure_build compare`, which runs `cargo check --workspace --exclude reference_1_100 --locked --offline` five times under `hyperfine` with a fresh target each run against a 120 second row limit; one cold run with the adapter path set takes 73 seconds here, so the row was killed at 120 seconds. `crates/gate/measurements/s0.toml` records `host_class = "depot-ubuntu-24.04"`, and every job that runs the row sets `CRABINARY_HOST_CLASS` to that value, so the budget is compared on the pinned host class and the local run has no comparable row.
