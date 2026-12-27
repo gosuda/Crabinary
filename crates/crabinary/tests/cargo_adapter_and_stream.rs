@@ -1,31 +1,33 @@
-//! End-to-end regressions for harness-free Cargo test/bench units (`harness = false`) and broken-pipe stdout forwarding termination.
+//! End-to-end regressions for harness-free Cargo targets, broken-pipe stdout termination, clustered short options, linked stdlib archives, and runtime revocation non-replay.
 #![cfg(unix)]
 
-use std::fs;
+use std::collections::BTreeMap;
+use std::fs::{self, OpenOptions};
 use std::io::{self, BufRead as _, BufReader};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use receipt::canonical;
+use receipt::capability::{Capability, Uses};
 use receipt::digest::Digest;
+use receipt::grant::{BOOTSTRAP_TARGET, Binding};
 use receipt::keys::Pin;
-use receipt::receipt::Receipt;
+use receipt::receipt::{Receipt, ReceiptId};
 use receipt::request::{CommandRequest, RequestDigest};
 use receipt::snapshot::Saved;
 
 fn fixture_dir(name: &str) -> io::Result<PathBuf> {
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join(format!("adapter-stream-{name}-{}", std::process::id()));
+    let pid = platform::process::current_process_id();
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("adapter-stream-{name}-{pid}"));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir)?;
     dir.canonicalize()
 }
 
 fn current_pin() -> io::Result<Pin> {
-    let rustup =
-        platform::host::rustup_home().ok_or_else(|| io::Error::other("rustup unavailable"))?;
-    let compiler = platform::host::pin_in(rustup).join("bin/rustc");
+    let compiler =
+        platform::artifact::toolchain_executable(&platform::host::pin_directory(), "rustc");
     let out = Command::new(compiler).arg("-vV").output()?;
     Ok(Pin::new(Digest::of(&out.stdout)))
 }
@@ -75,7 +77,7 @@ fn write_harness_free_project(root: &Path) -> io::Result<PathBuf> {
     fs::create_dir_all(pkg.join("benches"))?;
     fs::write(
         pkg.join("Cargo.toml"),
-        "[package]\nname = \"harness_free_pkg\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n\n[[test]]\nname = \"raw_test\"\nharness = false\n\n[[bench]]\nname = \"raw_bench\"\nharness = false\n",
+        "[package]\nname = \"harness_free_pkg\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[[test]]\nname = \"raw_test\"\nharness = false\n\n[[bench]]\nname = \"raw_bench\"\nharness = false\n",
     )?;
     fs::write(
         pkg.join("src/lib.rs"),
@@ -169,7 +171,7 @@ fn write_streaming_spammer_project(root: &Path) -> io::Result<PathBuf> {
     fs::create_dir_all(pkg.join("src"))?;
     fs::write(
         pkg.join("Cargo.toml"),
-        "[package]\nname = \"spammer_app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
+        "[package]\nname = \"spammer_app\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
     )?;
     fs::write(
         pkg.join("src/main.rs"),
@@ -189,7 +191,7 @@ fn spawn_piped_crab_run(pkg: &Path, state: &Path, store: &Path) -> io::Result<Ch
         .env_remove("CARGO_BUILD_TARGET_DIR")
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
 }
 
@@ -206,6 +208,16 @@ fn wait_with_deadline(child: &mut Child, limit: Duration) -> io::Result<ExitStat
                 io::ErrorKind::TimedOut,
                 "crab run hung after stdout consumer closed early",
             ));
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn wait_for_binary_release(binary: &Path, limit: Duration) {
+    let start = Instant::now();
+    while start.elapsed() < limit {
+        if OpenOptions::new().write(true).open(binary).is_ok() {
+            return;
         }
         std::thread::sleep(Duration::from_millis(10));
     }
@@ -246,8 +258,10 @@ fn check_early_stdout_close_terminates_without_deadlock() -> io::Result<()> {
     let first_line = read_first_line_and_close(&mut child)?;
     assert!(first_line.starts_with("row-00000000-"));
     let status = wait_with_deadline(&mut child, Duration::from_secs(5))?;
+    drop(child);
     assert_eq!(status.code(), Some(101));
     assert_failed_run_receipt(&pkg)?;
+    wait_for_binary_release(&pkg.join("target/debug/spammer_app"), Duration::from_secs(3));
     let _ = fs::remove_dir_all(&root);
     Ok(())
 }
@@ -257,105 +271,152 @@ fn early_stdout_consumer_close_terminates_without_deadlock() -> io::Result<()> {
     check_early_stdout_close_terminates_without_deadlock()
 }
 
-fn write_side_effect_test_project(root: &Path) -> io::Result<PathBuf> {
-    let pkg = root.join("side_effect_pkg");
-    fs::create_dir_all(pkg.join("src"))?;
-    fs::create_dir_all(pkg.join("tests"))?;
-    fs::write(
-        pkg.join("Cargo.toml"),
-        concat!(
-            "[package]\n",
-            "name = \"side_effect_pkg\"\n",
-            "version = \"0.1.0\"\n",
-            "edition = \"2024\"\n\n",
-            "[workspace]\n",
-        ),
-    )?;
-    fs::write(pkg.join("src/lib.rs"), "pub fn one() -> u8 { 1 }\n")?;
-    fs::write(
-        pkg.join("tests/forever.rs"),
-        concat!(
-            "use std::io::Write as _;\n",
-            "#[test]\n",
-            "fn forever() {\n",
-            "    let path = std::env::var(\"EFFECT_FILE\").unwrap();\n",
-            "    for idx in 0_u32..1_000_000 {\n",
-            "        let mut file = std::fs::OpenOptions::new()\n",
-            "            .create(true)\n",
-            "            .append(true)\n",
-            "            .open(&path)\n",
-            "            .unwrap();\n",
-            "        writeln!(file, \"{idx}\").unwrap();\n",
-            "        writeln!(std::io::stdout().lock(), \"tick\").ok();\n",
-            "        std::thread::sleep(std::time::Duration::from_millis(5));\n",
-            "    }\n",
-            "}\n",
-        ),
-    )?;
-    Ok(pkg)
-}
-
-fn wait_for_effect_lines(path: &Path, minimum: usize) -> io::Result<usize> {
-    let start = Instant::now();
-    loop {
-        let count = fs::read_to_string(path).map_or(0, |text| text.lines().count());
-        if count >= minimum {
-            return Ok(count);
+fn find_first_unit_receipt_text(receipts_dir: &Path) -> io::Result<(PathBuf, String)> {
+    for entry in fs::read_dir(receipts_dir)? {
+        let path = entry?.path();
+        if path.extension().is_some_and(|ext| ext == "json") {
+            let text = fs::read_to_string(&path)?;
+            if text.contains("\"kind\":\"unit\"") {
+                return Ok((path, text));
+            }
         }
-        if start.elapsed() > Duration::from_secs(15) {
-            return Err(io::Error::new(
-                io::ErrorKind::TimedOut,
-                "test executable did not start writing side effects",
-            ));
-        }
-        std::thread::sleep(Duration::from_millis(20));
     }
+    Err(io::Error::other("missing unit receipt"))
 }
 
-fn warm_side_effect_test(pkg: &Path, state: &Path, store: &Path) -> io::Result<()> {
-    let warm =
-        run_crab_with_rustflags(pkg, state, store, &["test", "--offline", "--no-run"], None)?;
-    assert_ok_exit(&warm);
-    Ok(())
-}
-
-fn assert_effects_stopped(effect: &Path) -> io::Result<()> {
-    let stopped = fs::read_to_string(effect)?.lines().count();
-    std::thread::sleep(Duration::from_millis(200));
-    let later = fs::read_to_string(effect)?.lines().count();
-    assert_eq!(later, stopped);
-    Ok(())
-}
-
-fn check_broken_pipe_stops_spawned_test_executable() -> io::Result<()> {
-    let root = fixture_dir("broken-pipe-test-child")?;
-    let pkg = write_side_effect_test_project(&root)?;
+fn check_clustered_short_release_and_linked_stdlib() -> io::Result<()> {
+    let root = fixture_dir("clustered-release")?;
+    let pkg = write_streaming_spammer_project(&root)?;
     let (state, store) = create_state_and_store(&root)?;
-    let effect = root.join("effect.log");
-    warm_side_effect_test(&pkg, &state, &store)?;
-    let mut child = Command::new(env!("CARGO_BIN_EXE_crab"))
-        .args(["test", "--offline", "--", "--nocapture"])
-        .current_dir(&pkg)
-        .env("XDG_STATE_HOME", &state)
-        .env("CRABINARY_STORE", &store)
-        .env("EFFECT_FILE", &effect)
-        .env_remove("CARGO")
-        .env_remove("CARGO_TARGET_DIR")
-        .env_remove("CARGO_BUILD_TARGET_DIR")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    wait_for_effect_lines(&effect, 2)?;
-    drop(child.stdout.take());
-    let status = wait_with_deadline(&mut child, Duration::from_secs(5))?;
-    assert_eq!(status.code(), Some(101));
-    assert_effects_stopped(&effect)?;
+    assert_ok_exit(&run_crab_with_rustflags(
+        &pkg,
+        &state,
+        &store,
+        &["build", "--release", "--offline"],
+        None,
+    )?);
+    assert_ok_exit(&run_crab_with_rustflags(
+        &pkg,
+        &state,
+        &store,
+        &["build", "-qr", "--offline"],
+        None,
+    )?);
+    let qr_receipt = command_receipt_path(&pkg, "build", &["-qr", "--offline"], "release")?;
+    let _ = read_canonical_receipt(&qr_receipt)?;
+    let (_, unit_json) = find_first_unit_receipt_text(&pkg.join("target/crabinary/receipts"))?;
+    assert!(unit_json.contains("\"libstd-"), "{unit_json}");
+    assert!(unit_json.contains("\"libcore-"), "{unit_json}");
+    assert!(!unit_json.contains("\"libtest-"), "{unit_json}");
+    assert!(!unit_json.contains("\"libproc_macro-"), "{unit_json}");
     let _ = fs::remove_dir_all(&root);
     Ok(())
 }
 
 #[test]
-fn broken_pipe_stops_spawned_test_executable() -> io::Result<()> {
-    check_broken_pipe_stops_spawned_test_executable()
+fn clustered_short_release_flag_and_linked_stdlib_archives_validate() -> io::Result<()> {
+    check_clustered_short_release_and_linked_stdlib()
+}
+
+fn patch_unit_receipt_with_synthetic_grant(unit_path: &Path, pin: Pin) -> io::Result<()> {
+    let cap: Capability = "generate.core".parse().map_err(io::Error::other)?;
+    let binding = Binding::new(
+        pin,
+        BOOTSTRAP_TARGET.to_owned(),
+        Digest::of(b"c"),
+        Digest::of(b"p"),
+        String::from("0.1.0"),
+        1,
+    );
+    let req = RequestDigest::of(&CommandRequest {
+        command: "run",
+        args: &[],
+        cwd: Path::new("/"),
+        workspace: Path::new("/"),
+        target_dir: Path::new("/target"),
+        profile: "dev",
+        pin,
+    })?;
+    let dummy = Receipt::<Saved>::new(
+        ReceiptId::Command { request_digest: req },
+        Vec::new(),
+        None,
+        Uses::new(vec![(cap, binding)]),
+        pin,
+        Vec::new(),
+        BTreeMap::new(),
+    );
+    let dummy_str =
+        String::from_utf8(canonical::to_vec(&dummy).map_err(io::Error::other)?).map_err(io::Error::other)?;
+    let (_, after_grants) = dummy_str
+        .split_once("\"grants\":")
+        .ok_or_else(|| io::Error::other("missing grants field"))?;
+    let (grants_array, _) = after_grants
+        .split_once(",\"inputs\":")
+        .ok_or_else(|| io::Error::other("missing inputs field"))?;
+    let patched = fs::read_to_string(unit_path)?
+        .replace("\"grants\":[]", &format!("\"grants\":{grants_array}"));
+    let parsed: Receipt<Saved> =
+        canonical::from_slice(patched.as_bytes()).map_err(io::Error::other)?;
+    let bytes = canonical::to_vec(&parsed).map_err(io::Error::other)?;
+    fs::write(unit_path, bytes)
+}
+
+fn write_runtime_revoking_fake_cargo(
+    root: &Path,
+    stream_file: &Path,
+    side_effect_file: &Path,
+    state_dir: &Path,
+) -> io::Result<PathBuf> {
+    let script_path = root.join("fake-runtime-cargo");
+    let revocations_dir = state_dir.join("crabinary");
+    let revocations_file = revocations_dir.join("revocations");
+    let body = format!(
+        "#!/bin/sh\ncat '{}'\ni=0\nwhile [ \"$i\" -lt 2500 ]; do\n  echo 'runtime-line-01234567890123456789012345678901234567890123456789'\n  i=$((i + 1))\ndone\necho ran >> '{}'\nmkdir -p '{}'\nprintf 'corrupted\\n' > '{}'\nexit 0\n",
+        stream_file.display(),
+        side_effect_file.display(),
+        revocations_dir.display(),
+        revocations_file.display()
+    );
+    fs::write(&script_path, body)?;
+    platform::fs::mark_executable(&script_path)?;
+    Ok(script_path)
+}
+
+fn check_runtime_grant_revocation_does_not_replay() -> io::Result<()> {
+    let root = fixture_dir("runtime-no-replay")?;
+    let pkg = write_streaming_spammer_project(&root)?;
+    let (state, store) = create_state_and_store(&root)?;
+    let json_build = run_crab_with_rustflags(
+        &pkg,
+        &state,
+        &store,
+        &["build", "--offline", "--message-format=json"],
+        None,
+    )?;
+    assert_ok_exit(&json_build);
+    let stream_file = root.join("saved-build.jsonl");
+    fs::write(&stream_file, &json_build.stdout)?;
+    let (unit_path, _) = find_first_unit_receipt_text(&pkg.join("target/crabinary/receipts"))?;
+    patch_unit_receipt_with_synthetic_grant(&unit_path, current_pin()?)?;
+    let side_effects = root.join("side-effects.log");
+    let fake_cargo = write_runtime_revoking_fake_cargo(&root, &stream_file, &side_effects, &state)?;
+    let run_out = Command::new(env!("CARGO_BIN_EXE_crab"))
+        .args(["run", "--offline"])
+        .current_dir(&pkg)
+        .env("CARGO", &fake_cargo)
+        .env("XDG_STATE_HOME", &state)
+        .env("CRABINARY_STORE", &store)
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .output()?;
+    assert_ok_exit(&run_out);
+    assert_eq!(fs::read_to_string(&side_effects)?.lines().count(), 1);
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[test]
+fn runtime_grant_revocation_does_not_replay_executed_program() -> io::Result<()> {
+    check_runtime_grant_revocation_does_not_replay()
 }

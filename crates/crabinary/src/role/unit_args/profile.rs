@@ -1,7 +1,8 @@
-//! Effective compiler codegen flag extraction for S1 unit receipts (D3, D9, D19, D26).
+//! Effective compiler codegen flag extraction for S1 unit receipts (D3, D19, D26).
+
+use std::ffi::OsString;
 
 use super::{codegen_options, step_codegen_arg};
-use std::ffi::OsString;
 
 /// Effective debuginfo setting across all compiler arguments (including trailing `RUSTFLAGS`).
 #[must_use]
