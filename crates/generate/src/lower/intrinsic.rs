@@ -82,6 +82,7 @@ fn integer_rmw_operation(name: &str) -> Option<AtomicRmwOp> {
         "atomic_or" => Some(AtomicRmwOp::Or),
         "atomic_xor" => Some(AtomicRmwOp::Xor),
         "atomic_nand" => Some(AtomicRmwOp::Nand),
+        "atomic_umax" => Some(AtomicRmwOp::Umax),
         _ => None,
     }
 }
@@ -194,6 +195,7 @@ fn scalar_pointer_operand(lowerer: &Lowerer<'_>, operand: &Operand) -> Lowered<b
 fn integer_rmw_type_layouts(
     lowerer: &Lowerer<'_>,
     type_args: &[LayoutId],
+    operation: AtomicRmwOp,
 ) -> Lowered<(Type, LayoutId, LayoutId)> {
     let [result_layout, amount_layout] = type_args else {
         return Err(atomic());
@@ -206,9 +208,18 @@ fn integer_rmw_type_layouts(
         return Err(atomic());
     }
     let layout = lowerer.layout_of(*result_layout)?;
-    let Repr::Scalar(scalar @ Scalar::Int { bits: 8..=64, .. }) = layout.repr else {
+    let Repr::Scalar(
+        scalar @ Scalar::Int {
+            bits: 8..=64,
+            signed,
+        },
+    ) = layout.repr
+    else {
         return Err(atomic());
     };
+    if operation == AtomicRmwOp::Umax && signed {
+        return Err(atomic());
+    }
     scalar_value_type(scalar).map(|ty| (ty, *result_layout, *amount_layout))
 }
 
@@ -285,7 +296,7 @@ fn atomic_integer_rmw(
     if !exact_binary_rmw_shape(const_args, args) {
         return Err(atomic());
     }
-    let (ty, type_layout, amount_layout) = integer_rmw_type_layouts(lowerer, type_args)?;
+    let (ty, type_layout, amount_layout) = integer_rmw_type_layouts(lowerer, type_args, operation)?;
     if !integer_rmw_shapes_compatible(lowerer, type_layout, amount_layout, args, destination)? {
         return Err(atomic());
     }
