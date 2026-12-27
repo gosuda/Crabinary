@@ -1,4 +1,4 @@
-//! Capability detection for a forced `ReferenceCode` candidate replay
+//! Capability detection for a forced `ReferenceCode` role
 //! (D20, D51). The reference backend stays selected; before it generates,
 //! the adapter asks the role about each capability the unit requires.
 //!
@@ -18,12 +18,15 @@ use super::{crate_instances, pin_from_sysroot, session_options, source_files};
 use crate::detect::required_capabilities;
 use crate::entry::{CallbackFns, invoke_callback};
 
-/// Whether this process is a forced `ReferenceCode` candidate replay.
-pub(super) fn forced_candidate() -> bool {
+/// Whether this process is a forced `ReferenceCode` role, with its candidate
+/// descriptor or without one (D51). An absent descriptor selects the
+/// ordinary grant view; the role rejects any value other than `0` before
+/// analysis.
+pub(super) fn forced_reference() -> bool {
     let lane = std::env::var_os("CRABINARY_FORCE_LANE");
     let descriptor = std::env::var_os("CRABINARY_CANDIDATE_FD");
     lane.as_deref() == Some(std::ffi::OsStr::new("ReferenceCode"))
-        && descriptor.as_deref() == Some(std::ffi::OsStr::new("0"))
+        && descriptor.is_none_or(|value| value == "0")
 }
 
 /// What the role answered about one capability. A callback returns 0 for

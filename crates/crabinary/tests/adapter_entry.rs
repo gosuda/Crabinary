@@ -137,3 +137,50 @@ fn check_role_metadata_matches_pinned_rustc() -> io::Result<()> {
 fn role_metadata_matches_pinned_rustc() -> io::Result<()> {
     check_role_metadata_matches_pinned_rustc()
 }
+
+/// A scratch holding a one-function library and an authority whose ledger does
+/// not parse, so the ordinary grant view is empty under any shipped table
+/// (D20).
+fn ungranted_scratch() -> io::Result<PathBuf> {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("adapter-entry-forced-reference");
+    let _ = std::fs::remove_dir_all(&dir);
+    let authority = dir.join("state/crabinary/authority");
+    std::fs::create_dir_all(&authority)?;
+    std::fs::create_dir_all(dir.join("out"))?;
+    std::fs::write(authority.join("revocations"), "not a ledger\n")?;
+    std::fs::write(dir.join("unit.rs"), "pub fn value() -> u32 {\n    7\n}\n")?;
+    Ok(dir)
+}
+
+fn check_forced_reference_without_descriptor_misses() -> io::Result<()> {
+    let dir = ungranted_scratch()?;
+    let output = Command::new(env!("CARGO_BIN_EXE_crab"))
+        .args(["--crate-name", "unit", "--crate-type=lib", "--emit=link"])
+        .arg("--out-dir")
+        .arg(dir.join("out"))
+        .arg(dir.join("unit.rs"))
+        .env("CRABINARY_ROLE", "compiler")
+        .env("CRABINARY_FORCE_LANE", "ReferenceCode")
+        .env_remove("CRABINARY_CANDIDATE_FD")
+        .env_remove("CRABINARY_REPORT_FD")
+        .env_remove("CRABINARY_RESTART")
+        .env("CRABINARY_STORE", dir.join("store"))
+        .env("XDG_STATE_HOME", dir.join("state"))
+        .current_dir(&dir)
+        .output()?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if output.status.code() != Some(101)
+        || !stderr.starts_with(r#"{"miss":{"capability":"generate.core","#)
+    {
+        return Err(io::Error::other(format!(
+            "expected a generate.core miss, got {} with stderr {stderr:?}",
+            output.status
+        )));
+    }
+    Ok(())
+}
+
+#[test]
+fn forced_reference_role_without_descriptor_checks_the_ordinary_grant_view() -> io::Result<()> {
+    check_forced_reference_without_descriptor_misses()
+}

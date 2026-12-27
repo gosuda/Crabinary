@@ -348,7 +348,7 @@ impl rustc_driver::Callbacks for AdapterCallbacks {
         tcx: TyCtxt<'_>,
     ) -> rustc_driver::Compilation {
         if self.kind == BackendKind::Reference
-            && detect::forced_candidate()
+            && detect::forced_reference()
             && detect::reference(tcx, &self.args, self.fns)
         {
             return rustc_driver::Compilation::Stop;
