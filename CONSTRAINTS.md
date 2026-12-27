@@ -238,7 +238,7 @@ One row per external crate name and version of the root `Cargo.lock` (D23). The 
 
 | Rule | Path | Owner | Reason | Expiry |
 |---|---|---|---|---|
-| Unsafe code | `crates/crabinary/src/role/loader.rs` | project owner | adapter loader uses `dlopen` and `dlsym` under D24 | S10 exit gate |
+| Unsafe code | `crates/crabinary/src/role/loader.rs` | project owner | adapter loader uses `dlopen` and `dlsym` or `LoadLibraryExW` and `GetProcAddress` under D24 | S10 exit gate |
 | Unsafe code | `crates/reference_1_100/src/entry.rs` | project owner | adapter C entry reads the caller context and argv under D24 | when the adapter is removed |
 
 - An entry MUST name one rule row, one path, one owner, one reason and one expiry. Apart from the bracket tag, the expiry cell holds exactly one of three forms: a UTC date `YYYY-MM-DD`, the text `S<n> exit gate` with n from 0 to 10, or, for the adapter entry only, `when the adapter is removed` (D24). A date has passed when the current UTC date is later. `S<n> exit gate` with n below 10 has passed when the integer in `crates/gate/stage` is greater than n. `S10 exit gate` has passed when `crates/gate/stage` holds `S10` and `crates/gate/measurements/s10.toml` at `origin/main` holds a `clean_check` entry. [Tony Hoare]

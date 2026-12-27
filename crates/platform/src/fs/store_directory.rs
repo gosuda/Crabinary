@@ -8,29 +8,34 @@ use std::path::PathBuf;
 /// A nonempty `CRABINARY_STORE` is the product override on every host. On the
 /// qualified Linux bootstrap host the fallback is `$XDG_CACHE_HOME/crabinary/store`,
 /// else `$HOME/.cache/crabinary/store`, with an empty variable counting as
-/// unset. On macOS the fallback is `$HOME/Library/Caches/crabinary/store`.
+/// unset. Windows uses an absolute `LOCALAPPDATA` root. On macOS the fallback is
+/// `$HOME/Library/Caches/crabinary/store`.
 #[must_use]
 pub fn store_directory() -> Option<PathBuf> {
     let store = std::env::var_os("CRABINARY_STORE");
-    let xdg_cache_home = std::env::var_os("XDG_CACHE_HOME");
+    let cache = std::env::var_os(if cfg!(windows) {
+        "LOCALAPPDATA"
+    } else {
+        "XDG_CACHE_HOME"
+    });
     let home = std::env::var_os("HOME");
-    store_directory_from(store.as_deref(), xdg_cache_home.as_deref(), home.as_deref())
+    store_directory_from(store.as_deref(), cache.as_deref(), home.as_deref())
 }
 
 fn store_directory_from(
     store: Option<&OsStr>,
-    xdg_cache_home: Option<&OsStr>,
+    cache: Option<&OsStr>,
     home: Option<&OsStr>,
 ) -> Option<PathBuf> {
     if let Some(store) = present(store) {
         return Some(PathBuf::from(store));
     }
-    cache_directory_from(xdg_cache_home, home)
+    cache_directory_from(cache, home)
 }
 
 #[cfg(target_os = "linux")]
-fn cache_directory_from(xdg_cache_home: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
-    if let Some(cache) = present(xdg_cache_home) {
+fn cache_directory_from(cache: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
+    if let Some(cache) = present(cache) {
         return Some(PathBuf::from(cache).join("crabinary").join("store"));
     }
     present(home).map(|home| {
@@ -41,14 +46,21 @@ fn cache_directory_from(xdg_cache_home: Option<&OsStr>, home: Option<&OsStr>) ->
     })
 }
 
+#[cfg(windows)]
+fn cache_directory_from(cache: Option<&OsStr>, _home: Option<&OsStr>) -> Option<PathBuf> {
+    let root = PathBuf::from(present(cache)?);
+    root.is_absolute()
+        .then(|| root.join("crabinary").join("store"))
+}
+
 #[cfg(target_os = "macos")]
 fn cache_directory_from(_: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
     present(home).map(|home| PathBuf::from(home).join("Library/Caches/crabinary/store"))
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos")))]
-fn cache_directory_from(xdg_cache_home: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
-    let _ = (xdg_cache_home, home);
+#[cfg(not(any(target_os = "linux", windows, target_os = "macos")))]
+fn cache_directory_from(cache: Option<&OsStr>, home: Option<&OsStr>) -> Option<PathBuf> {
+    let _ = (cache, home);
     None
 }
 

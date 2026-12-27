@@ -218,9 +218,13 @@ fn check_indirect_call_emits_register_call_without_relocations() {
 }
 
 fn check_unwinding_indirect_call_reports_unwind_capability() {
-    let (code, abis) = indirect_call_instance(true);
-    let err = compile_checked(X86_64_LINUX, code, Vec::new(), abis)
-        .expect_err("unwinding indirect ABI is refused");
+    let (x86_code, x86_abis) = indirect_call_instance(true);
+    let x86 = compile_checked(X86_64_LINUX, x86_code, Vec::new(), x86_abis)
+        .expect("Linux x86-64 unwinding indirect ABI lowers");
+    assert!(x86.sections().iter().any(|sec| sec.name == ".eh_frame"));
+    let (arm_code, arm_abis) = indirect_call_instance(true);
+    let err = compile_checked(AARCH64_LINUX, arm_code, Vec::new(), arm_abis)
+        .expect_err("non-Linux-x86-64 unwinding indirect ABI is refused");
     assert_eq!(err.name(), "unwind");
 }
 
