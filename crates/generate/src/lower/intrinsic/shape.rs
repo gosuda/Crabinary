@@ -1,6 +1,6 @@
 use cranelift_codegen::ir::{AtomicRmwOp, Type, types};
 use instance::constant::{Allocation, ConstScalar, ConstValue, RelocTarget};
-use instance::layout::{LayoutId, Repr, Scalar};
+use instance::layout::{Layout, LayoutId, Repr, Scalar};
 use instance::mir::Operand;
 
 use super::super::{Lowered, Lowerer, scalar_value_type};
@@ -56,18 +56,21 @@ pub(super) fn pointer_rmw_type_layouts(
     if pointer.size != width || pointer.align != width {
         return Err(atomic());
     }
-    let amount = lowerer.layout_of(amount_layout)?;
-    let Repr::Scalar(Scalar::Int {
-        bits,
-        signed: false,
-    }) = amount.repr
-    else {
-        return Err(atomic());
-    };
-    if u64::from(bits) != width * 8 || amount.size != width || amount.align != width {
+    if !pointer_width_unsigned_integer(lowerer.layout_of(amount_layout)?, width) {
         return Err(atomic());
     }
     scalar_value_type(Scalar::Pointer).map(|ty| (ty, result_layout, amount_layout, width))
+}
+
+fn pointer_width_unsigned_integer(layout: &Layout, width: u64) -> bool {
+    let Repr::Scalar(Scalar::Int {
+        bits,
+        signed: false,
+    }) = layout.repr
+    else {
+        return false;
+    };
+    u64::from(bits) == width * 8 && layout.size == width && layout.align == width
 }
 
 const MAX_CONSTANT_ATOMIC_ALIGNMENT: u64 = 4096;
