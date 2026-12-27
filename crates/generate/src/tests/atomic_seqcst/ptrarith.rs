@@ -89,6 +89,19 @@ fn malformed_pointer_rmw_shapes(intrinsic: &str) -> Vec<RawInstance> {
         function_code(raw).locals[2] = I64;
         raw.abis.0[0].args[1].layout = I64;
     });
+    let signed_result = mutated_pointer_rmw(intrinsic, |raw| {
+        call_type_args(raw)[0] = I64;
+        function_code(raw).locals[0] = I64;
+        raw.abis.0[0].ret.layout = I64;
+    });
+    let narrow_pointer_layout = mutated_pointer_rmw(intrinsic, |raw| {
+        raw.body.layouts.0[PTR.0 as usize].size = 4;
+        raw.body.layouts.0[PTR.0 as usize].align = 4;
+    });
+    let narrow_amount_layout = mutated_pointer_rmw(intrinsic, |raw| {
+        raw.body.layouts.0[U64.0 as usize].size = 4;
+        raw.body.layouts.0[U64.0 as usize].align = 4;
+    });
     let mismatched_destination = mutated_pointer_rmw(intrinsic, |raw| {
         function_code(raw).locals[0] = U64;
         raw.abis.0[0].ret.layout = U64;
@@ -114,6 +127,9 @@ fn malformed_pointer_rmw_shapes(intrinsic: &str) -> Vec<RawInstance> {
         pointer_amount,
         narrow_amount,
         signed_amount_operand,
+        signed_result,
+        narrow_pointer_layout,
+        narrow_amount_layout,
         mismatched_destination,
         integer_address,
         missing_type_arg,
