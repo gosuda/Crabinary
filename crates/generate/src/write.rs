@@ -12,7 +12,7 @@ use object::write::{
     SectionKind as ObjectSectionKind, Symbol as ObjectSymbol, SymbolFlags,
     SymbolKind as ObjectSymbolKind, SymbolScope, SymbolSection,
 };
-use object::{BinaryFormat, Endianness, FileFlags};
+use object::{Architecture, BinaryFormat, Endianness, FileFlags};
 
 use super::record::{
     CodeRecord, ObjectFormat, RelocKind, RelocationRecord, SectionKind, SectionRecord, SymbolKind,
@@ -140,7 +140,7 @@ fn add_sections(
         let (segment, name) = object_section_name(format, section)?;
         let id = object.add_section(segment, name, object_section_kind(section.kind));
         if format.binary_format() == BinaryFormat::Elf {
-            *object.section_flags_mut(id) = object_section_flags(section.kind);
+            *object.section_flags_mut(id) = object_section_flags(format, section.kind);
         }
         object.append_section_data(id, &section.bytes, section.align.max(1));
         sections.push(id);
@@ -251,7 +251,7 @@ fn object_section_kind(kind: SectionKind) -> ObjectSectionKind {
     }
 }
 
-fn object_section_flags(kind: SectionKind) -> SectionFlags {
+fn object_section_flags(format: ObjectFormat, kind: SectionKind) -> SectionFlags {
     let writable = elf::SHF_ALLOC | elf::SHF_WRITE;
     let sh_flags = match kind {
         SectionKind::Text => elf::SHF_ALLOC | elf::SHF_EXECINSTR,
@@ -263,6 +263,9 @@ fn object_section_flags(kind: SectionKind) -> SectionFlags {
     };
     let sh_type = match kind {
         SectionKind::UninitializedData => elf::SHT_NOBITS,
+        SectionKind::Unwind if format.architecture() == Architecture::X86_64 => {
+            elf::SHT_X86_64_UNWIND
+        }
         _ => elf::SHT_PROGBITS,
     };
     SectionFlags::Elf { sh_type, sh_flags }
