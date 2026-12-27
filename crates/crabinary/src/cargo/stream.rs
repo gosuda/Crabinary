@@ -45,14 +45,30 @@ fn consume_line(result: &mut StreamResult, line: &[u8]) -> LineOutcome {
     }
 }
 
+/// Copies with `read` and `write` only. `io::copy` splices here, and `splice`
+/// fails after a partial copy once a Cargo descendant (GNU make) sets
+/// `O_APPEND` on the standard output that it shares.
+fn copy_after_boundary(reader: &mut impl BufRead, out: &mut impl Write) -> io::Result<()> {
+    loop {
+        let chunk = match reader.fill_buf() {
+            Ok([]) => return Ok(()),
+            Ok(chunk) => chunk,
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        };
+        let read = chunk.len();
+        forward_line(out, chunk)?;
+        reader.consume(read);
+    }
+}
+
 fn finish_after_boundary(
     result: &StreamResult,
     reader: &mut impl BufRead,
     out: &mut impl Write,
 ) -> io::Result<()> {
     if result.finished.is_some() {
-        io::copy(reader, out)?;
-        out.flush()?;
+        copy_after_boundary(reader, out)?;
     }
     Ok(())
 }
