@@ -113,8 +113,8 @@ fn allocation_address_compatible(
     let length = u64::try_from(memory.bytes.len()).unwrap_or(u64::MAX);
     memory.mutable
         && memory.align != 0
-        && memory.align % width == 0
-        && offset % width == 0
+        && memory.align.is_multiple_of(width)
+        && offset.is_multiple_of(width)
         && offset.checked_add(width).is_some_and(|end| end <= length)
 }
 
