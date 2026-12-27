@@ -3,33 +3,59 @@
 //! Cargo takes `rustdoc` from `PATH`, where a rustup proxy can select another toolchain. That
 //! `rustdoc` cannot read the pinned compiler's proc-macro metadata (`E0786`), so the doctest step
 //! must run the pinned one. In the second run Cargo reports every unit fresh, so each unit must
-//! still resolve its receipt.
+//! still resolve its receipt. Each run sends both output streams to one file, where a test's
+//! descendant sets `O_APPEND` while `crab` forwards Cargo's output, which must not stop the copy.
 
 use std::ffi::OsStr;
-use std::fs;
+use std::fs::{self, File};
 use std::io;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, ExitStatus};
 use std::sync::LazyLock;
 
-/// The runs into `first` and then `second`, made once for both tests.
-static RUNS: LazyLock<io::Result<[Output; 2]>> = LazyLock::new(run_twice);
+/// A `harness = false` test target that writes 1 MiB while `make` sets `O_APPEND` on the standard
+/// error it inherits, then writes one more line.
+const WRITER_THAT_RUNS_MAKE_MID_COPY: &str = r#"use std::io::Write as _;
+use std::process::{Command, Stdio};
 
-/// A library with a build script that derives from a path proc-macro, and unit tests and doctests
-/// the derived item. `path/rustdoc` runs the rustup default toolchain's `rustdoc`, which fails with
+fn main() {
+    let mut out = std::io::stdout();
+    let mut make = Command::new("make");
+    make.arg("--version").stdout(Stdio::null());
+    let mut child = make.spawn().unwrap();
+    out.write_all(&vec![b'x'; 1 << 20]).unwrap();
+    out.flush().unwrap();
+    assert!(child.wait().unwrap().success());
+    out.write_all(b"\nwritten-after-make\n").unwrap();
+}
+"#;
+
+/// One finished `crab test`.
+struct Run {
+    status: ExitStatus,
+    /// Standard output and standard error from one file, with the writer's MiB as `<MiB>`.
+    log: String,
+}
+
+/// The runs into `first` and then `second`, made once for all tests.
+static RUNS: LazyLock<io::Result<[Run; 2]>> = LazyLock::new(run_twice);
+
+/// A library with a build script that derives from a path proc-macro, unit tests and doctests of
+/// the derived item, and the writer test target. `path/rustdoc` runs the rustup default toolchain's `rustdoc`, which fails with
 /// `E0786` when that is not the pin; a default equal to the pin is stood in for by a failure.
 fn derived_package() -> io::Result<PathBuf> {
     let package = Path::new(env!("CARGO_TARGET_TMPDIR")).join("fresh-units");
     let _ = fs::remove_dir_all(&package);
-    for dir in ["src", "derive/src", "path"] {
+    for dir in ["src", "tests", "derive/src", "path"] {
         fs::create_dir_all(package.join(dir))?;
     }
     for (file, text) in [
         (
             "Cargo.toml",
             "[package]\nname = \"derived\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
-             [dependencies]\ngreeting_derive = { path = \"derive\" }\n[workspace]\n",
+             [dependencies]\ngreeting_derive = { path = \"derive\" }\n[workspace]\n\
+             [[test]]\nname = \"writer\"\nharness = false\n",
         ),
         (
             "build.rs",
@@ -42,6 +68,7 @@ fn derived_package() -> io::Result<PathBuf> {
              #[cfg(test)]\nmod tests {\n\
              \x20   #[test]\n    fn greets() {\n        assert_eq!(super::S::greeting(), 7);\n    }\n}\n",
         ),
+        ("tests/writer.rs", WRITER_THAT_RUNS_MAKE_MID_COPY),
         (
             "derive/Cargo.toml",
             "[package]\nname = \"greeting_derive\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\
@@ -71,7 +98,9 @@ fn derived_package() -> io::Result<PathBuf> {
     Ok(package)
 }
 
-fn crab_test(package: &Path, path: &OsStr, target: &str) -> io::Result<Output> {
+fn crab_test(package: &Path, path: &OsStr, target: &str) -> io::Result<Run> {
+    let log = package.join(target).with_extension("log");
+    let file = File::create(&log)?;
     let mut command = Command::new(env!("CARGO_BIN_EXE_crab"));
     command
         .args(["test", "--offline"])
@@ -81,16 +110,20 @@ fn crab_test(package: &Path, path: &OsStr, target: &str) -> io::Result<Output> {
     if let Some(home) = std::env::var_os("HOME") {
         command.env("HOME", home);
     }
-    command
+    let status = command
         .env("CARGO_NET_OFFLINE", "true")
         .env("CARGO_BUILD_BUILD_DIR", package.join("build"))
         .env("CARGO_TARGET_DIR", package.join(target))
         .env("CRABINARY_STORE", package.join("store"))
         .env("XDG_STATE_HOME", package.join("state"))
-        .output()
+        .stdout(file.try_clone()?)
+        .stderr(file)
+        .status()?;
+    let log = String::from_utf8_lossy(&fs::read(&log)?).replace(&"x".repeat(1 << 20), "<MiB>");
+    Ok(Run { status, log })
 }
 
-fn run_twice() -> io::Result<[Output; 2]> {
+fn run_twice() -> io::Result<[Run; 2]> {
     let package = derived_package()?;
     let mut path = package.join("path").into_os_string();
     if let Some(inherited) = std::env::var_os("PATH") {
@@ -103,20 +136,18 @@ fn run_twice() -> io::Result<[Output; 2]> {
     ])
 }
 
-fn runs() -> io::Result<&'static [Output; 2]> {
+fn runs() -> io::Result<&'static [Run; 2]> {
     RUNS.as_ref()
         .map_err(|error| io::Error::other(error.to_string()))
 }
 
-fn assert_tests_passed(output: &Output) {
-    let stdout = String::from_utf8_lossy(&output.stdout);
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    assert_eq!(output.status.code(), Some(0), "{stdout}{stderr}");
+fn assert_tests_passed(Run { status, log }: &Run) {
+    assert_eq!(status.code(), Some(0), "{log}");
     for line in [
         "test tests::greets ... ok",
         "test src/lib.rs - S (line 1) ... ok",
     ] {
-        assert!(stdout.contains(line), "{line}: {stdout}{stderr}");
+        assert!(log.contains(line), "{line}: {log}");
     }
 }
 
@@ -132,6 +163,13 @@ fn check_fresh_units_resolve_from_a_second_target_directory() -> io::Result<()> 
     Ok(())
 }
 
+fn check_output_survives_a_descendant_that_sets_o_append() -> io::Result<()> {
+    let [Run { status, log }, _] = runs()?;
+    assert_eq!(status.code(), Some(0), "{log}");
+    assert!(log.contains("<MiB>\nwritten-after-make\n"), "{log}");
+    Ok(())
+}
+
 #[test]
 fn doctests_run_the_pinned_rustdoc() -> io::Result<()> {
     check_doctests_run_the_pinned_rustdoc()
@@ -140,4 +178,9 @@ fn doctests_run_the_pinned_rustdoc() -> io::Result<()> {
 #[test]
 fn fresh_units_resolve_from_a_second_target_directory() -> io::Result<()> {
     check_fresh_units_resolve_from_a_second_target_directory()
+}
+
+#[test]
+fn output_survives_a_descendant_that_sets_o_append() -> io::Result<()> {
+    check_output_survives_a_descendant_that_sets_o_append()
 }
