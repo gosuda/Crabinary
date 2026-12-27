@@ -122,7 +122,7 @@ fn assert_aarch64_cas_loop(text: &[u8], load_base: u32, store_base: u32, compare
     let retry = word_position(0xb5ff_ff98);
     let inputs_ordered = match (address_move, expected_move, replacement_move, load) {
         (Some(address), Some(expected), Some(replacement), Some(load)) => {
-            address < expected && expected < replacement && replacement < load
+            expected == address + 1 && replacement == expected + 1 && load == replacement + 1
         }
         _ => false,
     };
