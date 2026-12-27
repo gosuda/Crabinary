@@ -68,10 +68,10 @@ pub(super) fn constant_address_compatible(
     };
     let constant = lowerer.body.constant(*id).ok_or_else(atomic)?;
     let ConstValue::Scalar(ConstScalar::Pointer { target, addend }) = &constant.value else {
-        return Ok(true);
+        return Ok(false);
     };
     let RelocTarget::Alloc(allocation) = target else {
-        return Ok(true);
+        return Ok(false);
     };
     let memory = lowerer.body.allocation(*allocation).ok_or_else(atomic)?;
     Ok(allocation_address_compatible(
