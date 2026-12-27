@@ -2,7 +2,10 @@
 
 use instance::body::Body;
 use object::Architecture as ObjectArchitecture;
-use target_lexicon::{Aarch64Architecture, Architecture, BinaryFormat, PointerWidth, Triple};
+use target_lexicon::{
+    Aarch64Architecture, Architecture, BinaryFormat, Environment, OperatingSystem, PointerWidth,
+    Triple,
+};
 
 use super::{Lowered, apple, unsupported};
 use crate::record::ObjectFormat;
@@ -16,6 +19,13 @@ impl CompilationTarget {
     pub(super) fn is_windows_x86_64(&self) -> bool {
         self.triple.binary_format == BinaryFormat::Coff
             && self.triple.architecture == Architecture::X86_64
+    }
+
+    pub(super) fn supports_unwind(&self) -> bool {
+        self.triple.binary_format == BinaryFormat::Elf
+            && self.triple.architecture == Architecture::X86_64
+            && self.triple.operating_system == OperatingSystem::Linux
+            && self.triple.environment != Environment::Android
     }
 }
 

@@ -1,4 +1,4 @@
-//! Compiler-runtime calls used by scalar lowering.
+//! Compiler-runtime calls used by scalar and unwind lowering.
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
 use cranelift_codegen::ir::{
@@ -26,7 +26,8 @@ const UDIVTI3: u32 = 10;
 const UMODTI3: u32 = 11;
 const FMODF: u32 = 12;
 const FMOD: u32 = 13;
-const COMPILER_RT_SYMBOLS: [&str; 14] = [
+const UNWIND_RESUME: u32 = 14;
+const COMPILER_RT_SYMBOLS: [&str; 15] = [
     "__floattisf",
     "__floattidf",
     "__floatuntisf",
@@ -41,6 +42,7 @@ const COMPILER_RT_SYMBOLS: [&str; 14] = [
     "__umodti3",
     "fmodf",
     "fmod",
+    "_Unwind_Resume",
 ];
 
 pub(super) fn compiler_rt_symbol(index: u32) -> Option<&'static str> {
@@ -77,6 +79,27 @@ fn division_index(op: BinaryOp, signedness: Signedness) -> Lowered<u32> {
 }
 
 impl Lowerer<'_> {
+    /// Calls `_Unwind_Resume` with the active exception pointer at the end of a cleanup pad.
+    pub(super) fn call_unwind_resume(&mut self, exc_ptr: Value) {
+        let mut signature = Signature::new(self.default_call_conv);
+        signature.params.push(AbiParam::new(types::I64));
+        let signature = self.builder.func.import_signature(signature);
+        let name = self
+            .builder
+            .func
+            .declare_imported_user_function(UserExternalName::new(
+                COMPILER_RT_NAMESPACE,
+                UNWIND_RESUME,
+            ));
+        let function = self.builder.import_function(ExtFuncData {
+            name: ExternalName::user(name),
+            signature,
+            colocated: false,
+            patchable: false,
+        });
+        self.builder.ins().call(function, &[exc_ptr]);
+    }
+
     /// Floating remainder uses the same `fmod` operation as the pinned compiler.
     pub(super) fn float_remainder(&mut self, lhs: Value, rhs: Value) -> Lowered<Value> {
         let ty = self.type_of(lhs);
