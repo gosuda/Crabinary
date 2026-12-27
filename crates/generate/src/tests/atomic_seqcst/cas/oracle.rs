@@ -123,7 +123,10 @@ fn assert_aarch64_cas_loop(text: &[u8], load_base: u32, store_base: u32, compare
     };
     let loop_ordered = match (load, compare_position, mismatch_branch, store, retry) {
         (Some(load), Some(compare), Some(branch), Some(store), Some(retry)) => {
-            load < compare && compare < branch && branch < store && store < retry
+            compare == load + 1
+                && branch == compare + 1
+                && store == branch + 1
+                && retry == store + 1
         }
         _ => false,
     };
@@ -160,13 +163,25 @@ fn assert_aarch64_cas_loop(text: &[u8], load_base: u32, store_base: u32, compare
     );
 }
 
+fn x86_cas_cmpxchg_matches(text: &[u8], index: usize, width: u64) -> bool {
+    let (prefix, opcode): (&[u8], u8) = match width {
+        8 => (&[0xf0], 0xb0),
+        16 => (&[0xf0, 0x66], 0xb1),
+        32 => (&[0xf0], 0xb1),
+        64 => (&[0xf0, 0x48], 0xb1),
+        _ => unreachable!("the integer atomic widths are 8, 16, 32, or 64 bits"),
+    };
+    let Some(start) = index.checked_sub(prefix.len()) else {
+        return false;
+    };
+    text.get(start..index) == Some(prefix)
+        && text[index + 1] == opcode
+        && text.get(index + 2) == Some(&0x17)
+}
+
 fn x86_cmpxchg_positions(text: &[u8], width: u64) -> Vec<usize> {
     (0..text.len().saturating_sub(2))
-        .filter(|index| {
-            text[*index] == 0x0f
-                && super::super::x86::cmpxchg_width_matches(text, *index, width)
-                && text.get(*index + 2) == Some(&0x17)
-        })
+        .filter(|index| text[*index] == 0x0f && x86_cas_cmpxchg_matches(text, *index, width))
         .collect()
 }
 
