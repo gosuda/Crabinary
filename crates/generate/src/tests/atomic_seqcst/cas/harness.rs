@@ -186,9 +186,7 @@ pub(super) fn exact_signed_cas(
     generate_raw(raw)
 }
 
-pub(super) fn exact_pointer_cas(
-    triple: &str,
-) -> Result<crate::CodeRecord, receipt::capability::Capability> {
+pub(super) fn exact_pointer_raw(triple: &str) -> RawInstance {
     let mut raw = cas_raw(
         triple,
         PTR,
@@ -202,7 +200,13 @@ pub(super) fn exact_pointer_cas(
     };
     code.locals[1] = PTR_PTR;
     raw.abis.0[0].args[0].layout = PTR_PTR;
-    generate_raw(raw)
+    raw
+}
+
+pub(super) fn exact_pointer_cas(
+    triple: &str,
+) -> Result<crate::CodeRecord, receipt::capability::Capability> {
+    generate_raw(exact_pointer_raw(triple))
 }
 
 pub(super) fn mutate_cas_call(raw: &mut RawInstance) -> &mut TerminatorKind {

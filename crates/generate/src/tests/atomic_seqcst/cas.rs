@@ -1,5 +1,6 @@
 mod harness;
 mod oracle;
+mod pointer_refusal;
 mod refusal;
 
 #[test]
@@ -25,6 +26,11 @@ fn non_exact_cas_orderings_are_typed_refusals() {
 #[test]
 fn malformed_cas_shapes_are_typed_refusals() {
     refusal::check_malformed_cas_shapes_are_typed_refusals();
+}
+
+#[test]
+fn malformed_pointer_cas_shapes_are_typed_refusals() {
+    pointer_refusal::check_malformed_pointer_cas_shapes_are_typed_refusals();
 }
 
 #[test]
