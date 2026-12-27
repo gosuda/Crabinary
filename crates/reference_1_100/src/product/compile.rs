@@ -57,9 +57,10 @@ pub fn compile_product_unit(
     let regular_items = verify_batch(host, regular_raw, options, &mut bodies, &mut abis)?;
     let alloc_items = verify_batch(host, alloc_raw, options, &mut bodies, &mut abis)?;
     let required = check_unit_grants(tcx, host, args, &bodies, &abis)?;
+    drop((bodies, abis));
     let primary = primary_capability(&required);
-    let regular_objects = generate_regular_objects(tcx, host, &regular_items, options, &primary)?;
-    let allocator_object = generate_allocator_object(tcx, host, &alloc_items, options, &primary)?;
+    let regular_objects = generate_regular_objects(tcx, host, regular_items, options, &primary)?;
+    let allocator_object = generate_allocator_object(tcx, host, alloc_items, options, &primary)?;
     Ok(PreparedUnit {
         regular_objects,
         allocator_object,
@@ -208,7 +209,7 @@ fn check_unit_grants_with_extra(
 fn generate_regular_objects(
     tcx: TyCtxt<'_>,
     host: HostCallbacks,
-    items: &[VerifiedItem],
+    items: Vec<VerifiedItem>,
     options: GenOptions,
     capability: &str,
 ) -> Result<Vec<Vec<u8>>, ProductAbort> {
@@ -230,54 +231,48 @@ fn generate_regular_objects(
 fn generate_or_read_item(
     tcx: TyCtxt<'_>,
     host: HostCallbacks,
-    item: &VerifiedItem,
+    item: VerifiedItem,
     options: GenOptions,
     capability: &str,
 ) -> Result<Vec<u8>, ProductAbort> {
     let read_req = ReadInstanceRequest {
-        instance_key: item.instance_key.clone(),
+        instance_key: item.instance_key,
     };
     if let CallbackReply::Ok(cached) = host.read_instance(&read_req.encode_bytes()) {
         return Ok(cached);
     }
     let gen_req = GenerateRequest::Single {
-        verified_bytes: item.verified_bytes.clone(),
+        verified_bytes: item.verified_bytes,
         options,
         capability: capability.to_owned(),
     };
     let bytes = run_generate(tcx, host, &gen_req)?;
-    publish_cached_object(host, &item.instance_key, &bytes)?;
-    Ok(bytes)
+    publish_cached_object(host, read_req.instance_key, bytes)
 }
 
 fn generate_allocator_object(
     tcx: TyCtxt<'_>,
     host: HostCallbacks,
-    items: &[VerifiedItem],
+    items: Vec<VerifiedItem>,
     options: GenOptions,
     capability: &str,
 ) -> Result<Option<Vec<u8>>, ProductAbort> {
     if items.is_empty() {
         return Ok(None);
     }
-    let key = allocator_group_key(items);
     let read_req = ReadInstanceRequest {
-        instance_key: key.clone(),
+        instance_key: allocator_group_key(&items),
     };
     if let CallbackReply::Ok(cached) = host.read_instance(&read_req.encode_bytes()) {
         return Ok(Some(cached));
     }
     let gen_req = GenerateRequest::Merged {
-        items: items
-            .iter()
-            .map(|item| item.verified_bytes.clone())
-            .collect(),
+        items: items.into_iter().map(|item| item.verified_bytes).collect(),
         options,
         capability: capability.to_owned(),
     };
     let bytes = run_generate(tcx, host, &gen_req)?;
-    publish_cached_object(host, &key, &bytes)?;
-    Ok(Some(bytes))
+    publish_cached_object(host, read_req.instance_key, bytes).map(Some)
 }
 
 fn allocator_group_key(items: &[VerifiedItem]) -> String {
@@ -289,14 +284,18 @@ fn allocator_group_key(items: &[VerifiedItem]) -> String {
     Digest::of(combined.as_bytes()).to_hex()
 }
 
-fn publish_cached_object(host: HostCallbacks, key: &str, bytes: &[u8]) -> Result<(), ProductAbort> {
+fn publish_cached_object(
+    host: HostCallbacks,
+    instance_key: String,
+    object_bytes: Vec<u8>,
+) -> Result<Vec<u8>, ProductAbort> {
     let pub_req = PublishInstanceRequest {
-        instance_key: key.to_owned(),
-        object_bytes: bytes.to_vec(),
+        instance_key,
+        object_bytes,
     };
     match host.publish_instance(&pub_req.encode_bytes()) {
         CallbackReply::Error => Err(ProductAbort),
-        CallbackReply::Ok(_) | CallbackReply::Refuse(_) => Ok(()),
+        CallbackReply::Ok(_) | CallbackReply::Refuse(_) => Ok(pub_req.object_bytes),
     }
 }
 
