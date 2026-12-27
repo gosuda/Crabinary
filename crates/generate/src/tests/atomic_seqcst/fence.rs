@@ -88,6 +88,18 @@ fn nonempty_fence_args() -> RawInstance {
     raw
 }
 
+fn missing_fence_target() -> RawInstance {
+    let mut raw = fence_raw(X86_64_LINUX, vec![ATOMIC_ORDERING_SEQ_CST]);
+    let instance::body::BodyKind::Function(code) = &mut raw.body.kind else {
+        panic!("the fence test body is a function")
+    };
+    let TerminatorKind::Call { target, .. } = &mut code.blocks[0].terminator.kind else {
+        panic!("the fence test starts with a call")
+    };
+    *target = None;
+    raw
+}
+
 fn non_unit_fence_destination() -> RawInstance {
     let mut raw = fence_raw(X86_64_LINUX, vec![ATOMIC_ORDERING_SEQ_CST]);
     let instance::body::BodyKind::Function(code) = &mut raw.body.kind else {
@@ -148,6 +160,7 @@ fn check_malformed_fence_shapes_are_typed_refusals() {
     for raw in [
         nonempty_fence_type_args(),
         nonempty_fence_args(),
+        missing_fence_target(),
         non_unit_fence_destination(),
     ]
     .into_iter()
