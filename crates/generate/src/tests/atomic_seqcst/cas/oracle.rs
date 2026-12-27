@@ -262,6 +262,78 @@ fn check_width_shapes(signed: bool) {
     }
 }
 
+fn hex_bytes(hex: &str) -> Vec<u8> {
+    (0..hex.len())
+        .step_by(2)
+        .map(|index| u8::from_str_radix(&hex[index..index + 2], 16).expect("hex byte"))
+        .collect()
+}
+
+fn x86_counterexample(prefix: &str) -> Vec<u8> {
+    hex_bytes(&format!(
+        "{prefix}483bc6410f94c14889042444884c2408488b0424480fb6542408c3"
+    ))
+}
+
+fn aarch64_counterexample(load: u32, store: u32, cset: u32) -> Vec<u8> {
+    [
+        0xaa00_03f9,
+        0xaa01_03fa,
+        0xaa02_03fc,
+        load,
+        0xeb1a_037f,
+        0x5400_0061,
+        store,
+        0xb5ff_ff98,
+        0xeb1a_037f,
+        cset,
+        0xf800_03fb,
+        0x3800_83e9,
+        0xf840_03e0,
+        0x3840_83e1,
+    ]
+    .into_iter()
+    .flat_map(u32::to_le_bytes)
+    .collect()
+}
+
+fn assert_x86_shape_rejected(bytes: &[u8]) {
+    assert!(
+        std::panic::catch_unwind(|| assert_x86_cas_shape(bytes, 64)).is_err(),
+        "the x86 object matcher accepted a broken compare-exchange shape"
+    );
+}
+
+fn assert_aarch64_shape_rejected(bytes: &[u8]) {
+    assert!(
+        std::panic::catch_unwind(|| {
+            assert_aarch64_cas_loop(bytes, 0xc85f_fc00, 0xc818_fc00, 0xeb1a_037f, 64)
+        })
+        .is_err(),
+        "the AArch64 object matcher accepted a broken compare-exchange shape"
+    );
+}
+
+pub(super) fn check_cas_object_matcher_counterexamples_are_rejected() {
+    assert_x86_shape_rejected(&x86_counterexample("4889f0480fb117"));
+    assert_x86_shape_rejected(&x86_counterexample("4889f0f0480fb137"));
+    assert_aarch64_shape_rejected(&aarch64_counterexample(
+        0xc85f_ff3a,
+        0xc818_ff3c,
+        0x9a9f_17e9,
+    ));
+    assert_aarch64_shape_rejected(&aarch64_counterexample(
+        0xc85f_ff3b,
+        0xc818_ff3a,
+        0x9a9f_17e9,
+    ));
+    assert_aarch64_shape_rejected(&aarch64_counterexample(
+        0xc85f_ff3b,
+        0xc818_ff3c,
+        0x9a9f_17e8,
+    ));
+}
+
 pub(super) fn check_exact_pointer_cas_matches_object_oracles() {
     let x86 = harness::exact_pointer_cas(X86_64_LINUX)
         .expect("x86 strong SeqCst pointer CAS generation succeeds");

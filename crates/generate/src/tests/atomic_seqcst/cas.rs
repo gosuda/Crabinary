@@ -42,3 +42,8 @@ fn unsupported_cas_types_are_typed_refusals() {
 fn unwinding_cas_is_a_typed_refusal() {
     refusal::check_unwinding_cas_is_a_typed_refusal();
 }
+
+#[test]
+fn cas_object_matcher_counterexamples_are_rejected() {
+    oracle::check_cas_object_matcher_counterexamples_are_rejected();
+}
