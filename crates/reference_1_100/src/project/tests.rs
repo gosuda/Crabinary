@@ -16,6 +16,7 @@ use rustc_span::FileName;
 use super::{ProjectionError, project_unit, synthesize_allocator_shims, synthesize_entry_shim};
 use crate::detect::{SessionOptions, intrinsic_capability, required_capabilities};
 
+mod atomic;
 mod weak_linkage;
 
 const VIRTUAL_PATH: &str = "virtual_b5_input.rs";
