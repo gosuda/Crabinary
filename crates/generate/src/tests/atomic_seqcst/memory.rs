@@ -117,6 +117,19 @@ fn check_non_seqcst_and_i128_are_typed_refusals() {
             .name(),
         "atomics"
     );
+    for ordering in [
+        ATOMIC_ORDERING_RELAXED,
+        ATOMIC_ORDERING_RELEASE,
+        ATOMIC_ORDERING_ACQUIRE,
+        ATOMIC_ORDERING_ACQ_REL,
+    ] {
+        assert_eq!(
+            record_with_consts(true, X86_64_LINUX, U64, vec![ordering, 0])
+                .expect_err("a non-SeqCst atomic store ordering is refused")
+                .name(),
+            "atomics"
+        );
+    }
 }
 
 fn check_mismatched_atomic_shapes_are_typed_refusals() {
