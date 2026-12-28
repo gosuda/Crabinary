@@ -11,6 +11,7 @@ const USAGE: &str = "usage: gate run [--no-promote | --verify-authority] [--resu
 <manifest> <stage>.<capability> | gate reconcile [--withdraw-only] [--verify-authority] \
 [<stage>.<capability> ...] | gate scan floor|manifests [<root>] \
 | gate measure compare|record <stage>|rebaseline <stage> ... \
+| gate measure instance-bytes <snapshot> \
 | gate corpus reference <manifest> <set> | gate docs \
 | gate fault <case-slug> [<state>] | gate test-row";
 
