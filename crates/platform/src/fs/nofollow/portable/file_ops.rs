@@ -4,7 +4,9 @@ use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::Path;
 
-use super::{ContainedDirectory, invalid_input, is_link_or_reparse, permission_denied};
+#[cfg(unix)]
+use super::permission_denied;
+use super::{ContainedDirectory, invalid_input, is_link_or_reparse};
 
 #[cfg(unix)]
 pub(in crate::fs::nofollow) fn tighten_open_file_0600(file: &File) -> io::Result<()> {

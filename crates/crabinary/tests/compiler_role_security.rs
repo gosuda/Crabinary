@@ -121,7 +121,7 @@ fn write_linker_overwrite_fixture(
     fs::create_dir_all(pkg.join("src"))?;
     fs::write(
         pkg.join("Cargo.toml"),
-        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+        "[package]\nname = \"demo\"\nversion = \"0.1.0\"\nedition = \"2024\"\n\n[workspace]\n",
     )?;
     let original = b"fn main() { println!(\"BEFORE_LINKER_EDIT\"); }\n";
     let replaced = b"fn main() { println!(\"AFTER_LINKER_EDIT\"); }\n";
