@@ -2,6 +2,7 @@ mod constant;
 mod counterexamples;
 mod harness;
 mod oracle;
+mod ordering;
 mod pointer_refusal;
 mod refusal;
 mod weak;
@@ -27,8 +28,8 @@ fn weak_cas_uses_the_strong_refinement() {
 }
 
 #[test]
-fn non_exact_cas_orderings_are_typed_refusals() {
-    refusal::check_non_exact_cas_orderings_are_typed_refusals();
+fn cas_orderings_match_seqcst_object_oracle() {
+    ordering::check_cas_orderings();
 }
 
 #[test]
