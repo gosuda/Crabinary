@@ -1,4 +1,4 @@
-use generate::{CodeRecord, empty_record, generate as lower_instance};
+use generate::{CodeRecord, Generator, empty_record};
 use instance::callback::GenerateRequest;
 use instance::key::Options as GenOptions;
 use instance::record::decode as decode_verified;
@@ -13,14 +13,18 @@ pub(super) fn handle_generate(state: &mut RoleState, packet: GenerateRequest) ->
     | GenerateRequest::Merged { capability, .. }
     | GenerateRequest::Empty { capability, .. }) = &packet;
     let cap = parse_capability_or_unknown(capability);
+    let mut generator = std::mem::take(&mut state.generator);
     if let Err(missed) = state.check_grant(&cap) {
         return CallbackOutcome::Refuse(String::from(missed).into_bytes());
     }
     state.active_capability = Some(cap);
-    let result = lower_packet(state.pin, packet);
+    let result = lower_packet(state.pin, packet, &mut generator);
     state.active_capability = None;
     match result {
-        Ok(Ok(bytes)) => CallbackOutcome::Ok(bytes),
+        Ok(Ok(bytes)) => {
+            state.generator = generator;
+            CallbackOutcome::Ok(bytes)
+        }
         Ok(Err(missed)) => CallbackOutcome::Refuse(String::from(missed).into_bytes()),
         Err(()) => {
             state.failure = Some(FailureKind::VerifyFailed);
@@ -29,7 +33,11 @@ pub(super) fn handle_generate(state: &mut RoleState, packet: GenerateRequest) ->
     }
 }
 
-fn lower_packet(pin: Pin, packet: GenerateRequest) -> Result<Result<Vec<u8>, Capability>, ()> {
+fn lower_packet(
+    pin: Pin,
+    packet: GenerateRequest,
+    generator: &mut Generator,
+) -> Result<Result<Vec<u8>, Capability>, ()> {
     match packet {
         GenerateRequest::Single {
             verified_bytes,
@@ -37,9 +45,13 @@ fn lower_packet(pin: Pin, packet: GenerateRequest) -> Result<Result<Vec<u8>, Cap
             ..
         } => {
             let (body, abis) = decode_verified(&verified_bytes, &pin).map_err(|_| ())?;
-            Ok(lower_instance(body, abis, options).and_then(|rec| emit_record(&rec)))
+            Ok(generator
+                .generate(&body, abis, options)
+                .and_then(|rec| emit_record(&rec)))
         }
-        GenerateRequest::Merged { items, options, .. } => lower_merged(pin, &items, options),
+        GenerateRequest::Merged { items, options, .. } => {
+            lower_merged(pin, &items, options, generator)
+        }
         GenerateRequest::Empty { triple, .. } => {
             Ok(empty_record(&triple).and_then(|rec| emit_record(&rec)))
         }
@@ -50,11 +62,12 @@ fn lower_merged(
     pin: Pin,
     items: &[Vec<u8>],
     options: GenOptions,
+    generator: &mut Generator,
 ) -> Result<Result<Vec<u8>, Capability>, ()> {
     let mut records = Vec::with_capacity(items.len());
     for verified_bytes in items {
         let (body, abis) = decode_verified(verified_bytes, &pin).map_err(|_| ())?;
-        match lower_instance(body, abis, options) {
+        match generator.generate(&body, abis, options) {
             Ok(record) => records.push(record),
             Err(missed) => return Ok(Err(missed)),
         }
