@@ -98,8 +98,13 @@ fn exact_nand_widths_match_object_oracles() {
 }
 
 #[test]
+fn exact_nand_orderings_match_seqcst_object_oracle() {
+    super::integer::check_exact_rmw_orderings_match_seqcst_object_oracle("atomic_nand");
+}
+
+#[test]
 fn non_exact_nand_orderings_and_types_are_typed_refusals() {
-    super::integer::check_non_exact_orderings_and_types_are_typed_refusals("atomic_nand");
+    super::integer::check_invalid_ordering_bits_and_i128_are_typed_refusals("atomic_nand");
 }
 
 #[test]
