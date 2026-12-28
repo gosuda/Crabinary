@@ -350,16 +350,19 @@ fn check_tls_target_and_shape_boundaries_are_typed_refusals() {
         target: RelocTarget::Alloc(AllocId(1)),
         addend: 0,
     }];
-    nested.body.allocations.push(instance::constant::Allocation {
-        bytes: vec![0; 8],
-        align: 8,
-        mutable: false,
-        relocations: vec![Relocation {
-            offset: 0,
-            target: RelocTarget::Alloc(AllocId(0)),
-            addend: 0,
-        }],
-    });
+    nested
+        .body
+        .allocations
+        .push(instance::constant::Allocation {
+            bytes: vec![0; 8],
+            align: 8,
+            mutable: false,
+            relocations: vec![Relocation {
+                offset: 0,
+                target: RelocTarget::Alloc(AllocId(0)),
+                addend: 0,
+            }],
+        });
     expect_tls_refusal(
         generate_raw(nested),
         "a nested allocation relocation to TLS allocation storage",
