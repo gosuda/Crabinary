@@ -71,6 +71,7 @@ pub(super) fn static_record(
         &mut sections,
         &mut symbols,
         &mut allocation_symbols,
+        data.thread_local.then_some(data.alloc),
         format,
     )?;
     Ok(CodeRecord::new(format, sections, symbols, relocations))
@@ -309,6 +310,7 @@ fn referenced_symbol_index(
             sections,
             symbols,
             &mut refs.allocations,
+            None,
             refs.format,
         );
     }
