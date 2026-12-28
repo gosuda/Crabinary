@@ -61,15 +61,15 @@ fn generate_in(
     compile_for(body, code, abis, options, &target, &*isa, compile)
 }
 
-fn compile_for(
+fn compile_for<T>(
     body: &Body,
     code: &Code,
     abis: AbiRecords,
     options: Options,
     target: &CompilationTarget,
     isa: &dyn TargetIsa,
-    compile: impl FnOnce(&Job<'_>, AbiRecords) -> Lowered<CodeRecord>,
-) -> Lowered<CodeRecord> {
+    compile: impl FnOnce(&Job<'_>, AbiRecords) -> Lowered<T>,
+) -> Lowered<T> {
     let record = abis.get(code.abi).ok_or_else(unsupported)?;
     if record.variadic {
         return Err(receipt::capability::capability_for_generate_construct(
@@ -90,6 +90,21 @@ fn compile_for(
         emit_unwind,
     };
     compile(&job, abis)
+}
+
+#[cfg(test)]
+pub(crate) fn lower_body_ir(body: &Body, abis: AbiRecords, options: Options) -> Lowered<String> {
+    let target = target_format::compilation_target(body)?;
+    let code = match &body.kind {
+        BodyKind::Static(_) => return Err(unsupported()),
+        BodyKind::Function(code) | BodyKind::Shim(code) => code,
+    };
+    let isa = target_isa::build(body, &target.triple, options)?;
+    compile_for(body, code, abis, options, &target, &*isa, |job, abis| {
+        let mut func = job.new_function();
+        job.lower(abis, &mut func, &mut FunctionBuilderContext::new())?;
+        Ok(func.to_string())
+    })
 }
 
 fn fresh(job: &Job<'_>, abis: AbiRecords, group: Option<&mut DebugUnit>) -> Lowered<CodeRecord> {
