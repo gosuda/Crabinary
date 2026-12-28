@@ -5,7 +5,14 @@ use object::{Architecture, BinaryFormat, Object, elf, macho, pe};
 use super::{generate_raw, object_bytes, rows::target_rows, tls_static_raw};
 use crate::CodeRecord;
 
-type RelocationEvidence = (u64, RelocationFlags, i64, bool, Vec<u8>);
+type RelocationEvidence = (
+    u64,
+    RelocationFlags,
+    i64,
+    bool,
+    object::SectionKind,
+    Vec<u8>,
+);
 
 fn tls_initializer_record(triple: &str) -> Result<CodeRecord, receipt::capability::Capability> {
     let mut raw = tls_static_raw(triple);
@@ -33,7 +40,7 @@ fn tls_initializer_record(triple: &str) -> Result<CodeRecord, receipt::capabilit
 fn relocation_target_shape(
     object: &object::File<'_>,
     relocation: &object::read::Relocation,
-) -> (bool, Vec<u8>) {
+) -> (bool, object::SectionKind, Vec<u8>) {
     let RelocationTarget::Symbol(index) = relocation.target() else {
         panic!("the TLS initializer relocation targets a symbol")
     };
@@ -49,6 +56,7 @@ fn relocation_target_shape(
         .expect("the initializer relocation target section parses");
     (
         symbol.is_local(),
+        section.kind(),
         section
             .data()
             .expect("the initializer relocation target section has data")
@@ -72,12 +80,13 @@ fn tls_section_relocations(
     section
         .relocations()
         .map(|(offset, relocation)| {
-            let (local, target_bytes) = relocation_target_shape(object, &relocation);
+            let (local, target_kind, target_bytes) = relocation_target_shape(object, &relocation);
             (
                 offset,
                 relocation.flags(),
                 relocation.addend(),
                 local,
+                target_kind,
                 target_bytes,
             )
         })
@@ -150,10 +159,15 @@ fn check_tls_initializer_allocation_relocation(
     assert_eq!(object.architecture(), architecture);
     let relocations = tls_section_relocations(&object, format);
     assert_eq!(relocations.len(), 1);
-    let (offset, flags, addend, local, target_bytes) = &relocations[0];
+    let (offset, flags, addend, local, target_kind, target_bytes) = &relocations[0];
     assert_eq!(*offset, 0);
     assert_eq!(*flags, expected_flags(format, architecture));
     assert!(*local, "{triple} initializer target is local");
+    assert_eq!(
+        *target_kind,
+        object::SectionKind::Data,
+        "{triple} leaf storage"
+    );
     assert_eq!(target_bytes, &[9, 8, 7, 6], "{triple} leaf bytes");
     check_initializer_addend_shape(&object, format, *addend);
 }
