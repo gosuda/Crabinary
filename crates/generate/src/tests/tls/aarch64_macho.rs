@@ -52,8 +52,10 @@ fn check_aarch64_macho_tls_address_matches_tlv_oracle() {
         .expect("the object has a text section");
     let relocations = text_section.relocations().collect::<Vec<_>>();
     assert_eq!(relocations.len(), 2);
-    let (offset, relocation) = &relocations[0];
-    assert_eq!(*offset, object_sequence as u64);
+    let (_, relocation) = relocations
+        .iter()
+        .find(|(offset, _)| *offset == object_sequence as u64)
+        .expect("the TLVP page relocation exists");
     assert_eq!(
         relocation.flags(),
         RelocationFlags::MachO {
@@ -64,8 +66,10 @@ fn check_aarch64_macho_tls_address_matches_tlv_oracle() {
     );
     assert_eq!(relocation.addend(), 0);
     assert_eq!(relocation_symbol_name(&object, relocation), "_tls_variable");
-    let (pageoff_offset, pageoff) = &relocations[1];
-    assert_eq!(*pageoff_offset, object_sequence as u64 + 4);
+    let (_, pageoff) = relocations
+        .iter()
+        .find(|(offset, _)| *offset == object_sequence as u64 + 4)
+        .expect("the TLVP page-offset relocation exists");
     assert_eq!(
         pageoff.flags(),
         RelocationFlags::MachO {
