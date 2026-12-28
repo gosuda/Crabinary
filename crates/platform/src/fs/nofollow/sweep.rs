@@ -6,7 +6,7 @@ use std::io;
 use std::path::Path;
 
 use super::ContainedDirectory;
-use super::portable::{is_link_or_reparse, open_child_os_impl, verify_anchor_impl};
+use super::portable::{DirModePolicy, is_link_or_reparse, open_child_os_impl, verify_anchor_impl};
 
 const MAX_SWEEP_DEPTH: usize = 16;
 
@@ -146,7 +146,7 @@ fn remove_contained_subdir(
         let _ = meta;
         None
     };
-    let Ok(sub) = open_child_os_impl(dir, name, expected_ino, false) else {
+    let Ok(sub) = open_child_os_impl(dir, name, expected_ino, DirModePolicy::Any, false) else {
         return;
     };
     remove_tree_bounded(&sub, None, depth + 1);

@@ -10,10 +10,12 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use portable::{
-    create_dir_0700, ensure_non_symlink_root, open_child_os_impl, open_existing_dir_impl,
-    open_file_options_nofollow, tighten_open_file_0600, verify_anchor_impl,
+    DirModePolicy, create_dir_with_policy, ensure_non_symlink_root, open_child_os_impl,
+    open_existing_dir_impl, open_file_options_nofollow, tighten_open_file_0600, verify_anchor_impl,
     verify_regular_file_impl,
 };
+#[cfg(windows)]
+pub(super) use portable::{current_windows_user_tag, tighten_windows_private_dir};
 
 static TEMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -38,16 +40,36 @@ impl ContainedDirectory {
     /// Returns an error if `path` is a symbolic link, is not a directory, or cannot be created.
     pub fn open_root(path: &Path) -> io::Result<Self> {
         ensure_non_symlink_root(path)?;
-        open_existing_dir_impl(path, false)
+        open_existing_dir_impl(path, DirModePolicy::Any, false)
     }
 
-    /// Opens an existing non-symlink directory owned exclusively (`0700` on Unix) by the effective user.
+    /// Creates `path` if absent, strips group/world write bits if caller-owned, and opens it
+    /// preserving any existing read/traverse permissions (`0755`, `0750`, `0700`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `path` is a symlink, belongs to another user, or permits non-owner writes.
+    pub fn open_root_owner_only_writable(path: &Path) -> io::Result<Self> {
+        ensure_non_symlink_root(path)?;
+        open_existing_dir_impl(path, DirModePolicy::OwnerOnlyWritable, true)
+    }
+
+    /// Opens an existing non-symlink directory owned exclusively (`0700` on Unix, protected owner-only DACL on Windows) by the effective user.
     ///
     /// # Errors
     ///
     /// Returns an error if `path` does not exist, is a symlink, belongs to another user, or permits group/world access.
     pub fn open_existing_private(path: &Path) -> io::Result<Self> {
-        open_existing_dir_impl(path, true)
+        open_existing_dir_impl(path, DirModePolicy::Private0700, false)
+    }
+
+    /// Opens an existing non-symlink directory owned by the effective user that permits no group or world writes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `path` does not exist, is a symlink, belongs to another user, or permits non-owner writes.
+    pub fn open_existing_owner_only_writable(path: &Path) -> io::Result<Self> {
+        open_existing_dir_impl(path, DirModePolicy::OwnerOnlyWritable, false)
     }
 
     /// Atomically creates a brand-new `0700` direct child `name` under `parent` and opens it as a private directory.
@@ -58,8 +80,8 @@ impl ContainedDirectory {
     pub fn create_new_private_child(parent: &Path, name: &str) -> io::Result<Self> {
         validate_single_name(name)?;
         let candidate = parent.join(name);
-        create_dir_0700(&candidate, false)?;
-        open_existing_dir_impl(&candidate, true)
+        create_dir_with_policy(&candidate, false, DirModePolicy::Private0700)?;
+        open_existing_dir_impl(&candidate, DirModePolicy::Private0700, false)
     }
 
     /// Creates direct child directory `name` (mode `0700`) if absent and opens it without following symlinks.
@@ -71,8 +93,42 @@ impl ContainedDirectory {
     pub fn ensure_child(&self, name: &str) -> io::Result<Self> {
         validate_single_name(name)?;
         verify_anchor_impl(self)?;
-        create_dir_0700(&self.access_path.join(name), true)?;
-        open_child_os_impl(self, OsStr::new(name), None, true)
+        create_dir_with_policy(
+            &self.access_path.join(name),
+            true,
+            DirModePolicy::Private0700,
+        )?;
+        open_child_os_impl(
+            self,
+            OsStr::new(name),
+            None,
+            DirModePolicy::Private0700,
+            true,
+        )
+    }
+
+    /// Creates direct child directory `name` if absent while preserving existing read/traverse bits
+    /// (stripping only group/world write bits `0o022`) and opens it without following symlinks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `name` is invalid, resolves to a symlink or non-directory,
+    /// belongs to another user, permits non-owner writes, or crosses a filesystem boundary.
+    pub fn ensure_shared_child(&self, name: &str) -> io::Result<Self> {
+        validate_single_name(name)?;
+        verify_anchor_impl(self)?;
+        create_dir_with_policy(
+            &self.access_path.join(name),
+            true,
+            DirModePolicy::OwnerOnlyWritable,
+        )?;
+        open_child_os_impl(
+            self,
+            OsStr::new(name),
+            None,
+            DirModePolicy::OwnerOnlyWritable,
+            true,
+        )
     }
 
     /// Opens an existing direct child directory `name` without following symlinks.
@@ -84,7 +140,41 @@ impl ContainedDirectory {
     pub fn open_child(&self, name: &str) -> io::Result<Self> {
         validate_single_name(name)?;
         verify_anchor_impl(self)?;
-        open_child_os_impl(self, OsStr::new(name), None, false)
+        open_child_os_impl(self, OsStr::new(name), None, DirModePolicy::Any, false)
+    }
+
+    /// Opens an existing direct child directory `name` that must be owner-only writable (`mode & 0o022 == 0`).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `name` is missing, a symlink, foreign-owned, group/world-writable, or on another device.
+    pub fn open_child_owner_only_writable(&self, name: &str) -> io::Result<Self> {
+        validate_single_name(name)?;
+        verify_anchor_impl(self)?;
+        open_child_os_impl(
+            self,
+            OsStr::new(name),
+            None,
+            DirModePolicy::OwnerOnlyWritable,
+            false,
+        )
+    }
+
+    /// Opens an existing direct child directory `name` that must be strictly private (`0700` / protected owner-only DACL).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `name` is missing, a symlink, foreign-owned, accessible to group/others, or on another device.
+    pub fn open_private_child(&self, name: &str) -> io::Result<Self> {
+        validate_single_name(name)?;
+        verify_anchor_impl(self)?;
+        open_child_os_impl(
+            self,
+            OsStr::new(name),
+            None,
+            DirModePolicy::Private0700,
+            false,
+        )
     }
 
     /// Opens or creates a private (`0600`) regular file `name` inside this directory without following symlinks.
