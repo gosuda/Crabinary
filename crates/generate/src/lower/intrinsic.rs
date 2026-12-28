@@ -16,7 +16,7 @@ mod rmw;
 mod shape;
 mod xchg;
 use super::{Lowered, Lowerer, place, unsupported};
-use shape::{atomic_type, constant_address_compatible};
+use shape::{atomic_type, constant_address_compatible, memory_ordering_volatile};
 
 fn atomic() -> Capability {
     capability_for_generate_construct("atomic")
@@ -104,10 +104,6 @@ fn emit_atomic(
     }
 }
 
-fn exact_memory_ordering(const_args: &[u128], accepted_orderings: &[u128]) -> bool {
-    matches!(const_args, [ordering, 0] if accepted_orderings.contains(ordering))
-}
-
 fn valid_fence_ordering(const_args: &[u128]) -> bool {
     matches!(
         const_args,
@@ -161,8 +157,11 @@ fn atomic_address_value(
     args: &[Operand],
     value_count: usize,
     requires_mutable: bool,
-) -> Lowered<(Type, LayoutId, cranelift_codegen::ir::Value)> {
-    if !exact_memory_ordering(const_args, accepted_orderings) || args.len() != value_count {
+) -> Lowered<(Type, LayoutId, cranelift_codegen::ir::Value, MemFlagsData)> {
+    let Some(volatile) = memory_ordering_volatile(const_args, accepted_orderings) else {
+        return Err(atomic());
+    };
+    if args.len() != value_count {
         return Err(atomic());
     }
     let (ty, type_layout, width) = atomic_type(lowerer, type_args)?;
@@ -170,7 +169,12 @@ fn atomic_address_value(
         return Err(atomic());
     }
     let address = lowerer.typed_operand(&args[0], types::I64)?;
-    Ok((ty, type_layout, address))
+    Ok((
+        ty,
+        type_layout,
+        address,
+        MemFlagsData::new().with_volatile(volatile),
+    ))
 }
 
 fn atomic_load(
@@ -182,7 +186,7 @@ fn atomic_load(
     target: Option<BlockId>,
 ) -> Lowered<()> {
     let target = target.ok_or_else(atomic)?;
-    let (ty, type_layout, address) = atomic_address_value(
+    let (ty, type_layout, address, flags) = atomic_address_value(
         lowerer,
         type_args,
         const_args,
@@ -202,10 +206,7 @@ fn atomic_load(
     {
         return Err(atomic());
     }
-    let value = lowerer
-        .builder
-        .ins()
-        .atomic_load(ty, MemFlagsData::new(), address);
+    let value = lowerer.builder.ins().atomic_load(ty, flags, address);
     place::write_scalar_place(lowerer, destination, value)?;
     lowerer.goto(target)
 }
@@ -242,7 +243,7 @@ fn atomic_store(
         ATOMIC_ORDERING_RELEASE,
         ATOMIC_ORDERING_SEQ_CST,
     ];
-    let (ty, type_layout, address) =
+    let (ty, type_layout, address, flags) =
         atomic_address_value(lowerer, type_args, const_args, accepted, args, 2, true)?;
     if !lowerer
         .body
@@ -252,9 +253,6 @@ fn atomic_store(
         return Err(atomic());
     }
     let value = lowerer.typed_operand(&args[1], ty)?;
-    lowerer
-        .builder
-        .ins()
-        .atomic_store(MemFlagsData::new(), value, address);
+    lowerer.builder.ins().atomic_store(flags, value, address);
     lowerer.goto(target)
 }

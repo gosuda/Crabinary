@@ -6,6 +6,20 @@ use instance::mir::Operand;
 use super::super::{Lowered, Lowerer, scalar_value_type};
 use super::atomic;
 
+pub(super) fn memory_ordering_volatile(
+    const_args: &[u128],
+    accepted_orderings: &[u128],
+) -> Option<bool> {
+    match const_args {
+        [ordering, volatile]
+            if accepted_orderings.contains(ordering) && (*volatile == 0 || *volatile == 1) =>
+        {
+            Some(*volatile == 1)
+        }
+        _ => None,
+    }
+}
+
 pub(super) fn scalar_width(scalar: Scalar) -> Option<u64> {
     match scalar {
         Scalar::Int {
