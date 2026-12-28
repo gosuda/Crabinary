@@ -179,6 +179,10 @@ pub(crate) struct GatePass {
 }
 
 impl GatePass {
+    pub(crate) fn capability(&self) -> &Capability {
+        &self.capability
+    }
+
     pub(crate) fn binding(&self) -> &Binding {
         &self.binding
     }
@@ -219,6 +223,14 @@ impl Gate<Running> {
             FIXTURE_STAGE_VERSION.to_owned(),
             FIXTURE_EPOCH,
         );
+        Self::open_bound(capability, binding, corpus)
+    }
+
+    pub(crate) fn open_bound(
+        capability: Capability,
+        binding: Binding,
+        corpus: &Corpus,
+    ) -> Gate<Running> {
         Gate {
             below_minimum: below_minimum(&capability, &corpus.qualifying),
             remaining: corpus.qualifying.iter().map(|(id, _)| id.clone()).collect(),
