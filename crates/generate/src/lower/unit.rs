@@ -315,6 +315,12 @@ fn aarch64_reloc_kind(reloc: Reloc) -> Option<RelocKind> {
         Reloc::Arm64Call => Some(RelocKind::Aarch64Call),
         Reloc::Aarch64AdrGotPage21 => Some(RelocKind::Aarch64AdrGotPage21),
         Reloc::Aarch64Ld64GotLo12Nc => Some(RelocKind::Aarch64Ld64GotLo12Nc),
+        _ => aarch64_tls_reloc_kind(reloc),
+    }
+}
+
+fn aarch64_tls_reloc_kind(reloc: Reloc) -> Option<RelocKind> {
+    match reloc {
         Reloc::Aarch64TlsDescAdrPage21 => Some(RelocKind::Aarch64TlsDescAdrPage21),
         Reloc::Aarch64TlsDescLd64Lo12 => Some(RelocKind::Aarch64TlsDescLd64Lo12),
         Reloc::Aarch64TlsDescAddLo12 => Some(RelocKind::Aarch64TlsDescAddLo12),
