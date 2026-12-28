@@ -2,10 +2,35 @@ use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Type, types};
 use instance::layout::{Fields, LayoutId, LayoutTable, Repr, Scalar};
 use instance::mir::{BlockId, Operand, Place};
+use instance::terminator::{
+    ATOMIC_ORDERING_ACQ_REL, ATOMIC_ORDERING_ACQUIRE, ATOMIC_ORDERING_RELAXED,
+    ATOMIC_ORDERING_RELEASE, ATOMIC_ORDERING_SEQ_CST,
+};
 
 use super::super::{Lowered, Lowerer, memory, scalar_value_type};
+use super::atomic;
 use super::shape::{constant_address_compatible, scalar_width};
-use super::{atomic, valid_cas_ordering};
+
+fn valid_cas_ordering(const_args: &[u128]) -> bool {
+    matches!(
+        const_args,
+        [success, failure]
+            if [
+                ATOMIC_ORDERING_RELAXED,
+                ATOMIC_ORDERING_ACQUIRE,
+                ATOMIC_ORDERING_RELEASE,
+                ATOMIC_ORDERING_ACQ_REL,
+                ATOMIC_ORDERING_SEQ_CST,
+            ]
+            .contains(success)
+            && [
+                ATOMIC_ORDERING_RELAXED,
+                ATOMIC_ORDERING_ACQUIRE,
+                ATOMIC_ORDERING_SEQ_CST,
+            ]
+            .contains(failure)
+    )
+}
 
 fn cas_type(lowerer: &Lowerer<'_>, type_args: &[LayoutId]) -> Lowered<(Type, LayoutId, Scalar)> {
     let [layout_id] = type_args else {
