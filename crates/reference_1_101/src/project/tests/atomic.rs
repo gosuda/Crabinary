@@ -310,7 +310,7 @@ pub(super) fn check_atomic_seqcst_intrinsic_projection() {
         #[unsafe(no_mangle)] pub fn xor_atomic(value: &AtomicU64, next: u64) -> u64 { value.fetch_xor(next, Ordering::SeqCst) ^ value.fetch_xor(next, Ordering::AcqRel) ^ value.fetch_xor(next, Ordering::Release) ^ value.fetch_xor(next, Ordering::Acquire) ^ value.fetch_xor(next, Ordering::Relaxed) }
         #[unsafe(no_mangle)] pub fn nand_atomic(value: &AtomicU64, next: u64) -> u64 { value.fetch_nand(next, Ordering::SeqCst) ^ value.fetch_nand(next, Ordering::AcqRel) ^ value.fetch_nand(next, Ordering::Release) ^ value.fetch_nand(next, Ordering::Acquire) ^ value.fetch_nand(next, Ordering::Relaxed) }
         #[unsafe(no_mangle)] pub fn umax_atomic(value: &AtomicU64, next: u64) -> u64 { value.fetch_max(next, Ordering::SeqCst) ^ value.fetch_max(next, Ordering::AcqRel) ^ value.fetch_max(next, Ordering::Release) ^ value.fetch_max(next, Ordering::Acquire) ^ value.fetch_max(next, Ordering::Relaxed) }
-        rmw!(umin_atomic, fetch_min, AtomicU64, u64);
+        #[unsafe(no_mangle)] pub fn umin_atomic(value: &AtomicU64, next: u64) -> u64 { value.fetch_min(next, Ordering::SeqCst) ^ value.fetch_min(next, Ordering::AcqRel) ^ value.fetch_min(next, Ordering::Release) ^ value.fetch_min(next, Ordering::Acquire) ^ value.fetch_min(next, Ordering::Relaxed) }
         rmw!(smax_atomic, fetch_max, AtomicI64, i64);
         rmw!(smin_atomic, fetch_min, AtomicI64, i64);
         #[unsafe(no_mangle)]
@@ -363,10 +363,11 @@ pub(super) fn check_atomic_seqcst_intrinsic_projection() {
         ("xor_atomic", "atomic_xor"),
         ("nand_atomic", "atomic_nand"),
         ("umax_atomic", "atomic_umax"),
+        ("umin_atomic", "atomic_umin"),
     ] {
         assert_projected_orderings_in_body(&found, symbol, name, &rmw_orderings);
     }
-    for name in ["atomic_umin", "atomic_max", "atomic_min"] {
+    for name in ["atomic_max", "atomic_min"] {
         assert_projected_ordering(&found, name, &[ATOMIC_ORDERING_SEQ_CST]);
     }
     assert_projected_ordering(&found, "atomic_cxchg", &[seq, seq]);

@@ -6,8 +6,15 @@ fn exact_umin_widths_match_object_oracles() {
 }
 
 #[test]
-fn non_exact_umin_orderings_and_types_are_typed_refusals() {
-    super::integer::check_non_exact_orderings_and_types_are_typed_refusals(
+fn exact_umin_orderings_match_seqcst_object_oracle() {
+    super::integer::check_exact_rmw_orderings_match_seqcst_object_oracle(
+        MinMax::UnsignedMin.intrinsic(),
+    );
+}
+
+#[test]
+fn invalid_umin_ordering_bits_and_128_bit_width_are_typed_refusals() {
+    super::integer::check_invalid_ordering_bits_and_i128_are_typed_refusals(
         MinMax::UnsignedMin.intrinsic(),
     );
 }

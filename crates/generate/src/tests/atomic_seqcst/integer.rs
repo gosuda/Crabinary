@@ -336,10 +336,6 @@ pub(super) fn check_invalid_ordering_bits_and_i128_are_typed_refusals(intrinsic:
         "atomics"
     );
 }
-pub(super) fn check_non_exact_orderings_and_types_are_typed_refusals(intrinsic: &str) {
-    check_non_exact_orderings_and_types_are_typed_refusals_with_layout(intrinsic, U64);
-}
-
 pub(super) fn check_non_exact_orderings_and_types_are_typed_refusals_with_layout(
     intrinsic: &str,
     result_layout: LayoutId,
