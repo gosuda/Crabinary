@@ -1,6 +1,6 @@
-use object::read::RelocationTarget;
 use object::{Object, macho};
 
+use super::macho_evidence::{relocation_symbol_name, thread_data_evidence, thread_vars_evidence};
 use super::*;
 
 const TLV_SEQUENCE: [u8; 16] = [
@@ -10,20 +10,6 @@ const TLV_SEQUENCE: [u8; 16] = [
 fn tlv_sequence_offset(text: &[u8]) -> Option<usize> {
     text.windows(TLV_SEQUENCE.len())
         .position(|window| window == TLV_SEQUENCE)
-}
-
-fn relocation_symbol_name<'a>(
-    object: &object::File<'a>,
-    relocation: &object::read::Relocation,
-) -> &'a str {
-    let RelocationTarget::Symbol(index) = relocation.target() else {
-        panic!("the Mach-O TLS relocation targets a symbol")
-    };
-    object
-        .symbol_by_index(index)
-        .expect("the relocation target symbol parses")
-        .name()
-        .expect("the relocation target symbol has a name")
 }
 
 fn check_aarch64_macho_tls_address_matches_tlv_oracle() {
@@ -103,51 +89,6 @@ fn check_aarch64_macho_tls_pointer_constant_adds_after_tls_address() {
 #[test]
 fn aarch64_macho_tls_pointer_constant_adds_after_tls_address() {
     check_aarch64_macho_tls_pointer_constant_adds_after_tls_address();
-}
-
-fn section_evidence(
-    object: &object::File<'_>,
-    kind: object::SectionKind,
-    segment: &str,
-    name: &str,
-) -> (object::read::SectionIndex, u64) {
-    let section = object
-        .sections()
-        .find(|section| section.kind() == kind)
-        .expect("the Mach-O TLS section exists");
-    assert_eq!(section.segment_name(), Ok(Some(segment)));
-    assert_eq!(section.name(), Ok(name));
-    (section.index(), section.address())
-}
-
-fn thread_data_evidence(object: &object::File<'_>) -> (object::read::SectionIndex, u64) {
-    let evidence = section_evidence(object, object::SectionKind::Tls, "__DATA", "__thread_data");
-    let section = object
-        .section_by_index(evidence.0)
-        .expect("the TLS data section parses");
-    assert_eq!(
-        section.data().expect("the TLS data section has data"),
-        [1, 2, 3, 4]
-    );
-    evidence
-}
-
-fn thread_vars_evidence(object: &object::File<'_>) -> (object::read::SectionIndex, u64) {
-    let evidence = section_evidence(
-        object,
-        object::SectionKind::TlsVariables,
-        "__DATA",
-        "__thread_vars",
-    );
-    let section = object
-        .section_by_index(evidence.0)
-        .expect("the TLS variables section parses");
-    assert_eq!(section.size(), 24);
-    assert_eq!(
-        section.data().expect("the TLS variables section has data"),
-        [0; 24]
-    );
-    evidence
 }
 
 fn thread_vars_relocations(object: &object::File<'_>, index: object::read::SectionIndex) {
