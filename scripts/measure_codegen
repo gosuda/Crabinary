@@ -35,22 +35,32 @@ rustc_bin="$(rustc --print sysroot)/bin/rustc"
 cd "$temp/run"
 printf '%s\n' '{"capabilities":["generate.abi-i128","generate.atomics","generate.core","generate.unwind"],"capability":"generate.core","front":"ReferenceFront","lane":"ProductCode"}' >candidate.json
 
-compile_library() {
-    local arm=$1
-    rm -f "$lib" report.json compile.stats
+compile_unit() {
+    local arm=$1 output=$2 stats=$3
+    shift 3
+    rm -f "$output" report.json "$stats"
     CRABINARY_ROLE=compiler CRABINARY_CANDIDATE_FD=0 CRABINARY_REPORT_FD=3 \
     CRABINARY_ADAPTER_COPY="$CRABINARY_ADAPTER_PATH" CRABINARY_FORCE_LANE=ProductCode \
-        "$temp/timed" compile.stats "$temp/$arm/crab" "${args[@]}" \
+        "$temp/timed" "$stats" "$temp/$arm/crab" "$@" \
         <candidate.json 3>report.json || return $?
     jq -se 'length == 1 and .[0].done.generation == "ProductCode" and
             .[0].done.front == "ReferenceFront" and (.[0].done.outputs | length > 0)' \
         report.json >/dev/null || return 2
-    test -s "$lib"
+    test -s "$output"
+}
+
+compile_library() {
+    local arm=$1
+    compile_unit "$arm" "$lib" compile.stats "${args[@]}" || return $?
+    if [[ $tested != "$lib" ]]; then
+        compile_unit "$arm" "$tested" consumer.stats "${consumer[@]}" || return $?
+    fi
 }
 
 link_driver() {
     "$rustc_bin" --edition 2024 -Copt-level=3 -Cpanic=abort -Clto=off -Ccodegen-units=1 \
-        --cfg "$name" --extern "$name=$temp/$1/$lib" "$repo/scripts/codegen/drivers.rs" \
+        --cfg "$name" --extern "$entry=$temp/$1/$tested" -L "dependency=$temp/$1" \
+        "$repo/scripts/codegen/drivers.rs" \
         --emit="obj=$temp/$1/driver.o,link=$temp/$1/run"
 }
 
@@ -58,6 +68,9 @@ probe() {
     local arm=$1
     if compile_library "$arm"; then
         cp "$lib" "$temp/$arm/$lib" || return 2
+        if [[ $tested != "$lib" ]]; then
+            cp "$tested" "$temp/$arm/$tested" || return 2
+        fi
         return 0
     else
         local status=$?
@@ -78,17 +91,51 @@ sample() {
     local arm=$1 pair=$2
     compile_library "$arm"
     cmp "$lib" "$temp/base/$lib"
+    cmp "$tested" "$temp/base/$tested"
+    local elapsed peak other rss
+    read -r elapsed peak <compile.stats
+    if [[ $tested != "$lib" ]]; then
+        read -r other rss <consumer.stats
+        echo "codegen-units $name $pair $arm $elapsed $peak $other $rss"
+        elapsed=$((elapsed + other))
+        peak=$((peak > rss ? peak : rss))
+    fi
     "$temp/timed" run.stats "$temp/$arm/run" >actual
     cmp expected actual
-    echo "codegen-pair $name $pair $arm $(cat compile.stats) $(cat run.stats)"
+    echo "codegen-pair $name $pair $arm $elapsed $peak $(cat run.stats)"
+}
+
+time_dependency() {
+    local pair arm
+    for ((pair=1;pair<=30;pair++)); do
+        local order="base head"
+        if ((pair%2 == 0)); then order="head base"; fi
+        for arm in $order; do
+            compile_unit "$arm" "$lib" compile.stats "${args[@]}"
+            cmp "$lib" "$temp/base/$lib"
+            echo "codegen-library-only $name $pair $arm $(cat compile.stats)"
+        done
+    done
 }
 
 measure() {
     name=$1
     lib=lib$name.rlib
+    echo "codegen-input $name"
     args=(--crate-name "$name" --crate-type rlib --edition "$2" -Cpanic=abort
           -Copt-level=3 -Cembed-bitcode=no -o "$lib" "$3")
     "$rustc_bin" "${args[@]}"
+    entry=$name
+    tested=$lib
+    if [[ ${4:-} == consumer ]]; then
+        tested=libcalls.rlib
+        entry=calls
+        consumer=(--crate-name calls --crate-type rlib --edition 2024 -Cpanic=abort
+                  -Copt-level=3 -Cembed-bitcode=no --cfg "$name" --extern "$name=$lib"
+                  -o "$tested" "$repo/scripts/codegen/consumers.rs")
+        "$rustc_bin" "${consumer[@]}"
+        mv "$tested" "$temp/oracle/$tested"
+    fi
     mv "$lib" "$temp/oracle/$lib"
     link_driver oracle
     "$temp/oracle/run" >expected
@@ -99,12 +146,21 @@ measure() {
     if ((left == 101 && right == 101)); then
         cmp "$temp/base/miss" "$temp/head/miss"
         echo "codegen-unsupported $name $(cat "$temp/base/miss")"
+        if [[ $tested != "$lib" && -s $lib ]]; then
+            cp "$lib" "$temp/head/$lib"
+            compile_unit base "$lib" compile.stats "${args[@]}"
+            cmp "$lib" "$temp/head/$lib"
+            cp "$lib" "$temp/base/$lib"
+            time_dependency
+        fi
         return
     fi
     ((left == 0 && right == 0)) || exit 1
     cmp "$temp/base/$lib" "$temp/head/$lib"
+    cmp "$temp/base/$tested" "$temp/head/$tested"
     local objects
-    ar t "$lib" | grep '\.o$' >members
+    echo "codegen-library $name $(ar t "$lib" | grep -c '\.o$') $(sha256sum "$lib" | cut -d' ' -f1)"
+    ar t "$tested" | grep '\.o$' >members
     objects=$(wc -l <members)
     for arm in base head; do
         link_driver "$arm"
@@ -112,12 +168,15 @@ measure() {
         cmp expected actual
     done
     cmp "$temp/base/run" "$temp/head/run"
-    nm -g --defined-only "$lib" 2>/dev/null | awk '$2 ~ /^[TtWw]$/ {print $3}' | sort -u >exports
+    nm -g --defined-only "$tested" 2>/dev/null | awk '$2 ~ /^[TtWw]$/ {print $3}' | sort -u >exports
     nm -u "$temp/head/driver.o" | awk '$1=="U" {print $2}' | sort -u >calls
     comm -12 exports calls >direct
     echo "codegen-symbols $name $(wc -l <exports) $(wc -l <direct)"
     cp "$lib" "$temp/stripped/$lib"
-    xargs -r ar d "$temp/stripped/$lib" <members
+    if [[ $tested != "$lib" ]]; then
+        cp "$tested" "$temp/stripped/$tested"
+    fi
+    xargs -r ar d "$temp/stripped/$tested" <members
     if link_driver stripped 2>link.log; then
         echo "codegen-no-product-call $name"
         return
@@ -129,7 +188,7 @@ measure() {
     fi
     echo "codegen-negative-control $name missing-objects-fail-link"
     sha256sum "$temp"/{base,head}/run
-    echo "codegen-validated $name $objects $(cat expected) $(sha256sum "$lib" | cut -d' ' -f1)"
+    echo "codegen-validated $name $objects $(cat expected) $(sha256sum "$tested" | cut -d' ' -f1)"
     for ((pair=1;pair<=30;pair++)); do
         if ((pair%2)); then
             sample base "$pair"
@@ -161,10 +220,10 @@ done
 run_case strsim 2015 "$temp/strsim-0.10.0/src/lib.rs"
 run_case shlex 2018 "$corpus/vendor/shlex/src/lib.rs"
 run_case oorandom 2018 "$corpus/vendor/oorandom/src/lib.rs"
-run_case unicode_ident 2021 "$repo/vendor/unicode-ident/src/lib.rs"
-run_case unicode_width 2015 "$temp/unicode-width-0.1.10/src/lib.rs"
-run_case utf8parse 2018 "$temp/utf8parse-0.2.0/src/lib.rs"
-run_case fastrand 2018 "$repo/vendor/fastrand/src/lib.rs"
+run_case unicode_ident 2021 "$repo/vendor/unicode-ident/src/lib.rs" consumer
+run_case unicode_width 2015 "$temp/unicode-width-0.1.10/src/lib.rs" consumer
+run_case utf8parse 2018 "$temp/utf8parse-0.2.0/src/lib.rs" consumer
+run_case fastrand 2018 "$repo/vendor/fastrand/src/lib.rs" consumer
 run_case libm_kernels 2024 "$repo/scripts/codegen/libm_kernels.rs"
 run_case fnv_calls 2024 "$repo/scripts/codegen/fnv_calls.rs"
 passed=$(find "$temp" -maxdepth 1 -name '*.validated' | wc -l)

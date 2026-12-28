@@ -27,8 +27,8 @@ fn main() {
     let mut sum = 0_usize;
     for _ in 0..1_000_000 {
         for ch in black_box("α_β13λЗδ🦀").chars() {
-            sum += usize::from(unicode_ident::is_xid_start(ch));
-            sum += 2 * usize::from(unicode_ident::is_xid_continue(ch));
+            sum += usize::from(calls::start(ch));
+            sum += 2 * usize::from(calls::continuation(ch));
         }
     }
     println!("{sum}");
@@ -36,48 +36,28 @@ fn main() {
 
 #[cfg(unicode_width)]
 fn main() {
-    use unicode_width::UnicodeWidthStr;
-
     let mut sum = 0_usize;
     for _ in 0..620_000 {
         let text = black_box("rust αβ\u{301} ᄀ 🦀");
-        sum += text.width() + text.width_cjk();
+        sum += calls::width(text) + calls::width_cjk(text);
     }
     println!("{sum}");
 }
 
 #[cfg(utf8parse)]
 fn main() {
-    struct Checksum(u64);
-
-    impl utf8parse::Receiver for Checksum {
-        fn codepoint(&mut self, ch: char) {
-            self.0 += u64::from(ch);
-        }
-
-        fn invalid_sequence(&mut self) {
-            self.0 += 1;
-        }
-    }
-
-    let mut sum = Checksum(0);
+    let mut sum = 0_u64;
     for _ in 0..550_000 {
-        let mut parser = utf8parse::Parser::new();
-        for byte in black_box("Rust αβ 🦀").bytes() {
-            parser.advance(&mut sum, byte);
-        }
-        parser.advance(&mut sum, 0xff);
+        sum += calls::decode(black_box("Rust αβ 🦀").as_bytes());
     }
-    println!("{}", sum.0);
+    println!("{sum}");
 }
 
 #[cfg(fastrand)]
 fn main() {
-    let mut rng = fastrand::Rng::with_seed(black_box(123_456_789));
-    let mut sum = 0_u64;
+    let mut sum = black_box(123_456_789_u64);
     for _ in 0..15_000_000 {
-        let snapshot = rng.clone();
-        sum = sum.wrapping_add(snapshot.get_seed() ^ rng.u64(..));
+        sum = calls::advance(sum);
     }
     println!("{sum}");
 }
