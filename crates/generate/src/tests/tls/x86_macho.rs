@@ -181,6 +181,28 @@ fn x86_macho_tls_static_uses_thread_data_and_thread_vars() {
     check_x86_macho_tls_static_uses_thread_data_and_thread_vars();
 }
 
+fn check_x86_macho_empty_tls_static_has_a_nonempty_macho_subsection() {
+    let mut raw = tls_static_raw(X86_64_MACOS);
+    raw.body.allocations[0].bytes.clear();
+    let record = generate_raw(raw).expect("empty x86-64 Mach-O TLS static generation succeeds");
+    let bytes = object_bytes(&record);
+    let object = object::File::parse(bytes.as_slice()).expect("the TLS static object parses");
+    let thread_data = object
+        .sections()
+        .find(|section| section.kind() == object::SectionKind::Tls)
+        .expect("the object has a TLS data section");
+    assert_eq!(thread_data.size(), 1);
+    assert_eq!(
+        thread_data.data().expect("the TLS data section has data"),
+        [0]
+    );
+}
+
+#[test]
+fn x86_macho_empty_tls_static_has_a_nonempty_macho_subsection() {
+    check_x86_macho_empty_tls_static_has_a_nonempty_macho_subsection();
+}
+
 fn check_x86_macho_tls_shape_boundaries_are_typed_refusals() {
     expect_tls_refusal(
         tls_function_record(X86_64_MACOS, SymbolKind::Data, false),
