@@ -9,6 +9,8 @@ use object::macho;
 /// are rejected so lowering and object emission return a typed refusal.
 pub(crate) fn parse(name: &str) -> Option<(&str, &str)> {
     let (segment, section) = name.split_once(',')?;
+    let segment = trim_field(segment);
+    let section = trim_field(section);
     if section.contains(',') || !valid_field(segment) || !valid_field(section) {
         return None;
     }
@@ -73,6 +75,10 @@ fn unrepresentable_data_section(section: &str) -> bool {
             | "__thread_init"
             | "__thread_ptr"
     )
+}
+
+fn trim_field(field: &str) -> &str {
+    field.trim_matches(|byte| matches!(byte, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'))
 }
 
 fn valid_field(field: &str) -> bool {

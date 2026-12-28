@@ -167,7 +167,7 @@ fn section_name(body: &Body, default_name: &str, format: ObjectFormat) -> Lowere
         && body
             .section
             .as_ref()
-            .is_some_and(|section| crate::record::macho_section::parse_supported(section).is_none())
+            .is_some_and(|section| crate::record::macho_section::parse(section).is_none())
     {
         return Err(unsupported());
     }
