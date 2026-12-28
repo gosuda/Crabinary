@@ -42,7 +42,11 @@ compile_unit() {
     CRABINARY_ROLE=compiler CRABINARY_CANDIDATE_FD=0 CRABINARY_REPORT_FD=3 \
     CRABINARY_ADAPTER_COPY="$CRABINARY_ADAPTER_PATH" CRABINARY_FORCE_LANE=ProductCode \
         "$temp/timed" "$stats" "$temp/$arm/crab" "$@" \
-        <candidate.json 3>report.json || return $?
+        <candidate.json 3>report.json || {
+            local status=$?
+            rm -f "$output"
+            return "$status"
+        }
     jq -se 'length == 1 and .[0].done.generation == "ProductCode" and
             .[0].done.front == "ReferenceFront" and (.[0].done.outputs | length > 0)' \
         report.json >/dev/null || return 2
@@ -81,6 +85,9 @@ probe() {
             if .miss.capability then .miss.capability
             elif .error.name == "VerifyFailed" then .error.name
             else empty end' report.json >"$temp/$arm/miss"; then
+            if [[ $tested != "$lib" && -s $lib ]]; then
+                cp "$lib" "$temp/$arm/$lib" || return 2
+            fi
             return 101
         fi
         return 2
@@ -107,6 +114,16 @@ sample() {
 
 time_dependency() {
     local pair arm
+    # Only the dependency is timed. Check its behavior via a rustc-built caller.
+    for arm in base head; do
+        cp "$temp/$arm/$lib" "$lib"
+        "$rustc_bin" "${consumer[@]}"
+        mv "$tested" "$temp/$arm/$tested"
+        link_driver "$arm"
+        "$temp/$arm/run" >actual
+        cmp expected actual
+    done
+    echo "codegen-library-validated $name $(cat expected) $(sha256sum "$lib" | cut -d' ' -f1)"
     for ((pair=1;pair<=30;pair++)); do
         local order="base head"
         if ((pair%2 == 0)); then order="head base"; fi
@@ -146,11 +163,8 @@ measure() {
     if ((left == 101 && right == 101)); then
         cmp "$temp/base/miss" "$temp/head/miss"
         echo "codegen-unsupported $name $(cat "$temp/base/miss")"
-        if [[ $tested != "$lib" && -s $lib ]]; then
-            cp "$lib" "$temp/head/$lib"
-            compile_unit base "$lib" compile.stats "${args[@]}"
-            cmp "$lib" "$temp/head/$lib"
-            cp "$lib" "$temp/base/$lib"
+        if [[ -s "$temp/base/$lib" || -s "$temp/head/$lib" ]]; then
+            cmp "$temp/base/$lib" "$temp/head/$lib"
             time_dependency
         fi
         return
@@ -223,9 +237,13 @@ run_case oorandom 2018 "$corpus/vendor/oorandom/src/lib.rs"
 run_case unicode_ident 2021 "$repo/vendor/unicode-ident/src/lib.rs" consumer
 run_case unicode_width 2015 "$temp/unicode-width-0.1.10/src/lib.rs" consumer
 run_case utf8parse 2018 "$temp/utf8parse-0.2.0/src/lib.rs" consumer
+run_case itoa 2021 "$repo/vendor/itoa/src/lib.rs" consumer
 run_case fastrand 2018 "$repo/vendor/fastrand/src/lib.rs" consumer
 run_case libm_kernels 2024 "$repo/scripts/codegen/libm_kernels.rs"
 run_case fnv_calls 2024 "$repo/scripts/codegen/fnv_calls.rs"
 passed=$(find "$temp" -maxdepth 1 -name '*.validated' | wc -l)
 echo "codegen-measured $passed"
-((passed > 0 && failed == 0))
+for required in unicode_ident unicode_width utf8parse libm_kernels fnv_calls; do
+    test -f "$temp/$required.validated" || { echo "codegen-missing $required"; exit 1; }
+done
+((failed == 0))

@@ -53,6 +53,15 @@ fn main() {
     println!("{sum}");
 }
 
+#[cfg(itoa)]
+fn main() {
+    let mut sum = 0_usize;
+    for i in 0..1_000_000_u64 {
+        sum += calls::digits(black_box(i.wrapping_mul(239_017_157_123)));
+    }
+    println!("{sum}");
+}
+
 #[cfg(fastrand)]
 fn main() {
     let mut sum = black_box(123_456_789_u64);

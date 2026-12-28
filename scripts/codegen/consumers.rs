@@ -50,10 +50,17 @@ pub fn decode(bytes: &[u8]) -> u64 {
     sum.0
 }
 
+#[cfg(itoa)]
+#[inline(never)]
+pub fn digits(value: u64) -> usize {
+    let mut buffer = itoa::Buffer::new();
+    let text = buffer.format(value);
+    text.len() + usize::from(text.as_bytes()[0])
+}
+
 #[cfg(fastrand)]
 #[inline(never)]
 pub fn advance(seed: u64) -> u64 {
     let mut rng = fastrand::Rng::with_seed(seed);
-    let old = rng.clone().get_seed();
-    old ^ rng.u64(..)
+    rng.fork().get_seed()
 }
