@@ -64,10 +64,7 @@ fn compile(tools: &Tools, unit: Unit<'_>, label: &str, job: &Job) -> Result<(), 
     let mut command = Command::new(&tools.role);
     command.args(&job.args).current_dir(&tools.root);
     scrub(&mut command);
-    command
-        .env("CRABINARY_ROLE", "compiler")
-        .env("CRABINARY_FORCE_LANE", lane_name(unit.lane))
-        .env("CRABINARY_CANDIDATE_FD", "0");
+    crate::generate::process::configure_candidate(&mut command, lane_name(unit.lane));
     let output = run_within(&mut command, Some(unit.line), job.limit)?;
     if !output.status.success() {
         return Err(Failure::finding(format!(

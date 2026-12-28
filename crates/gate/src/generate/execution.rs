@@ -206,10 +206,7 @@ fn compile(build: &Build, seed: u64, out: &Path, limit: Duration) -> Result<Outc
     scrub(&mut command);
     command.current_dir(&build.root);
     if let Some(line) = &build.candidate {
-        command
-            .env("CRABINARY_ROLE", "compiler")
-            .env("CRABINARY_FORCE_LANE", "ProductCode")
-            .env("CRABINARY_CANDIDATE_FD", "0");
+        crate::generate::process::configure_candidate(&mut command, "ProductCode");
         let output = run_within(&mut command, Some(line), limit)?;
         return Ok(outcome(output.status, build.lane, compile_text(&output)));
     }

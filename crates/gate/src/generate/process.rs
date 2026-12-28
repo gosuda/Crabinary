@@ -69,6 +69,22 @@ pub(super) fn with<T, R>(locked: &Mutex<T>, action: impl FnOnce(&mut T) -> R) ->
     )
 }
 
+/// Prepare only the forced compiler child. The oracle and the tested binary
+/// must continue to inherit the caller's process environment.
+pub(crate) fn configure_candidate(command: &mut Command, lane: &str) {
+    command
+        .env("CRABINARY_ROLE", "compiler")
+        .env("CRABINARY_FORCE_LANE", lane)
+        .env("CRABINARY_CANDIDATE_FD", "0");
+    let configured = command.get_envs().any(|(key, _)| key == "GLIBC_TUNABLES");
+    if !configured
+        && platform::process::glibc_optional_static_tls_reexec_required()
+        && std::env::var_os("GLIBC_TUNABLES").is_none()
+    {
+        platform::process::configure_glibc_optional_static_tls(command);
+    }
+}
+
 /// The outcome of a process: a zero status is `ok`, a signal is `timeout`,
 /// a nonzero status is `crash`, and status 101 of the compiler role is a
 /// capability miss under a forced lane.

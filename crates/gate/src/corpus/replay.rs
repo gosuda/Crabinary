@@ -189,10 +189,7 @@ fn role_command(
     for name in RECORDING {
         command.env_remove(name);
     }
-    command
-        .env("CRABINARY_ROLE", "compiler")
-        .env("CRABINARY_FORCE_LANE", lane)
-        .env("CRABINARY_CANDIDATE_FD", "0");
+    crate::generate::process::configure_candidate(&mut command, lane);
     command
 }
 

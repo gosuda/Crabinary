@@ -109,3 +109,58 @@ fn check_status_101_is_a_capability_fallback_outcome() {
     assert_eq!(found.kind, super::OutcomeKind::Fallback);
     assert_eq!(found.exit_status, 101);
 }
+
+#[test]
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn candidate_prepares_tls_only_for_an_unconfigured_launch() {
+    check_candidate_launch();
+}
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn check_candidate_launch() {
+    use std::ffi::OsStr;
+
+    let mut child = Command::new("crab");
+    super::configure_candidate(&mut child, "ProductCode");
+    let setting = |name: &str| {
+        child
+            .get_envs()
+            .find_map(|(key, value)| (key == name).then_some(value))
+    };
+    let mut expected = Command::new("crab");
+    if std::env::var_os("GLIBC_TUNABLES").is_none() {
+        platform::process::configure_glibc_optional_static_tls(&mut expected);
+    }
+    assert_eq!(
+        setting("GLIBC_TUNABLES"),
+        expected.get_envs().next().map(|(_, value)| value)
+    );
+    assert_eq!(setting("CRABINARY_TLS_REEXEC"), None);
+    assert_eq!(
+        setting("CRABINARY_ROLE"),
+        Some(Some(OsStr::new("compiler")))
+    );
+    assert_eq!(
+        setting("CRABINARY_FORCE_LANE"),
+        Some(Some(OsStr::new("ProductCode")))
+    );
+    assert_eq!(
+        setting("CRABINARY_CANDIDATE_FD"),
+        Some(Some(OsStr::new("0")))
+    );
+}
+
+#[test]
+fn recorded_tunables_survive_reference_replay() {
+    check_recorded_tunables();
+}
+
+fn check_recorded_tunables() {
+    let mut child = Command::new("crab");
+    child.env_clear().env("GLIBC_TUNABLES", "recorded");
+    super::configure_candidate(&mut child, "ReferenceCode");
+    let settings: std::collections::BTreeMap<_, _> = child.get_envs().collect();
+    let value = |name: &str| settings[std::ffi::OsStr::new(name)].and_then(|v| v.to_str());
+    assert_eq!(value("GLIBC_TUNABLES"), Some("recorded"));
+    assert_eq!(value("CRABINARY_FORCE_LANE"), Some("ReferenceCode"));
+}
