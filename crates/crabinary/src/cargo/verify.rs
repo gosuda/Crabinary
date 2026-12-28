@@ -18,7 +18,10 @@ use receipt::receipt::{Receipt, UnitProfile};
 use receipt::snapshot::{Saved, Snapshot};
 
 use crate::cargo_1_101::ReportedArtifact;
-use index::{ReceiptAuthTree, load_authenticated_unit_receipt, match_output_key};
+use index::{
+    ReceiptAuthTree, load_authenticated_unit_receipt, match_output_key,
+    verify_neighbor_output_digest,
+};
 
 type FileDigestPair<'a> = (&'a str, Digest);
 
@@ -144,7 +147,7 @@ fn open_receipt_auth_tree<'a>(
     auth_key: &'a [u8; KEY_LEN],
     err_label: &str,
 ) -> Result<ReceiptAuthTree<'a>, String> {
-    let root = ContainedDirectory::open_existing_private(receipts_dir)
+    let root = ContainedDirectory::open_existing_owner_writable(receipts_dir)
         .map_err(|_| err_label.to_owned())?;
     let outputs = root
         .open_child("outputs")
@@ -318,4 +321,18 @@ pub(super) fn paths_equivalent(left: &Path, right: &Path) -> bool {
         (Ok(canon_left), Ok(canon_right)) => canon_left == canon_right,
         _ => false,
     }
+}
+
+/// Verifies whether `bytes` (at `meta`) match an active-key authenticated output-index entry in `receipts_dir`.
+#[must_use]
+pub(crate) fn is_authenticated_neighbor_output(
+    receipts_dir: &Path,
+    auth_key: &[u8; KEY_LEN],
+    meta: &fs::Metadata,
+    bytes: &[u8],
+) -> bool {
+    let Ok(tree) = open_receipt_auth_tree(receipts_dir, auth_key, "") else {
+        return false;
+    };
+    verify_neighbor_output_digest(&tree, meta, Digest::of(bytes))
 }

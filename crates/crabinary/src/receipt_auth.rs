@@ -11,17 +11,30 @@ use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use platform::fs::{ContainedDirectory, directory_allows_execution, ensure_trusted_temp_parent};
+use platform::fs::{
+    ContainedDirectory, directory_allows_execution, effective_user_tag, ensure_trusted_temp_parent,
+};
 use receipt::digest::Digest;
 use receipt::mac::{KEY_LEN, record_mac, verify_record_mac};
 
 pub(crate) const UNIT_RECEIPT_DOMAIN: &str = "crabinary.unit-receipt.v1";
 pub(crate) const OUTPUT_INDEX_DOMAIN: &str = "crabinary.output-index.v1";
+const RECEIPT_KEY_ID_DOMAIN: &str = "crabinary.receipt-key-id.v1";
 
 const KEY_FILE_NAME: &str = "receipt-auth-key";
 const KEY_LOCK_NAME: &str = "receipt-auth-key.lock";
 
 static PRIVATE_NONCE: AtomicU64 = AtomicU64::new(0);
+
+/// Verification classification for an authenticated receipt or output-index record.
+pub(crate) enum AuthRecordStatus {
+    /// Authenticated under the active receipt key.
+    Verified(Vec<u8>),
+    /// Tagged with a different valid receipt key ID (from another store or `--no-store` run).
+    ForeignContext,
+    /// Missing, malformed, or failed MAC verification under the active receipt key.
+    Invalid,
+}
 
 struct EphemeralKeyDir {
     dir_path: PathBuf,
@@ -35,16 +48,17 @@ impl Drop for EphemeralKeyDir {
     }
 }
 
-/// Active caller-private 256-bit receipt authentication key and file path for compiler roles.
+/// Active caller-private 256-bit receipt authentication key, non-secret key ID, and file path.
 pub(crate) struct ReceiptAuthKey {
     key: [u8; KEY_LEN],
+    key_id: String,
     key_file: PathBuf,
     _ephemeral: Option<EphemeralKeyDir>,
 }
 
 impl ReceiptAuthKey {
-    /// Loads or initializes the caller-private 256-bit receipt key (`<store_dir>/receipt-auth-key`
-    /// in store mode, or an ephemeral private directory under `--no-store` so the store stays untouched).
+    /// Loads or initializes the caller-private 256-bit receipt key (`<store_dir>/receipt-auth-<user>/receipt-auth-key`
+    /// in store mode without altering `<store_dir>`'s shared permissions, or an ephemeral private directory under `--no-store`).
     pub(crate) fn prepare(
         store_dir: Option<&Path>,
         target_dir: &Path,
@@ -64,31 +78,46 @@ impl ReceiptAuthKey {
     }
 
     #[must_use]
+    pub(crate) fn key_id(&self) -> &str {
+        &self.key_id
+    }
+
+    #[must_use]
     pub(crate) fn key_file(&self) -> &Path {
         &self.key_file
     }
 }
 
+/// Derives a non-secret 64-hex identifier for `key` suitable for `-vV` fingerprinting and `.mac` headers.
+#[must_use]
+pub(crate) fn derive_receipt_key_id(key: &[u8; KEY_LEN]) -> String {
+    record_mac(key, RECEIPT_KEY_ID_DOMAIN, "v1", b"").to_hex()
+}
+
 fn prepare_persistent_store_key(store_dir: &Path) -> io::Result<ReceiptAuthKey> {
     let store = ContainedDirectory::open_root(store_dir)?;
-    let _ = platform::fs::make_directory_private(store_dir);
-    let lock = store.open_private_file(KEY_LOCK_NAME)?;
+    let subdir_name = format!("receipt-auth-{}", effective_user_tag());
+    let key_dir = store.ensure_child(&subdir_name)?;
+    let key_file = store_dir.join(&subdir_name).join(KEY_FILE_NAME);
+    let lock = key_dir.open_private_file(KEY_LOCK_NAME)?;
     lock.lock()?;
-    if let Ok(existing) = store.read_private_file(KEY_FILE_NAME)
+    if let Ok(existing) = key_dir.read_private_file(KEY_FILE_NAME)
         && let Ok(key) = <[u8; KEY_LEN]>::try_from(existing.as_slice())
     {
         return Ok(ReceiptAuthKey {
+            key_id: derive_receipt_key_id(&key),
             key,
-            key_file: store_dir.join(KEY_FILE_NAME),
+            key_file,
             _ephemeral: None,
         });
     }
     let key = generate_256bit_key();
-    let _ = store.write_atomic_file(KEY_FILE_NAME, &key)?;
+    let _ = key_dir.write_atomic_file(KEY_FILE_NAME, &key)?;
     drop(lock);
     Ok(ReceiptAuthKey {
+        key_id: derive_receipt_key_id(&key),
         key,
-        key_file: store_dir.join(KEY_FILE_NAME),
+        key_file,
         _ephemeral: None,
     })
 }
@@ -100,6 +129,7 @@ fn prepare_ephemeral_key(target_dir: &Path) -> io::Result<ReceiptAuthKey> {
     let _ = dir_handle.write_atomic_file(KEY_FILE_NAME, &key)?;
     let key_file = dir_path.join(KEY_FILE_NAME);
     Ok(ReceiptAuthKey {
+        key_id: derive_receipt_key_id(&key),
         key,
         key_file,
         _ephemeral: Some(EphemeralKeyDir {
@@ -109,7 +139,7 @@ fn prepare_ephemeral_key(target_dir: &Path) -> io::Result<ReceiptAuthKey> {
     })
 }
 
-/// Ensures `<target_dir>/crabinary/receipts/{outputs,auth/units,auth/outputs}` exist as `0700` owner-only directories.
+/// Ensures `<target_dir>/crabinary/receipts` is owner-only writable and `{outputs,auth/units,auth/outputs}` are `0700`.
 pub(crate) fn ensure_private_receipts_tree(
     target_dir: &Path,
     receipts_dir: &Path,
@@ -122,7 +152,7 @@ pub(crate) fn ensure_private_receipts_tree(
     Ok(receipts)
 }
 
-/// Opens `<receipts_dir>` as a private `0700` [`ContainedDirectory`] for compiler-role persistence.
+/// Opens `<receipts_dir>` as an owner-writable [`ContainedDirectory`] for compiler-role persistence.
 pub(crate) fn open_contained_receipts_dir(receipts_dir: &Path) -> io::Result<ContainedDirectory> {
     let target_dir = receipts_dir.parent().and_then(Path::parent);
     open_contained_receipts_with_target(target_dir, receipts_dir)
@@ -136,12 +166,10 @@ fn open_contained_receipts_with_target(
         && receipts_dir == target.join("crabinary").join("receipts")
     {
         let root = ContainedDirectory::open_root(target)?;
-        let crab = root.ensure_child("crabinary")?;
-        return crab.ensure_child("receipts");
+        let crab = root.ensure_shared_child("crabinary")?;
+        return crab.ensure_owner_writable_child("receipts");
     }
-    let dir = ContainedDirectory::open_root(receipts_dir)?;
-    let _ = platform::fs::make_directory_private(receipts_dir);
-    Ok(dir)
+    ContainedDirectory::open_root(receipts_dir)
 }
 
 /// Loads the 256-bit receipt authentication key in the compiler role when `CRABINARY_RECEIPT_KEY_FILE` is set.
@@ -159,7 +187,7 @@ pub(crate) fn load_role_key() -> Result<Option<[u8; KEY_LEN]>, ()> {
     Ok(Some(key))
 }
 
-/// Writes `<record_id>.mac` (64 lowercase hex characters) atomically inside `tag_dir`.
+/// Writes `<record_id>.mac` (`<key_id>:<tag_hex>`) atomically inside `tag_dir`.
 pub(crate) fn write_record_tag(
     tag_dir: &ContainedDirectory,
     record_id: &str,
@@ -167,31 +195,65 @@ pub(crate) fn write_record_tag(
     payload: &[u8],
     key: &[u8; KEY_LEN],
 ) -> io::Result<()> {
-    let tag = record_mac(key, domain, record_id, payload);
+    let key_id = derive_receipt_key_id(key);
+    let tag = record_mac(key, domain, record_id, payload).to_hex();
     let mac_name = format!("{record_id}.mac");
-    let _ = tag_dir.write_atomic_file(&mac_name, tag.to_hex().as_bytes())?;
+    let formatted = format!("{key_id}:{tag}");
+    let _ = tag_dir.write_atomic_file(&mac_name, formatted.as_bytes())?;
     Ok(())
 }
 
-/// Reads `record_id` from `data_dir` and verifies `<record_id>.mac` in `tag_dir` under `key`.
-pub(crate) fn read_authenticated_record(
+/// Reads `record_id` from `data_dir` and classifies `<record_id>.mac` in `tag_dir` against `key`.
+pub(crate) fn read_authenticated_record_status(
     data_dir: &ContainedDirectory,
     tag_dir: &ContainedDirectory,
     record_id: &str,
     domain: &str,
     key: &[u8; KEY_LEN],
-) -> Option<Vec<u8>> {
-    let payload = data_dir.read_private_file(record_id).ok()?;
-    let mac_bytes = tag_dir
-        .read_private_file(&format!("{record_id}.mac"))
-        .ok()?;
-    let mac_str = std::str::from_utf8(&mac_bytes).ok()?.trim();
-    let expected = Digest::from_hex(mac_str).ok()?;
-    verify_record_mac(key, domain, record_id, &payload, expected).then_some(payload)
+) -> AuthRecordStatus {
+    let (Ok(payload), Ok(mac_bytes)) = (
+        data_dir.read_private_file(record_id),
+        tag_dir.read_private_file(&format!("{record_id}.mac")),
+    ) else {
+        return AuthRecordStatus::Invalid;
+    };
+    let Ok(raw_str) = std::str::from_utf8(&mac_bytes) else {
+        return AuthRecordStatus::Invalid;
+    };
+    classify_mac_tag(raw_str.trim(), key, domain, record_id, payload)
 }
 
-/// Selects a verified trusted parent directory (sticky or owner-only writable, and execution-capable
-/// when `require_exec` is true) for allocating private `0700` control or staging subdirectories.
+fn classify_mac_tag(
+    trimmed: &str,
+    key: &[u8; KEY_LEN],
+    domain: &str,
+    record_id: &str,
+    payload: Vec<u8>,
+) -> AuthRecordStatus {
+    let active_id = derive_receipt_key_id(key);
+    let tag_hex = match trimmed.split_once(':') {
+        Some((recorded_id, rest_hex)) => {
+            if Digest::from_hex(recorded_id).is_err() {
+                return AuthRecordStatus::Invalid;
+            }
+            if recorded_id != active_id {
+                return AuthRecordStatus::ForeignContext;
+            }
+            rest_hex
+        }
+        None => trimmed,
+    };
+    let Ok(expected) = Digest::from_hex(tag_hex) else {
+        return AuthRecordStatus::Invalid;
+    };
+    if verify_record_mac(key, domain, record_id, &payload, expected) {
+        AuthRecordStatus::Verified(payload)
+    } else {
+        AuthRecordStatus::Invalid
+    }
+}
+
+/// Selects a verified trusted parent directory for allocating private `0700` control or staging subdirectories.
 pub(crate) fn select_trusted_temp_root(
     store_dir: Option<&Path>,
     target_dir: &Path,
@@ -204,7 +266,6 @@ pub(crate) fn select_trusted_temp_root(
     }
     if let Some(store) = store_dir {
         let _ = ContainedDirectory::open_root(store);
-        let _ = platform::fs::make_directory_private(store);
         if candidate_root_acceptable(store, require_exec) {
             return Ok(store.to_path_buf());
         }
@@ -237,7 +298,7 @@ fn fallback_system_temp_root(require_exec: bool) -> Option<PathBuf> {
 
 fn prepare_target_crabinary_root(target_dir: &Path, require_exec: bool) -> io::Result<PathBuf> {
     let root = ContainedDirectory::open_root(target_dir)?;
-    let _ = root.ensure_child("crabinary")?;
+    let _ = root.ensure_shared_child("crabinary")?;
     let crab_path = target_dir.join("crabinary");
     if candidate_root_acceptable(&crab_path, require_exec) {
         return Ok(crab_path);

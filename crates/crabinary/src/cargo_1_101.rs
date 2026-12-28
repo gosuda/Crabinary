@@ -2,6 +2,7 @@
 
 mod cli_flags;
 mod config;
+mod invocation;
 mod run_scan;
 mod unit_profile;
 
@@ -22,6 +23,7 @@ pub(crate) use config::{
     CaptureRunnerRequest, ResolvedRunner, SynthesizedCaptureArgs, configured_rustdoc,
     configured_target_dir, configured_targets, synthesize_capture_runner_args,
 };
+pub(crate) use invocation::{normalize_cargo_invocation, split_command_args};
 pub(crate) use run_scan::{cargo_option_scan_len, run_cargo_option_len, run_double_dash_position};
 pub(crate) use unit_profile::extract_unit_profile;
 
