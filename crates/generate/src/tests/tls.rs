@@ -1,6 +1,7 @@
 mod aarch64;
 mod aarch64_macho;
 mod macho_evidence;
+mod x86_coff;
 mod x86_macho;
 
 use instance::abi::{AbiId, AbiRecord, AbiRecords, ArgAbi, Convention, Extension, PassMode};
