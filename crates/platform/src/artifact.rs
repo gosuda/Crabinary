@@ -157,6 +157,20 @@ pub struct FileIdentity {
     node: u64,
 }
 
+impl FileIdentity {
+    /// The decimal storage device identifier (`st_dev` on Unix).
+    #[must_use]
+    pub const fn device(self) -> u64 {
+        self.device
+    }
+
+    /// The decimal file serial number (`st_ino` on Unix).
+    #[must_use]
+    pub const fn node(self) -> u64 {
+        self.node
+    }
+}
+
 #[cfg(unix)]
 /// The storage identity described by `metadata`.
 ///

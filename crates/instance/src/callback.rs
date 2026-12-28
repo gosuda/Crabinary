@@ -6,7 +6,7 @@ use crate::key::{OptLevel, Options};
 use crate::record::DecodeError;
 use crate::wire::{Reader, Wire, wire_enum, wire_struct};
 
-/// One source file path and its SHA-256 hex digest for capability-miss reporting.
+/// One source file path and its SHA-256 hex digest observed by the compiler session.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SourceDigest {
     /// Lossless host-encoded source path bytes.
@@ -27,7 +27,7 @@ pub enum VerifyRequest {
         /// Generation options that participate in the instance key.
         options: Options,
     },
-    /// Check the sorted required capabilities of the unit and register its output paths.
+    /// Check the sorted required capabilities of the unit and register its output paths and observed sources.
     UnitCapabilities {
         /// Required capability strings (`<owner>.<name>`).
         capabilities: Vec<String>,
@@ -35,6 +35,10 @@ pub enum VerifyRequest {
         outputs: Vec<Vec<u8>>,
         /// Attempt-owned output paths already written before codegen in host-encoded bytes.
         created_outputs: Vec<Vec<u8>>,
+        /// Linked prebuilt standard-library `.rlib` file names when the invocation links, in sorted order.
+        standard_library: Option<Vec<String>>,
+        /// Non-secret source files and digests actually consumed by the compiler session.
+        sources: Vec<SourceDigest>,
     },
     /// Query whether `generate.unwind` is live before analysis for unforced lane selection (rule 5).
     PreclassifyUnwind,
@@ -151,7 +155,7 @@ wire_struct!(ReportMissRequest {
 
 wire_enum!(VerifyRequest {
     0 => Instance { body, abis, options },
-    1 => UnitCapabilities { capabilities, outputs, created_outputs },
+    1 => UnitCapabilities { capabilities, outputs, created_outputs, standard_library, sources },
     2 => PreclassifyUnwind,
 });
 
@@ -222,6 +226,11 @@ mod tests {
             capabilities: vec!["generate.core".to_owned()],
             outputs: vec![b"out/lib.rlib".to_vec()],
             created_outputs: vec![b"out/lib.d".to_vec()],
+            standard_library: Some(vec!["libstd-aa.rlib".to_owned()]),
+            sources: vec![SourceDigest {
+                path: b"/tmp/src/lib.rs".to_vec(),
+                digest: "ff".repeat(32),
+            }],
         };
         assert_eq!(
             VerifyRequest::decode_bytes(&unit_req.encode_bytes()),

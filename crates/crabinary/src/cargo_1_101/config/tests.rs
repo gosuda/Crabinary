@@ -3,6 +3,27 @@ use std::path::PathBuf;
 
 use super::configured_targets;
 
+mod include_tests;
+mod runner_tests;
+
+fn fixture_root() -> PathBuf {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT: AtomicUsize = AtomicUsize::new(0);
+    loop {
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root = std::env::temp_dir().join(format!(
+            "crabinary-cargo-config-{}-{id}",
+            std::process::id()
+        ));
+        match std::fs::create_dir(&root) {
+            Ok(()) => return root,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
+            Err(error) => panic!("cannot create Cargo config fixture: {error}"),
+        }
+    }
+}
+
 struct Fixture {
     root: PathBuf,
     home: PathBuf,
@@ -11,7 +32,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Fixture {
-        let root = crate::cargo::tests::fixture_root();
+        let root = fixture_root();
 
         let home = root.join("home");
         let project = root.join("work/team/app");
@@ -199,31 +220,6 @@ fn check_mixed_string_and_array_configuration_is_an_error() {
 }
 
 #[test]
-fn included_configuration_loads_before_the_including_file() {
-    check_included_configuration_loads_before_the_including_file();
-}
-
-fn check_included_configuration_loads_before_the_including_file() {
-    let fixture = Fixture::new();
-    let cargo = fixture.project.join(".cargo");
-    std::fs::create_dir_all(&cargo).unwrap();
-    std::fs::write(
-        cargo.join("included.toml"),
-        "[build]\ntarget = \"x86_64-unknown-linux-gnu\"\n",
-    )
-    .unwrap();
-    std::fs::write(
-        cargo.join("config.toml"),
-        "include = [\"included.toml\"]\n[build]\ntarget = \"aarch64-unknown-linux-gnu\"\n",
-    )
-    .unwrap();
-    assert_eq!(
-        fixture.targets(&["build"], None).unwrap(),
-        ["aarch64-unknown-linux-gnu".to_owned()]
-    );
-}
-
-#[test]
 fn an_extensionless_config_wins_over_the_toml_form() {
     check_an_extensionless_config_wins_over_the_toml_form();
 }
@@ -342,33 +338,6 @@ target = \"aarch64-unknown-linux-gnu\"
     assert_eq!(
         fixture.targets(&["build"], None).unwrap(),
         ["aarch64-unknown-linux-gnu".to_owned()]
-    );
-}
-
-#[test]
-fn include_tables_and_escaped_strings_are_understood() {
-    check_include_tables_and_escaped_strings_are_understood();
-}
-
-fn check_include_tables_and_escaped_strings_are_understood() {
-    let fixture = Fixture::new();
-    let cargo = fixture.project.join(".cargo");
-    std::fs::create_dir_all(&cargo).unwrap();
-    std::fs::write(
-        cargo.join("included.toml"),
-        "build.target = \"\\x7886_64-unknown-linux-gnu\"
-",
-    )
-    .unwrap();
-    std::fs::write(
-        cargo.join("config.toml"),
-        "include = [{ path = \"included.toml\" }]
-",
-    )
-    .unwrap();
-    assert_eq!(
-        fixture.targets(&["build"], None).unwrap(),
-        ["x86_64-unknown-linux-gnu".to_owned()]
     );
 }
 

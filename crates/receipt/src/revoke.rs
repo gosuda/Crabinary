@@ -6,7 +6,7 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use crate::canonical;
-use crate::capability::Capability;
+use crate::capability::{Capability, Uses};
 use crate::digest::Digest;
 use crate::grant::{Binding, Grant, Row};
 
@@ -264,6 +264,41 @@ pub fn lookup_in(authority: Option<&Path>, grants: &[Grant], host: &dyn Authorit
         };
     };
     lookup_at(authority, grants, host)
+}
+
+/// Checks whether any grant identity in `used` is revoked or invalidated under the shared lock (D20, D51).
+///
+/// An empty `used` set requires no grant authority and returns `false`. When `used` is nonempty,
+/// an unresolved authority, failed shared lock, or unreadable ledger fails closed and returns `true`.
+#[must_use]
+pub fn any_used_revoked(authority: Option<&Path>, used: &Uses, host: &dyn AuthorityHost) -> bool {
+    if used.as_slice().is_empty() {
+        return false;
+    }
+    let Some(authority) = authority else {
+        return true;
+    };
+    let Some(revoked) = locked_revoked_set(authority, host) else {
+        return true;
+    };
+    used.as_slice().iter().any(|(capability, binding)| {
+        let Ok(bytes) = canonical::to_vec(binding) else {
+            return true;
+        };
+        revoked.contains(&(capability.clone(), bytes))
+    })
+}
+
+fn locked_revoked_set(authority: &Path, host: &dyn AuthorityHost) -> Option<Revoked> {
+    ensure_dir(host, authority).ok()?;
+    let lock = open_lock(host, authority).ok()?;
+    lock.lock_shared().ok()?;
+    let ledger = authority.join("revocations");
+    match std::fs::read(&ledger) {
+        Ok(bytes) => parse_ledger(&bytes).ok(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(Revoked::new()),
+        Err(_) => None,
+    }
 }
 
 #[cfg(test)]

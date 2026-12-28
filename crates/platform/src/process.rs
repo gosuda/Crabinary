@@ -13,7 +13,7 @@ mod tls;
 mod working_directory;
 
 pub use deadline::command_with_deadline;
-pub use descriptor::descriptor_path;
+pub use descriptor::{descriptor_path, process_descriptor_path, set_command_arg0};
 pub use exit::{ExitKind, exit_code, exit_kind};
 pub use identity::current_process_id;
 pub use tls::{configure_glibc_optional_static_tls, glibc_optional_static_tls_reexec_required};

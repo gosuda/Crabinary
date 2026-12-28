@@ -1,4 +1,4 @@
-//! Compiler role CLI flags, `-vV` policy output and glibc TLS re-execution helpers.
+//! Compiler role `-vV` policy output, query passthrough, and glibc TLS re-execution helpers.
 
 use std::ffi::{OsStr, OsString};
 use std::io::Write as _;
@@ -32,43 +32,20 @@ pub(super) fn reexec(args: &[OsString]) -> u8 {
     }
 }
 
-pub(super) fn target_of(args: &[OsString]) -> String {
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        let Some(text) = arg.to_str() else {
-            continue;
-        };
-        if text == "--target"
-            && let Some(next) = iter.next().and_then(|val| val.to_str())
-        {
-            return next.to_owned();
-        }
-        if let Some(value) = text.strip_prefix("--target=") {
-            return value.to_owned();
-        }
+pub(super) fn query_status(args: &[OsString]) -> Option<u8> {
+    if !crate::compiler_1_101::is_query_invocation(args) {
+        return None;
     }
-    platform::host::HOST_TRIPLE.to_owned()
-}
-
-pub(super) fn has_preclassified_emit(args: &[OsString]) -> bool {
-    let mut iter = args.iter();
-    while let Some(arg) = iter.next() {
-        let Some(text) = arg.to_str() else {
-            continue;
-        };
-        if let Some(spec) = text.strip_prefix("--emit=")
-            && emit_spec_is_reference_only(spec)
-        {
-            return true;
-        }
-        if text == "--emit"
-            && let Some(spec) = iter.next().and_then(|val| val.to_str())
-            && emit_spec_is_reference_only(spec)
-        {
-            return true;
-        }
-    }
-    false
+    let output = std::process::Command::new(pin_rustc()?)
+        .args(args)
+        .status()
+        .ok()?;
+    Some(
+        output
+            .code()
+            .and_then(|code| u8::try_from(code).ok())
+            .unwrap_or(101),
+    )
 }
 
 pub(super) fn invocation_args(args: &[OsString]) -> Vec<OsString> {
@@ -81,13 +58,6 @@ pub(super) fn invocation_args(args: &[OsString]) -> Vec<OsString> {
     );
     full_args.extend(args.iter().cloned());
     full_args
-}
-
-fn emit_spec_is_reference_only(spec: &str) -> bool {
-    spec.split(',').any(|entry| {
-        let kind = entry.split('=').next().unwrap_or_default();
-        matches!(kind, "obj" | "asm" | "llvm-bc" | "llvm-ir" | "mir")
-    })
 }
 
 fn pin_rustc() -> Option<PathBuf> {
@@ -109,7 +79,7 @@ fn version_text() -> Option<String> {
     String::from_utf8(output.stdout).ok()
 }
 
-fn request_policy() -> Option<String> {
+pub(super) fn request_policy() -> Option<String> {
     match std::env::var("CRABINARY_REQUEST_POLICY") {
         Ok(value) if !value.is_empty() => Some(value),
         _ => {
@@ -128,6 +98,17 @@ fn print_version() -> Option<u8> {
         stdout.write_all(b"\n").ok()?;
     }
     writeln!(stdout, "crabinary-policy: {policy}").ok()?;
+    write_no_store_run(&mut stdout)?;
     stdout.flush().ok()?;
     Some(0)
+}
+
+fn write_no_store_run(stdout: &mut impl std::io::Write) -> Option<()> {
+    let Ok(run) = std::env::var("CRABINARY_NO_STORE_RUN") else {
+        return Some(());
+    };
+    if run.is_empty() {
+        return Some(());
+    }
+    writeln!(stdout, "crabinary-no-store-run: {run}").ok()
 }
