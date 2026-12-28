@@ -2,7 +2,7 @@
 
 use std::ffi::c_int;
 use std::fs::{self, File};
-use std::io::{Read as _, Write as _};
+use std::io::Write as _;
 use std::path::Path;
 use std::path::PathBuf;
 
@@ -66,10 +66,6 @@ impl std::fmt::Display for LoadError {
 
 impl std::error::Error for LoadError {}
 
-pub(super) fn digest_of(bytes: &[u8]) -> String {
-    Digest::of(bytes).to_hex()
-}
-
 fn write_replacement(path: &Path, bytes: &[u8]) -> Result<(), LoadError> {
     let parent = path
         .parent()
@@ -106,32 +102,31 @@ fn create_temporary(parent: &Path) -> std::io::Result<(PathBuf, File)> {
     Err(std::io::ErrorKind::AlreadyExists.into())
 }
 
-pub(super) fn read_file(path: &Path) -> std::io::Result<(File, Vec<u8>)> {
+pub(super) fn hash_file(path: &Path) -> std::io::Result<(File, Digest)> {
     let mut file = platform::fs::open_library(path)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    Ok((file, bytes))
+    let digest = Digest::from_reader(&mut file)?;
+    Ok((file, digest))
 }
 
-fn open_adapter(path: &Path) -> Result<(File, Vec<u8>), LoadError> {
-    match read_file(path) {
+fn open_adapter(path: &Path) -> Result<(File, Digest), LoadError> {
+    match hash_file(path) {
         Ok(result) => Ok(result),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             write_replacement(path, crate::ADAPTER_BYTES)?;
-            read_file(path).map_err(|_| LoadError::StoreWriteFailed(path.into()))
+            hash_file(path).map_err(|_| LoadError::StoreWriteFailed(path.into()))
         }
         Err(_) => Err(LoadError::StoreWriteFailed(path.into())),
     }
 }
 
 pub(super) fn verified_adapter(path: &Path) -> Result<File, LoadError> {
-    let (file, bytes) = open_adapter(path)?;
-    if digest_of(&bytes) != crate::ADAPTER_DIGEST {
+    let (file, digest) = open_adapter(path)?;
+    if digest.to_hex() != crate::ADAPTER_DIGEST {
         drop(file);
         write_replacement(path, crate::ADAPTER_BYTES)?;
-        let (file, bytes) =
-            read_file(path).map_err(|_| LoadError::StoreWriteFailed(path.into()))?;
-        if digest_of(&bytes) != crate::ADAPTER_DIGEST {
+        let (file, digest) =
+            hash_file(path).map_err(|_| LoadError::StoreWriteFailed(path.into()))?;
+        if digest.to_hex() != crate::ADAPTER_DIGEST {
             drop(file);
             return Err(LoadError::AdapterDamaged(AdapterDamageKind::Digest));
         }
