@@ -1,6 +1,8 @@
 use instance::abi::{AbiId, AbiRecord, AbiRecords, ArgAbi, Convention, Extension, PassMode};
 use instance::body::{BodyKind, Symbol, SymbolId, SymbolKind};
-use instance::constant::{ConstId, ConstScalar, ConstValue, Constant, RelocTarget, Relocation};
+use instance::constant::{
+    AllocId, ConstId, ConstScalar, ConstValue, Constant, RelocTarget, Relocation,
+};
 use instance::layout::{Fields, LayoutId, LayoutTable, Repr, Scalar};
 use instance::mir::{Operand, Rvalue, Statement, StatementKind};
 use instance::record::RawInstance;
@@ -327,6 +329,40 @@ fn check_tls_target_and_shape_boundaries_are_typed_refusals() {
     expect_tls_refusal(
         generate_raw(relocated),
         "a TLS relocation in constant memory",
+    );
+
+    let mut allocated = tls_static_raw(X86_64_LINUX);
+    allocated.body.allocations[0].bytes.resize(8, 0);
+    allocated.body.allocations[0].relocations = vec![Relocation {
+        offset: 0,
+        target: RelocTarget::Alloc(AllocId(0)),
+        addend: 0,
+    }];
+    expect_tls_refusal(
+        generate_raw(allocated),
+        "a TLS static initializer relocation to TLS allocation storage",
+    );
+
+    let mut nested = tls_static_raw(X86_64_LINUX);
+    nested.body.allocations[0].bytes.resize(8, 0);
+    nested.body.allocations[0].relocations = vec![Relocation {
+        offset: 0,
+        target: RelocTarget::Alloc(AllocId(1)),
+        addend: 0,
+    }];
+    nested.body.allocations.push(instance::constant::Allocation {
+        bytes: vec![0; 8],
+        align: 8,
+        mutable: false,
+        relocations: vec![Relocation {
+            offset: 0,
+            target: RelocTarget::Alloc(AllocId(0)),
+            addend: 0,
+        }],
+    });
+    expect_tls_refusal(
+        generate_raw(nested),
+        "a nested allocation relocation to TLS allocation storage",
     );
 }
 
