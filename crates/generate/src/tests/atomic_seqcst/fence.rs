@@ -179,9 +179,21 @@ fn check_invalid_fence_ordering_bits_are_typed_refusals(name: &str) {
     }
 }
 
+fn assert_malformed_fence_shape_is_typed_refusal(name: &str, index: usize, raw: RawInstance) {
+    let pin = raw.pin;
+    let (body, abis) = verify(raw, &pin)
+        .unwrap_or_else(|error| panic!("malformed {name} fence case {index} verifies: {error:?}"));
+    assert_eq!(
+        generate(body, abis, options())
+            .expect_err("a malformed atomic fence shape is refused")
+            .name(),
+        "atomics"
+    );
+}
+
 fn check_malformed_fence_shapes_are_typed_refusals() {
     for name in [ATOMIC_FENCE, ATOMIC_SINGLETHREADFENCE] {
-        for raw in [
+        for (index, raw) in [
             nonempty_fence_type_args(name),
             nonempty_fence_args(name),
             missing_fence_target(name),
@@ -190,17 +202,7 @@ fn check_malformed_fence_shapes_are_typed_refusals() {
         .into_iter()
         .enumerate()
         {
-            let (index, raw) = raw;
-            let pin = raw.pin;
-            let (body, abis) = verify(raw, &pin).unwrap_or_else(|error| {
-                panic!("malformed {name} fence case {index} verifies: {error:?}")
-            });
-            assert_eq!(
-                generate(body, abis, options())
-                    .expect_err("a malformed atomic fence shape is refused")
-                    .name(),
-                "atomics"
-            );
+            assert_malformed_fence_shape_is_typed_refusal(name, index, raw);
         }
     }
 }
