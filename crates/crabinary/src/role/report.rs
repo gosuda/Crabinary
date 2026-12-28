@@ -9,7 +9,7 @@ use std::process::Command;
 use receipt::capability::Capability;
 use receipt::grant::Binding;
 use receipt::keys::{Pin, UnitKey};
-use store::{CapabilityMiss, RecordKey, RecordKind, Store};
+use store::CapabilityMiss;
 
 use super::loader::{LoadError, write_descriptor};
 use super::state::{FailureKind, HOST_PATH_CODEC, RoleState};
@@ -111,9 +111,7 @@ fn handle_miss(ctx: &ReportContext<'_>, miss: &CapabilityMiss) -> u8 {
     if !ctx.no_store
         && let Some(root) = &ctx.store_root
     {
-        let store = Store::new(root.clone(), &HOST_PATH_CODEC);
-        let key = RecordKey::new(RecordKind::Restart, miss.unit_key().digest());
-        let _ = store.record_miss(key, miss.clone());
+        crate::receipt_auth::record_store_miss(root, miss, &HOST_PATH_CODEC);
     }
     spawn_restart_child(ctx.args, miss.capability())
 }

@@ -243,7 +243,7 @@ fn read_process(process: ProcessId, dir: &Path) -> Option<Process> {
     let stat = std::fs::read_to_string(dir.join("stat")).ok()?;
     let close = stat.rfind(')')?;
     let fields: Vec<&str> = stat[close + 2..].split_whitespace().collect();
-    if fields.len() < 20 {
+    if fields.len() < 20 || matches!(fields[0], "Z" | "X" | "x") {
         return None;
     }
     Some(Process {

@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::abi::{CallbackOutcome, CallbackTable, Reply, RoleCallbacks};
 pub use super::adapter_io::{AdapterDamageKind, LoadError, write_descriptor};
-use super::adapter_io::{hash_file, verified_adapter};
+use super::adapter_io::{hash_file, verified_store_adapter};
 
 static STDERR_NONCE: AtomicU64 = AtomicU64::new(0);
 
@@ -91,12 +91,7 @@ impl Adapter {
     pub fn load(store_root: Option<&Path>) -> Result<Adapter, LoadError> {
         open_driver()?;
         let root = store_root.ok_or(LoadError::StoreMissing)?;
-        let path = root.join("adapter").join(format!(
-            "{}{}",
-            crate::ADAPTER_DIGEST,
-            platform::artifact::DYNAMIC_LIBRARY_EXTENSION
-        ));
-        let file = verified_adapter(&path)?;
+        let file = verified_store_adapter(root)?;
         let entry = load_from_file(&file)?;
         Ok(Adapter { entry })
     }

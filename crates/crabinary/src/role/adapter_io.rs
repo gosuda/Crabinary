@@ -2,10 +2,9 @@
 
 use std::ffi::c_int;
 use std::fs::{self, File};
-use std::io::Write as _;
-use std::path::Path;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
+use platform::fs::ContainedDirectory;
 use receipt::digest::Digest;
 
 /// Specific cause of an [`LoadError::AdapterDamaged`] failure (D51).
@@ -66,73 +65,105 @@ impl std::fmt::Display for LoadError {
 
 impl std::error::Error for LoadError {}
 
-fn write_replacement(path: &Path, bytes: &[u8]) -> Result<(), LoadError> {
-    let parent = path
-        .parent()
-        .ok_or_else(|| LoadError::StoreWriteFailed(path.into()))?;
-    fs::create_dir_all(parent).map_err(|_| LoadError::StoreWriteFailed(parent.into()))?;
-    let (temp, mut file) =
-        create_temporary(parent).map_err(|_| LoadError::StoreWriteFailed(path.into()))?;
-    let result = (|| -> std::io::Result<()> {
-        file.write_all(bytes)?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&temp, path)?;
-        Ok(())
-    })();
-    if result.is_err() {
-        let _ = fs::remove_file(&temp);
-        if !path.is_file() {
-            return Err(LoadError::StoreWriteFailed(path.into()));
-        }
-    }
-    Ok(())
-}
-
-fn create_temporary(parent: &Path) -> std::io::Result<(PathBuf, File)> {
-    let pid = platform::process::current_process_id();
-    for sequence in 0..64 {
-        let path = parent.join(format!(".adapter-{pid}-{sequence}.tmp"));
-        match File::create_new(&path) {
-            Ok(file) => return Ok((path, file)),
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(error) => return Err(error),
-        }
-    }
-    Err(std::io::ErrorKind::AlreadyExists.into())
-}
-
 pub(super) fn hash_file(path: &Path) -> std::io::Result<(File, Digest)> {
     let mut file = platform::fs::open_library(path)?;
     let digest = Digest::from_reader(&mut file)?;
     Ok((file, digest))
 }
 
-fn open_adapter(path: &Path) -> Result<(File, Digest), LoadError> {
-    match hash_file(path) {
-        Ok(result) => Ok(result),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            write_replacement(path, crate::ADAPTER_BYTES)?;
-            hash_file(path).map_err(|_| LoadError::StoreWriteFailed(path.into()))
-        }
-        Err(_) => Err(LoadError::StoreWriteFailed(path.into())),
-    }
+#[cfg(unix)]
+fn open_verified_adapter_file(
+    adapter_dir: &ContainedDirectory,
+    file_name: &str,
+) -> std::io::Result<(File, Digest)> {
+    let mut file = adapter_dir.open_readonly_file(file_name)?;
+    let digest = Digest::from_reader(&mut file)?;
+    Ok((file, digest))
 }
 
-pub(super) fn verified_adapter(path: &Path) -> Result<File, LoadError> {
-    let (file, digest) = open_adapter(path)?;
+#[cfg(not(unix))]
+fn open_verified_adapter_file(
+    adapter_dir: &ContainedDirectory,
+    file_name: &str,
+) -> std::io::Result<(File, Digest)> {
+    hash_file(&adapter_dir.path().join(file_name))
+}
+
+fn resolve_adapter_dirs(
+    store_root: &Path,
+) -> Result<(ContainedDirectory, ContainedDirectory, PathBuf), LoadError> {
+    let store = ContainedDirectory::open_root(store_root)
+        .map_err(|_| LoadError::StoreWriteFailed(store_root.to_path_buf()))?;
+    let meta = fs::symlink_metadata(store_root)
+        .map_err(|_| LoadError::StoreWriteFailed(store_root.to_path_buf()))?;
+    if platform::fs::is_owner_only_writable(&meta) {
+        let dir_path = store_root.join("adapter");
+        let dir = store
+            .ensure_owner_writable_child("adapter")
+            .map_err(|_| LoadError::StoreWriteFailed(dir_path.clone()))?;
+        let locks = store
+            .ensure_owner_writable_child("locks")
+            .map_err(|_| LoadError::StoreWriteFailed(store_root.join("locks")))?;
+        return Ok((dir, locks, dir_path));
+    }
+    let sub = crate::receipt_auth::user_cache_subdir_name();
+    let user_cache = store
+        .ensure_child(&sub)
+        .map_err(|_| LoadError::StoreWriteFailed(store_root.join(&sub)))?;
+    let dir_path = store_root.join(&sub).join("adapter");
+    let dir = user_cache
+        .ensure_child("adapter")
+        .map_err(|_| LoadError::StoreWriteFailed(dir_path.clone()))?;
+    let locks = user_cache
+        .ensure_child("locks")
+        .map_err(|_| LoadError::StoreWriteFailed(store_root.join(&sub).join("locks")))?;
+    Ok((dir, locks, dir_path))
+}
+
+fn lock_and_repair_adapter(
+    adapter_dir: &ContainedDirectory,
+    locks_dir: &ContainedDirectory,
+    file_name: &str,
+    report_path: &Path,
+) -> Result<File, LoadError> {
+    let lock = locks_dir
+        .open_private_file("adapter.lock")
+        .map_err(|_| LoadError::StoreWriteFailed(report_path.to_path_buf()))?;
+    lock.lock()
+        .map_err(|_| LoadError::StoreWriteFailed(report_path.to_path_buf()))?;
+    if let Ok((file, digest)) = open_verified_adapter_file(adapter_dir, file_name) {
+        if digest.to_hex() == crate::ADAPTER_DIGEST {
+            return Ok(file);
+        }
+        drop(file);
+    }
+    let _ = adapter_dir
+        .write_atomic_file(file_name, crate::ADAPTER_BYTES)
+        .map_err(|_| LoadError::StoreWriteFailed(report_path.to_path_buf()))?;
+    let (file, digest) = open_verified_adapter_file(adapter_dir, file_name)
+        .map_err(|_| LoadError::StoreWriteFailed(report_path.to_path_buf()))?;
     if digest.to_hex() != crate::ADAPTER_DIGEST {
         drop(file);
-        write_replacement(path, crate::ADAPTER_BYTES)?;
-        let (file, digest) =
-            hash_file(path).map_err(|_| LoadError::StoreWriteFailed(path.into()))?;
-        if digest.to_hex() != crate::ADAPTER_DIGEST {
-            drop(file);
-            return Err(LoadError::AdapterDamaged(AdapterDamageKind::Digest));
-        }
-        return Ok(file);
+        return Err(LoadError::AdapterDamaged(AdapterDamageKind::Digest));
     }
     Ok(file)
+}
+
+pub(super) fn verified_store_adapter(store_root: &Path) -> Result<File, LoadError> {
+    let (adapter_dir, locks_dir, dir_path) = resolve_adapter_dirs(store_root)?;
+    let file_name = format!(
+        "{}{}",
+        crate::ADAPTER_DIGEST,
+        platform::artifact::DYNAMIC_LIBRARY_EXTENSION
+    );
+    if let Ok((file, digest)) = open_verified_adapter_file(&adapter_dir, &file_name) {
+        if digest.to_hex() == crate::ADAPTER_DIGEST {
+            return Ok(file);
+        }
+        drop(file);
+    }
+    let report_path = dir_path.join(&file_name);
+    lock_and_repair_adapter(&adapter_dir, &locks_dir, &file_name, &report_path)
 }
 
 #[cfg(unix)]
