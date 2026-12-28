@@ -305,6 +305,8 @@ pub(super) fn check_invalid_ordering_bits_and_i128_are_typed_refusals(intrinsic:
         vec![4],
         vec![5],
         vec![6],
+        vec![8],
+        vec![u128::MAX],
         vec![],
         vec![ATOMIC_ORDERING_SEQ_CST, 0],
         vec![ATOMIC_ORDERING_SEQ_CST, 0, 0],

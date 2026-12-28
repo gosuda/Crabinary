@@ -244,7 +244,7 @@ fn check_non_exact_pointer_rmw_orderings_are_typed_refusals() {
         "atomic_or",
         "atomic_xor",
     ] {
-        let mut orderings = vec![vec![4], vec![5], vec![6]];
+        let mut orderings = vec![vec![4], vec![5], vec![6], vec![8], vec![u128::MAX]];
         if !matches!(intrinsic, "atomic_xadd" | "atomic_xsub" | "atomic_and") {
             orderings.splice(0..0, [vec![0], vec![1], vec![2], vec![3]]);
         }
