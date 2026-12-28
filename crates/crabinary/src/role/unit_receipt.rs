@@ -80,7 +80,8 @@ pub fn persist(attempt: &UnitAttempt<'_>) -> Result<(), PathBuf> {
     else {
         return Ok(());
     };
-    let receipts_dir = PathBuf::from(receipts_os);
+    let raw_receipts = PathBuf::from(receipts_os);
+    let receipts_dir = absolutize_against_cwd(&raw_receipts);
     let auth_key = load_role_key().map_err(|()| receipts_dir.clone())?;
     let target_dir = receipts_dir.parent().and_then(Path::parent);
     let indexed = hash_and_stat_outputs(&attempt.facts.output_paths, target_dir, &receipts_dir)?;
@@ -106,6 +107,13 @@ pub fn persist(attempt: &UnitAttempt<'_>) -> Result<(), PathBuf> {
         &indexed,
         auth_key.as_ref(),
     )
+}
+
+fn absolutize_against_cwd(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        return path.to_path_buf();
+    }
+    platform::process::working_directory().map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path))
 }
 
 fn persist_authenticated_unit_receipt(

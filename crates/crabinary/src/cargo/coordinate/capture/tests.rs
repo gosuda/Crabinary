@@ -218,3 +218,47 @@ fn staged_copy_mirrors_neighbor_libraries_and_skips_build_caches() {
 fn capture_control_drop_removes_deep_staged_resource_trees() {
     check_capture_control_drop_removes_deep_staged_resource_trees();
 }
+
+fn check_verified_sibling_executable_is_staged_when_peer_falls_back_to_copy() {
+    let root = unique_dir("verified-sibling-exe");
+    let profile = root.join("target/debug");
+    fs::create_dir_all(profile.join("deps")).unwrap();
+    let sibling_exe = profile.join("helper_bin");
+    fs::write(&sibling_exe, b"disk-tampered-bytes").unwrap();
+    platform::fs::mark_executable(&sibling_exe).unwrap();
+    let test_exe = profile.join("deps/int_test");
+    fs::write(&test_exe, b"verified-test-bytes").unwrap();
+    mark_force_staging(&test_exe);
+    let files = vec![
+        VerifiedArtifactFile {
+            path: sibling_exe.clone(),
+            file: File::open(&sibling_exe).unwrap(),
+            bytes: Vec::from(b"verified-helper-bytes"),
+        },
+        VerifiedArtifactFile {
+            path: test_exe.clone(),
+            file: File::open(&test_exe).unwrap(),
+            bytes: Vec::from(b"verified-test-bytes"),
+        },
+    ];
+    let mut ctrl =
+        CaptureControl::start(Some(&root.join("store")), &root.join("target"), false).unwrap();
+    let dummy_key = [7_u8; KEY_LEN];
+    ctrl.write_verified_executables(
+        &files,
+        (&root.join("target/crabinary/receipts"), &dummy_key),
+    )
+    .unwrap();
+    let staged_sibling = ctrl.stage_dir_path().join("profile-0/helper_bin");
+    assert_eq!(fs::read(&staged_sibling).unwrap(), b"verified-helper-bytes");
+    assert!(platform::artifact::is_executable(
+        &fs::metadata(&staged_sibling).unwrap()
+    ));
+    drop(ctrl);
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn verified_sibling_executable_is_staged_when_peer_falls_back_to_copy() {
+    check_verified_sibling_executable_is_staged_when_peer_falls_back_to_copy();
+}

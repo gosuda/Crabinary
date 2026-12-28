@@ -1,6 +1,7 @@
 //! Caller-private `HMAC-SHA256` receipt and output-index authentication plus trusted temporary roots.
 
 mod store_cache;
+mod tags;
 
 use std::collections::hash_map::RandomState;
 use std::fs;
@@ -16,12 +17,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use platform::fs::{
     ContainedDirectory, directory_allows_execution, effective_user_tag, ensure_trusted_temp_parent,
 };
-use receipt::digest::Digest;
-use receipt::mac::{KEY_LEN, record_mac, verify_record_mac};
+use receipt::mac::{KEY_LEN, record_mac};
 
 pub(crate) use store_cache::{
     PrivateInstanceCache, lookup_store_restart, record_store_miss, user_cache_subdir_name,
 };
+pub(crate) use tags::{AuthRecordStatus, read_authenticated_record_status, write_record_tag};
 
 pub(crate) const UNIT_RECEIPT_DOMAIN: &str = "crabinary.unit-receipt.v1";
 pub(crate) const OUTPUT_INDEX_DOMAIN: &str = "crabinary.output-index.v1";
@@ -31,16 +32,6 @@ const KEY_FILE_NAME: &str = "receipt-auth-key";
 const KEY_LOCK_NAME: &str = "receipt-auth-key.lock";
 
 static PRIVATE_NONCE: AtomicU64 = AtomicU64::new(0);
-
-/// Verification classification for an authenticated receipt or output-index record.
-pub(crate) enum AuthRecordStatus {
-    /// Authenticated under the active receipt key.
-    Verified(Vec<u8>),
-    /// Tagged with a different valid receipt key ID (from another store or `--no-store` run).
-    ForeignContext,
-    /// Missing, malformed, or failed MAC verification under the active receipt key.
-    Invalid,
-}
 
 struct EphemeralKeyDir {
     dir_path: PathBuf,
@@ -198,72 +189,6 @@ pub(crate) fn load_role_key() -> Result<Option<[u8; KEY_LEN]>, ()> {
     let bytes = dir.read_private_file(name).map_err(|_| ())?;
     let key = <[u8; KEY_LEN]>::try_from(bytes.as_slice()).map_err(|_| ())?;
     Ok(Some(key))
-}
-
-/// Writes `<record_id>.mac` (`<key_id>:<tag_hex>`) atomically inside `tag_dir`.
-pub(crate) fn write_record_tag(
-    tag_dir: &ContainedDirectory,
-    record_id: &str,
-    domain: &str,
-    payload: &[u8],
-    key: &[u8; KEY_LEN],
-) -> io::Result<()> {
-    let key_id = derive_receipt_key_id(key);
-    let tag = record_mac(key, domain, record_id, payload).to_hex();
-    let mac_name = format!("{record_id}.mac");
-    let formatted = format!("{key_id}:{tag}");
-    let _ = tag_dir.write_atomic_file(&mac_name, formatted.as_bytes())?;
-    Ok(())
-}
-
-/// Reads `record_id` from `data_dir` and classifies `<record_id>.mac` in `tag_dir` against `key`.
-pub(crate) fn read_authenticated_record_status(
-    data_dir: &ContainedDirectory,
-    tag_dir: &ContainedDirectory,
-    record_id: &str,
-    domain: &str,
-    key: &[u8; KEY_LEN],
-) -> AuthRecordStatus {
-    let (Ok(payload), Ok(mac_bytes)) = (
-        data_dir.read_private_file(record_id),
-        tag_dir.read_private_file(&format!("{record_id}.mac")),
-    ) else {
-        return AuthRecordStatus::Invalid;
-    };
-    let Ok(raw_str) = std::str::from_utf8(&mac_bytes) else {
-        return AuthRecordStatus::Invalid;
-    };
-    classify_mac_tag(raw_str.trim(), key, domain, record_id, payload)
-}
-
-fn classify_mac_tag(
-    trimmed: &str,
-    key: &[u8; KEY_LEN],
-    domain: &str,
-    record_id: &str,
-    payload: Vec<u8>,
-) -> AuthRecordStatus {
-    let active_id = derive_receipt_key_id(key);
-    let tag_hex = match trimmed.split_once(':') {
-        Some((recorded_id, rest_hex)) => {
-            if Digest::from_hex(recorded_id).is_err() {
-                return AuthRecordStatus::Invalid;
-            }
-            if recorded_id != active_id {
-                return AuthRecordStatus::ForeignContext;
-            }
-            rest_hex
-        }
-        None => trimmed,
-    };
-    let Ok(expected) = Digest::from_hex(tag_hex) else {
-        return AuthRecordStatus::Invalid;
-    };
-    if verify_record_mac(key, domain, record_id, &payload, expected) {
-        AuthRecordStatus::Verified(payload)
-    } else {
-        AuthRecordStatus::Invalid
-    }
 }
 
 /// Selects a verified trusted parent directory for allocating private `0700` control or staging subdirectories.
