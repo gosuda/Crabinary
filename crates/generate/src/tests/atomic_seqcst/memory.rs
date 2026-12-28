@@ -85,7 +85,7 @@ fn check_relaxed_acquire_loads_match_seqcst_object_oracle() {
             assert_eq!(
                 text(&relaxed_or_acquire),
                 text(&seqcst),
-                "{triple} ordering {ordering} does not use the proven SeqCst atomic-load refinement"
+                "{triple} ordering {ordering} does not use the SeqCst atomic-load implementation"
             );
         }
     }
