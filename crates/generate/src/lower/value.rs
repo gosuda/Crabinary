@@ -4,11 +4,12 @@ use cranelift_codegen::ir::immediates::{Ieee32, Ieee64, Imm64};
 use cranelift_codegen::ir::{
     ExternalName, GlobalValueData, InstBuilder, Type, UserExternalName, Value, types,
 };
-use instance::body::{SymbolId, SymbolKind};
+use instance::body::SymbolKind;
 use instance::constant::{ConstId, ConstScalar, ConstValue, RelocTarget};
 use instance::layout::{Layout, LayoutId, Repr, Scalar};
 use instance::mir::{Operand, Rvalue, UnaryOp};
 use receipt::capability::capability_for_generate_construct;
+use target_lexicon::{Architecture, BinaryFormat};
 
 use super::locals::is_wide_pointer;
 use super::{ALLOCATION_NAMESPACE, Lowered, Lowerer, memory, place, unsupported};
@@ -121,12 +122,43 @@ impl<'a> Lowerer<'a> {
     ) -> Lowered<Value> {
         let symbol = self.body.symbol_ref(id).ok_or_else(unsupported)?;
         if symbol.kind == SymbolKind::ThreadLocal {
-            return Err(capability_for_generate_construct("thread-local"));
+            return self.thread_local_value(id, addend);
         }
         if symbol.weak {
             return Err(unsupported());
         }
         Ok(self.pointer_global_value(UserExternalName::new(0, id.0), addend))
+    }
+
+    fn x86_elf_tls_target(&self) -> bool {
+        self.target_triple.architecture == Architecture::X86_64
+            && self.target_triple.binary_format == BinaryFormat::Elf
+    }
+
+    fn thread_local_value(&mut self, id: instance::body::SymbolId, addend: i64) -> Lowered<Value> {
+        let symbol = self.body.symbol_ref(id).ok_or_else(unsupported)?;
+        if symbol.kind != SymbolKind::ThreadLocal || !self.x86_elf_tls_target() {
+            return Err(capability_for_generate_construct("thread-local"));
+        }
+        if symbol.weak {
+            return Err(unsupported());
+        }
+        let name = self
+            .builder
+            .func
+            .declare_imported_user_function(UserExternalName::new(0, id.0));
+        let global = self.builder.create_global_value(GlobalValueData::Symbol {
+            name: ExternalName::user(name),
+            offset: Imm64::new(0),
+            colocated: false,
+            tls: true,
+        });
+        let base = self.builder.ins().tls_value(types::I64, global);
+        if addend == 0 {
+            return Ok(base);
+        }
+        let offset = self.builder.ins().iconst(types::I64, addend);
+        Ok(self.builder.ins().iadd(base, offset))
     }
 
     fn allocation_pointer_constant(
@@ -212,7 +244,7 @@ impl<'a> Lowerer<'a> {
             Rvalue::Use(operand) => self.operand(operand),
             Rvalue::Binary { op, left, right } => self.binary(*op, left, right),
             Rvalue::Unary { op, operand } => self.unary_or_metadata(*op, operand),
-            Rvalue::ThreadLocalAddress(id) => self.thread_local_address(*id),
+            Rvalue::ThreadLocalAddress(id) => self.thread_local_value(*id, 0),
             Rvalue::AddressOf(_)
             | Rvalue::Cast { .. }
             | Rvalue::Aggregate { .. }
@@ -220,27 +252,6 @@ impl<'a> Lowerer<'a> {
             | Rvalue::Discriminant(_)
             | Rvalue::WidePointer { .. } => Err(unsupported()),
         }
-    }
-
-    fn thread_local_address(&mut self, id: SymbolId) -> Lowered<Value> {
-        let symbol = self.body.symbol_ref(id).ok_or_else(unsupported)?;
-        if self.body.target.triple != "x86_64-unknown-linux-gnu"
-            || symbol.kind != SymbolKind::ThreadLocal
-            || symbol.weak
-        {
-            return Err(capability_for_generate_construct("thread-local"));
-        }
-        let name = self
-            .builder
-            .func
-            .declare_imported_user_function(UserExternalName::new(0, id.0));
-        let global = self.builder.create_global_value(GlobalValueData::Symbol {
-            name: ExternalName::user(name),
-            offset: Imm64::new(0),
-            colocated: false,
-            tls: true,
-        });
-        Ok(self.builder.ins().tls_value(types::I64, global))
     }
 
     fn unary_or_metadata(&mut self, op: UnaryOp, operand: &Operand) -> Lowered<Value> {

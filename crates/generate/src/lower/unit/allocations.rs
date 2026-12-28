@@ -1,5 +1,6 @@
-use instance::body::Body;
+use instance::body::{Body, SymbolKind as BodySymbolKind};
 use instance::constant::{AllocId, Allocation, RelocTarget as ConstantRelocTarget, Relocation};
+use receipt::capability::capability_for_generate_construct;
 
 use super::{Lowered, immutable_data_name, imported_symbol_index, unsupported};
 use crate::record::{
@@ -132,6 +133,9 @@ fn relocation_symbol_index(
     match relocation.target {
         ConstantRelocTarget::Symbol(id) => {
             let referenced = body.symbol_ref(id).ok_or_else(unsupported)?;
+            if referenced.kind == BodySymbolKind::ThreadLocal {
+                return Err(capability_for_generate_construct("thread-local"));
+            }
             imported_symbol_index(body, symbols, referenced).map(|index| (index, Vec::new()))
         }
         ConstantRelocTarget::Alloc(id) => {

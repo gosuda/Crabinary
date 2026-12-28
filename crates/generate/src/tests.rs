@@ -63,6 +63,7 @@ mod scratch;
 mod srem_overflow;
 mod static_relocations;
 mod target_cpu;
+mod tls;
 mod type_validity;
 mod unwind;
 mod variadic;

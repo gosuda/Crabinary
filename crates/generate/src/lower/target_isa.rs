@@ -4,7 +4,7 @@ use cranelift_codegen::isa::{self, TargetIsa};
 use cranelift_codegen::settings::{self, Configurable};
 use instance::body::Body;
 use instance::key::Options;
-use target_lexicon::{Architecture, Triple};
+use target_lexicon::{Architecture, BinaryFormat, Triple};
 
 use super::{Lowered, unsupported};
 
@@ -22,6 +22,7 @@ pub(super) fn build(body: &Body, triple: &Triple, options: Options) -> Lowered<A
         ("enable_probestack", uses_stack_probes(triple).to_string()),
         ("probestack_strategy", "inline".to_string()),
         ("enable_llvm_abi_extensions", "true".to_string()),
+        ("tls_model", tls_model(triple).to_string()),
     ];
     for (name, value) in values {
         flags.set(name, &value).map_err(|_| unsupported())?;
@@ -61,4 +62,12 @@ fn uses_stack_probes(triple: &Triple) -> bool {
         triple.architecture,
         Architecture::Aarch64(_) | Architecture::X86_64
     )
+}
+
+fn tls_model(triple: &Triple) -> &'static str {
+    if triple.architecture == Architecture::X86_64 && triple.binary_format == BinaryFormat::Elf {
+        "elf_gd"
+    } else {
+        "none"
+    }
 }

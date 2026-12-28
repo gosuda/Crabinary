@@ -137,6 +137,7 @@ fn add_sections(
 ) -> Result<Vec<SectionId>, RecordError> {
     let mut sections = Vec::with_capacity(records.len());
     for section in records {
+        validate_section_format(format, section.kind)?;
         let (segment, name) = object_section_name(format, section)?;
         let id = object.add_section(segment, name, object_section_kind(section.kind));
         if format.binary_format() == BinaryFormat::Elf {
@@ -230,14 +231,18 @@ fn object_section_name(
         SectionKind::ReadOnlyDataWithRel => (&b"__DATA"[..], &b"__const"[..]),
         SectionKind::Data => (&b"__DATA"[..], &b"__data"[..]),
         SectionKind::UninitializedData => (&b"__DATA"[..], &b"__bss"[..]),
-        SectionKind::Unwind
-        | SectionKind::Debug
-        | SectionKind::Linker
-        | SectionKind::ThreadData => {
+        SectionKind::Tls | SectionKind::Unwind | SectionKind::Debug | SectionKind::Linker => {
             return Err(RecordError::UnsupportedSection(section.kind));
         }
     };
     Ok((names.0.to_vec(), names.1.to_vec()))
+}
+
+fn validate_section_format(format: ObjectFormat, kind: SectionKind) -> Result<(), RecordError> {
+    if kind == SectionKind::Tls && format != ObjectFormat::ELF_X86_64 {
+        return Err(RecordError::UnsupportedSection(kind));
+    }
+    Ok(())
 }
 
 fn object_section_kind(kind: SectionKind) -> ObjectSectionKind {
@@ -250,8 +255,8 @@ fn object_section_kind(kind: SectionKind) -> ObjectSectionKind {
         }
         SectionKind::Data => ObjectSectionKind::Data,
         SectionKind::UninitializedData => ObjectSectionKind::UninitializedData,
+        SectionKind::Tls => ObjectSectionKind::Tls,
         SectionKind::Linker => ObjectSectionKind::Linker,
-        SectionKind::ThreadData => ObjectSectionKind::Tls,
     }
 }
 
@@ -263,7 +268,7 @@ fn object_section_flags(format: ObjectFormat, kind: SectionKind) -> SectionFlags
         SectionKind::ReadOnlyDataWithRel | SectionKind::Data | SectionKind::UninitializedData => {
             writable
         }
-        SectionKind::ThreadData => writable | elf::SHF_TLS,
+        SectionKind::Tls => writable | elf::SHF_TLS,
         SectionKind::Debug | SectionKind::Linker => elf::SectionFlags(0),
     };
     let sh_type = match kind {
@@ -280,8 +285,8 @@ fn object_symbol_kind(kind: SymbolKind) -> ObjectSymbolKind {
     match kind {
         SymbolKind::Function => ObjectSymbolKind::Text,
         SymbolKind::Data => ObjectSymbolKind::Data,
-        SymbolKind::Label => ObjectSymbolKind::Label,
         SymbolKind::Tls => ObjectSymbolKind::Tls,
+        SymbolKind::Label => ObjectSymbolKind::Label,
     }
 }
 
@@ -291,8 +296,8 @@ fn object_symbol_flags(kind: SymbolKind) -> SymbolFlags<SectionId, object::write
     let ty = match kind {
         SymbolKind::Function => elf::STT_FUNC,
         SymbolKind::Data => elf::STT_OBJECT,
-        SymbolKind::Label => elf::STT_NOTYPE,
         SymbolKind::Tls => elf::STT_TLS,
+        SymbolKind::Label => elf::STT_NOTYPE,
     };
     SymbolFlags::Elf {
         st_info: elf::SymbolInfo::new(elf::STB_GLOBAL, ty),
