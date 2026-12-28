@@ -45,6 +45,7 @@ use instance::record::InstanceBody;
 use receipt::capability::{Capability, capability_for_generate_construct};
 
 use self::debug::DebugLocs;
+pub use self::function::Generator;
 pub(crate) use self::function::generate_body;
 #[cfg(test)]
 pub(crate) use self::function::{Attempt, Reuse};
@@ -185,8 +186,12 @@ impl Lowerer<'_> {
         align_runtime_address(self, raw, align)
     }
 
-    fn declare_locals(&mut self, signature: &CallSignature) -> Lowered<()> {
-        let on_stack = locals::stack_locals(self.body, self.code)?;
+    fn declare_locals(
+        &mut self,
+        signature: &CallSignature,
+        on_stack: &mut Vec<bool>,
+    ) -> Lowered<()> {
+        locals::stack_locals(self.body, self.code, on_stack)?;
         for (index, id) in self.code.locals.iter().copied().enumerate() {
             let force = on_stack.get(index).copied().unwrap_or(false);
             let indirect = params::indirect_memory_local(signature, index);
@@ -214,12 +219,8 @@ impl Lowerer<'_> {
             let addr = self.stack_slot_addr(slot);
             self.store_mem(zero, addr, 0);
         }
-        self.blocks = self
-            .code
-            .blocks
-            .iter()
-            .map(|_| self.builder.create_block())
-            .collect();
+        self.blocks
+            .extend(self.code.blocks.iter().map(|_| self.builder.create_block()));
         let first = *self.blocks.first().ok_or_else(unsupported)?;
         self.builder.ins().jump(first, &[]);
         Ok(())

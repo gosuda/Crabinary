@@ -1,0 +1,45 @@
+name: Release codegen
+on:
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Existing commit to compare
+        required: true
+  pull_request:
+    paths:
+      - "scripts/measure_codegen"
+      - "scripts/codegen/**"
+      - ".github/workflows/codegen.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-codegen-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compare:
+    runs-on: depot-ubuntu-24.04
+    timeout-minutes: 25
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_NET_OFFLINE: "true"
+      CRABINARY_HOST_CLASS: depot-ubuntu-24.04
+      BASELINE: ${{ github.event.pull_request.base.sha || inputs.baseline }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Install pinned Rust
+        run: |
+          unset RUSTUP_TOOLCHAIN
+          rustup toolchain install --no-update --no-self-update
+          cargo fetch --locked --offline --target "$(rustc --print host-tuple)"
+      - name: Compare release compilers offline
+        run: |
+          if ! unshare --user --map-current-user --net true; then
+            export CRABINARY_OFFLINE_WRAPPER=bwrap
+          fi
+          scripts/offline ./scripts/measure_codegen "$BASELINE"

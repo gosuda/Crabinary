@@ -1,5 +1,7 @@
 //! One function owns its compiler storage until the code record owns its bytes.
 
+mod reuse;
+
 use cranelift_codegen::Context;
 use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::{Function, UserFuncName};
@@ -9,6 +11,8 @@ use instance::abi::AbiRecords;
 use instance::body::{Body, BodyKind, Code};
 use instance::key::Options;
 
+use self::reuse::Buffers;
+pub use self::reuse::Generator;
 use super::debug::DebugLocs;
 use super::target_format::CompilationTarget;
 use super::{Lowered, Lowerer, target_format, target_isa, unit, unsupported, unwind_call};
@@ -46,6 +50,18 @@ fn generate_in(
         BodyKind::Function(code) | BodyKind::Shim(code) => code,
     };
     let isa = target_isa::build(body, &target.triple, options)?;
+    compile_for(body, code, abis, options, &target, &*isa, compile)
+}
+
+fn compile_for(
+    body: &Body,
+    code: &Code,
+    abis: AbiRecords,
+    options: Options,
+    target: &CompilationTarget,
+    isa: &dyn TargetIsa,
+    compile: impl FnOnce(&Job<'_>, AbiRecords) -> Lowered<CodeRecord>,
+) -> Lowered<CodeRecord> {
     let record = abis.get(code.abi).ok_or_else(unsupported)?;
     let emit_unwind =
         unwind_call::check_function_unwind(record, code, &abis, target.supports_unwind())?;
@@ -54,8 +70,8 @@ fn generate_in(
     let job = Job {
         body,
         code,
-        isa: &*isa,
-        target: &target,
+        isa,
+        target,
         signature,
         debug_lines: options.debug_lines,
         emit_unwind,
@@ -80,13 +96,23 @@ impl Job<'_> {
         func: &mut Function,
         frontend: &mut FunctionBuilderContext,
     ) -> Lowered<Option<DebugLocs>> {
+        self.lower_into(abis, func, frontend, &mut Buffers::default())
+    }
+
+    fn lower_into(
+        &self,
+        abis: AbiRecords,
+        func: &mut Function,
+        frontend: &mut FunctionBuilderContext,
+        buffers: &mut Buffers,
+    ) -> Lowered<Option<DebugLocs>> {
         let mut lowerer = Lowerer {
             builder: FunctionBuilder::new(func, frontend),
             body: self.body,
             abis,
             code: self.code,
-            locals: Vec::new(),
-            blocks: Vec::new(),
+            locals: std::mem::take(&mut buffers.locals),
+            blocks: std::mem::take(&mut buffers.blocks),
             ret: self.signature.ret,
             default_call_conv: self.isa.default_call_conv(),
             target_triple: self.target.triple.clone(),
@@ -96,11 +122,16 @@ impl Job<'_> {
             debug_locs: self.debug_lines.then(DebugLocs::new),
         };
         lowerer.init_entry_source_loc()?;
-        lowerer.declare_locals(&self.signature)?;
+        lowerer.declare_locals(&self.signature, &mut buffers.on_stack)?;
         lowerer.entry(&self.signature)?;
         lowerer.blocks()?;
         lowerer.builder.seal_all_blocks();
         lowerer.builder.finalize(self.isa.frontend_config());
+        lowerer.locals.clear();
+        lowerer.blocks.clear();
+        buffers.locals = lowerer.locals;
+        buffers.blocks = lowerer.blocks;
+        buffers.on_stack.clear();
         Ok(lowerer.debug_locs)
     }
 

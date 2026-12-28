@@ -15,7 +15,7 @@ use super::debug_lines::multiline_raw;
 use super::{AARCH64_LINUX, X86_64_LINUX, object_bytes, options, raw, static_raw};
 use crate::lower::Reuse::{Both, Fresh, Frontend};
 use crate::lower::{Attempt, Reuse};
-use crate::{CodeRecord, SectionKind, generate};
+use crate::{CodeRecord, Generator, SectionKind, generate};
 
 type Input = (InstanceBody, AbiRecords);
 
@@ -230,4 +230,96 @@ fn scratch_discards_partial_and_finalized_state_on_refusal() {
 #[test]
 fn scratch_matches_fresh_objects_in_paired_batches() {
     check_paired_batches();
+}
+
+fn compare_cached(cache: &mut Generator, input: RawInstance, opts: Options) -> CodeRecord {
+    let (body, abis) = verified(input);
+    let record = cache.generate(&body, abis.clone(), opts).expect("warm");
+    let fresh = generate(body, abis, opts).expect("fresh");
+    assert_eq!(record, fresh);
+    assert_eq!(object_bytes(&record), object_bytes(&fresh));
+    record
+}
+
+fn check_bounded_reuse() {
+    let mut cache = Generator::default();
+    let small = raw(X86_64_LINUX, true);
+    let first = compare_cached(&mut cache, small.clone(), options());
+    let warm = cache.retained();
+    assert!(warm.0 && warm.1 > 0 && warm.1 <= 64);
+    compare_cached(&mut cache, chain(64), options());
+    assert_eq!(cache.retained(), warm);
+    let mut wide = small.clone();
+    let BodyKind::Function(code) = &mut wide.body.kind else {
+        panic!("expected a function");
+    };
+    code.locals.resize(4097, super::U32);
+    compare_cached(&mut cache, wide, options());
+    assert_eq!(cache.retained(), warm);
+    compare_cached(&mut cache, static_raw(AARCH64_LINUX), options());
+    assert_eq!(cache.retained(), warm);
+    assert_eq!(compare_cached(&mut cache, small, options()), first);
+}
+
+fn check_target_and_error_isolation() {
+    let mut cache = Generator::default();
+    let debug = Options {
+        debug_lines: true,
+        opt_level: OptLevel::Speed,
+        ..options()
+    };
+    let good = raw(X86_64_LINUX, true);
+    let mut cpu = good.clone();
+    cpu.body.target.cpu = "not-an-x86-cpu".to_owned();
+    let mut weak = good.clone();
+    weak.body.symbols[0].weak = true;
+    let mut path = multiline_raw(X86_64_LINUX, "path", 10);
+    path.body.files[0] = "bad\0file.rs".to_owned();
+    for invalid in [cpu, weak, path] {
+        let expected = compare_cached(&mut cache, good.clone(), debug);
+        let (body, abis) = verified(invalid);
+        let error = generate(body.clone(), abis.clone(), debug).expect_err("refusal");
+        assert_eq!(cache.generate(&body, abis, debug), Err(error));
+        assert_eq!(cache.retained(), (false, 0));
+        assert_eq!(compare_cached(&mut cache, good.clone(), debug), expected);
+    }
+    compare_cached(&mut cache, raw(X86_64_LINUX, false), options());
+    compare_cached(&mut cache, raw(AARCH64_LINUX, false), debug);
+    compare_cached(&mut cache, raw("x86_64-pc-windows-msvc", true), options());
+    let mut unwind = good;
+    unwind.abis.0[0].can_unwind = true;
+    let frame = compare_cached(&mut cache, unwind, debug);
+    assert!(has_section(&frame, SectionKind::Unwind));
+}
+
+#[test]
+fn bounded_reuse_preserves_small_buffers_across_outliers() {
+    check_bounded_reuse();
+}
+
+#[test]
+fn bounded_reuse_respects_target_changes_and_discards_errors() {
+    check_target_and_error_isolation();
+}
+
+fn check_expanded_ir() {
+    let mut cache = Generator::default();
+    let small = raw(X86_64_LINUX, true);
+    let expected = compare_cached(&mut cache, small.clone(), options());
+    let mut input = multiline_raw(X86_64_LINUX, "wide_ir", 1);
+    let BodyKind::Function(code) = &mut input.body.kind else {
+        panic!("expected a function");
+    };
+    let statements = &mut code.blocks[0].statements;
+    let repeat = statements[0].clone();
+    statements.resize(4096, repeat);
+    compare_cached(&mut cache, input, options());
+    assert_eq!(cache.retained(), (true, 0));
+    assert_eq!(compare_cached(&mut cache, small, options()), expected);
+    assert!(cache.retained().1 > 0);
+}
+
+#[test]
+fn bounded_reuse_evicts_an_expanded_single_block() {
+    check_expanded_ir();
 }

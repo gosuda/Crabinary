@@ -19,6 +19,7 @@ mod write;
 use instance::abi::AbiRecords;
 use instance::key::Options;
 use instance::record::InstanceBody;
+pub use lower::Generator;
 use receipt::capability::Capability;
 pub use record::{
     CodeRecord, RelocKind, RelocationRecord, SectionKind, SectionRecord, SymbolKind, SymbolLinkage,
