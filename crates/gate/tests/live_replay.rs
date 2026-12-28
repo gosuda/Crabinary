@@ -71,7 +71,11 @@ fn current_pin() -> io::Result<Pin> {
 
 fn write_vendored_extdep(tree: &TempTree) -> io::Result<PathBuf> {
     let toml = "[package]\nname = \"extdep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
-    let lib = "pub fn base() -> i32 { 7 }\npub fn host_only_box() -> Box<i32> { Box::new(99) }\n";
+    let lib = concat!(
+        "#[inline(never)]\npub fn base() -> i32 { 5 }\n",
+        "#[inline(never)]\npub fn bonus() -> i32 { 2 }\n",
+        "pub fn host_only_box() -> Box<i32> { Box::new(99) }\n",
+    );
     let toml_hex = tree
         .write("crates/gate/corpus/vendor/extdep/Cargo.toml", toml)?
         .to_hex();
@@ -91,12 +95,20 @@ fn write_vendored_extdep(tree: &TempTree) -> io::Result<PathBuf> {
 
 fn write_demo_helper_and_manifest(tree: &TempTree) -> io::Result<()> {
     tree.write(
+        "stage/demo-0.1.0/leaf/Cargo.toml",
+        "[package]\nname = \"leaf\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\ntest = false\n[dependencies]\nextdep = \"0.1.0\"\n",
+    )?;
+    tree.write(
+        "stage/demo-0.1.0/leaf/src/lib.rs",
+        "#[inline(never)]\npub fn seed() -> i32 { extdep::base().wrapping_add(10) }\n",
+    )?;
+    tree.write(
         "stage/demo-0.1.0/helper/Cargo.toml",
-        "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\ntest = false\n",
+        "[package]\nname = \"helper\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[lib]\ntest = false\n[dependencies]\nleaf = { path = \"../leaf\" }\n",
     )?;
     tree.write(
         "stage/demo-0.1.0/helper/src/lib.rs",
-        "#[inline(never)]\npub fn compute(value: i32) -> i32 { value.wrapping_add(35) }\n",
+        "#[inline(never)]\npub fn compute(extra: i32) -> i32 { leaf::seed().wrapping_add(25).wrapping_add(extra) }\n",
     )?;
     tree.write(
         "stage/demo-0.1.0/Cargo.toml",
@@ -118,7 +130,7 @@ fn write_demo_targets(tree: &TempTree) -> io::Result<()> {
     )?;
     tree.write(
         "stage/demo-0.1.0/src/lib.rs",
-        "#[cfg(from_build_script)]\npub fn answer() -> i32 { helper::compute(extdep::base()) }\n",
+        "#[cfg(from_build_script)]\npub fn answer() -> i32 { helper::compute(extdep::bonus()) }\n",
     )?;
     tree.write(
         "stage/demo-0.1.0/src/main.rs",

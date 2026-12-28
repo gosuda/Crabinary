@@ -61,11 +61,11 @@ fn redirect_args_rewrites_outputs_predecessors_and_incremental_while_preserving_
 
 fn check_redirect_args() {
     let mut map = ReplayMap::default();
-    map.dirs
-        .insert(PathBuf::from("/ref/deps"), PathBuf::from("/priv/unit_0"));
+    map.add_dir(PathBuf::from("/ref/deps"), PathBuf::from("/priv/unit_0"));
+    map.add_dir(PathBuf::from("/ref/deps"), PathBuf::from("/priv/unit_1"));
     map.files.insert(
         PathBuf::from("/ref/deps/libhelper.rlib"),
-        PathBuf::from("/priv/unit_0/libhelper.rlib"),
+        PathBuf::from("/priv/unit_1/libhelper.rlib"),
     );
     let raw = encode_args(&[
         "--crate-name",
@@ -77,14 +77,20 @@ fn check_redirect_args() {
         "--emit=dep-info,link=/ref/out/demo",
         "--extern",
         "helper=/ref/deps/libhelper.rlib",
+        "--extern",
+        "extdep=/ref/deps/libextdep.rlib",
         "--extern=ext=/vendor/deps/libext.rlib",
         "-L",
         "dependency=/ref/deps",
         "-Lnative=/vendor/native",
     ]);
-    let priv_dir = Path::new("/priv/unit_1");
+    let priv_dir = Path::new("/priv/unit_2");
     let (rewritten, needs_codegen) = redirect_args(&raw, priv_dir, &map).unwrap();
     assert!(needs_codegen);
+    assert_redirected_args(rewritten, priv_dir);
+}
+
+fn assert_redirected_args(rewritten: Vec<OsString>, priv_dir: &Path) {
     let inc = format!("incremental={}", priv_dir.join("incremental").display());
     let emit = format!("--emit=dep-info,link={}", priv_dir.join("demo").display());
     let strings: Vec<String> = rewritten
@@ -97,15 +103,21 @@ fn check_redirect_args() {
             "--crate-name",
             "demo",
             "--out-dir",
-            "/priv/unit_1",
+            "/priv/unit_2",
             "-C",
             &inc,
             &emit,
             "--extern",
-            "helper=/priv/unit_0/libhelper.rlib",
+            "helper=/priv/unit_1/libhelper.rlib",
+            "--extern",
+            "extdep=/ref/deps/libextdep.rlib",
             "--extern=ext=/vendor/deps/libext.rlib",
             "-L",
             "dependency=/priv/unit_0",
+            "-L",
+            "dependency=/priv/unit_1",
+            "-L",
+            "dependency=/ref/deps",
             "-Lnative=/vendor/native",
         ]
     );

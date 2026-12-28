@@ -121,23 +121,50 @@ pub(super) fn record_unit_outputs(
     if let Some(raw_dir) = &invocation.out_dir
         && let Ok(old_dir) = decode_recorded_path(raw_dir)
     {
-        map.dirs.insert(old_dir, priv_dir.to_path_buf());
+        map.add_dir(old_dir, priv_dir.to_path_buf());
     }
-    let mut pairs: Vec<(PathBuf, PathBuf)> = Vec::new();
-    for raw_out in &invocation.outputs {
-        if let Ok(old_out) = decode_recorded_path(raw_out)
-            && let Some(name) = old_out.file_name()
-        {
-            let new_out = priv_dir.join(name);
-            map.files.insert(old_out.clone(), new_out.clone());
-            pairs.push((old_out, new_out));
-        }
-    }
+    let pairs = record_direct_outputs(map, &invocation.outputs, priv_dir);
     for uplifted in artifact.filenames.iter().chain(artifact.executable.iter()) {
-        let old_path = Path::new(uplifted);
-        let mapped = match_uplifted(old_path, &pairs, priv_dir);
-        map.files.insert(old_path.to_path_buf(), mapped);
+        record_uplifted_output(map, Path::new(uplifted), &pairs, priv_dir);
     }
+}
+
+fn record_direct_outputs(
+    map: &mut ReplayMap,
+    outputs: &[Vec<u8>],
+    priv_dir: &Path,
+) -> Vec<(PathBuf, PathBuf)> {
+    let mut pairs = Vec::new();
+    for raw_out in outputs {
+        let Ok(old_out) = decode_recorded_path(raw_out) else {
+            continue;
+        };
+        let Some(name) = old_out.file_name() else {
+            continue;
+        };
+        if let Some(parent) = old_out.parent() {
+            map.add_dir(parent.to_path_buf(), priv_dir.to_path_buf());
+        }
+        let new_out = priv_dir.join(name);
+        map.files.insert(old_out.clone(), new_out.clone());
+        pairs.push((old_out, new_out));
+    }
+    pairs
+}
+
+fn record_uplifted_output(
+    map: &mut ReplayMap,
+    old_path: &Path,
+    pairs: &[(PathBuf, PathBuf)],
+    priv_dir: &Path,
+) {
+    let mapped = match_uplifted(old_path, pairs, priv_dir);
+    if old_path.file_name() == mapped.file_name()
+        && let (Some(parent), Some(mapped_dir)) = (old_path.parent(), mapped.parent())
+    {
+        map.add_dir(parent.to_path_buf(), mapped_dir.to_path_buf());
+    }
+    map.files.insert(old_path.to_path_buf(), mapped);
 }
 
 fn match_uplifted(old_path: &Path, pairs: &[(PathBuf, PathBuf)], priv_dir: &Path) -> PathBuf {

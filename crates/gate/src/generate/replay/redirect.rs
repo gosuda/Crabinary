@@ -12,28 +12,34 @@ use crate::failure::Failure;
 /// preserving non-replayed external inputs (D51).
 #[derive(Default)]
 pub(super) struct ReplayMap {
-    pub(super) dirs: BTreeMap<PathBuf, PathBuf>,
+    pub(super) dirs: BTreeMap<PathBuf, Vec<PathBuf>>,
     pub(super) files: BTreeMap<PathBuf, PathBuf>,
 }
 
 impl ReplayMap {
-    pub(super) fn remap_file(&self, original: &Path) -> PathBuf {
-        if let Some(mapped) = self.files.get(original) {
-            return mapped.clone();
+    pub(super) fn add_dir(&mut self, original: PathBuf, replayed: PathBuf) {
+        let entry = self.dirs.entry(original).or_default();
+        if !entry.contains(&replayed) {
+            entry.push(replayed);
         }
-        if let (Some(parent), Some(name)) = (original.parent(), original.file_name())
-            && let Some(dir) = self.dirs.get(parent)
-        {
-            return dir.join(name);
-        }
-        original.to_path_buf()
     }
 
-    pub(super) fn remap_dir(&self, original: &Path) -> PathBuf {
-        self.dirs
+    pub(super) fn remap_file(&self, original: &Path) -> PathBuf {
+        self.files
             .get(original)
             .cloned()
             .unwrap_or_else(|| original.to_path_buf())
+    }
+
+    pub(super) fn remap_dirs(&self, original: &Path) -> Vec<PathBuf> {
+        let Some(replayed) = self.dirs.get(original) else {
+            return vec![original.to_path_buf()];
+        };
+        let mut all = replayed.clone();
+        if !all.iter().any(|dir| dir == original) {
+            all.push(original.to_path_buf());
+        }
+        all
     }
 }
 
@@ -233,30 +239,30 @@ fn rewrite_search_arg(
     if text == "-L"
         && let Some(spec) = next.and_then(|v| v.to_str())
     {
-        out.push(OsString::from("-L"));
-        out.push(OsString::from(remap_search_spec(spec, map)));
+        for mapped in remap_search_specs(spec, map) {
+            out.push(OsString::from("-L"));
+            out.push(OsString::from(mapped));
+        }
         return Some(2);
     }
     if let Some(spec) = text.strip_prefix("-L")
         && !spec.is_empty()
     {
-        out.push(OsString::from(format!(
-            "-L{}",
-            remap_search_spec(spec, map)
-        )));
+        for mapped in remap_search_specs(spec, map) {
+            out.push(OsString::from(format!("-L{mapped}")));
+        }
         return Some(1);
     }
     None
 }
 
-fn remap_search_spec(spec: &str, map: &ReplayMap) -> String {
+fn remap_search_specs(spec: &str, map: &ReplayMap) -> Vec<String> {
     let dir = search_dir(spec);
-    let mapped = map.remap_dir(Path::new(dir));
-    if dir.len() == spec.len() {
-        return mapped.display().to_string();
-    }
     let prefix = &spec[..spec.len() - dir.len()];
-    format!("{prefix}{}", mapped.display())
+    map.remap_dirs(Path::new(dir))
+        .into_iter()
+        .map(|mapped| format!("{prefix}{}", mapped.display()))
+        .collect()
 }
 
 pub(super) fn redirect_env(
