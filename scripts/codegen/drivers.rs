@@ -91,3 +91,24 @@ fn main() {
     }
     println!("{sum}");
 }
+
+#[cfg(libm_kernels)]
+fn main() {
+    let mut sum = 0.0_f64;
+    for i in 0..2_000_000 {
+        let x = black_box(f64::from(i % 750 + 1) * 0.001);
+        sum += libm_kernels::sin(x) + libm_kernels::cos(x);
+        sum += f64::from(libm_kernels::sinf(x) + libm_kernels::cosf(x) + libm_kernels::tanf(x));
+    }
+    println!("{}", sum.to_bits());
+}
+
+#[cfg(fnv_calls)]
+fn main() {
+    let mut sum = 0_u64;
+    for i in 0..1_000_000_u64 {
+        let key = fnv_calls::hash(black_box(&i.to_le_bytes()));
+        sum = sum.wrapping_add(fnv_calls::append(key, black_box(b"incremental-build")));
+    }
+    println!("{sum}");
+}
