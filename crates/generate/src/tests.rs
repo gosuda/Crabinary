@@ -52,6 +52,7 @@ mod pair_abi;
 mod pointer_constants;
 mod pointer_offsets;
 mod probestack;
+mod scratch;
 mod srem_overflow;
 mod static_relocations;
 mod target_cpu;
