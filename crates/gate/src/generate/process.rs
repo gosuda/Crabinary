@@ -66,6 +66,20 @@ pub(super) fn outcome(status: std::process::ExitStatus, lane: Lane, stdout: Stri
     }
 }
 
+/// Prepare only the forced compiler child. The oracle and the tested binary
+/// must continue to inherit the caller's process environment.
+pub(super) fn configure_candidate(command: &mut Command) {
+    command
+        .env("CRABINARY_ROLE", "compiler")
+        .env("CRABINARY_FORCE_LANE", "ProductCode")
+        .env("CRABINARY_CANDIDATE_FD", "0");
+    if platform::process::glibc_optional_static_tls_reexec_required()
+        && std::env::var_os("GLIBC_TUNABLES").is_none()
+    {
+        platform::process::configure_glibc_optional_static_tls(command);
+    }
+}
+
 /// Starts `command` with `input` on its standard input, or without one,
 /// configuring its standard output and standard error as pipes.
 fn spawn_child(
@@ -127,6 +141,40 @@ pub(super) fn run(
 mod tests {
     #[cfg(target_os = "linux")]
     use super::*;
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn candidate_prepares_tls_only_for_an_unconfigured_launch() {
+        check_candidate_launch();
+    }
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    fn check_candidate_launch() {
+        use std::ffi::OsStr;
+
+        let mut child = Command::new("crab");
+        configure_candidate(&mut child);
+        let setting = |name: &str| {
+            child
+                .get_envs()
+                .find_map(|(key, value)| (key == name).then_some(value))
+        };
+        let mut expected = Command::new("crab");
+        if std::env::var_os("GLIBC_TUNABLES").is_none() {
+            platform::process::configure_glibc_optional_static_tls(&mut expected);
+        }
+        assert_eq!(
+            setting("GLIBC_TUNABLES"),
+            expected.get_envs().next().map(|(_, value)| value)
+        );
+        assert_eq!(setting("CRABINARY_TLS_REEXEC"), None);
+        assert_eq!(setting("CRABINARY_ROLE"), Some(Some(OsStr::new("compiler"))));
+        assert_eq!(
+            setting("CRABINARY_FORCE_LANE"),
+            Some(Some(OsStr::new("ProductCode")))
+        );
+        assert_eq!(setting("CRABINARY_CANDIDATE_FD"), Some(Some(OsStr::new("0"))));
+    }
 
     #[cfg(target_os = "linux")]
     fn shell_status(arguments: &[&str]) -> std::process::ExitStatus {

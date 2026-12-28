@@ -42,4 +42,4 @@ jobs:
           if ! unshare --user --map-current-user --net true; then
             export CRABINARY_OFFLINE_WRAPPER=bwrap
           fi
-          scripts/offline ./scripts/measure_codegen "$BASELINE"
+          scripts/offline ./scripts/measure_codegen "$BASELINE" --startup

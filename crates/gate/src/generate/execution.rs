@@ -163,10 +163,7 @@ fn compile(build: &Build, seed: u64, out: &Path) -> Result<Outcome, Failure> {
         command.env_remove(name);
     }
     if let Some(line) = &build.candidate {
-        command
-            .env("CRABINARY_ROLE", "compiler")
-            .env("CRABINARY_FORCE_LANE", "ProductCode")
-            .env("CRABINARY_CANDIDATE_FD", "0");
+        super::process::configure_candidate(&mut command);
         let (status, stderr) = run(&mut command, Some(line))?;
         return Ok(outcome(
             status,

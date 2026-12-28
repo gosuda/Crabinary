@@ -247,3 +247,7 @@ for required in unicode_ident unicode_width utf8parse libm_kernels fnv_calls; do
     test -f "$temp/$required.validated" || { echo "codegen-missing $required"; exit 1; }
 done
 ((failed == 0))
+
+if [[ ${2:-} == --startup ]]; then
+    source "$repo/scripts/codegen/startup.sh"
+fi
