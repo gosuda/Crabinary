@@ -106,6 +106,45 @@ fn check_run_double_dash_before_a_program_argument_still_separates_cargo_options
     );
 }
 
+#[test]
+fn no_store_and_both_short_message_format_forms_rewrite_through_adapter() {
+    check_no_store_and_both_short_message_format_forms();
+}
+
+fn check_no_store_and_both_short_message_format_forms() {
+    let (sep_args, sep_json, sep_user_json) = build_cargo_args(
+        "build",
+        &os_args(&["--no-store", "--message-format", "short", "--offline"]),
+        &[],
+    );
+    assert!(sep_json);
+    assert!(!sep_user_json);
+    assert_eq!(
+        sep_args,
+        os_args(&[
+            "build",
+            "--message-format=json-diagnostic-short,json-render-diagnostics",
+            "--offline",
+        ])
+    );
+
+    let (eq_args, eq_json, eq_user_json) = build_cargo_args(
+        "build",
+        &os_args(&["--message-format=short", "--no-store", "--offline"]),
+        &[],
+    );
+    assert!(eq_json);
+    assert!(!eq_user_json);
+    assert_eq!(
+        eq_args,
+        os_args(&[
+            "build",
+            "--message-format=json-diagnostic-short,json-render-diagnostics",
+            "--offline",
+        ])
+    );
+}
+
 #[cfg(unix)]
 fn check_symlinked_target_dir_resolves_link_before_parent() {
     let root = crate::cargo::tests::fixture_root();

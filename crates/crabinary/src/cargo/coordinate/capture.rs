@@ -17,7 +17,7 @@ use crate::cargo_1_101::ResolvedRunner;
 use crate::receipt_auth::{
     allocate_contained_private_dir, remove_empty_non_symlink_dir, select_trusted_temp_root,
 };
-use stage::resolve_or_stage_exec;
+use stage::ProfileStager;
 
 pub(super) struct CaptureControl {
     dir_path: PathBuf,
@@ -134,17 +134,10 @@ fn build_verified_executables_table(
 ) -> io::Result<Vec<u8>> {
     let pid = platform::process::current_process_id();
     let cwd = platform::process::working_directory()?;
+    let mut stager = ProfileStager::new(stage_handle, stage_path, files);
     let mut out = Vec::from(b"VEXEC2\0");
     for (slot, item) in files.iter().enumerate() {
-        let exec_path = resolve_or_stage_exec(
-            stage_handle,
-            stage_path,
-            pid,
-            slot,
-            item,
-            files,
-            staged_locks,
-        )?;
+        let exec_path = stager.resolve_or_stage_exec(pid, slot, item, staged_locks)?;
         let identity = item
             .file
             .metadata()
