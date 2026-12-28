@@ -107,6 +107,32 @@ fn check_concurrent_miss_writers_keep_both_entries() {
 }
 
 #[test]
+fn verified_duplicate_skips_staging_but_a_changed_digest_does_not() {
+    check_duplicate_publication();
+}
+
+fn check_duplicate_publication() {
+    let (store, root) = temp_store("duplicate");
+    let unit = UnitKey::new(Digest::of(b"unit"));
+    let key = RecordKey::new(RecordKind::Restart, unit.digest());
+    let first = miss(&unit, "generate.core", "a.rs");
+    store.record_miss(key, first.clone()).expect("first miss");
+    let other = miss(&unit, "generate.unwind", "b.rs");
+    let expected = store.record_miss(key, other).expect("second miss");
+    let temp = super::temp_path(&root.join("restart"), key);
+    std::fs::create_dir(&temp).expect("block staging");
+    let kept = store.record_miss(key, first.clone()).expect("repeat");
+    assert_eq!(kept, expected);
+    let (_, capability, mut sources) = first.into_parts();
+    sources[0].1 = Digest::of(b"edited");
+    let changed = CapabilityMiss::new(unit, capability, sources);
+    let error = store.record_miss(key, changed).expect_err("needs staging");
+    assert_eq!(error.path(), Some(&temp));
+    assert_eq!(store.read_restart(key).expect("intact"), Some(expected));
+    std::fs::remove_dir_all(root).expect("clean up");
+}
+
+#[test]
 fn failed_lock_preserves_restart_bytes() {
     check_failed_lock_preserves_restart_bytes();
 }

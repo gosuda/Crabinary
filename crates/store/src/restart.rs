@@ -108,13 +108,19 @@ pub fn sources_match(
 /// duplicates. Each source compares digest bytes before encoded path bytes;
 /// shorter prefixes sort first.
 pub fn sort_entries(entries: &mut Vec<CapabilityMiss>, path_codec: &dyn PathCodec) {
-    entries.sort_by(|left, right| {
-        left.unit_key
-            .cmp(&right.unit_key)
-            .then_with(|| left.capability.cmp(&right.capability))
-            .then_with(|| compare_sources(&left.sources, &right.sources, path_codec))
-    });
+    entries.sort_by(|left, right| compare_entries(left, right, path_codec));
     entries.dedup();
+}
+
+pub(crate) fn compare_entries(
+    left: &CapabilityMiss,
+    right: &CapabilityMiss,
+    path_codec: &dyn PathCodec,
+) -> std::cmp::Ordering {
+    left.unit_key
+        .cmp(&right.unit_key)
+        .then_with(|| left.capability.cmp(&right.capability))
+        .then_with(|| compare_sources(&left.sources, &right.sources, path_codec))
 }
 
 fn compare_sources(
