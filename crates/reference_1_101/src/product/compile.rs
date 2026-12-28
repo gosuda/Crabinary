@@ -71,8 +71,7 @@ pub(crate) fn prepare_unit(
     let mut verify = |items: Vec<RawInstance>| {
         let mut verified = Vec::with_capacity(if lower { items.len() } else { 0 });
         for raw in items {
-            let item =
-                verify_one_item(session.host, raw, options, &mut required, &mut buffer)?;
+            let item = verify_one_item(session.host, raw, options, &mut required, &mut buffer)?;
             verified.extend(lower.then_some(item));
         }
         Ok::<_, ProductAbort>(verified)
