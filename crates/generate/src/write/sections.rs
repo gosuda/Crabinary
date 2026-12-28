@@ -1,7 +1,7 @@
 use object::write::{Object, SectionFlags, SectionId, SectionKind as ObjectSectionKind};
 use object::{Architecture, BinaryFormat, elf, macho};
 
-use super::super::record::{ObjectFormat, SectionKind, SectionRecord};
+use super::super::record::{ObjectFormat, SectionKind, SectionRecord, macho_section};
 use super::{RecordError, debug};
 
 pub(super) fn add_sections(
@@ -24,34 +24,40 @@ pub(super) fn add_sections(
     Ok(sections)
 }
 
+fn is_macho_custom_code_or_data_kind(kind: SectionKind) -> bool {
+    matches!(
+        kind,
+        SectionKind::Text
+            | SectionKind::ReadOnlyData
+            | SectionKind::ReadOnlyDataWithRel
+            | SectionKind::Data
+    )
+}
+
+fn supports_macho_custom_kind(segment: &str, name: &str, kind: SectionKind) -> bool {
+    is_macho_custom_code_or_data_kind(kind) || macho_section::implied_flags(segment, name).is_none()
+}
+
 fn apply_macho_custom_section_flags(
     object: &mut Object<'static>,
     id: SectionId,
     format: ObjectFormat,
     section: &SectionRecord,
 ) {
-    if format.binary_format() != BinaryFormat::MachO {
+    if format.binary_format() != BinaryFormat::MachO
+        || !is_macho_custom_code_or_data_kind(section.kind)
+    {
         return;
     }
-    let Some(names) = crate::record::macho_section::parse_supported(&section.name) else {
+    let Some((segment, name)) = macho_section::parse(&section.name) else {
         return;
     };
-    if !matches!(
-        section.kind,
-        SectionKind::Text
-            | SectionKind::ReadOnlyData
-            | SectionKind::ReadOnlyDataWithRel
-            | SectionKind::Data
-    ) {
-        return;
-    }
-    let flags = match (names, section.kind) {
-        (("__TEXT", "__text"), SectionKind::Text) => {
-            macho::S_REGULAR | macho::S_ATTR_PURE_INSTRUCTIONS | macho::S_ATTR_SOME_INSTRUCTIONS
-        }
-        (("__TEXT", "__text"), _) => macho::S_REGULAR | macho::S_ATTR_PURE_INSTRUCTIONS,
-        (_, SectionKind::Text) => macho::S_REGULAR | macho::S_ATTR_SOME_INSTRUCTIONS,
-        _ => macho::S_REGULAR.into(),
+    let base =
+        macho_section::implied_flags(segment, name).unwrap_or_else(|| macho::S_REGULAR.into());
+    let flags = if section.kind == SectionKind::Text {
+        base | macho::S_ATTR_SOME_INSTRUCTIONS
+    } else {
+        base
     };
     *object.section_flags_mut(id) = SectionFlags::MachO {
         flags,
@@ -105,11 +111,7 @@ fn object_section_name(
         return debug::macho_debug_section_name(&section.name);
     }
     if section.name.contains(',') {
-        let Some((segment, name)) = crate::record::macho_section::parse_supported(&section.name)
-        else {
-            return Err(RecordError::UnsupportedSection(section.kind));
-        };
-        return Ok((segment.as_bytes().to_vec(), name.as_bytes().to_vec()));
+        return custom_macho_section_name(section);
     }
     if let Some(names) = macho_data_section_name(section) {
         return Ok((names.0.to_vec(), names.1.to_vec()));
@@ -121,6 +123,16 @@ fn object_section_name(
         _ => return Err(RecordError::UnsupportedSection(section.kind)),
     };
     Ok((names.0.to_vec(), names.1.to_vec()))
+}
+
+fn custom_macho_section_name(section: &SectionRecord) -> Result<(Vec<u8>, Vec<u8>), RecordError> {
+    let Some((segment, name)) = macho_section::parse(&section.name) else {
+        return Err(RecordError::UnsupportedSection(section.kind));
+    };
+    if !supports_macho_custom_kind(segment, name, section.kind) {
+        return Err(RecordError::UnsupportedSection(section.kind));
+    }
+    Ok((segment.as_bytes().to_vec(), name.as_bytes().to_vec()))
 }
 
 fn macho_data_section_name(section: &SectionRecord) -> Option<(&'static [u8], &'static [u8])> {
