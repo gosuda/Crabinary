@@ -31,7 +31,9 @@ pub(super) const TEXT_ALIGN: u64 = 16;
 ///
 /// ELF x86-64/`AArch64`, Mach-O x86-64/`AArch64` and x86-64 COFF
 /// thread-local statics use TLS data or zero-fill sections; other thread-local
-/// target formats are outside this lowering slice.
+/// target formats are outside this lowering slice. Internal mutable statics
+/// with non-empty all-zero relocation-free allocations use uninitialized data sections
+/// when no explicit section overrides placement.
 pub(super) fn static_record(
     body: &Body,
     data: StaticData,
@@ -39,8 +41,13 @@ pub(super) fn static_record(
 ) -> Lowered<CodeRecord> {
     check_tls_static_target(body, data, format)?;
     let memory = body.allocation(data.alloc).ok_or_else(unsupported)?;
-    let (kind, default_name) =
-        section_shape::static_section_shape(data.thread_local, memory, format);
+    let (kind, default_name) = section_shape::static_section_shape(
+        data.thread_local,
+        memory,
+        body.linkage,
+        body.section.is_some(),
+        format,
+    );
     let section = SectionRecord {
         name: section_name(body, default_name, format)?,
         kind,
