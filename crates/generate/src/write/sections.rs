@@ -14,15 +14,7 @@ pub(super) fn add_sections(
         validate_section_format(format, section.kind)?;
         let (segment, name) = object_section_name(format, section)?;
         let id = object.add_section(segment, name, write_section_kind(format, section.kind));
-        if format.binary_format() == BinaryFormat::MachO
-            && section.kind == SectionKind::Text
-            && crate::record::macho_section::parse(&section.name).is_some()
-        {
-            *object.section_flags_mut(id) = SectionFlags::MachO {
-                flags: macho::S_REGULAR | macho::S_ATTR_SOME_INSTRUCTIONS,
-                reserved2: 0,
-            };
-        }
+        apply_macho_custom_section_flags(object, id, format, section);
         if format.binary_format() == BinaryFormat::Elf {
             *object.section_flags_mut(id) = object_section_flags(format, section.kind);
         }
@@ -30,6 +22,32 @@ pub(super) fn add_sections(
         sections.push(id);
     }
     Ok(sections)
+}
+
+fn apply_macho_custom_section_flags(
+    object: &mut Object<'static>,
+    id: SectionId,
+    format: ObjectFormat,
+    section: &SectionRecord,
+) {
+    if format.binary_format() != BinaryFormat::MachO {
+        return;
+    }
+    let Some(names) = crate::record::macho_section::parse(&section.name) else {
+        return;
+    };
+    let flags = match (names, section.kind) {
+        (("__TEXT", "__text"), SectionKind::Text) => {
+            macho::S_REGULAR | macho::S_ATTR_PURE_INSTRUCTIONS | macho::S_ATTR_SOME_INSTRUCTIONS
+        }
+        (("__TEXT", "__text"), _) => macho::S_REGULAR | macho::S_ATTR_PURE_INSTRUCTIONS,
+        (_, SectionKind::Text) => macho::S_REGULAR | macho::S_ATTR_SOME_INSTRUCTIONS,
+        _ => macho::S_REGULAR.into(),
+    };
+    *object.section_flags_mut(id) = SectionFlags::MachO {
+        flags,
+        reserved2: 0,
+    };
 }
 
 fn write_section_kind(format: ObjectFormat, kind: SectionKind) -> ObjectSectionKind {

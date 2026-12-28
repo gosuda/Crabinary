@@ -43,6 +43,16 @@ fn static_record(
     generate(body, abis, options())
 }
 
+fn zero_static_record(triple: &str, section: &str) -> CodeRecord {
+    let mut raw = static_raw(triple);
+    raw.body.section = Some(section.to_owned());
+    raw.body.allocations[0].bytes = vec![0; 4];
+    raw.body.allocations[0].mutable = true;
+    let pin = raw.pin;
+    let (body, abis) = verify(raw, &pin).expect("the custom zero static verifies");
+    generate(body, abis, options()).expect("custom Mach-O zero static generation succeeds")
+}
+
 fn check_custom_section(
     record: &CodeRecord,
     architecture: object::Architecture,
@@ -50,6 +60,7 @@ fn check_custom_section(
     section_name: &str,
     symbol_name: &str,
     kind: object::SymbolKind,
+    flags: macho::SectionFlags,
 ) {
     let bytes = object_bytes(record);
     let object = object::File::parse(bytes.as_slice()).expect("the custom-section object parses");
@@ -61,11 +72,6 @@ fn check_custom_section(
             section.segment_name() == Ok(Some(segment)) && section.name() == Ok(section_name)
         })
         .expect("the custom Mach-O segment and section exist");
-    let flags = if kind == object::SymbolKind::Text {
-        macho::S_REGULAR | macho::S_ATTR_SOME_INSTRUCTIONS
-    } else {
-        macho::S_REGULAR.into()
-    };
     assert_eq!(
         section.flags(),
         object::SectionFlags::MachO {
@@ -92,16 +98,50 @@ fn check_macho_custom_sections_match_target_oracles() {
             "__crab_text",
             "_caller",
             object::SymbolKind::Text,
+            macho::S_REGULAR | macho::S_ATTR_SOME_INSTRUCTIONS,
         );
-        let static_record = static_record(triple, "__DATA,__crab_data")
+        let standard = function_record(triple, "__TEXT,__text")
+            .expect("standard-named custom Mach-O function generation succeeds");
+        check_custom_section(
+            &standard,
+            architecture,
+            "__TEXT",
+            "__text",
+            "_caller",
+            object::SymbolKind::Text,
+            macho::S_REGULAR | macho::S_ATTR_PURE_INSTRUCTIONS | macho::S_ATTR_SOME_INSTRUCTIONS,
+        );
+        let static_object = static_record(triple, "__DATA,__crab_data")
             .expect("custom Mach-O static generation succeeds");
         check_custom_section(
-            &static_record,
+            &static_object,
             architecture,
             "__DATA",
             "__crab_data",
             "_static",
             object::SymbolKind::Data,
+            macho::S_REGULAR.into(),
+        );
+        let zero_static = zero_static_record(triple, "__DATA,__crab_zero");
+        check_custom_section(
+            &zero_static,
+            architecture,
+            "__DATA",
+            "__crab_zero",
+            "_static",
+            object::SymbolKind::Data,
+            macho::S_REGULAR.into(),
+        );
+        let standard_data = static_record(triple, "__TEXT,__text")
+            .expect("standard-named custom Mach-O data generation succeeds");
+        check_custom_section(
+            &standard_data,
+            architecture,
+            "__TEXT",
+            "__text",
+            "_static",
+            object::SymbolKind::Text,
+            macho::S_REGULAR | macho::S_ATTR_PURE_INSTRUCTIONS,
         );
     }
 }
