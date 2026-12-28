@@ -43,9 +43,23 @@ fn check_x86_coff_tls_address_matches_tls_index_oracle() {
             ),
         ]
     );
+    let tls_index = record
+        .symbols()
+        .iter()
+        .find(|symbol| symbol.name == "_tls_index")
+        .expect("the record has a TLS index import");
+    assert_eq!(tls_index.kind, crate::SymbolKind::Data);
+    assert_eq!(tls_index.linkage, crate::SymbolLinkage::Import);
 
     let bytes = object_bytes(&record);
     let relocations = object_relocations(&bytes);
+    let object = object::File::parse(bytes.as_slice()).expect("the TLS object parses");
+    let object_tls_index = object
+        .symbols()
+        .find(|symbol| symbol.name() == Ok("_tls_index"))
+        .expect("the object has a TLS index import");
+    assert_eq!(object_tls_index.kind(), object::SymbolKind::Data);
+    assert!(object_tls_index.is_undefined());
     let object_text = text_bytes(&bytes);
     let sequence = object_text
         .windows(COFF_TLS_SEQUENCE.len())
