@@ -198,12 +198,28 @@ fn check_exact_xchg_widths_match_object_oracles() {
     }
 }
 
+fn check_exact_xchg_orderings_match_seqcst_object_oracle() {
+    for triple in [X86_64_LINUX, AARCH64_LINUX] {
+        let seqcst = exact_xchg(triple, U64).expect("SeqCst atomic xchg generation succeeds");
+        for ordering in [
+            ATOMIC_ORDERING_RELAXED,
+            ATOMIC_ORDERING_ACQUIRE,
+            ATOMIC_ORDERING_RELEASE,
+            ATOMIC_ORDERING_ACQ_REL,
+        ] {
+            let weaker = xchg_record(triple, U64, vec![ordering])
+                .expect("valid atomic xchg ordering generation succeeds");
+            assert_eq!(
+                text(&weaker),
+                text(&seqcst),
+                "{triple} ordering {ordering} does not use the SeqCst atomic-xchg implementation"
+            );
+        }
+    }
+}
+
 fn check_non_exact_xchg_orderings_are_typed_refusals() {
     for const_args in [
-        vec![0],
-        vec![1],
-        vec![2],
-        vec![3],
         vec![4],
         vec![5],
         vec![6],
@@ -255,6 +271,11 @@ fn check_malformed_xchg_shapes_are_typed_refusals() {
 #[test]
 fn exact_xchg_widths_match_object_oracles() {
     check_exact_xchg_widths_match_object_oracles();
+}
+
+#[test]
+fn exact_xchg_orderings_match_seqcst_object_oracle() {
+    check_exact_xchg_orderings_match_seqcst_object_oracle();
 }
 
 #[test]
