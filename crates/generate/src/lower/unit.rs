@@ -28,7 +28,7 @@ pub(super) const TEXT_ALIGN: u64 = 16;
 
 /// The code record of a static body from its allocation.
 ///
-/// x86-64 and AArch64 ELF thread-local statics use initialized TLS data;
+/// x86-64 and `AArch64` ELF thread-local statics use initialized TLS data;
 /// other thread-local target formats are outside this lowering slice.
 pub(super) fn static_record(
     body: &Body,
