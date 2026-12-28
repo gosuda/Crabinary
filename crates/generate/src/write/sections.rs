@@ -33,7 +33,7 @@ fn apply_macho_custom_section_flags(
     if format.binary_format() != BinaryFormat::MachO {
         return;
     }
-    let Some(names) = crate::record::macho_section::parse(&section.name) else {
+    let Some(names) = crate::record::macho_section::parse_supported(&section.name) else {
         return;
     };
     if !matches!(
@@ -105,7 +105,8 @@ fn object_section_name(
         return debug::macho_debug_section_name(&section.name);
     }
     if section.name.contains(',') {
-        let Some((segment, name)) = crate::record::macho_section::parse(&section.name) else {
+        let Some((segment, name)) = crate::record::macho_section::parse_supported(&section.name)
+        else {
             return Err(RecordError::UnsupportedSection(section.kind));
         };
         return Ok((segment.as_bytes().to_vec(), name.as_bytes().to_vec()));

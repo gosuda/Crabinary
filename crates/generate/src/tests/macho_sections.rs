@@ -122,6 +122,17 @@ fn check_macho_custom_sections_match_target_oracles() {
             object::SymbolKind::Data,
             macho::S_REGULAR.into(),
         );
+        let whitespace = static_record(triple, "__DATA, __crab_space")
+            .expect("whitespace-padded custom Mach-O static generation succeeds");
+        check_custom_section(
+            &whitespace,
+            architecture,
+            "__DATA",
+            "__crab_space",
+            "_static",
+            object::SymbolKind::Data,
+            macho::S_REGULAR.into(),
+        );
         let zero_static = zero_static_record(triple, "__DATA,__crab_zero");
         assert_eq!(zero_static.sections()[0].kind, SectionKind::Data);
         check_custom_section(
@@ -185,6 +196,37 @@ fn check_macho_custom_section_boundaries_are_typed_refusals() {
         assert!(
             function_record(AARCH64_MACOS, section).is_err(),
             "malformed Mach-O custom function section {section:?}"
+        );
+    }
+    for section in [
+        "__DATA,__mod_init_func",
+        "__DATA,__mod_term_func",
+        "__TEXT,__cstring",
+        "__TEXT,__literal4",
+        "__TEXT,__literal8",
+        "__TEXT,__literal16",
+        "__TEXT,__eh_frame",
+        "__DATA,__thread_data",
+        "__DATA,__thread_bss",
+        "__DATA,__thread_vars",
+        "__DATA,__thread_init",
+        "__DATA,__thread_ptr",
+        "__DATA,__la_symbol_ptr",
+        "__DATA,__nl_symbol_ptr",
+        "__DATA,__bss",
+        "__DATA,__common",
+        "__DWARF,__debug_line",
+        "__LLVM,__remarks",
+        "__LD,__compact_unwind",
+        "__DATA, __mod_init_func",
+    ] {
+        assert!(
+            function_record(AARCH64_MACOS, section).is_err(),
+            "type-implied Mach-O custom function section {section:?}"
+        );
+        assert!(
+            static_record(AARCH64_MACOS, section).is_err(),
+            "type-implied Mach-O custom static section {section:?}"
         );
     }
 }
