@@ -2,9 +2,9 @@
 
 mod artifact;
 
-use std::fs::File;
 #[cfg(unix)]
 use std::fs::OpenOptions;
+use std::fs::{File, Metadata};
 use std::io;
 use std::path::Path;
 
@@ -12,6 +12,56 @@ pub use artifact::{
     directory_allows_execution, ensure_trusted_artifact, ensure_trusted_temp_parent,
     is_owned_by_effective_user, is_owner_only_writable,
 };
+
+/// Reports whether `metadata` carries at least one Unix executable permission bit (`0o111`).
+#[cfg(unix)]
+#[must_use]
+pub fn is_executable_metadata(metadata: &Metadata) -> bool {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    metadata.permissions().mode() & 0o111 != 0
+}
+
+/// Reports whether `metadata` carries an executable mode bit on non-Unix hosts (`false`).
+#[cfg(not(unix))]
+#[must_use]
+pub fn is_executable_metadata(metadata: &Metadata) -> bool {
+    let _ = metadata;
+    false
+}
+
+/// Returns a deterministic caller-identity token suitable for naming caller-owned subdirectories
+/// inside a shared parent directory (for example `receipt-auth-<token>`).
+#[cfg(unix)]
+#[must_use]
+pub fn caller_scope_tag() -> String {
+    effective_uid().map_or_else(|| String::from("uid-unknown"), |uid| uid.to_string())
+}
+
+/// Returns a deterministic caller-identity token suitable for naming caller-owned subdirectories
+/// inside a shared parent directory on non-Unix hosts.
+#[cfg(not(unix))]
+#[must_use]
+pub fn caller_scope_tag() -> String {
+    let raw = std::env::var("USERNAME")
+        .or_else(|_| std::env::var("USER"))
+        .unwrap_or_else(|_| String::from("user"));
+    let sanitized: String = raw
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() {
+        String::from("user")
+    } else {
+        sanitized
+    }
+}
 
 /// Creates `path` recursively as a private directory of its current effective user.
 ///
@@ -229,6 +279,7 @@ mod tests {
         let text = String::from_utf8(output.stdout).unwrap();
         let expected: u32 = text.trim().parse().unwrap();
         assert_eq!(effective_uid(), Some(expected));
+        assert_eq!(caller_scope_tag(), expected.to_string());
     }
 
     #[test]

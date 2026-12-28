@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use portable::{
-    create_dir_0700, ensure_non_symlink_root, open_child_os_impl, open_existing_dir_impl,
-    open_file_options_nofollow, tighten_open_file_0600, verify_anchor_impl,
+    create_dir_0700, create_dir_shared, ensure_non_symlink_root, open_child_os_impl,
+    open_existing_dir_impl, open_file_options_nofollow, tighten_open_file_0600, verify_anchor_impl,
     verify_regular_file_impl,
 };
 
@@ -41,16 +41,16 @@ impl ContainedDirectory {
         open_existing_dir_impl(path, false)
     }
 
-    /// Opens an existing non-symlink directory owned exclusively (`0700` on Unix) by the effective user.
+    /// Opens an existing non-symlink directory owned exclusively (`0700` on Unix, protected owner DACL on Windows) by the effective user.
     ///
     /// # Errors
     ///
-    /// Returns an error if `path` does not exist, is a symlink, belongs to another user, or permits group/world access.
+    /// Returns an error if `path` does not exist, is a symlink, belongs to another user, or permits group/world/peer access.
     pub fn open_existing_private(path: &Path) -> io::Result<Self> {
         open_existing_dir_impl(path, true)
     }
 
-    /// Atomically creates a brand-new `0700` direct child `name` under `parent` and opens it as a private directory.
+    /// Atomically creates a brand-new private (`0700` / protected owner DACL) direct child `name` under `parent` and opens it.
     ///
     /// # Errors
     ///
@@ -62,7 +62,7 @@ impl ContainedDirectory {
         open_existing_dir_impl(&candidate, true)
     }
 
-    /// Creates direct child directory `name` (mode `0700`) if absent and opens it without following symlinks.
+    /// Creates direct child directory `name` (mode `0700` / protected owner DACL) if absent and opens it without following symlinks.
     ///
     /// # Errors
     ///
@@ -73,6 +73,20 @@ impl ContainedDirectory {
         verify_anchor_impl(self)?;
         create_dir_0700(&self.access_path.join(name), true)?;
         open_child_os_impl(self, OsStr::new(name), None, true)
+    }
+
+    /// Creates direct child directory `name` if absent without altering existing directory permissions,
+    /// and opens it without following symlinks while enforcing effective-user and device containment.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `name` is invalid, resolves to a symlink or non-directory,
+    /// belongs to another user, or crosses a filesystem boundary.
+    pub fn ensure_shared_child(&self, name: &str) -> io::Result<Self> {
+        validate_single_name(name)?;
+        verify_anchor_impl(self)?;
+        create_dir_shared(&self.access_path.join(name))?;
+        open_child_os_impl(self, OsStr::new(name), None, false)
     }
 
     /// Opens an existing direct child directory `name` without following symlinks.

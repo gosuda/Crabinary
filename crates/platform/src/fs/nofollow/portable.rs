@@ -1,14 +1,23 @@
 //! Host-specific no-follow directory primitives for [`ContainedDirectory`].
 
 mod file_ops;
+mod windows_acl;
 
 use std::ffi::OsStr;
-use std::fs::{File, Metadata, OpenOptions};
+#[cfg(unix)]
+use std::fs::OpenOptions;
+use std::fs::{File, Metadata};
 use std::io;
 use std::path::Path;
 
 pub(super) use self::file_ops::{
     open_file_options_nofollow, tighten_open_file_0600, verify_regular_file_impl,
+};
+pub(super) use self::windows_acl::is_link_or_reparse;
+#[cfg(not(unix))]
+use self::windows_acl::{
+    open_dir_nofollow_non_unix, tighten_created_non_unix_dir, verify_or_tighten_non_unix_child,
+    verify_reopened_non_unix_dir,
 };
 use super::{ContainedDirectory, invalid_input, permission_denied};
 
@@ -67,6 +76,14 @@ pub(super) fn ensure_non_symlink_root(path: &Path) -> io::Result<()> {
     }
 }
 
+pub(super) fn create_dir_shared(path: &Path) -> io::Result<()> {
+    match std::fs::create_dir(path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
+        Err(err) => Err(err),
+    }
+}
+
 pub(super) fn create_dir_0700(path: &Path, allow_existing: bool) -> io::Result<()> {
     #[cfg(unix)]
     let created = {
@@ -76,21 +93,22 @@ pub(super) fn create_dir_0700(path: &Path, allow_existing: bool) -> io::Result<(
     #[cfg(not(unix))]
     let created = std::fs::create_dir(path);
     match created {
-        Ok(()) => tighten_created_dir_path_0700(path),
+        Ok(()) => tighten_created_dir_path_0700(path, !allow_existing),
         Err(err) if allow_existing && err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
         Err(err) => Err(err),
     }
 }
 
 #[cfg(unix)]
-fn tighten_created_dir_path_0700(path: &Path) -> io::Result<()> {
+fn tighten_created_dir_path_0700(path: &Path, require_empty: bool) -> io::Result<()> {
+    let _ = require_empty;
     let dir_file = open_dir_nofollow_unix(path)?;
     fchmod_unix(&dir_file, 0o700)
 }
 
 #[cfg(not(unix))]
-fn tighten_created_dir_path_0700(path: &Path) -> io::Result<()> {
-    std::fs::metadata(path).map(|_| ())
+fn tighten_created_dir_path_0700(path: &Path, require_empty: bool) -> io::Result<()> {
+    tighten_created_non_unix_dir(path, require_empty)
 }
 
 #[cfg(unix)]
@@ -152,8 +170,8 @@ pub(super) fn open_existing_dir_impl(
     path: &Path,
     require_private: bool,
 ) -> io::Result<ContainedDirectory> {
-    let _ = require_private;
-    let file = open_dir_nofollow_windows(path)?;
+    let file = open_dir_nofollow_non_unix(path)?;
+    verify_reopened_non_unix_dir(path, &file, require_private)?;
     Ok(ContainedDirectory {
         file,
         access_path: path.to_path_buf(),
@@ -253,10 +271,11 @@ pub(super) fn open_child_os_impl(
     expected_ino: Option<u64>,
     tighten_private: bool,
 ) -> io::Result<ContainedDirectory> {
-    let _ = (expected_ino, tighten_private);
+    let _ = expected_ino;
     verify_anchor_impl(parent)?;
     let child_path = parent.access_path.join(name);
-    let file = open_dir_nofollow_windows(&child_path)?;
+    let file = open_dir_nofollow_non_unix(&child_path)?;
+    verify_or_tighten_non_unix_child(&child_path, &file, tighten_private)?;
     Ok(ContainedDirectory {
         file,
         access_path: child_path,
@@ -309,56 +328,6 @@ fn open_dir_nofollow_unix(path: &Path) -> io::Result<File> {
         .read(true)
         .custom_flags(dir_nofollow_flags())
         .open(path)
-}
-
-#[cfg(windows)]
-fn open_dir_nofollow_windows(path: &Path) -> io::Result<File> {
-    use std::os::windows::fs::OpenOptionsExt as _;
-
-    const FILE_SHARE_READ_WRITE: u32 = 1 | 2;
-    const DIR_REPARSE_FLAGS: u32 = 0x0200_0000 | 0x0020_0000;
-    let link_meta = std::fs::symlink_metadata(path)?;
-    if is_link_or_reparse(&link_meta) || !link_meta.is_dir() {
-        return Err(invalid_input(
-            "directory path is a symlink or non-directory",
-        ));
-    }
-    let file = OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ_WRITE)
-        .custom_flags(DIR_REPARSE_FLAGS)
-        .open(path)?;
-    let meta = file.metadata()?;
-    if is_link_or_reparse(&meta) || !meta.is_dir() {
-        return Err(invalid_input(
-            "opened handle is a reparse point or non-directory",
-        ));
-    }
-    Ok(file)
-}
-
-#[cfg(not(any(unix, windows)))]
-fn open_dir_nofollow_windows(path: &Path) -> io::Result<File> {
-    let link_meta = std::fs::symlink_metadata(path)?;
-    if link_meta.file_type().is_symlink() || !link_meta.is_dir() {
-        return Err(invalid_input(
-            "directory path is a symlink or non-directory",
-        ));
-    }
-    File::open(path)
-}
-
-#[cfg(windows)]
-pub(super) fn is_link_or_reparse(meta: &Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt as _;
-
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
-}
-
-#[cfg(not(windows))]
-pub(super) fn is_link_or_reparse(meta: &Metadata) -> bool {
-    meta.file_type().is_symlink()
 }
 
 #[cfg(unix)]

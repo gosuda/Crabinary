@@ -14,9 +14,10 @@ pub use authority_directory::authority_directory;
 pub use nofollow::ContainedDirectory;
 pub use path_encoding::{decode_path, encode_path};
 pub use private::{
-    create_private_append_file, directory_allows_execution, ensure_owned_private_directory,
-    ensure_trusted_artifact, ensure_trusted_temp_parent, is_owned_by_effective_user,
-    is_owner_only_writable, open_private_update_file, sync_directory,
+    caller_scope_tag, create_private_append_file, directory_allows_execution,
+    ensure_owned_private_directory, ensure_trusted_artifact, ensure_trusted_temp_parent,
+    is_executable_metadata, is_owned_by_effective_user, is_owner_only_writable,
+    open_private_update_file, sync_directory,
 };
 pub use store_directory::{raw_store_environment, store_directory};
 pub use temporary::{set_child_temporary_root, temporary_root};

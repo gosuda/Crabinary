@@ -38,7 +38,11 @@ impl RecordingFileLoader {
         }
     }
 
-    fn record_digest(&self, path: &Path, digest: Digest) {
+    fn record_bytes(&self, path: &Path, bytes: &[u8]) {
+        self.record_bytes_with(path, bytes, Digest::of);
+    }
+
+    fn record_bytes_with(&self, path: &Path, bytes: &[u8], hash_fn: impl FnOnce(&[u8]) -> Digest) {
         let cwd = platform::process::working_directory().unwrap_or_default();
         let resolved = resolve_against(&cwd, path);
         if is_secret_or_symlinked_secret(&resolved) {
@@ -48,7 +52,7 @@ impl RecordingFileLoader {
             .observed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard.entry(resolved).or_insert(digest);
+        guard.entry(resolved).or_insert_with(|| hash_fn(bytes));
     }
 }
 
@@ -59,13 +63,13 @@ impl FileLoader for RecordingFileLoader {
 
     fn read_file(&self, path: &Path) -> io::Result<String> {
         let contents = self.inner.read_file(path)?;
-        self.record_digest(path, Digest::of(contents.as_bytes()));
+        self.record_bytes(path, contents.as_bytes());
         Ok(contents)
     }
 
     fn read_binary_file(&self, path: &Path) -> io::Result<Arc<[u8]>> {
         let bytes = self.inner.read_binary_file(path)?;
-        self.record_digest(path, Digest::of(&bytes));
+        self.record_bytes(path, &bytes);
         Ok(bytes)
     }
 
@@ -157,32 +161,71 @@ fn is_secret_path(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
     use std::fs;
-    use std::io;
+    use std::path::Path;
 
     use receipt::digest::Digest;
     use rustc_span::source_map::FileLoader as _;
 
     use super::{RecordingFileLoader, is_secret_or_symlinked_secret, new_observed_sources};
 
-    fn check_recording_loader_retains_first_read_digest_and_filters_secrets() -> io::Result<()> {
-        let dir = platform::fs::temporary_root()?.join(format!(
+    fn count_hash(calls: &Cell<usize>, bytes: &[u8]) -> Digest {
+        calls.set(calls.get() + 1);
+        Digest::of(bytes)
+    }
+
+    fn assert_secret_paths_skip_hashing(dir: &Path, loader: &RecordingFileLoader) {
+        let env_secret = dir.join(".env.local");
+        let key_secret = dir.join("signing.key");
+        let pem_secret = dir.join("cert.pem");
+        fs::write(&env_secret, b"SECRET=1\n").unwrap();
+        fs::write(&key_secret, b"PRIVATE_KEY\n").unwrap();
+        fs::write(&pem_secret, b"CERT\n").unwrap();
+        let hash_calls = Cell::new(0_usize);
+        for secret in [&env_secret, &key_secret, &pem_secret] {
+            assert!(is_secret_or_symlinked_secret(secret));
+            loader.record_bytes_with(secret, b"SECRET", |b| count_hash(&hash_calls, b));
+        }
+        #[cfg(unix)]
+        assert_symlinked_secret_skips_hashing(dir, &env_secret, loader, &hash_calls);
+        assert_eq!(
+            hash_calls.get(),
+            0,
+            "excluded secret files must not be hashed"
+        );
+    }
+
+    #[cfg(unix)]
+    fn assert_symlinked_secret_skips_hashing(
+        dir: &Path,
+        env_secret: &Path,
+        loader: &RecordingFileLoader,
+        hash_calls: &Cell<usize>,
+    ) {
+        let alias = dir.join("included_secret.rs");
+        platform::fs::symlink(env_secret, &alias).unwrap();
+        loader.record_bytes_with(&alias, b"SECRET", |b| count_hash(hash_calls, b));
+    }
+
+    fn check_recording_loader_retains_first_read_digest_and_filters_secrets() {
+        let dir = platform::fs::temporary_root().unwrap().join(format!(
             "recording-loader-test-{}",
             platform::process::current_process_id()
         ));
         let _ = fs::remove_dir_all(&dir);
-        fs::create_dir_all(&dir)?;
+        fs::create_dir_all(&dir).unwrap();
         let src = dir.join("lib.rs");
-        fs::write(&src, b"pub fn v() -> u32 { 1 }\n")?;
+        fs::write(&src, b"pub fn v() -> u32 { 1 }\n").unwrap();
         let expected = Digest::of(b"pub fn v() -> u32 { 1 }\n");
 
         let observed = new_observed_sources();
         let loader = RecordingFileLoader::new(observed.clone());
-        let first = loader.read_file(&src)?;
+        let first = loader.read_file(&src).unwrap();
         assert_eq!(first, "pub fn v() -> u32 { 1 }\n");
 
-        fs::write(&src, b"pub fn v() -> u32 { 999 }\n")?;
-        let _ = loader.read_file(&src)?;
+        fs::write(&src, b"pub fn v() -> u32 { 999 }\n").unwrap();
+        let _ = loader.read_file(&src).unwrap();
         let recorded = observed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -190,21 +233,20 @@ mod tests {
             .copied();
         assert_eq!(recorded, Some(expected));
 
+        assert_secret_paths_skip_hashing(&dir, &loader);
         let env_secret = dir.join(".env");
-        fs::write(&env_secret, b"SECRET=1\n")?;
-        assert!(is_secret_or_symlinked_secret(&env_secret));
-        let _ = loader.read_file(&env_secret)?;
-        let has_secret = observed
+        fs::write(&env_secret, b"SECRET=1\n").unwrap();
+        let _ = loader.read_file(&env_secret).unwrap();
+        let count = observed
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains_key(&env_secret);
-        assert!(!has_secret);
+            .len();
+        assert_eq!(count, 1);
         let _ = fs::remove_dir_all(&dir);
-        Ok(())
     }
 
     #[test]
-    fn recording_loader_retains_first_read_digest_and_filters_secrets() -> io::Result<()> {
-        check_recording_loader_retains_first_read_digest_and_filters_secrets()
+    fn recording_loader_retains_first_read_digest_and_filters_secrets() {
+        check_recording_loader_retains_first_read_digest_and_filters_secrets();
     }
 }
