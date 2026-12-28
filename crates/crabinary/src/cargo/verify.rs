@@ -114,6 +114,7 @@ pub(crate) fn verify_artifacts(
     artifacts: &[ReportedArtifact],
     receipts_dir: &Path,
     auth_key: &[u8; KEY_LEN],
+    key_id: &str,
     expected_policy: &str,
     request_profile: &str,
 ) -> Result<VerifiedUnits, String> {
@@ -122,7 +123,7 @@ pub(crate) fn verify_artifacts(
         return acc.finish(receipts_dir);
     }
     let first_label = first_artifact_label(&artifacts[0]);
-    let tree = open_receipt_auth_tree(receipts_dir, auth_key, &first_label)?;
+    let tree = open_receipt_auth_tree(receipts_dir, auth_key, key_id, &first_label)?;
     for artifact in artifacts {
         let (unit_key, receipt, files) =
             verify_single_artifact(artifact, &tree, expected_policy, request_profile)?;
@@ -142,23 +143,41 @@ fn first_artifact_label(artifact: &ReportedArtifact) -> String {
 fn open_receipt_auth_tree<'a>(
     receipts_dir: &Path,
     auth_key: &'a [u8; KEY_LEN],
+    key_id: &'a str,
     err_label: &str,
 ) -> Result<ReceiptAuthTree<'a>, String> {
-    let root = ContainedDirectory::open_existing_private(receipts_dir)
+    let root = ContainedDirectory::open_existing_owner_only_writable(receipts_dir)
         .map_err(|_| err_label.to_owned())?;
     let outputs = root
-        .open_child("outputs")
+        .open_child_owner_only_writable("outputs")
         .map_err(|_| err_label.to_owned())?;
-    let auth = root.open_child("auth").map_err(|_| err_label.to_owned())?;
-    let auth_units = auth.open_child("units").map_err(|_| err_label.to_owned())?;
+    let auth = root
+        .open_private_child("auth")
+        .map_err(|_| err_label.to_owned())?;
+    let auth_units = auth
+        .open_private_child("units")
+        .map_err(|_| err_label.to_owned())?;
     let auth_outputs = auth
-        .open_child("outputs")
+        .open_private_child("outputs")
+        .map_err(|_| err_label.to_owned())?;
+    let ctx = auth
+        .open_private_child("context")
+        .and_then(|ctx_root| ctx_root.open_private_child(key_id))
+        .map_err(|_| err_label.to_owned())?;
+    let ctx_units = ctx
+        .open_private_child("units")
+        .map_err(|_| err_label.to_owned())?;
+    let ctx_outputs = ctx
+        .open_private_child("outputs")
         .map_err(|_| err_label.to_owned())?;
     Ok(ReceiptAuthTree {
         root,
         outputs,
         auth_units,
         auth_outputs,
+        ctx_units,
+        ctx_outputs,
+        key_id,
         key: auth_key,
     })
 }
