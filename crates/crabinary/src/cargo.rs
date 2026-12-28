@@ -1,18 +1,20 @@
 //! Running the five S1 Cargo commands through the compiler role.
 
 use std::ffi::{OsStr, OsString};
-use std::process::Command;
 
-mod config;
+use receipt::grant::Grant;
+use receipt::keys::Pin;
 
-const REMOVED_VARIABLES: [&str; 6] = [
-    "CRABINARY_FORCE_LANE",
-    "CRABINARY_CANDIDATE_FD",
-    "CRABINARY_RESTART",
-    "CRABINARY_ADAPTER_COPY",
-    "CRABINARY_REPORT_FD",
-    "CRABINARY_REQUEST_POLICY",
-];
+pub mod coordinate;
+pub mod messages;
+mod no_store;
+mod request;
+mod runner;
+mod rustdoc_proxy;
+mod verify;
+
+pub(crate) use runner::{CAPTURE_INVOCATION, capture_runner};
+pub(crate) use rustdoc_proxy::rustdoc_proxy;
 
 /// Cargo's exact `CARGO_BUILD_TARGET` environment value.
 ///
@@ -55,7 +57,8 @@ fn requested_compilation_targets_in(
     if !targets.is_empty() {
         return Ok(normalize_targets(targets));
     }
-    config::configured_targets(args, environment_target, cwd, cargo_home).map(normalize_targets)
+    crate::cargo_1_101::configured_targets(args, environment_target, cwd, cargo_home)
+        .map(normalize_targets)
 }
 
 fn normalize_targets(targets: Vec<String>) -> Vec<String> {
@@ -75,8 +78,9 @@ fn normalize_targets(targets: Vec<String>) -> Vec<String> {
 #[must_use]
 fn explicit_compilation_targets(args: &[OsString]) -> Vec<String> {
     let mut targets = Vec::new();
+    let scan_len = crate::cargo_1_101::cargo_option_scan_len(args);
     let mut index = 0;
-    while index < args.len() {
+    while index < scan_len {
         let word = args[index].to_str();
         if word == Some("--") {
             break;
@@ -128,24 +132,18 @@ pub fn matrix_row(target: &str) -> bool {
     )
 }
 
-/// Runs the requested Cargo command with `crab` as `RUSTC`.
-/// The D51 policy snapshot is set when computable.
-pub fn run(args: &[OsString], policy: Option<&str>) -> std::io::Result<u8> {
-    let crab = platform::process::current_executable()?;
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let mut child = Command::new(cargo);
-    child.args(args);
-    child.env("RUSTC", &crab);
-    child.env("CRABINARY_ROLE", "compiler");
-    child.env("CARGO_CACHE_RUSTC_INFO", "0");
-    for name in REMOVED_VARIABLES {
-        child.env_remove(name);
-    }
-    if let Some(policy) = policy {
-        child.env("CRABINARY_REQUEST_POLICY", policy);
-    }
-    let status = child.status()?;
-    Ok(u8::try_from(status.code().unwrap_or(101)).unwrap_or(101))
+/// Runs the requested Cargo command under the S1 coordinator (D21, D46, D51).
+///
+/// # Errors
+///
+/// Returns an I/O error if working directory or executable discovery fails.
+pub fn run(
+    pin: Pin,
+    grants: &[Grant],
+    targets: &[String],
+    args: &[OsString],
+) -> std::io::Result<u8> {
+    coordinate::execute(pin, grants, targets, args)
 }
 
 #[cfg(test)]
@@ -235,6 +233,13 @@ mod tests {
         assert_eq!(
             isolated_targets(&["build", "--target", "host-tuple"], None),
             [platform::host::HOST_TRIPLE.to_owned()]
+        );
+        assert_eq!(
+            isolated_targets(
+                &["run", "input.txt", "--target", "aarch64-unknown-linux-gnu"],
+                None,
+            ),
+            Vec::<String>::new()
         );
     }
 

@@ -155,6 +155,7 @@ dependencies = [
  "platform",
  "receipt",
  "serde",
+ "sonic-rs",
  "store",
 ]
 
@@ -394,7 +395,7 @@ dependencies = [
 
 [[package]]
 name = "generate"
-version = "0.1.70"
+version = "0.1.71"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",

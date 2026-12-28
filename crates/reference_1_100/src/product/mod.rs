@@ -2,6 +2,7 @@
 
 mod compile;
 mod io;
+mod sources;
 
 use std::any::Any;
 use std::fs;
@@ -24,6 +25,7 @@ use crate::entry::HostCallbacks;
 
 pub use self::compile::{ProductAbort, compile_product_unit, verify_reference_unit_grants};
 pub use self::io::{register_unit_outputs_only, remove_aborted_outputs};
+pub use self::sources::{RecordingFileLoader, SharedObservedSources, new_observed_sources};
 
 /// Generated relocatable object byte blobs prepared for linking.
 pub struct PreparedUnit {
@@ -44,6 +46,7 @@ pub struct ProductCodegenBackend {
     host: Option<HostCallbacks>,
     args: Vec<String>,
     prepared: SharedPrepared,
+    observed: SharedObservedSources,
 }
 
 impl ProductCodegenBackend {
@@ -54,12 +57,14 @@ impl ProductCodegenBackend {
         host: Option<HostCallbacks>,
         args: Vec<String>,
         prepared: SharedPrepared,
+        observed: SharedObservedSources,
     ) -> ProductCodegenBackend {
         ProductCodegenBackend {
             reference,
             host,
             args,
             prepared,
+            observed,
         }
     }
 }
@@ -88,7 +93,8 @@ impl CodegenBackend for ProductCodegenBackend {
     }
 
     fn codegen_crate(&self, tcx: TyCtxt<'_>) -> Box<dyn Any> {
-        let compiled = run_product_codegen(tcx, self.host, &self.args, &self.prepared);
+        let compiled =
+            run_product_codegen(tcx, self.host, &self.args, &self.prepared, &self.observed);
         Box::new(ProductOngoing { compiled })
     }
 
@@ -128,6 +134,7 @@ fn run_product_codegen(
     host: Option<HostCallbacks>,
     args: &[String],
     prepared: &SharedPrepared,
+    observed: &SharedObservedSources,
 ) -> CompiledModules {
     if !tcx.sess.opts.output_types.should_codegen() {
         return empty_compiled_modules();
@@ -136,7 +143,8 @@ fn run_product_codegen(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
         .take();
-    let unit = taken.or_else(|| host.and_then(|cb| compile_product_unit(tcx, cb, args).ok()));
+    let unit =
+        taken.or_else(|| host.and_then(|cb| compile_product_unit(tcx, cb, args, observed).ok()));
     match unit {
         Some(ready) => write_compiled_modules(tcx, &ready),
         None => empty_compiled_modules(),

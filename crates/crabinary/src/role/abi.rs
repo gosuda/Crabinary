@@ -117,7 +117,7 @@ pub(super) extern "C" fn cb_report_miss<S: RoleCallbacks>(
 }
 
 impl super::loader::Adapter {
-    /// Invokes the adapter with typed [`RoleCallbacks`], buffering `ProductCode` stderr diagnostics (D21).
+    /// Invokes the adapter with typed [`RoleCallbacks`], buffering stderr diagnostics for `ProductCode` and receipt persistence (D21, D51).
     pub fn invoke_role<S: RoleCallbacks>(
         &self,
         args: &[std::ffi::OsString],
@@ -133,7 +133,9 @@ impl super::loader::Adapter {
             publish_instance: cb_publish_instance::<S>,
             report_miss: cb_report_miss::<S>,
         };
-        if lane != 0 {
+        let capture_receipts =
+            std::env::var_os("CRABINARY_RECEIPTS").is_some_and(|v| !v.is_empty());
+        if lane != 0 && !capture_receipts {
             return (self.invoke(args, lane, &table, report_fd), Vec::new());
         }
         super::loader::invoke_capturing_stderr(self, args, lane, &table, report_fd)

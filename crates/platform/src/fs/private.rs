@@ -1,10 +1,17 @@
 //! Owner-private filesystem operations.
 
+mod artifact;
+
 use std::fs::File;
 #[cfg(unix)]
 use std::fs::OpenOptions;
 use std::io;
 use std::path::Path;
+
+pub use artifact::{
+    directory_allows_execution, ensure_trusted_artifact, ensure_trusted_temp_parent,
+    is_owned_by_effective_user, is_owner_only_writable,
+};
 
 /// Creates `path` recursively as a private directory of its current effective user.
 ///
@@ -139,24 +146,48 @@ pub fn sync_directory(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn effective_uid() -> Option<u32> {
+pub(super) fn effective_uid() -> Option<u32> {
     use std::os::unix::fs::MetadataExt;
 
+    parse_proc_status_id("Uid:").or_else(|| {
+        std::fs::metadata("/proc/self")
+            .ok()
+            .map(|metadata| metadata.uid())
+    })
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+pub(super) fn effective_uid() -> Option<u32> {
+    static EUID: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+    *EUID.get_or_init(query_unix_effective_uid)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn query_unix_effective_uid() -> Option<u32> {
+    for tool in ["/usr/bin/id", "id"] {
+        if let Ok(out) = std::process::Command::new(tool).arg("-u").output()
+            && out.status.success()
+            && let Ok(text) = std::str::from_utf8(&out.stdout)
+            && let Ok(uid) = text.trim().parse::<u32>()
+        {
+            return Some(uid);
+        }
+    }
+    None
+}
+
+#[cfg(target_os = "linux")]
+fn parse_proc_status_id(prefix: &str) -> Option<u32> {
     std::fs::read_to_string("/proc/self/status")
         .ok()
         .and_then(|status| {
             status.lines().find_map(|line| {
-                line.strip_prefix("Uid:")?
+                line.strip_prefix(prefix)?
                     .split_whitespace()
                     .nth(1)?
                     .parse()
                     .ok()
             })
-        })
-        .or_else(|| {
-            std::fs::metadata("/proc/self")
-                .ok()
-                .map(|metadata| metadata.uid())
         })
 }
 
