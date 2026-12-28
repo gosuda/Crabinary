@@ -180,9 +180,7 @@ fn mirror_one_neighbor_entry(
     }
     let entry_abs = normalize_target_path(entry_path);
     if let Some(verified) = find_verified_bytes(&entry_abs, all_files) {
-        if looks_like_shared_library(name) {
-            let _ = write_staged_neighbor_bytes(dst_contained, dst_path, name, verified, true);
-        }
+        let _ = write_staged_neighbor_bytes(dst_contained, dst_path, name, verified, true);
         return;
     }
     let Ok(link_meta) = fs::symlink_metadata(entry_path) else {
