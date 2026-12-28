@@ -84,8 +84,7 @@ fn check_aarch64_tls_pointer_constant_adds_after_tls_address() {
     let (sequence, _) = tlsdesc_sequence(text).expect("the text has the TLSDESC oracle");
     let tail = &text[sequence + 24..];
     assert!(
-        tail.chunks_exact(4)
-            .any(|instruction| instruction == [0x00, 0x0c, 0x00, 0x91]),
+        tail.as_chunks::<4>().0.contains(&[0x00, 0x0c, 0x00, 0x91]),
         "the TLS constant addend is not added after the TLS address: {text:02x?}"
     );
 }
