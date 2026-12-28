@@ -259,6 +259,7 @@ fn integer_rmw_accepted_orderings(operation: AtomicRmwOp) -> &'static [u128] {
             | AtomicRmwOp::Xor
             | AtomicRmwOp::Nand
             | AtomicRmwOp::Umax
+            | AtomicRmwOp::Umin
     ) {
         &[
             ATOMIC_ORDERING_RELAXED,
