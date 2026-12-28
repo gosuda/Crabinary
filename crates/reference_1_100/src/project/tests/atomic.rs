@@ -301,7 +301,7 @@ pub(super) fn check_atomic_seqcst_intrinsic_projection() {
 
         #[unsafe(no_mangle)]
         pub fn store_atomic(value: &AtomicU64, next: u64) {
-            value.store(next, Ordering::SeqCst)
+            value.store(next, Ordering::SeqCst); value.store(next, Ordering::Release); value.store(next, Ordering::Relaxed)
         }
 
         #[unsafe(no_mangle)]
@@ -353,6 +353,8 @@ pub(super) fn check_atomic_seqcst_intrinsic_projection() {
     assert_projected_ordering(&found, "atomic_load", &[ATOMIC_ORDERING_ACQUIRE, 0]);
     assert_projected_ordering(&found, "atomic_load", &[ATOMIC_ORDERING_RELAXED, 0]);
     assert_projected_ordering(&found, "atomic_store", &[ATOMIC_ORDERING_SEQ_CST, 0]);
+    assert_projected_ordering(&found, "atomic_store", &[ATOMIC_ORDERING_RELEASE, 0]);
+    assert_projected_ordering(&found, "atomic_store", &[ATOMIC_ORDERING_RELAXED, 0]);
     assert_projected_ordering(&found, "atomic_fence", &[ATOMIC_ORDERING_SEQ_CST]);
     assert_projected_ordering(&found, "atomic_xchg", &[ATOMIC_ORDERING_SEQ_CST]);
     assert_projected_ordering(&found, "atomic_xadd", &[ATOMIC_ORDERING_SEQ_CST]);
