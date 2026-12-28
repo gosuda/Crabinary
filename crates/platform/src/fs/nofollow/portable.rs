@@ -17,6 +17,8 @@ pub(in crate::fs) use self::file_ops::verify_non_unix_owner_only_file;
 pub(super) use self::file_ops::{
     open_file_options_nofollow, tighten_open_file_0600, verify_regular_file_impl,
 };
+#[cfg(windows)]
+pub(in crate::fs) use self::windows_acl::current_windows_sid_tag;
 use super::{ChildMode, ContainedDirectory, OpenDirPolicy, invalid_input, permission_denied};
 
 #[cfg(target_os = "linux")]
@@ -69,14 +71,33 @@ pub(super) fn ensure_non_symlink_root(path: &Path) -> io::Result<()> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if is_link_or_reparse(&meta) => Err(invalid_input("root path is a symlink")),
         Ok(_) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => std::fs::create_dir_all(path),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => create_missing_root_dir(path),
         Err(err) => Err(err),
     }
 }
 
+fn create_missing_root_dir(path: &Path) -> io::Result<()> {
+    std::fs::create_dir_all(path)?;
+    #[cfg(unix)]
+    strip_shared_write_bits_unix(path)?;
+    Ok(())
+}
+
+#[cfg(unix)]
+fn strip_shared_write_bits_unix(path: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir_file = open_dir_nofollow_unix(path)?;
+    let mode = dir_file.metadata()?.permissions().mode();
+    if mode & 0o022 != 0 {
+        fchmod_unix(&dir_file, mode & !0o022)?;
+    }
+    Ok(())
+}
+
 pub(super) fn create_child_dir(path: &Path, mode: ChildMode) -> io::Result<()> {
     match mode {
-        ChildMode::Private0700 => create_dir_0700(path, true),
+        ChildMode::Private0700 | ChildMode::VerifyPrivate0700 => create_dir_0700(path, true),
         ChildMode::OwnerWritable => create_dir_owner_writable(path),
         ChildMode::Preserve => create_dir_preserve(path),
     }
@@ -92,13 +113,7 @@ fn create_dir_preserve(path: &Path) -> io::Result<()> {
 
 #[cfg(unix)]
 fn create_dir_owner_writable(path: &Path) -> io::Result<()> {
-    use std::os::unix::fs::DirBuilderExt as _;
-
-    match std::fs::DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => tighten_created_dir_path_0700(path),
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        Err(err) => Err(err),
-    }
+    create_dir_0700(path, true)
 }
 
 #[cfg(windows)]
@@ -253,26 +268,33 @@ fn build_unix_contained_dir(
 }
 
 #[cfg(unix)]
+fn apply_unix_child_dir_mode(file: &File, meta: &Metadata, mode: ChildMode) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let bits = meta.permissions().mode();
+    match mode {
+        ChildMode::Private0700 => fchmod_unix(file, 0o700),
+        ChildMode::VerifyPrivate0700 if bits & 0o077 != 0 => Err(permission_denied(
+            "private child directory permits non-owner access",
+        )),
+        ChildMode::OwnerWritable if bits & 0o022 != 0 => fchmod_unix(file, bits & !0o022),
+        ChildMode::VerifyPrivate0700 | ChildMode::OwnerWritable | ChildMode::Preserve => Ok(()),
+    }
+}
+
+#[cfg(unix)]
 pub(super) fn open_child_os_impl(
     parent: &ContainedDirectory,
     name: &OsStr,
     expected_ino: Option<u64>,
     mode: ChildMode,
 ) -> io::Result<ContainedDirectory> {
-    use std::os::unix::fs::PermissionsExt as _;
-
     let child_path = parent.access_path.join(name);
     let link_meta = open_verified_dir_link_meta(&child_path)?;
     let file = open_dir_nofollow_unix(&child_path)?;
     let meta = file.metadata()?;
     verify_unix_child_dir_meta(parent, &meta, &link_meta, expected_ino)?;
-    match mode {
-        ChildMode::Private0700 => fchmod_unix(&file, 0o700)?,
-        ChildMode::OwnerWritable if meta.permissions().mode() & 0o022 != 0 => {
-            fchmod_unix(&file, meta.permissions().mode() & !0o022)?;
-        }
-        ChildMode::OwnerWritable | ChildMode::Preserve => {}
-    }
+    apply_unix_child_dir_mode(&file, &meta, mode)?;
     build_unix_contained_dir(file, &child_path, &meta, parent.uid)
 }
 

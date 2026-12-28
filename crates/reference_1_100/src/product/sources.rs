@@ -124,7 +124,7 @@ fn fallback_source_map_digest(sf: &SourceFile, cwd: &Path) -> Option<(PathBuf, D
     }
     let FileName::Real(real) = &sf.name else {
         return None;
-    }
+    };
     let resolved = resolve_against(cwd, real.local_path()?);
     if is_secret_or_symlinked_secret(&resolved) {
         return None;

@@ -9,6 +9,8 @@ use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(windows)]
+pub(super) use portable::current_windows_sid_tag;
 use portable::{
     create_child_dir, create_dir_0700, ensure_non_symlink_root, open_child_os_impl,
     open_existing_dir_impl, open_file_options_nofollow, tighten_open_file_0600, verify_anchor_impl,
@@ -22,6 +24,7 @@ static TEMP_NONCE: AtomicU64 = AtomicU64::new(0);
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ChildMode {
     Private0700,
+    VerifyPrivate0700,
     OwnerWritable,
     Preserve,
 }
@@ -124,6 +127,12 @@ impl ContainedDirectory {
         open_child_os_impl(self, OsStr::new(name), None, mode)
     }
 
+    /// Returns the verified access path for this open directory handle.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.access_path
+    }
+
     /// Opens an existing direct child directory `name` without following symlinks.
     ///
     /// # Errors
@@ -134,6 +143,17 @@ impl ContainedDirectory {
         validate_single_name(name)?;
         verify_anchor_impl(self)?;
         open_child_os_impl(self, OsStr::new(name), None, ChildMode::Preserve)
+    }
+
+    /// Opens an existing owner-private (`0700`) direct child directory `name` without modifying it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `name` is invalid, missing, a symlink, foreign-owned, or accessible to non-owners.
+    pub fn open_private_child(&self, name: &str) -> io::Result<Self> {
+        validate_single_name(name)?;
+        verify_anchor_impl(self)?;
+        open_child_os_impl(self, OsStr::new(name), None, ChildMode::VerifyPrivate0700)
     }
 
     /// Opens or creates a private (`0600`) regular file `name` inside this directory without following symlinks.
