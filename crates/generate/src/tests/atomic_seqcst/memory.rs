@@ -1,0 +1,152 @@
+use super::*;
+
+fn mismatched_type_arg(store: bool, type_layout: LayoutId) -> RawInstance {
+    let mut raw = raw(store, X86_64_LINUX, U64, vec![ATOMIC_ORDERING_SEQ_CST, 0]);
+    let instance::body::BodyKind::Function(code) = &mut raw.body.kind else {
+        panic!("the atomic test body is a function")
+    };
+    let TerminatorKind::Call { callee, .. } = &mut code.blocks[0].terminator.kind else {
+        panic!("the atomic test entry is a call")
+    };
+    let Callee::Intrinsic { type_args, .. } = callee else {
+        panic!("the atomic test callee is an intrinsic")
+    };
+    type_args[0] = type_layout;
+    raw
+}
+
+fn integer_address() -> RawInstance {
+    let mut raw = raw(false, X86_64_LINUX, U64, vec![ATOMIC_ORDERING_SEQ_CST, 0]);
+    let instance::body::BodyKind::Function(code) = &mut raw.body.kind else {
+        panic!("the atomic test body is a function")
+    };
+    code.locals[1] = U64;
+    raw.abis.0[0].args[0].layout = U64;
+    raw
+}
+
+fn check_x86_seqcst_load_matches_pinned_oracle() {
+    let record = record(false, X86_64_LINUX, U64).expect("SeqCst atomic load generation succeeds");
+    let text = text(&record);
+    assert!(
+        contains(&text, &[0x48, 0x8b, 0x07]),
+        "x86 SeqCst atomic load is not the pinned plain mov oracle: {text:02x?}"
+    );
+}
+
+fn check_x86_seqcst_store_matches_pinned_oracle() {
+    let record = record(true, X86_64_LINUX, U64).expect("SeqCst atomic store generation succeeds");
+    let text = text(&record);
+    let fence = text
+        .windows(3)
+        .position(|window| window == [0x0f, 0xae, 0xf0])
+        .unwrap_or_else(|| panic!("x86 SeqCst atomic store has no mfence: {text:02x?}"));
+    assert!(
+        text[..fence]
+            .windows(3)
+            .any(|window| { window[0] == 0x48 && window[1] == 0x89 && window[2] & 0xc7 == 0x07 }),
+        "x86 SeqCst atomic store has no memory store before its mfence: {text:02x?}"
+    );
+}
+
+fn check_aarch64_seqcst_load_store_match_pinned_oracle() {
+    let load = record(false, AARCH64_LINUX, U64).expect("AArch64 atomic load generation succeeds");
+    let store = record(true, AARCH64_LINUX, U64).expect("AArch64 atomic store generation succeeds");
+    let load_text = text(&load);
+    let store_text = text(&store);
+    assert!(
+        load_text
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .any(|word| { word & 0xffff_fc00 == 0xc8df_fc00 }),
+        "AArch64 SeqCst atomic load is not the pinned ldar oracle: {load_text:02x?}"
+    );
+    assert!(
+        store_text
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .copied()
+            .map(u32::from_le_bytes)
+            .any(|word| { word & 0xffff_fc00 == 0xc89f_fc00 }),
+        "AArch64 SeqCst atomic store is not the pinned stlr oracle: {store_text:02x?}"
+    );
+}
+
+fn check_non_seqcst_and_i128_are_typed_refusals() {
+    for const_args in [
+        vec![0, 0],
+        vec![1, 0],
+        vec![2, 0],
+        vec![3, 0],
+        vec![4, 0],
+        vec![5, 0],
+        vec![6, 0],
+        vec![ATOMIC_ORDERING_SEQ_CST, 1],
+        vec![ATOMIC_ORDERING_SEQ_CST],
+        vec![ATOMIC_ORDERING_SEQ_CST, 0, 0],
+    ] {
+        assert_eq!(
+            record_with_consts(false, X86_64_LINUX, U64, const_args)
+                .expect_err("a non-exact atomic load ordering or volatility is refused")
+                .name(),
+            "atomics"
+        );
+    }
+    assert_eq!(
+        record(false, X86_64_LINUX, U128)
+            .expect_err("an i128 SeqCst atomic load is refused")
+            .name(),
+        "atomics"
+    );
+}
+
+fn check_mismatched_atomic_shapes_are_typed_refusals() {
+    for raw in [
+        mismatched_type_arg(false, U32),
+        mismatched_type_arg(true, U32),
+        integer_address(),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let (index, raw) = raw;
+        let pin = raw.pin;
+        let (body, abis) = verify(raw, &pin)
+            .unwrap_or_else(|error| panic!("mismatched atomic case {index} verifies: {error:?}"));
+        assert_eq!(
+            generate(body, abis, options())
+                .expect_err("a mismatched atomic intrinsic shape is refused")
+                .name(),
+            "atomics"
+        );
+    }
+}
+
+#[test]
+fn x86_seqcst_load_matches_pinned_oracle() {
+    check_x86_seqcst_load_matches_pinned_oracle();
+}
+
+#[test]
+fn x86_seqcst_store_matches_pinned_oracle() {
+    check_x86_seqcst_store_matches_pinned_oracle();
+}
+
+#[test]
+fn aarch64_seqcst_load_store_match_pinned_oracle() {
+    check_aarch64_seqcst_load_store_match_pinned_oracle();
+}
+
+#[test]
+fn non_seqcst_and_i128_are_typed_refusals() {
+    check_non_seqcst_and_i128_are_typed_refusals();
+}
+
+#[test]
+fn mismatched_atomic_shapes_are_typed_refusals() {
+    check_mismatched_atomic_shapes_are_typed_refusals();
+}

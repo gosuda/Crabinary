@@ -5,7 +5,7 @@ use receipt::digest::Digest;
 use receipt::keys::Pin;
 
 use crate::abi::AbiRecords;
-use crate::record::{InstanceBody, canonical_bytes};
+use crate::record::{InstanceBody, canonical_bytes, encode_parts};
 
 /// The options of one `generate` call.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -54,11 +54,28 @@ impl InstanceKey {
     pub fn new(inputs: &KeyInputs<'_>) -> Result<InstanceKey, CanonicalError> {
         let mut bytes = Vec::new();
         canonical_bytes(inputs.body.body(), inputs.abis, &mut bytes);
+        Self::from_body_digest(inputs, Digest::of(&bytes))
+    }
+
+    /// Builds the key and its verified record in one serialization pass.
+    /// The pin is a separate key field. Only the body and ABI bytes enter
+    /// the body digest.
+    ///
+    /// # Errors
+    ///
+    /// The canonical JSON writer of `receipt` rejects the key object.
+    pub fn with_record(inputs: &KeyInputs<'_>) -> Result<(InstanceKey, Vec<u8>), CanonicalError> {
+        let (bytes, start) = encode_parts(inputs.body.body(), inputs.abis, inputs.pin);
+        let key = Self::from_body_digest(inputs, Digest::of(&bytes[start..]))?;
+        Ok((key, bytes))
+    }
+
+    fn from_body_digest(inputs: &KeyInputs<'_>, body: Digest) -> Result<Self, CanonicalError> {
         let generator = canonical::to_vec(&inputs.generator)?;
         let options = inputs.options;
         let object = format!(
             r#"{{"body":"{}","generator":{},"options":{{"debug_lines":{},"enable_verifier":{},"opt_level":"{}","regalloc_checker":{}}},"pin":"{}"}}"#,
-            Digest::of(&bytes).to_hex(),
+            body.to_hex(),
             String::from_utf8_lossy(&generator),
             options.debug_lines,
             options.enable_verifier,

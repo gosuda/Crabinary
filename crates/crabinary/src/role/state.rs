@@ -7,7 +7,7 @@ use instance::callback::{
     VerifyRequest,
 };
 use instance::key::{InstanceKey, KeyInputs, Options as GenOptions};
-use instance::record::{RawInstance, encode as encode_verified};
+use instance::record::RawInstance;
 use instance::verify::verify as verify_instance;
 use receipt::candidate::CandidateView;
 use receipt::capability::{Capability, Uses, generate_named_capability};
@@ -339,7 +339,7 @@ fn handle_verify_instance(
         state.failure = Some(FailureKind::VerifyFailed);
         return CallbackOutcome::Error;
     };
-    let Ok(key) = InstanceKey::new(&KeyInputs {
+    let Ok((key, verified_bytes)) = InstanceKey::with_record(&KeyInputs {
         body: &verified_body,
         abis: &verified_abis,
         generator: crate::GENERATOR_VERSION,
@@ -352,7 +352,7 @@ fn handle_verify_instance(
     let reply = VerifyReply::Verified {
         pin_hex: state.pin.digest().to_hex(),
         instance_key: key.digest().to_hex(),
-        verified_bytes: encode_verified(&verified_body, &verified_abis, state.pin),
+        verified_bytes,
     };
     CallbackOutcome::Ok(reply.encode_bytes())
 }
