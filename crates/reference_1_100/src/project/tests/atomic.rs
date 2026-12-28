@@ -296,7 +296,7 @@ pub(super) fn check_atomic_seqcst_intrinsic_projection() {
 
         #[unsafe(no_mangle)]
         pub fn load_atomic(value: &AtomicU64) -> u64 {
-            value.load(Ordering::SeqCst)
+            value.load(Ordering::SeqCst) ^ value.load(Ordering::Acquire) ^ value.load(Ordering::Relaxed)
         }
 
         #[unsafe(no_mangle)]
@@ -350,6 +350,8 @@ pub(super) fn check_atomic_seqcst_intrinsic_projection() {
         .collect();
     let seq = ATOMIC_ORDERING_SEQ_CST;
     assert_projected_ordering(&found, "atomic_load", &[ATOMIC_ORDERING_SEQ_CST, 0]);
+    assert_projected_ordering(&found, "atomic_load", &[ATOMIC_ORDERING_ACQUIRE, 0]);
+    assert_projected_ordering(&found, "atomic_load", &[ATOMIC_ORDERING_RELAXED, 0]);
     assert_projected_ordering(&found, "atomic_store", &[ATOMIC_ORDERING_SEQ_CST, 0]);
     assert_projected_ordering(&found, "atomic_fence", &[ATOMIC_ORDERING_SEQ_CST]);
     assert_projected_ordering(&found, "atomic_xchg", &[ATOMIC_ORDERING_SEQ_CST]);
