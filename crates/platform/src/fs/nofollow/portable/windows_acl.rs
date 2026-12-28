@@ -1,378 +1,337 @@
-//! Windows reparse-point checks and protected owner-only DACL enforcement for [`super::ContainedDirectory`].
+//! Windows owner-only protected DACL creation, file tightening, and ACL verification.
 
-#[cfg(not(unix))]
-use std::fs::File;
-use std::fs::Metadata;
-#[cfg(windows)]
-use std::fs::OpenOptions;
-#[cfg(any(not(unix), test))]
+#[cfg(any(windows, test))]
 use std::io;
-#[cfg(not(unix))]
-use std::path::Path;
 #[cfg(windows)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 #[cfg(windows)]
 use std::process::{Command, Stdio};
+#[cfg(windows)]
+use std::sync::OnceLock;
+#[cfg(windows)]
+use std::sync::atomic::{AtomicU64, Ordering};
 
-#[cfg(not(unix))]
-use super::invalid_input;
+#[cfg(windows)]
+use super::super::{ChildMode, OpenDirPolicy, invalid_input};
 #[cfg(any(windows, test))]
 use super::permission_denied;
 
-#[cfg(any(windows, test))]
-const BUILTIN_ADMINS_SID: &str = "S-1-5-32-544";
-#[cfg(any(windows, test))]
-const FULL_CONTROL_MASK: i64 = 0x001F_01FF;
-#[cfg(any(windows, test))]
-const CONTAINER_AND_OBJECT_INHERIT: i64 = 3;
+#[cfg(windows)]
+static ACL_STAGE_NONCE: AtomicU64 = AtomicU64::new(0);
 
 #[cfg(windows)]
-const TIGHTEN_DACL_SCRIPT: &str = "\
-$ErrorActionPreference = 'Stop'; \
-$p = $env:CRAB_ACL_TARGET; \
-$attr = [System.IO.File]::GetAttributes($p); \
-if (($attr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { exit 11 }; \
-if (($attr -band [System.IO.FileAttributes]::Directory) -eq 0) { exit 12 }; \
-$id = [System.Security.Principal.WindowsIdentity]::GetCurrent(); \
-$cur = [System.IO.Directory]::GetAccessControl($p); \
-$curOwner = $cur.GetOwner([System.Security.Principal.SecurityIdentifier]); \
-if (($curOwner -ne $id.User) -and ($curOwner -ne $id.Owner)) { exit 13 }; \
-$sec = New-Object System.Security.AccessControl.DirectorySecurity; \
-$sec.SetAccessRuleProtection($true, $false); \
-$rule = New-Object System.Security.AccessControl.FileSystemAccessRule(\
-  $id.User, \
-  [System.Security.AccessControl.FileSystemRights]::FullControl, \
-  ([System.Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'), \
-  [System.Security.AccessControl.PropagationFlags]::None, \
-  [System.Security.AccessControl.AccessControlType]::Allow\
-); \
-$sec.AddAccessRule($rule); \
-[System.IO.Directory]::SetAccessControl($p, $sec)";
-
-#[cfg(windows)]
-const VERIFY_DACL_SCRIPT: &str = "\
-$ErrorActionPreference = 'Stop'; \
-$p = $env:CRAB_ACL_TARGET; \
-$attr = [System.IO.File]::GetAttributes($p); \
-if (($attr -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { exit 11 }; \
-if (($attr -band [System.IO.FileAttributes]::Directory) -eq 0) { exit 12 }; \
-$id = [System.Security.Principal.WindowsIdentity]::GetCurrent(); \
-$sec = [System.IO.Directory]::GetAccessControl($p); \
-$owner = $sec.GetOwner([System.Security.Principal.SecurityIdentifier]).Value; \
-$prot = if ($sec.AreAccessRulesProtected) { '1' } else { '0' }; \
-Write-Output (\"META`t\" + $id.User.Value + \"`t\" + $id.Owner.Value + \"`t\" + $owner + \"`t\" + $prot); \
-foreach ($r in $sec.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) { \
-  $sid = $r.IdentityReference.Value; \
-  $kind = $r.AccessControlType.ToString(); \
-  $rights = [int]$r.FileSystemRights; \
-  $inh = [int]$r.InheritanceFlags; \
-  $prop = [int]$r.PropagationFlags; \
-  Write-Output (\"ACE`t\" + $sid + \"`t\" + $kind + \"`t\" + $rights + \"`t\" + $inh + \"`t\" + $prop); \
-}";
-
-#[cfg(windows)]
-pub(in crate::fs::nofollow) fn is_link_or_reparse(meta: &Metadata) -> bool {
-    use std::os::windows::fs::MetadataExt as _;
-
-    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+const PS_CREATE_PRIVATE_NEW: &str = r#"
+$ErrorActionPreference = 'Stop'
+$dest = $env:CRAB_ACL_PATH
+$stage = $env:CRAB_ACL_STAGE
+if (Test-Path -LiteralPath $dest) { exit 17 }
+$sid = New-Object System.Security.Principal.SecurityIdentifier($env:CRAB_ACL_USER_SID)
+$null = [System.IO.Directory]::CreateDirectory($stage)
+try {
+  $flags = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'
+  $prop = [System.Security.AccessControl.PropagationFlags]::None
+  $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', $flags, $prop, 'Allow')
+  $stageAcl = New-Object System.Security.AccessControl.DirectorySecurity
+  $stageAcl.SetOwner($sid)
+  $stageAcl.SetAccessRuleProtection($true, $false)
+  $stageAcl.AddAccessRule($rule)
+  Set-Acl -LiteralPath $stage -AclObject $stageAcl
+  $inner = [System.IO.Path]::Combine($stage, 'inner')
+  $null = [System.IO.Directory]::CreateDirectory($inner)
+  $innerAcl = New-Object System.Security.AccessControl.DirectorySecurity
+  $innerAcl.SetOwner($sid)
+  $innerAcl.SetAccessRuleProtection($true, $false)
+  $innerAcl.AddAccessRule($rule)
+  Set-Acl -LiteralPath $inner -AclObject $innerAcl
+  if (Test-Path -LiteralPath $dest) { exit 17 }
+  [System.IO.Directory]::Move($inner, $dest)
+} finally {
+  if (Test-Path -LiteralPath $stage) {
+    Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+  }
 }
-
-#[cfg(not(windows))]
-pub(in crate::fs::nofollow) fn is_link_or_reparse(meta: &Metadata) -> bool {
-    meta.file_type().is_symlink()
-}
+"#;
 
 #[cfg(windows)]
-pub(super) fn open_dir_nofollow_non_unix(path: &Path) -> io::Result<File> {
-    use std::os::windows::fs::OpenOptionsExt as _;
+const PS_ENSURE_PRIVATE_DIR: &str = r#"
+$ErrorActionPreference = 'Stop'
+$p = $env:CRAB_ACL_PATH
+$sid = New-Object System.Security.Principal.SecurityIdentifier($env:CRAB_ACL_USER_SID)
+if (-not (Test-Path -LiteralPath $p)) {
+  $null = [System.IO.Directory]::CreateDirectory($p)
+}
+$item = Get-Item -LiteralPath $p -Force
+if (-not $item.PSIsContainer -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { exit 22 }
+$flags = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'
+$prop = [System.Security.AccessControl.PropagationFlags]::None
+$rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', $flags, $prop, 'Allow')
+$acl = New-Object System.Security.AccessControl.DirectorySecurity
+$acl.SetOwner($sid)
+$acl.SetAccessRuleProtection($true, $false)
+$acl.AddAccessRule($rule)
+Set-Acl -LiteralPath $p -AclObject $acl
+"#;
 
-    const FILE_SHARE_READ_WRITE: u32 = 1 | 2;
-    const DIR_REPARSE_FLAGS: u32 = 0x0200_0000 | 0x0020_0000;
-    let link_meta = std::fs::symlink_metadata(path)?;
-    if is_link_or_reparse(&link_meta) || !link_meta.is_dir() {
-        return Err(invalid_input(
-            "directory path is a symlink or non-directory",
-        ));
+#[cfg(windows)]
+const PS_ENSURE_OWNER_WRITABLE_DIR: &str = r#"
+$ErrorActionPreference = 'Stop'
+$p = $env:CRAB_ACL_PATH
+if (-not (Test-Path -LiteralPath $p)) {
+  $sid = New-Object System.Security.Principal.SecurityIdentifier($env:CRAB_ACL_USER_SID)
+  $null = [System.IO.Directory]::CreateDirectory($p)
+  $flags = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'
+  $prop = [System.Security.AccessControl.PropagationFlags]::None
+  $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', $flags, $prop, 'Allow')
+  $acl = New-Object System.Security.AccessControl.DirectorySecurity
+  $acl.SetOwner($sid)
+  $acl.SetAccessRuleProtection($true, $false)
+  $acl.AddAccessRule($rule)
+  Set-Acl -LiteralPath $p -AclObject $acl
+  exit 0
+}
+$item = Get-Item -LiteralPath $p -Force
+if (-not $item.PSIsContainer -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { exit 22 }
+"#;
+
+#[cfg(windows)]
+const PS_TIGHTEN_FILE_0600: &str = r#"
+$ErrorActionPreference = 'Stop'
+$p = $env:CRAB_ACL_PATH
+$item = Get-Item -LiteralPath $p -Force
+if ($item.PSIsContainer -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { exit 22 }
+$sid = New-Object System.Security.Principal.SecurityIdentifier($env:CRAB_ACL_USER_SID)
+$rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'None', 'None', 'Allow')
+$acl = New-Object System.Security.AccessControl.FileSecurity
+$acl.SetOwner($sid)
+$acl.SetAccessRuleProtection($true, $false)
+$acl.AddAccessRule($rule)
+Set-Acl -LiteralPath $p -AclObject $acl
+"#;
+
+#[cfg(windows)]
+const PS_VERIFY_PRIVATE: &str = r#"
+$ErrorActionPreference = 'Stop'
+$p = $env:CRAB_ACL_PATH
+$userSid = $env:CRAB_ACL_USER_SID
+$allowed = @($userSid, 'S-1-5-18', 'S-1-5-32-544')
+$acl = Get-Acl -LiteralPath $p
+$ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+if ($allowed -notcontains $ownerSid) { exit 13 }
+if (-not $acl.AreAccessRulesProtected) { exit 13 }
+foreach ($ace in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+  if ($ace.AccessControlType -eq 'Allow' -and ($allowed -notcontains $ace.IdentityReference.Value)) {
+    exit 13
+  }
+}
+"#;
+
+#[cfg(windows)]
+const PS_VERIFY_OWNER_WRITABLE: &str = r#"
+$ErrorActionPreference = 'Stop'
+$p = $env:CRAB_ACL_PATH
+$userSid = $env:CRAB_ACL_USER_SID
+$allowed = @($userSid, 'S-1-5-18', 'S-1-5-32-544')
+$acl = Get-Acl -LiteralPath $p
+$ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+if ($allowed -notcontains $ownerSid) { exit 13 }
+$writeMask = 0x500D0156
+foreach ($ace in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+  if ($ace.AccessControlType -eq 'Allow' -and ($allowed -notcontains $ace.IdentityReference.Value)) {
+    if (([int]$ace.FileSystemRights -band $writeMask) -ne 0) {
+      exit 13
     }
-    let file = OpenOptions::new()
-        .read(true)
-        .share_mode(FILE_SHARE_READ_WRITE)
-        .custom_flags(DIR_REPARSE_FLAGS)
-        .open(path)?;
-    verify_open_handle_is_plain_dir(&file)?;
-    Ok(file)
+  }
 }
+"#;
 
-#[cfg(not(any(unix, windows)))]
-pub(super) fn open_dir_nofollow_non_unix(path: &Path) -> io::Result<File> {
-    let link_meta = std::fs::symlink_metadata(path)?;
-    if link_meta.file_type().is_symlink() || !link_meta.is_dir() {
-        return Err(invalid_input(
-            "directory path is a symlink or non-directory",
-        ));
+#[cfg(windows)]
+pub(super) fn create_private_dir_windows(path: &Path, allow_existing: bool) -> io::Result<()> {
+    if allow_existing {
+        return run_powershell_acl(PS_ENSURE_PRIVATE_DIR, path, None);
     }
-    File::open(path)
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let pid = crate::process::current_process_id();
+    let seq = ACL_STAGE_NONCE.fetch_add(1, Ordering::Relaxed);
+    let stage = parent.join(format!(".crab-acl-{pid}-{seq}"));
+    run_powershell_acl(PS_CREATE_PRIVATE_NEW, path, Some(&stage))
 }
 
 #[cfg(windows)]
-pub(super) fn tighten_created_non_unix_dir(path: &Path, require_empty: bool) -> io::Result<()> {
-    let file = open_dir_nofollow_non_unix(path)?;
-    tighten_windows_dir_dacl(path)?;
-    verify_windows_dir_dacl(path, true)?;
-    verify_open_handle_is_plain_dir(&file)?;
-    if require_empty && std::fs::read_dir(path)?.next().is_some() {
-        return Err(permission_denied(
-            "newly created private directory contained unexpected entries",
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(not(any(unix, windows)))]
-pub(super) fn tighten_created_non_unix_dir(path: &Path, require_empty: bool) -> io::Result<()> {
-    let _ = require_empty;
-    std::fs::metadata(path).map(|_| ())
+pub(super) fn ensure_owner_writable_dir_windows(path: &Path) -> io::Result<()> {
+    run_powershell_acl(PS_ENSURE_OWNER_WRITABLE_DIR, path, None)
 }
 
 #[cfg(windows)]
-pub(super) fn verify_reopened_non_unix_dir(
-    path: &Path,
-    file: &File,
-    require_private: bool,
-) -> io::Result<()> {
-    if require_private {
-        verify_windows_dir_dacl(path, true)?;
-    }
-    verify_open_handle_is_plain_dir(file)
-}
-
-#[cfg(not(any(unix, windows)))]
-pub(super) fn verify_reopened_non_unix_dir(
-    path: &Path,
-    file: &File,
-    require_private: bool,
-) -> io::Result<()> {
-    let _ = (path, file, require_private);
-    Ok(())
+pub(in crate::fs) fn current_windows_sid_tag() -> Option<String> {
+    current_windows_user_sid()
+        .ok()
+        .map(|sid| format!("sid-{sid}"))
 }
 
 #[cfg(windows)]
-pub(super) fn verify_or_tighten_non_unix_child(
-    path: &Path,
-    file: &File,
-    tighten_private: bool,
-) -> io::Result<()> {
-    if tighten_private {
-        tighten_windows_dir_dacl(path)?;
+pub(super) fn apply_child_dir_mode_windows(path: &Path, mode: ChildMode) -> io::Result<()> {
+    match mode {
+        ChildMode::Private0700 => run_powershell_acl(PS_ENSURE_PRIVATE_DIR, path, None),
+        ChildMode::VerifyPrivate0700 => run_powershell_acl(PS_VERIFY_PRIVATE, path, None),
+        ChildMode::OwnerWritable => run_powershell_acl(PS_VERIFY_OWNER_WRITABLE, path, None),
+        ChildMode::Preserve => Ok(()),
     }
-    verify_windows_dir_dacl(path, tighten_private)?;
-    verify_open_handle_is_plain_dir(file)
-}
-
-#[cfg(not(any(unix, windows)))]
-pub(super) fn verify_or_tighten_non_unix_child(
-    path: &Path,
-    file: &File,
-    tighten_private: bool,
-) -> io::Result<()> {
-    let _ = (path, file, tighten_private);
-    Ok(())
 }
 
 #[cfg(windows)]
-fn verify_open_handle_is_plain_dir(file: &File) -> io::Result<()> {
-    let meta = file.metadata()?;
-    if is_link_or_reparse(&meta) || !meta.is_dir() {
-        return Err(invalid_input(
-            "opened handle is a reparse point or non-directory",
-        ));
+pub(super) fn verify_dir_policy_windows(path: &Path, policy: OpenDirPolicy) -> io::Result<()> {
+    match policy {
+        OpenDirPolicy::AnyOwned => Ok(()),
+        OpenDirPolicy::OwnerWritable => run_powershell_acl(PS_VERIFY_OWNER_WRITABLE, path, None),
+        OpenDirPolicy::Private0700 => run_powershell_acl(PS_VERIFY_PRIVATE, path, None),
     }
-    Ok(())
 }
 
 #[cfg(windows)]
-fn tighten_windows_dir_dacl(path: &Path) -> io::Result<()> {
-    let out = run_powershell_acl_script(path, TIGHTEN_DACL_SCRIPT)?;
-    if !out.status.success() {
-        return Err(permission_denied(
-            "failed to apply protected owner-only Windows directory DACL",
-        ));
-    }
-    Ok(())
+pub(super) fn tighten_file_0600_windows(path: &Path) -> io::Result<()> {
+    run_powershell_acl(PS_TIGHTEN_FILE_0600, path, None)
 }
 
 #[cfg(windows)]
-fn verify_windows_dir_dacl(path: &Path, require_private: bool) -> io::Result<()> {
-    let out = run_powershell_acl_script(path, VERIFY_DACL_SCRIPT)?;
-    if !out.status.success() {
-        return Err(permission_denied(
-            "failed to inspect Windows directory security descriptor",
-        ));
-    }
-    let text = String::from_utf8(out.stdout)
-        .map_err(|_| permission_denied("invalid UTF-8 in Windows ACL report"))?;
-    validate_acl_report(&text, require_private)
+pub(super) fn verify_file_owner_only_writable_windows(path: &Path) -> io::Result<()> {
+    run_powershell_acl(PS_VERIFY_OWNER_WRITABLE, path, None)
 }
 
 #[cfg(windows)]
-fn run_powershell_acl_script(path: &Path, script: &str) -> io::Result<std::process::Output> {
-    Command::new(system_powershell_path())
-        .args([
-            "-NoProfile",
-            "-NonInteractive",
-            "-ExecutionPolicy",
-            "Bypass",
-            "-Command",
-            script,
-        ])
-        .env("CRAB_ACL_TARGET", path)
+fn run_powershell_acl(script: &str, path: &Path, stage: Option<&Path>) -> io::Result<()> {
+    if path.as_os_str().is_empty() {
+        return Err(invalid_input("ACL target path is empty"));
+    }
+    let sid = current_windows_user_sid()?;
+    let mut cmd = Command::new(system32_executable(
+        r"WindowsPowerShell\v1.0\powershell.exe",
+    ));
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        script,
+    ])
+    .env("CRAB_ACL_PATH", path)
+    .env("CRAB_ACL_USER_SID", sid)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    if let Some(stage_dir) = stage {
+        cmd.env("CRAB_ACL_STAGE", stage_dir);
+    }
+    let status = cmd.status()?;
+    map_acl_exit_code(status.code())
+}
+
+#[cfg(windows)]
+fn current_windows_user_sid() -> io::Result<&'static str> {
+    static SID: OnceLock<Option<String>> = OnceLock::new();
+    SID.get_or_init(query_windows_user_sid)
+        .as_deref()
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Windows user SID is unavailable",
+            )
+        })
+}
+
+#[cfg(windows)]
+fn query_windows_user_sid() -> Option<String> {
+    let out = Command::new(system32_executable("whoami.exe"))
+        .args(["/user", "/fo", "csv", "/nh"])
         .stdin(Stdio::null())
+        .stderr(Stdio::null())
         .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    parse_whoami_csv_sid(&String::from_utf8_lossy(&out.stdout))
 }
 
 #[cfg(windows)]
-fn system_powershell_path() -> PathBuf {
+fn system32_executable(relative: &str) -> PathBuf {
     let root = std::env::var_os("SystemRoot")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
-    root.join("System32")
-        .join("WindowsPowerShell")
-        .join("v1.0")
-        .join("powershell.exe")
+        .filter(|val| !val.is_empty())
+        .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    root.join("System32").join(relative)
 }
 
 #[cfg(any(windows, test))]
-fn validate_acl_report(report: &str, require_private: bool) -> io::Result<()> {
-    let mut lines = report.lines().map(str::trim).filter(|l| !l.is_empty());
-    let meta_line = lines
-        .next()
-        .ok_or_else(|| permission_denied("empty Windows ACL report"))?;
-    let (user_sid, token_owner_sid, is_protected) = parse_meta_line(meta_line)?;
-    if !require_private {
-        return Ok(());
-    }
-    if !is_protected {
-        return Err(permission_denied(
-            "directory DACL is not protected from inheritance",
-        ));
-    }
-    verify_ace_lines(lines, user_sid, token_owner_sid)
+fn parse_whoami_csv_sid(csv_output: &str) -> Option<String> {
+    let line = csv_output.lines().find(|row| !row.trim().is_empty())?;
+    let (_, tail) = line.rsplit_once(',')?;
+    let candidate = tail.trim().trim_matches('"').trim();
+    is_valid_sid_syntax(candidate).then(|| candidate.to_owned())
 }
 
 #[cfg(any(windows, test))]
-fn parse_meta_line(line: &str) -> io::Result<(&str, &str, bool)> {
-    let parts: Vec<&str> = line.split('\t').collect();
-    let ["META", user_sid, token_owner_sid, dir_owner_sid, prot] = parts.as_slice() else {
-        return Err(permission_denied("malformed Windows ACL metadata line"));
-    };
-    if !is_valid_sid(user_sid) || !is_valid_sid(token_owner_sid) || !is_valid_sid(dir_owner_sid) {
-        return Err(permission_denied("invalid SID in Windows ACL metadata"));
-    }
-    if !is_allowed_trustee(dir_owner_sid, user_sid, token_owner_sid) {
-        return Err(permission_denied(
-            "directory owner differs from the current user",
-        ));
-    }
-    Ok((user_sid, token_owner_sid, *prot == "1"))
-}
-
-#[cfg(any(windows, test))]
-fn verify_ace_lines<'a>(
-    lines: impl Iterator<Item = &'a str>,
-    user_sid: &str,
-    token_owner_sid: &str,
-) -> io::Result<()> {
-    let mut has_owner_full_control = false;
-    for line in lines {
-        if check_single_ace_line(line, user_sid, token_owner_sid)? {
-            has_owner_full_control = true;
-        }
-    }
-    if !has_owner_full_control {
-        return Err(permission_denied(
-            "directory DACL lacks inherited full control for the current user",
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(any(windows, test))]
-fn check_single_ace_line(line: &str, user_sid: &str, token_owner_sid: &str) -> io::Result<bool> {
-    let parts: Vec<&str> = line.split('\t').collect();
-    let ["ACE", sid, kind, rights_raw, inh_raw, prop_raw] = parts.as_slice() else {
-        return Err(permission_denied("malformed Windows ACE line"));
-    };
-    if !is_valid_sid(sid) || !is_allowed_trustee(sid, user_sid, token_owner_sid) {
-        return Err(permission_denied(
-            "directory DACL grants access to another principal",
-        ));
-    }
-    if *kind != "Allow" {
-        return Err(permission_denied("directory DACL contains a non-allow ACE"));
-    }
-    let rights = rights_raw.parse::<i64>().unwrap_or(0);
-    let inh = inh_raw.parse::<i64>().unwrap_or(0);
-    let prop = prop_raw.parse::<i64>().unwrap_or(-1);
-    let full = *sid == user_sid
-        && (rights & FULL_CONTROL_MASK) == FULL_CONTROL_MASK
-        && (inh & CONTAINER_AND_OBJECT_INHERIT) == CONTAINER_AND_OBJECT_INHERIT
-        && prop == 0;
-    Ok(full)
-}
-
-#[cfg(any(windows, test))]
-fn is_allowed_trustee(candidate: &str, user_sid: &str, token_owner_sid: &str) -> bool {
-    candidate == user_sid || (token_owner_sid == BUILTIN_ADMINS_SID && candidate == token_owner_sid)
-}
-
-#[cfg(any(windows, test))]
-fn is_valid_sid(sid: &str) -> bool {
-    let Some(rest) = sid.strip_prefix("S-") else {
+fn is_valid_sid_syntax(sid: &str) -> bool {
+    let Some(rest) = sid.strip_prefix("S-1-") else {
         return false;
     };
-    let mut count = 0_usize;
-    for part in rest.split('-') {
-        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
-            return false;
-        }
-        count += 1;
+    !rest.is_empty()
+        && rest
+            .split('-')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+}
+
+#[cfg(any(windows, test))]
+fn map_acl_exit_code(code: Option<i32>) -> io::Result<()> {
+    match code {
+        Some(0) => Ok(()),
+        Some(17) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "private directory already exists",
+        )),
+        Some(22) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ACL target is a reparse point or wrong node type",
+        )),
+        _ => Err(permission_denied(
+            "Windows owner-only DACL enforcement or verification failed",
+        )),
     }
-    count >= 3
 }
 
 #[cfg(test)]
 mod tests {
-    use super::validate_acl_report;
+    use std::io;
 
-    fn check_windows_acl_validator_enforces_protected_owner_only_dacl() {
-        let valid = "META\tS-1-5-21-10-20-30-1001\tS-1-5-21-10-20-30-1001\tS-1-5-21-10-20-30-1001\t1\n\
-                     ACE\tS-1-5-21-10-20-30-1001\tAllow\t2032127\t3\t0\n";
-        assert!(validate_acl_report(valid, true).is_ok());
+    use super::{is_valid_sid_syntax, map_acl_exit_code, parse_whoami_csv_sid};
 
-        let unprotected = "META\tS-1-5-21-10-20-30-1001\tS-1-5-21-10-20-30-1001\tS-1-5-21-10-20-30-1001\t0\n\
-             ACE\tS-1-5-21-10-20-30-1001\tAllow\t2032127\t3\t0\n";
-        assert!(validate_acl_report(unprotected, true).is_err());
-        assert!(validate_acl_report(unprotected, false).is_ok());
-
-        let foreign_owner = "META\tS-1-5-21-10-20-30-1001\tS-1-5-21-10-20-30-1001\tS-1-5-21-10-20-30-1002\t1\n\
-             ACE\tS-1-5-21-10-20-30-1001\tAllow\t2032127\t3\t0\n";
-        assert!(validate_acl_report(foreign_owner, true).is_err());
-        assert!(validate_acl_report(foreign_owner, false).is_err());
-
-        let shared_users_ace = "META\tS-1-5-21-10-20-30-1001\tS-1-5-21-10-20-30-1001\tS-1-5-21-10-20-30-1001\t1\n\
-             ACE\tS-1-5-21-10-20-30-1001\tAllow\t2032127\t3\t0\n\
-             ACE\tS-1-5-32-545\tAllow\t2032127\t3\t0\n";
-        assert!(validate_acl_report(shared_users_ace, true).is_err());
-
-        let admin_token_owner = "META\tS-1-5-21-10-20-30-500\tS-1-5-32-544\tS-1-5-32-544\t1\n\
-             ACE\tS-1-5-21-10-20-30-500\tAllow\t2032127\t3\t0\n";
-        assert!(validate_acl_report(admin_token_owner, true).is_ok());
+    fn check_whoami_sid_parser_and_acl_exit_mapping() {
+        assert_eq!(
+            parse_whoami_csv_sid("\"DESKTOP\\alice\",\"S-1-5-21-111-222-333-1001\"\r\n"),
+            Some(String::from("S-1-5-21-111-222-333-1001"))
+        );
+        assert_eq!(parse_whoami_csv_sid("\"user\",\"not-a-sid\""), None);
+        assert!(is_valid_sid_syntax("S-1-5-18"));
+        assert!(!is_valid_sid_syntax("S-1-5-18; evil"));
+        assert!(map_acl_exit_code(Some(0)).is_ok());
+        assert_eq!(
+            map_acl_exit_code(Some(17)).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            map_acl_exit_code(Some(22)).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            map_acl_exit_code(Some(13)).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
 
     #[test]
-    fn windows_acl_validator_enforces_protected_owner_only_dacl() {
-        check_windows_acl_validator_enforces_protected_owner_only_dacl();
+    fn whoami_sid_parser_and_acl_exit_mapping_validate_inputs() {
+        check_whoami_sid_parser_and_acl_exit_mapping();
     }
 }

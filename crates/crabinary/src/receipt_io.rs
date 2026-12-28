@@ -37,7 +37,7 @@ pub fn index_entry_name(identity: FileIdentity) -> String {
 ///
 /// # Errors
 ///
-/// Returns `destination` as a [`PathBuf`] when canonical serialization or atomic write fails.
+/// Returns `destination` as a [`PathBuf`] when canonical serialization or contained atomic write fails.
 pub fn write_canonical_json_in<T: Serialize>(
     dir: &ContainedDirectory,
     file_name: &str,

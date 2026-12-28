@@ -93,44 +93,43 @@ fn print_version() -> Option<u8> {
     let text = version_text()?;
     let policy = request_policy()?;
     let mut stdout = std::io::stdout().lock();
-    write_version_banner(&mut stdout, &text, &policy).ok()?;
-    write_optional_metadata_lines(&mut stdout).ok()?;
+    write_version_header(&mut stdout, &text, &policy)?;
+    write_receipt_key_id(&mut stdout)?;
+    write_no_store_run(&mut stdout)?;
     stdout.flush().ok()?;
     Some(0)
 }
 
-fn write_version_banner(
-    stdout: &mut impl std::io::Write,
-    text: &str,
-    policy: &str,
-) -> std::io::Result<()> {
-    stdout.write_all(text.as_bytes())?;
+fn write_version_header(stdout: &mut impl std::io::Write, text: &str, policy: &str) -> Option<()> {
+    stdout.write_all(text.as_bytes()).ok()?;
     if !text.ends_with('\n') {
-        stdout.write_all(b"\n")?;
+        stdout.write_all(b"\n").ok()?;
     }
-    writeln!(stdout, "crabinary-policy: {policy}")
+    writeln!(stdout, "crabinary-policy: {policy}").ok()
 }
 
-fn write_optional_metadata_lines(stdout: &mut impl std::io::Write) -> std::io::Result<()> {
-    if let Some(id) = resolve_receipt_auth_id() {
-        writeln!(stdout, "crabinary-receipt-auth: {id}")?;
-    }
-    if let Ok(run) = std::env::var("CRABINARY_NO_STORE_RUN")
-        && !run.is_empty()
-    {
-        writeln!(stdout, "crabinary-no-store-run: {run}")?;
-    }
-    Ok(())
-}
-
-fn resolve_receipt_auth_id() -> Option<String> {
-    std::env::var("CRABINARY_RECEIPT_AUTH_ID")
+fn write_receipt_key_id(stdout: &mut impl std::io::Write) -> Option<()> {
+    let key_id = std::env::var("CRABINARY_RECEIPT_KEY_ID")
         .ok()
-        .filter(|id| !id.is_empty())
+        .filter(|val| !val.is_empty())
         .or_else(|| {
             crate::receipt_auth::load_role_key()
                 .ok()
                 .flatten()
-                .map(|key| crate::receipt_auth::auth_context_id(&key))
-        })
+                .map(|key| crate::receipt_auth::derive_receipt_key_id(&key))
+        });
+    match key_id {
+        Some(id) => writeln!(stdout, "crabinary-receipt-key: {id}").ok(),
+        None => Some(()),
+    }
+}
+
+fn write_no_store_run(stdout: &mut impl std::io::Write) -> Option<()> {
+    let Ok(run) = std::env::var("CRABINARY_NO_STORE_RUN") else {
+        return Some(());
+    };
+    if run.is_empty() {
+        return Some(());
+    }
+    writeln!(stdout, "crabinary-no-store-run: {run}").ok()
 }
