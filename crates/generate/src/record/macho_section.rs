@@ -2,19 +2,20 @@
 
 use object::macho;
 
-/// The segment and section of a representable two-part Mach-O custom section name.
+/// The trimmed segment and section of a representable two-part Mach-O custom section name.
 ///
-/// Mach-O stores each field in 16 bytes. Names with a typed third field or
-/// reserved structural Mach-O semantics outside custom code and data sections
-/// are rejected so lowering and object emission return a typed refusal.
+/// Mach-O stores each field in 16 bytes after trimming the ASCII padding whitespace
+/// accepted by Clang/LLVM (`' '`, `'\t'`, `'\n'`, `'\r'`, `'\x0b'`, `'\x0c'`). Names with
+/// a typed third field or reserved structural Mach-O semantics outside custom code and
+/// data sections are rejected so lowering and object emission return a typed refusal.
 pub(crate) fn parse(name: &str) -> Option<(&str, &str)> {
     let (segment, section) = name.split_once(',')?;
-    let segment = trim_field(segment);
-    let section = trim_field(section);
-    if section.contains(',') || !valid_field(segment) || !valid_field(section) {
+    if section.contains(',') {
         return None;
     }
-    if unrepresentable_section(segment, section) {
+    let segment = trim_field(segment);
+    let section = trim_field(section);
+    if !valid_field(segment) || !valid_field(section) || unrepresentable_section(segment, section) {
         return None;
     }
     Some((segment, section))
@@ -28,6 +29,10 @@ pub(crate) fn implied_flags(segment: &str, section: &str) -> Option<macho::Secti
         "__DATA" => implied_data_flags(section),
         _ => None,
     }
+}
+
+fn trim_field(field: &str) -> &str {
+    field.trim_matches(|ch| matches!(ch, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'))
 }
 
 fn implied_text_flags(section: &str) -> Option<macho::SectionFlags> {
@@ -75,10 +80,6 @@ fn unrepresentable_data_section(section: &str) -> bool {
             | "__thread_init"
             | "__thread_ptr"
     )
-}
-
-fn trim_field(field: &str) -> &str {
-    field.trim_matches(|byte| matches!(byte, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c'))
 }
 
 fn valid_field(field: &str) -> bool {
