@@ -51,7 +51,7 @@ fn check_exact_pointer_add_matches_integer_object_oracle() {
     }
 }
 
-fn assert_pointer_arithmetic_orderings_match_integer(intrinsic: &str, triple: &str) {
+fn assert_pointer_rmw_orderings_match_integer(intrinsic: &str, triple: &str) {
     for ordering in [
         ATOMIC_ORDERING_RELAXED,
         ATOMIC_ORDERING_ACQUIRE,
@@ -73,7 +73,7 @@ fn assert_pointer_arithmetic_orderings_match_integer(intrinsic: &str, triple: &s
 fn check_exact_pointer_arithmetic_orderings_match_integer_object_oracle() {
     for intrinsic in ["atomic_xadd", "atomic_xsub"] {
         for triple in [X86_64_LINUX, AARCH64_LINUX] {
-            assert_pointer_arithmetic_orderings_match_integer(intrinsic, triple);
+            assert_pointer_rmw_orderings_match_integer(intrinsic, triple);
         }
     }
 }
@@ -89,6 +89,12 @@ fn check_exact_pointer_sub_matches_integer_object_oracle() {
             text(&integer),
             "pointer xsub does not use the proven 64-bit integer sub refinement"
         );
+    }
+}
+
+fn check_exact_pointer_bitwise_orderings_match_integer_object_oracle() {
+    for triple in [X86_64_LINUX, AARCH64_LINUX] {
+        assert_pointer_rmw_orderings_match_integer("atomic_and", triple);
     }
 }
 
@@ -239,7 +245,7 @@ fn check_non_exact_pointer_rmw_orderings_are_typed_refusals() {
         "atomic_xor",
     ] {
         let mut orderings = vec![vec![4], vec![5], vec![6]];
-        if !matches!(intrinsic, "atomic_xadd" | "atomic_xsub") {
+        if !matches!(intrinsic, "atomic_xadd" | "atomic_xsub" | "atomic_and") {
             orderings.splice(0..0, [vec![0], vec![1], vec![2], vec![3]]);
         }
         orderings.extend([vec![], vec![ATOMIC_ORDERING_SEQ_CST, 0]]);
@@ -268,6 +274,11 @@ fn exact_pointer_arithmetic_orderings_match_integer_object_oracle() {
 #[test]
 fn exact_pointer_xsub_matches_integer_object_oracle() {
     check_exact_pointer_sub_matches_integer_object_oracle();
+}
+
+#[test]
+fn exact_pointer_bitwise_orderings_match_integer_object_oracle() {
+    check_exact_pointer_bitwise_orderings_match_integer_object_oracle();
 }
 
 #[test]
