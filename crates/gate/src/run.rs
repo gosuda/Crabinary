@@ -4,18 +4,20 @@ use std::path::{Path, PathBuf};
 
 use receipt::canonical;
 use receipt::capability::{Capability, Owner};
-use receipt::grant::{BOOTSTRAP_TARGET, Binding};
 use receipt::keys::Pin;
 use serde::{Deserialize, Serialize};
 
-use crate::compare::{Corpus, Gate, GatePass, below_minimum, differences};
-use crate::failure::{Failure, read};
+use crate::compare::{Corpus, below_minimum, differences};
+use crate::failure::Failure;
 use crate::generate::execution;
 use crate::manifest::{Case, Kind, Listed, Manifest, Population, listed};
-use crate::reconcile;
 
+mod authority;
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+use authority::committed_binding;
 
 const SLICE: usize = 24;
 /// The scratch table of a fixture `GatePass`, beside its manifest.
@@ -35,7 +37,7 @@ pub(crate) struct Request<'a> {
 pub(crate) enum Mode {
     /// Compare only. Nothing is written.
     NoPromote,
-    /// A pass writes the scratch table of the fixture.
+    /// A pass writes the shipped grant table and epoch, or the fixture scratch table.
     Promote,
     /// A pass must equal the row of the private authority copy.
     VerifyAuthority,
@@ -58,7 +60,7 @@ pub(crate) enum Lane {
     ReferenceCode,
 }
 
-/// A prerecorded outcome of an S0 fixture run.
+/// An observed or prerecorded outcome of a gate case run.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Outcome {
@@ -85,6 +87,8 @@ pub(crate) struct Prepared {
     corpus: Corpus,
     /// The directory of the manifest.
     directory: PathBuf,
+    /// True when the manifest carries no prerecorded fixture outcomes.
+    shipped: bool,
 }
 
 impl Prepared {
@@ -148,14 +152,21 @@ fn fixture_pairs(manifest: &Manifest, selected: &[&Case]) -> Result<Vec<Pair>, F
     selected.iter().map(load).collect()
 }
 
-/// The outcomes of the generated cases of a shipped corpus, observed in both
-/// lanes of a forced run through the compiler role (S1 task 17).
-fn live_pairs(request: &Request<'_>, selected: &[&Case]) -> Result<Vec<Pair>, Failure> {
-    let mut cases = Vec::new();
+/// The outcomes of the `Kind::Generated` and `Kind::Crate` cases of a live
+/// corpus, observed through forced runs of the compiler role (D20, D51).
+fn live_pairs(
+    request: &Request<'_>,
+    manifest: &Manifest,
+    selected: &[&Case],
+) -> Result<Vec<Pair>, Failure> {
+    if selected.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut cases = Vec::with_capacity(selected.len());
     for case in selected {
-        if case.kind != Kind::Generated {
+        if !matches!(case.kind, Kind::Generated | Kind::Crate) {
             return Err(Failure::tool(format!(
-                "case {}: only generated cases have a forced replay",
+                "case {}: unsupported forced replay kind",
                 case.id
             )));
         }
@@ -164,6 +175,7 @@ fn live_pairs(request: &Request<'_>, selected: &[&Case]) -> Result<Vec<Pair>, Fa
     let name = String::from(request.capability.clone());
     execution::pairs(
         &execution::Tools::detect()?,
+        manifest.directory(),
         &cases,
         &request.capability,
         request.results.as_deref(),
@@ -178,9 +190,7 @@ fn outcomes(
 ) -> Result<Vec<Pair>, Failure> {
     match (&manifest.outcomes, request.capability.owner()) {
         (Some(_), _) => fixture_pairs(manifest, selected),
-        (None, Owner::Generate) if selected.iter().any(|case| case.kind == Kind::Generated) => {
-            live_pairs(request, selected)
-        }
+        (None, Owner::Generate) => live_pairs(request, manifest, selected),
         (None, _) => Err(Failure::tool(
             "no outcome source: the manifest has no outcomes",
         )),
@@ -243,6 +253,7 @@ pub(crate) fn prepare(request: &Request<'_>) -> Result<Prepared, Failure> {
         qualifying.clone()
     };
     selected.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+    let shipped = manifest.outcomes.is_none();
     Ok(Prepared {
         pairs: outcomes(request, &manifest, &selected)?,
         sliced_from: sliced.then_some(qualifying.len()),
@@ -255,54 +266,8 @@ pub(crate) fn prepare(request: &Request<'_>) -> Result<Prepared, Failure> {
                 .collect(),
         },
         directory: manifest.directory().to_path_buf(),
+        shipped,
     })
-}
-
-#[derive(Deserialize, Serialize)]
-struct CommittedRow {
-    binding: Binding,
-    capability: Capability,
-}
-
-#[derive(Deserialize, Serialize)]
-struct CommittedTable {
-    rows: Vec<CommittedRow>,
-}
-
-/// The binding of the row in the private copy of the committed table (D40).
-/// Only a capability with such a row is qualified in verification.
-fn committed_binding(request: &Request<'_>, target: &str) -> Result<Binding, Failure> {
-    let path = reconcile::private_table(request.root)?;
-    let table: CommittedTable =
-        canonical::from_slice(&read(&path)?).map_err(|error| Failure::at(&path, error))?;
-    table
-        .rows
-        .into_iter()
-        .find(|row| row.capability == request.capability && row.binding.target() == target)
-        .map(|row| row.binding)
-        .ok_or_else(|| {
-            let name = String::from(request.capability.clone());
-            Failure::tool(format!("{name} has no committed row to verify"))
-        })
-}
-
-fn pass(
-    request: &Request<'_>,
-    prepared: &Prepared,
-    pin: Pin,
-    target: &str,
-) -> Result<GatePass, Failure> {
-    let mut gate = Gate::open(request.capability.clone(), pin, &prepared.corpus, target);
-    let differences = differences(&prepared.pairs);
-    let closed = if differences.is_empty() {
-        for pair in &prepared.pairs {
-            gate.agree(&pair.id);
-        }
-        gate.close()
-    } else {
-        Err(Box::new(gate.differ(&differences)))
-    };
-    closed.map_err(|failed| Failure::finding(failed.state.reason))
 }
 
 /// Compares the prepared outcomes and applies the result of the mode.
@@ -314,8 +279,8 @@ pub(crate) fn judge(
 ) -> Result<(), Failure> {
     match request.mode {
         Mode::NoPromote => no_difference(prepared),
-        Mode::Promote => write_scratch_table(request, prepared, pin()?),
-        Mode::VerifyAuthority => verify_authority(request, prepared, pin()?),
+        Mode::Promote => authority::promote(request, prepared, pin()?),
+        Mode::VerifyAuthority => authority::verify_authority(request, prepared, pin()?),
     }
 }
 
@@ -325,24 +290,4 @@ fn no_difference(prepared: &Prepared) -> Result<(), Failure> {
         return Ok(());
     }
     Err(Failure::finding(found.join("\n")))
-}
-
-fn write_scratch_table(
-    request: &Request<'_>,
-    prepared: &Prepared,
-    pin: Pin,
-) -> Result<(), Failure> {
-    let table = pass(request, prepared, pin, BOOTSTRAP_TARGET)?.table()?;
-    let path = prepared.directory.join(SCRATCH_TABLE);
-    std::fs::write(&path, table).map_err(|error| Failure::at(&path, error))
-}
-
-fn verify_authority(request: &Request<'_>, prepared: &Prepared, pin: Pin) -> Result<(), Failure> {
-    let committed = committed_binding(request, BOOTSTRAP_TARGET)?;
-    if *pass(request, prepared, pin, BOOTSTRAP_TARGET)?.binding() != committed {
-        return Err(Failure::finding(
-            "the committed grant row differs from the gate pass",
-        ));
-    }
-    Ok(())
 }
