@@ -18,8 +18,8 @@ use rustc_target::spec::PanicStrategy;
 use super::PreparedUnit;
 use super::io::{
     encoded_created_output_paths, encoded_output_paths, linked_standard_library_rlibs,
-    session_sources,
 };
+use super::sources::{SharedObservedSources, collect_observed_sources};
 use crate::detect::{SessionOptions, required_capabilities};
 use crate::entry::{CallbackReply, HostCallbacks};
 use crate::project::{
@@ -36,6 +36,14 @@ struct VerifiedItem {
     verified_bytes: Vec<u8>,
 }
 
+#[derive(Clone, Copy)]
+struct UnitSession<'a, 'tcx> {
+    tcx: TyCtxt<'tcx>,
+    host: HostCallbacks,
+    args: &'a [String],
+    observed: &'a SharedObservedSources,
+}
+
 /// Projects, verifies, grant-checks and lowers the current crate unit through `host`.
 ///
 /// # Errors
@@ -45,12 +53,19 @@ pub fn compile_product_unit(
     tcx: TyCtxt<'_>,
     host: HostCallbacks,
     args: &[String],
+    observed: &SharedObservedSources,
 ) -> Result<PreparedUnit, ProductAbort> {
+    let session = UnitSession {
+        tcx,
+        host,
+        args,
+        observed,
+    };
     let placeholder_pin = Pin::new(Digest::of(b"adapter-placeholder"));
     let (regular_raw, alloc_raw) = match collect_raw_items(tcx, &placeholder_pin) {
         Ok(pair) => pair,
         Err(error) => {
-            send_miss(tcx, host, error.capability());
+            send_miss(session, error.capability());
             return Err(ProductAbort);
         }
     };
@@ -59,11 +74,11 @@ pub fn compile_product_unit(
     let mut abis = Vec::with_capacity(regular_raw.len() + alloc_raw.len());
     let regular_items = verify_batch(host, regular_raw, options, &mut bodies, &mut abis)?;
     let alloc_items = verify_batch(host, alloc_raw, options, &mut bodies, &mut abis)?;
-    let required = check_unit_grants(tcx, host, args, &bodies, &abis)?;
+    let required = check_unit_grants(session, &bodies, &abis, None)?;
     drop((bodies, abis));
     let primary = primary_capability(&required);
-    let regular_objects = generate_regular_objects(tcx, host, regular_items, options, &primary)?;
-    let allocator_object = generate_allocator_object(tcx, host, alloc_items, options, &primary)?;
+    let regular_objects = generate_regular_objects(session, regular_items, options, &primary)?;
+    let allocator_object = generate_allocator_object(session, alloc_items, options, &primary)?;
     Ok(PreparedUnit {
         regular_objects,
         allocator_object,
@@ -79,20 +94,19 @@ pub fn verify_reference_unit_grants(
     tcx: TyCtxt<'_>,
     host: HostCallbacks,
     args: &[String],
+    observed: &SharedObservedSources,
 ) -> Result<(), ProductAbort> {
+    let session = UnitSession {
+        tcx,
+        host,
+        args,
+        observed,
+    };
     let placeholder_pin = Pin::new(Digest::of(b"adapter-placeholder"));
     let (regular_raw, alloc_raw) = match collect_raw_items(tcx, &placeholder_pin) {
         Ok(pair) => pair,
         Err(error) => {
-            return check_unit_grants_with_extra(
-                tcx,
-                host,
-                args,
-                &[],
-                &[],
-                Some(error.capability()),
-            )
-            .map(drop);
+            return check_unit_grants(session, &[], &[], Some(error.capability())).map(drop);
         }
     };
     let options = gen_options(tcx.sess);
@@ -100,7 +114,7 @@ pub fn verify_reference_unit_grants(
     let mut abis = Vec::with_capacity(regular_raw.len() + alloc_raw.len());
     verify_batch(host, regular_raw, options, &mut bodies, &mut abis)?;
     verify_batch(host, alloc_raw, options, &mut bodies, &mut abis)?;
-    check_unit_grants(tcx, host, args, &bodies, &abis).map(drop)
+    check_unit_grants(session, &bodies, &abis, None).map(drop)
 }
 
 fn collect_raw_items(
@@ -165,24 +179,13 @@ fn verify_one_item(
 }
 
 fn check_unit_grants(
-    tcx: TyCtxt<'_>,
-    host: HostCallbacks,
-    args: &[String],
-    bodies: &[InstanceBody],
-    abis: &[AbiRecords],
-) -> Result<Vec<Capability>, ProductAbort> {
-    check_unit_grants_with_extra(tcx, host, args, bodies, abis, None)
-}
-
-fn check_unit_grants_with_extra(
-    tcx: TyCtxt<'_>,
-    host: HostCallbacks,
-    args: &[String],
+    session: UnitSession<'_, '_>,
     bodies: &[InstanceBody],
     abis: &[AbiRecords],
     extra: Option<&Capability>,
 ) -> Result<Vec<Capability>, ProductAbort> {
-    let mut session_options = SessionOptions::from_args(args.to_vec());
+    let tcx = session.tcx;
+    let mut session_options = SessionOptions::from_args(session.args.to_vec());
     session_options.needs_codegen = tcx.sess.opts.output_types.should_codegen();
     session_options.panic_unwind = tcx.sess.panic_strategy() == PanicStrategy::Unwind;
     let mut required = required_capabilities(&session_options, bodies, abis);
@@ -199,11 +202,12 @@ fn check_unit_grants_with_extra(
         outputs: encoded_output_paths(tcx),
         created_outputs: encoded_created_output_paths(tcx),
         standard_library: linked_standard_library_rlibs(tcx),
+        sources: collect_observed_sources(tcx.sess, session.observed),
     };
-    match host.verify(&req.encode_bytes()) {
+    match session.host.verify(&req.encode_bytes()) {
         CallbackReply::Ok(_) => Ok(required),
         CallbackReply::Refuse(missed) => {
-            report_refused_capability(tcx, host, &missed);
+            report_refused_capability(session, &missed);
             Err(ProductAbort)
         }
         CallbackReply::Error => Err(ProductAbort),
@@ -211,30 +215,28 @@ fn check_unit_grants_with_extra(
 }
 
 fn generate_regular_objects(
-    tcx: TyCtxt<'_>,
-    host: HostCallbacks,
+    session: UnitSession<'_, '_>,
     items: Vec<VerifiedItem>,
     options: GenOptions,
     capability: &str,
 ) -> Result<Vec<Vec<u8>>, ProductAbort> {
     if items.is_empty() {
-        let triple = target_descriptor(tcx.sess).triple;
+        let triple = target_descriptor(session.tcx.sess).triple;
         let req = GenerateRequest::Empty {
             triple,
             capability: capability.to_owned(),
         };
-        return run_generate(tcx, host, &req).map(|bytes| vec![bytes]);
+        return run_generate(session, &req).map(|bytes| vec![bytes]);
     }
     let mut objects = Vec::with_capacity(items.len());
     for item in items {
-        objects.push(generate_or_read_item(tcx, host, item, options, capability)?);
+        objects.push(generate_or_read_item(session, item, options, capability)?);
     }
     Ok(objects)
 }
 
 fn generate_or_read_item(
-    tcx: TyCtxt<'_>,
-    host: HostCallbacks,
+    session: UnitSession<'_, '_>,
     item: VerifiedItem,
     options: GenOptions,
     capability: &str,
@@ -242,7 +244,7 @@ fn generate_or_read_item(
     let read_req = ReadInstanceRequest {
         instance_key: item.instance_key,
     };
-    if let CallbackReply::Ok(cached) = host.read_instance(&read_req.encode_bytes()) {
+    if let CallbackReply::Ok(cached) = session.host.read_instance(&read_req.encode_bytes()) {
         return Ok(cached);
     }
     let gen_req = GenerateRequest::Single {
@@ -250,13 +252,12 @@ fn generate_or_read_item(
         options,
         capability: capability.to_owned(),
     };
-    let bytes = run_generate(tcx, host, &gen_req)?;
-    publish_cached_object(host, read_req.instance_key, bytes)
+    let bytes = run_generate(session, &gen_req)?;
+    publish_cached_object(session.host, read_req.instance_key, bytes)
 }
 
 fn generate_allocator_object(
-    tcx: TyCtxt<'_>,
-    host: HostCallbacks,
+    session: UnitSession<'_, '_>,
     items: Vec<VerifiedItem>,
     options: GenOptions,
     capability: &str,
@@ -267,7 +268,7 @@ fn generate_allocator_object(
     let read_req = ReadInstanceRequest {
         instance_key: allocator_group_key(&items),
     };
-    if let CallbackReply::Ok(cached) = host.read_instance(&read_req.encode_bytes()) {
+    if let CallbackReply::Ok(cached) = session.host.read_instance(&read_req.encode_bytes()) {
         return Ok(Some(cached));
     }
     let gen_req = GenerateRequest::Merged {
@@ -275,8 +276,8 @@ fn generate_allocator_object(
         options,
         capability: capability.to_owned(),
     };
-    let bytes = run_generate(tcx, host, &gen_req)?;
-    publish_cached_object(host, read_req.instance_key, bytes).map(Some)
+    let bytes = run_generate(session, &gen_req)?;
+    publish_cached_object(session.host, read_req.instance_key, bytes).map(Some)
 }
 
 fn allocator_group_key(items: &[VerifiedItem]) -> String {
@@ -304,35 +305,34 @@ fn publish_cached_object(
 }
 
 fn run_generate(
-    tcx: TyCtxt<'_>,
-    host: HostCallbacks,
+    session: UnitSession<'_, '_>,
     req: &GenerateRequest,
 ) -> Result<Vec<u8>, ProductAbort> {
-    match host.generate(&req.encode_bytes()) {
+    match session.host.generate(&req.encode_bytes()) {
         CallbackReply::Ok(bytes) => Ok(bytes),
         CallbackReply::Refuse(missed) => {
-            report_refused_capability(tcx, host, &missed);
+            report_refused_capability(session, &missed);
             Err(ProductAbort)
         }
         CallbackReply::Error => Err(ProductAbort),
     }
 }
 
-fn report_refused_capability(tcx: TyCtxt<'_>, host: HostCallbacks, missed_bytes: &[u8]) {
+fn report_refused_capability(session: UnitSession<'_, '_>, missed_bytes: &[u8]) {
     let cap = std::str::from_utf8(missed_bytes)
         .ok()
         .and_then(|name| name.parse::<Capability>().ok())
         .unwrap_or_else(|| generate_named_capability("unknown"));
-    send_miss(tcx, host, &cap);
+    send_miss(session, &cap);
 }
 
-fn send_miss(tcx: TyCtxt<'_>, host: HostCallbacks, capability: &Capability) {
+fn send_miss(session: UnitSession<'_, '_>, capability: &Capability) {
     let req = ReportMissRequest {
         capability: String::from(capability.clone()),
-        sources: session_sources(tcx.sess),
-        created_outputs: encoded_created_output_paths(tcx),
+        sources: collect_observed_sources(session.tcx.sess, session.observed),
+        created_outputs: encoded_created_output_paths(session.tcx),
     };
-    let _ = host.report_miss(&req.encode_bytes());
+    let _ = session.host.report_miss(&req.encode_bytes());
 }
 
 fn primary_capability(required: &[Capability]) -> String {

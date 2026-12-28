@@ -1,4 +1,8 @@
-//! Build-artifact and target-directory owner-exclusive pathname verification.
+//! Build-artifact, temporary-root, and mount-execution pathname verification.
+
+#[cfg(test)]
+#[cfg(unix)]
+mod tests;
 
 use std::fs::Metadata;
 use std::io;
@@ -6,14 +10,30 @@ use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
 
+/// Reports whether `metadata` is owned by the current effective user.
+#[cfg(unix)]
+#[must_use]
+pub fn is_owned_by_effective_user(metadata: &Metadata) -> bool {
+    use std::os::unix::fs::MetadataExt as _;
+
+    super::effective_uid().is_some_and(|uid| metadata.uid() == uid)
+}
+
+/// Reports whether `metadata` is accessible to the current effective user on non-Unix hosts.
+#[cfg(not(unix))]
+#[must_use]
+pub fn is_owned_by_effective_user(metadata: &Metadata) -> bool {
+    let _ = metadata;
+    true
+}
+
 /// Reports whether `metadata` is owned by the effective user and has neither group nor world write bits.
 #[cfg(unix)]
 #[must_use]
 pub fn is_owner_only_writable(metadata: &Metadata) -> bool {
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
+    use std::os::unix::fs::PermissionsExt as _;
 
-    super::effective_uid().is_some_and(|uid| metadata.uid() == uid)
-        && metadata.permissions().mode() & 0o022 == 0
+    is_owned_by_effective_user(metadata) && metadata.permissions().mode() & 0o022 == 0
 }
 
 /// Reports whether `metadata` cannot be modified concurrently while opened through [`crate::fs::open_library`].
@@ -25,7 +45,7 @@ pub fn is_owner_only_writable(metadata: &Metadata) -> bool {
 }
 
 /// Verifies that `path` and its directory chain cannot be modified or replaced by any non-owner
-/// local user (including shared group members, POSIX/Darwin ACL grantees, or world-writable paths).
+/// local user (including shared group members, unmapped userns peers, ACL grantees, or world-writable paths).
 ///
 /// # Errors
 ///
@@ -35,12 +55,11 @@ pub fn is_owner_only_writable(metadata: &Metadata) -> bool {
 pub fn ensure_trusted_artifact(path: &Path, metadata: &Metadata) -> io::Result<()> {
     let uid = super::effective_uid().ok_or_else(identity_unavailable)?;
     verify_unix_artifact_node(path, metadata, uid)?;
-    verify_unix_symlink_ancestors(path, uid)?;
+    verify_unix_symlink_ancestors(path, uid, 1)?;
     verify_unix_parent_chain(parent_or_dot(path), uid)
 }
 
-/// Verifies that `path` is not a symbolic link before passing it to an external runner on Windows
-/// (where [`crate::fs::open_library`] holds `FILE_SHARE_READ` to block concurrent writes and renames).
+/// Verifies that `path` is not a symbolic link before passing it to an external runner on Windows.
 ///
 /// # Errors
 ///
@@ -56,6 +75,102 @@ pub fn ensure_trusted_artifact(path: &Path, metadata: &Metadata) -> io::Result<(
         ));
     }
     Ok(())
+}
+
+/// Verifies that `dir` is safe to hold caller-private `0700` temporary subdirectories without
+/// allowing unprivileged local peers to rename or substitute entries inside `dir`.
+///
+/// # Errors
+///
+/// Returns `PermissionDenied` when `dir` or an ancestor is owned by an untrusted user, traverses
+/// an untrusted symlink, or is writable by group/others without the sticky bit (`0o1000`).
+#[cfg(unix)]
+pub fn ensure_trusted_temp_parent(dir: &Path) -> io::Result<()> {
+    let uid = super::effective_uid().ok_or_else(identity_unavailable)?;
+    verify_unix_symlink_ancestors(dir, uid, 0)?;
+    let canonical = dir.canonicalize()?;
+    let meta = std::fs::metadata(&canonical)?;
+    if !meta.is_dir() {
+        return Err(denied("temporary parent path is not a directory"));
+    }
+    verify_unix_outer_ancestor(&canonical, uid)?;
+    for ancestor in canonical.ancestors().skip(1) {
+        verify_unix_outer_ancestor(ancestor, uid)?;
+    }
+    Ok(())
+}
+
+/// Verifies that `dir` is an existing non-symlink directory on non-Unix hosts.
+///
+/// # Errors
+///
+/// Returns `PermissionDenied` if `dir` is a symbolic link or not a directory.
+#[cfg(not(unix))]
+pub fn ensure_trusted_temp_parent(dir: &Path) -> io::Result<()> {
+    let link_meta = std::fs::symlink_metadata(dir)?;
+    if link_meta.file_type().is_symlink() || !link_meta.is_dir() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "temporary parent path is untrusted",
+        ));
+    }
+    Ok(())
+}
+
+/// Reports whether the filesystem backing `dir` (or its closest existing ancestor) permits executing binaries.
+#[must_use]
+pub fn directory_allows_execution(dir: &Path) -> bool {
+    let Some(existing) = longest_existing_ancestor(dir) else {
+        return false;
+    };
+    #[cfg(target_os = "linux")]
+    return linux_path_allows_execution(existing);
+    #[cfg(not(target_os = "linux"))]
+    existing.is_dir()
+}
+
+fn longest_existing_ancestor(path: &Path) -> Option<&Path> {
+    path.ancestors()
+        .find(|candidate| !candidate.as_os_str().is_empty() && candidate.exists())
+}
+
+#[cfg(target_os = "linux")]
+fn linux_path_allows_execution(existing: &Path) -> bool {
+    let Ok(canonical) = existing.canonicalize() else {
+        return false;
+    };
+    let Ok(mountinfo) = std::fs::read_to_string("/proc/self/mountinfo") else {
+        return true;
+    };
+    mountinfo_allows_execution(&canonical, &mountinfo)
+}
+
+#[cfg(target_os = "linux")]
+fn mountinfo_allows_execution(canonical: &Path, mountinfo: &str) -> bool {
+    let mut best_depth = 0_usize;
+    let mut best_opts: Option<&str> = None;
+    for line in mountinfo.lines() {
+        let mut fields = line.split_whitespace();
+        let (Some(raw_mp), Some(opts)) = (fields.nth(4), fields.next()) else {
+            continue;
+        };
+        let mp = unescape_mount_path(raw_mp);
+        let mp_path = Path::new(&mp);
+        let depth = mp_path.components().count();
+        if canonical.starts_with(mp_path) && depth >= best_depth {
+            best_depth = depth;
+            best_opts = Some(opts);
+        }
+    }
+    best_opts.is_none_or(|opts| !opts.split(',').any(|opt| matches!(opt, "noexec" | "ro")))
+}
+
+#[cfg(target_os = "linux")]
+fn unescape_mount_path(raw: &str) -> String {
+    raw.replace("\\040", " ")
+        .replace("\\011", "\t")
+        .replace("\\012", "\n")
+        .replace("\\134", "\\")
 }
 
 #[cfg(unix)]
@@ -107,17 +222,18 @@ fn verify_unix_artifact_node(path: &Path, metadata: &Metadata, uid: u32) -> io::
 }
 
 #[cfg(unix)]
-fn verify_unix_symlink_ancestors(path: &Path, uid: u32) -> io::Result<()> {
+fn verify_unix_symlink_ancestors(path: &Path, uid: u32, skip_count: usize) -> io::Result<()> {
     use std::os::unix::fs::MetadataExt as _;
 
     let absolute = absolutize_for_walk(path)?;
-    for ancestor in absolute.ancestors().skip(1) {
+    for ancestor in absolute.ancestors().skip(skip_count) {
         if ancestor.as_os_str().is_empty() {
             break;
         }
         if let Ok(meta) = std::fs::symlink_metadata(ancestor)
             && meta.file_type().is_symlink()
-            && !is_trusted_owner(meta.uid(), uid)
+            && meta.uid() != uid
+            && meta.uid() != 0
         {
             return Err(denied("ancestor symbolic link owner is untrusted"));
         }
@@ -156,11 +272,20 @@ fn verify_unix_parent_chain(parent: &Path, uid: u32) -> io::Result<()> {
 fn verify_unix_outer_ancestor(ancestor: &Path, uid: u32) -> io::Result<()> {
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
-    let meta = std::fs::metadata(ancestor)?;
-    if !is_trusted_owner(meta.uid(), uid) {
+    let link_meta = std::fs::symlink_metadata(ancestor)?;
+    if link_meta.file_type().is_symlink() {
+        return Err(denied("canonical ancestor resolved to a symbolic link"));
+    }
+    let mode = link_meta.permissions().mode();
+    if !is_trusted_ancestor_owner(
+        ancestor,
+        link_meta.uid(),
+        mode,
+        uid,
+        unmapped_root_overflow_uid(),
+    ) {
         return Err(denied("ancestor directory owner is untrusted"));
     }
-    let mode = meta.permissions().mode();
     if mode & 0o1000 == 0 {
         reject_group_or_world_writable(mode)?;
         reject_extended_acl(ancestor)?;
@@ -169,14 +294,32 @@ fn verify_unix_outer_ancestor(ancestor: &Path, uid: u32) -> io::Result<()> {
 }
 
 #[cfg(unix)]
-fn is_trusted_owner(owner: u32, uid: u32) -> bool {
-    owner == uid || owner == 0 || is_unmapped_root_overflow_uid(owner)
+fn is_trusted_ancestor_owner(
+    ancestor: &Path,
+    owner: u32,
+    mode: u32,
+    uid: u32,
+    overflow_uid: Option<u32>,
+) -> bool {
+    if owner == uid || owner == 0 {
+        return true;
+    }
+    overflow_uid == Some(owner) && is_fhs_system_base_ancestor(ancestor, mode)
+}
+
+#[cfg(unix)]
+fn is_fhs_system_base_ancestor(ancestor: &Path, mode: u32) -> bool {
+    match ancestor.to_str() {
+        Some("/" | "/home" | "/var" | "/run" | "/run/user") => mode & 0o022 == 0,
+        Some("/tmp" | "/var/tmp") => (mode & 0o1000 != 0) || (mode & 0o022 == 0),
+        _ => false,
+    }
 }
 
 #[cfg(target_os = "linux")]
-fn is_unmapped_root_overflow_uid(owner: u32) -> bool {
+fn unmapped_root_overflow_uid() -> Option<u32> {
     static OVERFLOW: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
-    OVERFLOW.get_or_init(detect_unmapped_root_overflow_uid) == &Some(owner)
+    *OVERFLOW.get_or_init(detect_unmapped_root_overflow_uid)
 }
 
 #[cfg(target_os = "linux")]
@@ -212,9 +355,8 @@ fn uid_zero_is_mapped(uid_map: &str) -> bool {
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn is_unmapped_root_overflow_uid(owner: u32) -> bool {
-    let _ = owner;
-    false
+fn unmapped_root_overflow_uid() -> Option<u32> {
+    None
 }
 
 #[cfg(unix)]
@@ -250,45 +392,4 @@ fn has_extended_acl(path: &Path) -> bool {
 fn has_extended_acl(path: &Path) -> bool {
     let _ = path;
     false
-}
-
-#[cfg(test)]
-#[cfg(unix)]
-mod tests {
-    use std::fs;
-    use std::os::unix::fs::PermissionsExt as _;
-
-    use super::ensure_trusted_artifact;
-
-    fn check_group_and_world_writable_artifact_directories_are_rejected() {
-        let base = std::env::temp_dir().join(format!(
-            "platform-trusted-artifact-{}",
-            crate::process::current_process_id()
-        ));
-        let _ = fs::remove_dir_all(&base);
-        let out_dir = base.join("target/debug");
-        fs::create_dir_all(&out_dir).unwrap();
-        fs::set_permissions(&base, fs::Permissions::from_mode(0o755)).unwrap();
-        fs::set_permissions(base.join("target"), fs::Permissions::from_mode(0o755)).unwrap();
-        fs::set_permissions(&out_dir, fs::Permissions::from_mode(0o755)).unwrap();
-        let bin = out_dir.join("app");
-        fs::write(&bin, b"elf").unwrap();
-        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
-        let meta = fs::metadata(&bin).unwrap();
-        ensure_trusted_artifact(&bin, &meta).unwrap();
-
-        fs::set_permissions(&out_dir, fs::Permissions::from_mode(0o775)).unwrap();
-        let group_err = ensure_trusted_artifact(&bin, &meta).unwrap_err();
-        fs::set_permissions(&out_dir, fs::Permissions::from_mode(0o777)).unwrap();
-        let world_err = ensure_trusted_artifact(&bin, &meta).unwrap_err();
-        let _ = fs::set_permissions(&out_dir, fs::Permissions::from_mode(0o755));
-        let _ = fs::remove_dir_all(&base);
-        assert_eq!(group_err.kind(), std::io::ErrorKind::PermissionDenied);
-        assert_eq!(world_err.kind(), std::io::ErrorKind::PermissionDenied);
-    }
-
-    #[test]
-    fn world_writable_artifact_directory_is_rejected() {
-        check_group_and_world_writable_artifact_directories_are_rejected();
-    }
 }

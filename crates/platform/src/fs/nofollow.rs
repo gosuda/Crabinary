@@ -1,64 +1,33 @@
-//! No-follow directory handles with owner and filesystem-device containment.
+//! No-follow directory handles with owner and filesystem-device containment across supported hosts.
 
+mod portable;
 mod sweep;
 
+use std::ffi::OsStr;
 use std::fs::File;
-use std::io;
-use std::path::Path;
-#[cfg(target_os = "linux")]
-use std::{
-    ffi::OsStr,
-    fs::{DirBuilder, OpenOptions},
-    os::unix::fs::{DirBuilderExt as _, MetadataExt as _, OpenOptionsExt as _},
-    path::PathBuf,
-    sync::atomic::{AtomicU64, Ordering},
+use std::io::{self, Read as _, Write as _};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use portable::{
+    create_dir_0700, ensure_non_symlink_root, open_child_os_impl, open_existing_dir_impl,
+    open_file_options_nofollow, tighten_open_file_0600, verify_anchor_impl,
+    verify_regular_file_impl,
 };
 
-#[cfg(target_os = "linux")]
 static TEMP_NONCE: AtomicU64 = AtomicU64::new(0);
-
-#[cfg(target_os = "linux")]
-const fn nofollow_flag() -> i32 {
-    if cfg!(any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "powerpc",
-        target_arch = "powerpc64"
-    )) {
-        0x8000
-    } else {
-        0x20000
-    }
-}
-
-#[cfg(target_os = "linux")]
-const fn dir_nofollow_flags() -> i32 {
-    let dir = if cfg!(any(
-        target_arch = "aarch64",
-        target_arch = "arm",
-        target_arch = "powerpc",
-        target_arch = "powerpc64"
-    )) {
-        0x4000
-    } else {
-        0x10000
-    };
-    dir | nofollow_flag()
-}
 
 /// An open directory handle that rejects symbolic links and enforces owner and device containment.
 #[derive(Debug)]
 pub struct ContainedDirectory {
-    #[cfg(target_os = "linux")]
-    _file: File,
-    #[cfg(target_os = "linux")]
-    pub(super) fd_path: PathBuf,
-    #[cfg(target_os = "linux")]
+    pub(super) file: File,
+    pub(super) access_path: PathBuf,
+    #[cfg(unix)]
     pub(super) device: u64,
-    #[cfg(target_os = "linux")]
+    #[cfg(all(unix, not(target_os = "linux")))]
+    pub(super) inode: u64,
+    #[cfg(unix)]
     pub(super) uid: u32,
-    #[cfg(not(target_os = "linux"))]
-    _private: (),
 }
 
 impl ContainedDirectory {
@@ -66,16 +35,31 @@ impl ContainedDirectory {
     ///
     /// # Errors
     ///
-    /// Returns an error if `path` is a symbolic link, is not a directory, cannot be created,
-    /// or the host lacks descriptor-bound no-follow directory support.
+    /// Returns an error if `path` is a symbolic link, is not a directory, or cannot be created.
     pub fn open_root(path: &Path) -> io::Result<Self> {
-        #[cfg(target_os = "linux")]
-        return open_root_linux(path);
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = path;
-            Err(unsupported())
-        }
+        ensure_non_symlink_root(path)?;
+        open_existing_dir_impl(path, false)
+    }
+
+    /// Opens an existing non-symlink directory owned exclusively (`0700` on Unix) by the effective user.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `path` does not exist, is a symlink, belongs to another user, or permits group/world access.
+    pub fn open_existing_private(path: &Path) -> io::Result<Self> {
+        open_existing_dir_impl(path, true)
+    }
+
+    /// Atomically creates a brand-new `0700` direct child `name` under `parent` and opens it as a private directory.
+    ///
+    /// # Errors
+    ///
+    /// Returns `AlreadyExists` if `name` already exists, or an I/O error on invalid names, symlinks, or untrusted ownership.
+    pub fn create_new_private_child(parent: &Path, name: &str) -> io::Result<Self> {
+        validate_single_name(name)?;
+        let candidate = parent.join(name);
+        create_dir_0700(&candidate, false)?;
+        open_existing_dir_impl(&candidate, true)
     }
 
     /// Creates direct child directory `name` (mode `0700`) if absent and opens it without following symlinks.
@@ -85,17 +69,10 @@ impl ContainedDirectory {
     /// Returns an error if `name` is invalid, resolves to a symlink or non-directory,
     /// belongs to another user, or crosses a filesystem boundary.
     pub fn ensure_child(&self, name: &str) -> io::Result<Self> {
-        #[cfg(target_os = "linux")]
-        {
-            validate_single_name(name)?;
-            create_private_dir_if_absent(&self.fd_path.join(name))?;
-            self.open_child(name)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (self, name);
-            Err(unsupported())
-        }
+        validate_single_name(name)?;
+        verify_anchor_impl(self)?;
+        create_dir_0700(&self.access_path.join(name), true)?;
+        open_child_os_impl(self, OsStr::new(name), None, true)
     }
 
     /// Opens an existing direct child directory `name` without following symlinks.
@@ -105,16 +82,9 @@ impl ContainedDirectory {
     /// Returns an error if `name` is invalid, resolves to a symlink or non-directory,
     /// belongs to another user, or crosses a filesystem boundary.
     pub fn open_child(&self, name: &str) -> io::Result<Self> {
-        #[cfg(target_os = "linux")]
-        {
-            validate_single_name(name)?;
-            self.open_child_os(OsStr::new(name), None)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (self, name);
-            Err(unsupported())
-        }
+        validate_single_name(name)?;
+        verify_anchor_impl(self)?;
+        open_child_os_impl(self, OsStr::new(name), None, false)
     }
 
     /// Opens or creates a private (`0600`) regular file `name` inside this directory without following symlinks.
@@ -122,27 +92,39 @@ impl ContainedDirectory {
     /// # Errors
     ///
     /// Returns an error if `name` is invalid, resolves to a symlink, non-regular file, or multi-link inode,
-    /// belongs to another user, or crosses a filesystem boundary.
+    /// or belongs to another user.
     pub fn open_private_file(&self, name: &str) -> io::Result<File> {
-        #[cfg(target_os = "linux")]
-        {
-            validate_single_name(name)?;
-            let file = OpenOptions::new()
-                .create(true)
-                .truncate(false)
-                .read(true)
-                .write(true)
-                .mode(0o600)
-                .custom_flags(nofollow_flag())
-                .open(self.fd_path.join(name))?;
-            self.verify_regular_file(&file)?;
-            Ok(file)
-        }
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (self, name);
-            Err(unsupported())
-        }
+        open_private_file_impl(self, name)
+    }
+
+    /// Opens an existing private regular file `name` read-only without following symlinks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `name` is invalid, missing, a symlink, multi-link, foreign-owned, or group/world-writable.
+    pub fn open_readonly_file(&self, name: &str) -> io::Result<File> {
+        open_readonly_file_impl(self, name)
+    }
+
+    /// Reads all bytes from an existing private regular file `name` without following symlinks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if opening or reading `name` fails.
+    pub fn read_private_file(&self, name: &str) -> io::Result<Vec<u8>> {
+        let mut file = open_readonly_file_impl(self, name)?;
+        let mut out = Vec::new();
+        file.read_to_end(&mut out)?;
+        Ok(out)
+    }
+
+    /// Appends `bytes` to a private (`0600`) regular file `name` inside this directory without following symlinks.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `name` resolves to a symlink, non-regular file, multi-link inode, or foreign owner.
+    pub fn append_private_file(&self, name: &str, bytes: &[u8]) -> io::Result<()> {
+        append_private_file_impl(self, name, bytes)
     }
 
     /// Atomically writes `bytes` to `name` inside this directory and returns an open read-only handle.
@@ -151,98 +133,61 @@ impl ContainedDirectory {
     ///
     /// Returns an error if temporary creation, write, `fsync`, rename, or no-follow reopen fails.
     pub fn write_atomic_file(&self, name: &str, bytes: &[u8]) -> io::Result<File> {
-        #[cfg(target_os = "linux")]
-        return self.write_atomic_linux(name, bytes);
-        #[cfg(not(target_os = "linux"))]
-        {
-            let _ = (self, name, bytes);
-            Err(unsupported())
-        }
+        write_atomic_impl(self, name, bytes)
     }
+}
 
-    #[cfg(target_os = "linux")]
-    fn write_atomic_linux(&self, name: &str, bytes: &[u8]) -> io::Result<File> {
-        validate_single_name(name)?;
-        let (mut temp_file, temp_path) = create_temp_file(&self.fd_path, name)?;
-        if write_and_sync(&mut temp_file, bytes).is_err() {
-            drop(temp_file);
-            let _ = std::fs::remove_file(&temp_path);
-            return Err(io::Error::other("atomic temp write failed"));
-        }
+fn open_private_file_impl(dir: &ContainedDirectory, name: &str) -> io::Result<File> {
+    validate_single_name(name)?;
+    verify_anchor_impl(dir)?;
+    let target = dir.access_path.join(name);
+    let file = open_file_options_nofollow(&target, (true, true, true, false, false))?;
+    verify_regular_file_impl(dir, &target, &file, false)?;
+    tighten_open_file_0600(&file)?;
+    Ok(file)
+}
+
+fn open_readonly_file_impl(dir: &ContainedDirectory, name: &str) -> io::Result<File> {
+    validate_single_name(name)?;
+    verify_anchor_impl(dir)?;
+    let target = dir.access_path.join(name);
+    let file = open_file_options_nofollow(&target, (true, false, false, false, false))?;
+    verify_regular_file_impl(dir, &target, &file, true)?;
+    Ok(file)
+}
+
+fn append_private_file_impl(dir: &ContainedDirectory, name: &str, bytes: &[u8]) -> io::Result<()> {
+    validate_single_name(name)?;
+    verify_anchor_impl(dir)?;
+    let target = dir.access_path.join(name);
+    let mut file = open_file_options_nofollow(&target, (false, false, true, false, true))?;
+    verify_regular_file_impl(dir, &target, &file, false)?;
+    tighten_open_file_0600(&file)?;
+    file.write_all(bytes)?;
+    file.flush()
+}
+
+fn write_atomic_impl(dir: &ContainedDirectory, name: &str, bytes: &[u8]) -> io::Result<File> {
+    validate_single_name(name)?;
+    verify_anchor_impl(dir)?;
+    let (mut temp_file, temp_path) = create_temp_file(&dir.access_path, name)?;
+    let _ = tighten_open_file_0600(&temp_file);
+    if write_and_sync(&mut temp_file, bytes).is_err() {
         drop(temp_file);
-        let destination = self.fd_path.join(name);
-        rename_or_cleanup(&temp_path, &destination)?;
-        let reopened = OpenOptions::new()
-            .read(true)
-            .custom_flags(nofollow_flag())
-            .open(&destination)?;
-        self.verify_regular_file(&reopened)?;
-        Ok(reopened)
+        let _ = std::fs::remove_file(&temp_path);
+        return Err(io::Error::other("atomic temp write failed"));
     }
-
-    #[cfg(target_os = "linux")]
-    pub(super) fn open_child_os(
-        &self,
-        name: &OsStr,
-        expected_ino: Option<u64>,
-    ) -> io::Result<Self> {
-        let file = open_dir_nofollow(&self.fd_path.join(name))?;
-        let meta = file.metadata()?;
-        if meta.uid() != self.uid {
-            return Err(permission_denied(
-                "directory owner differs from the effective user",
-            ));
-        }
-        if meta.dev() != self.device {
-            return Err(permission_denied("directory crosses filesystem boundary"));
-        }
-        if expected_ino.is_some_and(|ino| meta.ino() != ino) {
-            return Err(permission_denied(
-                "directory inode changed during traversal",
-            ));
-        }
-        let fd_path = crate::process::descriptor_path(&file)?;
-        Ok(Self {
-            _file: file,
-            fd_path,
-            device: self.device,
-            uid: self.uid,
-        })
-    }
-
-    #[cfg(target_os = "linux")]
-    fn verify_regular_file(&self, file: &File) -> io::Result<()> {
-        let meta = file.metadata()?;
-        if !meta.is_file() || meta.nlink() != 1 {
-            return Err(invalid_input("target is not a single-link regular file"));
-        }
-        if meta.uid() != self.uid {
-            return Err(permission_denied(
-                "file owner differs from the effective user",
-            ));
-        }
-        Ok(())
-    }
+    drop(temp_file);
+    let destination = dir.access_path.join(name);
+    rename_or_cleanup(&temp_path, &destination)?;
+    open_readonly_file_impl(dir, name)
 }
 
-#[cfg(target_os = "linux")]
-fn create_private_dir_if_absent(path: &Path) -> io::Result<()> {
-    match DirBuilder::new().mode(0o700).create(path) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        Err(err) => Err(err),
-    }
-}
-
-#[cfg(target_os = "linux")]
 fn write_and_sync(file: &mut File, bytes: &[u8]) -> io::Result<()> {
-    use std::io::Write as _;
-
     file.write_all(bytes)?;
     file.sync_all()
 }
 
-#[cfg(target_os = "linux")]
 fn rename_or_cleanup(temp_path: &Path, destination: &Path) -> io::Result<()> {
     if let Err(err) = std::fs::rename(temp_path, destination) {
         let _ = std::fs::remove_file(temp_path);
@@ -251,13 +196,13 @@ fn rename_or_cleanup(temp_path: &Path, destination: &Path) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-fn create_temp_file(fd_path: &Path, base: &str) -> io::Result<(File, PathBuf)> {
+fn create_temp_file(base_path: &Path, base: &str) -> io::Result<(File, PathBuf)> {
     let pid = crate::process::current_process_id();
     for _ in 0..64 {
         let seq = TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
-        let candidate = fd_path.join(format!(".tmp-{base}-{pid}-{seq}"));
-        if let Some(file) = try_open_new_temp(&candidate) {
+        let candidate = base_path.join(format!(".tmp-{base}-{pid}-{seq}"));
+        if let Ok(file) = open_file_options_nofollow(&candidate, (false, true, false, true, false))
+        {
             return Ok((file, candidate));
         }
     }
@@ -267,52 +212,7 @@ fn create_temp_file(fd_path: &Path, base: &str) -> io::Result<(File, PathBuf)> {
     ))
 }
 
-#[cfg(target_os = "linux")]
-fn try_open_new_temp(path: &Path) -> Option<File> {
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .custom_flags(nofollow_flag())
-        .open(path)
-        .ok()
-}
-
-#[cfg(target_os = "linux")]
-fn open_root_linux(path: &Path) -> io::Result<ContainedDirectory> {
-    ensure_non_symlink_root(path)?;
-    let file = open_dir_nofollow(path)?;
-    let meta = file.metadata()?;
-    let uid = current_effective_uid()?;
-    let fd_path = crate::process::descriptor_path(&file)?;
-    Ok(ContainedDirectory {
-        _file: file,
-        fd_path,
-        device: meta.dev(),
-        uid,
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn ensure_non_symlink_root(path: &Path) -> io::Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(meta) if meta.file_type().is_symlink() => Err(invalid_input("root path is a symlink")),
-        Ok(_) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => std::fs::create_dir_all(path),
-        Err(err) => Err(err),
-    }
-}
-
-#[cfg(target_os = "linux")]
-fn open_dir_nofollow(path: &Path) -> io::Result<File> {
-    OpenOptions::new()
-        .read(true)
-        .custom_flags(dir_nofollow_flags())
-        .open(path)
-}
-
-#[cfg(target_os = "linux")]
-fn validate_single_name(name: &str) -> io::Result<()> {
+pub(super) fn validate_single_name(name: &str) -> io::Result<()> {
     if name.is_empty()
         || name == "."
         || name == ".."
@@ -325,30 +225,10 @@ fn validate_single_name(name: &str) -> io::Result<()> {
     Ok(())
 }
 
-#[cfg(target_os = "linux")]
-fn current_effective_uid() -> io::Result<u32> {
-    super::private::effective_uid().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::Unsupported,
-            "effective user identity is unavailable",
-        )
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn invalid_input(message: &'static str) -> io::Error {
+pub(super) fn invalid_input(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidInput, message)
 }
 
-#[cfg(target_os = "linux")]
-fn permission_denied(message: &'static str) -> io::Error {
+pub(super) fn permission_denied(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message)
-}
-
-#[cfg(not(target_os = "linux"))]
-pub(super) fn unsupported() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::Unsupported,
-        "host no-follow directory primitive is not implemented",
-    )
 }

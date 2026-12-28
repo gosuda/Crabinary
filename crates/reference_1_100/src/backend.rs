@@ -12,8 +12,9 @@ use rustc_target::spec::PanicStrategy;
 
 use crate::entry::{CallbackReply, HostCallbacks};
 use crate::product::{
-    ProductCodegenBackend, SharedPrepared, compile_product_unit, register_unit_outputs_only,
-    remove_aborted_outputs, verify_reference_unit_grants,
+    ProductCodegenBackend, RecordingFileLoader, SharedObservedSources, SharedPrepared,
+    compile_product_unit, new_observed_sources, register_unit_outputs_only, remove_aborted_outputs,
+    verify_reference_unit_grants,
 };
 
 type SharedLane = Arc<std::sync::atomic::AtomicU8>;
@@ -24,6 +25,7 @@ struct SessionSelect {
     forced: bool,
     active: SharedLane,
     prepared: SharedPrepared,
+    observed: SharedObservedSources,
 }
 
 /// The generation lane selected before analysis (D24).
@@ -81,6 +83,7 @@ pub fn make_codegen_backend(kind: BackendKind, sess: &EarlySession) -> Box<dyn C
             None,
             Vec::new(),
             Arc::new(Mutex::new(None)),
+            new_observed_sources(),
         )),
         BackendKind::Reference => reference_backend(sess),
     }
@@ -101,6 +104,7 @@ pub struct AdapterCallbacks {
     args: Vec<String>,
     forced: bool,
     prepared: SharedPrepared,
+    observed: SharedObservedSources,
     aborted: bool,
 }
 
@@ -115,6 +119,7 @@ impl AdapterCallbacks {
             args: Vec::new(),
             forced: false,
             prepared: Arc::new(Mutex::new(None)),
+            observed: new_observed_sources(),
             aborted: false,
         }
     }
@@ -134,6 +139,7 @@ impl AdapterCallbacks {
             args,
             forced,
             prepared: Arc::new(Mutex::new(None)),
+            observed: new_observed_sources(),
             aborted: false,
         }
     }
@@ -166,6 +172,11 @@ fn configure_adapter(state: &AdapterCallbacks, config: &mut Config) {
     if state.forced {
         config.opts.cg.save_temps = true;
     }
+    if state.host.is_some() {
+        config.file_loader = Some(Box::new(RecordingFileLoader::new(Arc::clone(
+            &state.observed,
+        ))));
+    }
     if state.kind == BackendKind::Product {
         let sel = SessionSelect {
             host: state.host,
@@ -173,6 +184,7 @@ fn configure_adapter(state: &AdapterCallbacks, config: &mut Config) {
             forced: state.forced,
             active: Arc::clone(&state.active_kind),
             prepared: Arc::clone(&state.prepared),
+            observed: Arc::clone(&state.observed),
         };
         config.make_codegen_backend = Some(Box::new(move |sess| select_backend(sess, sel)));
     }
@@ -199,6 +211,7 @@ fn select_backend(sess: &EarlySession, sel: SessionSelect) -> Box<dyn CodegenBac
         sel.host,
         sel.args,
         sel.prepared,
+        sel.observed,
     ))
 }
 
@@ -224,14 +237,14 @@ fn after_reference_analysis(
     host: HostCallbacks,
 ) -> Compilation {
     if state.forced && tcx.sess.opts.output_types.should_codegen() {
-        if verify_reference_unit_grants(tcx, host, &state.args).is_err() {
+        if verify_reference_unit_grants(tcx, host, &state.args, &state.observed).is_err() {
             remove_aborted_outputs(tcx);
             state.aborted = true;
             return Compilation::Stop;
         }
         return Compilation::Continue;
     }
-    if register_unit_outputs_only(tcx, host).is_err() {
+    if register_unit_outputs_only(tcx, host, &state.observed).is_err() {
         remove_aborted_outputs(tcx);
         state.aborted = true;
         return Compilation::Stop;
@@ -244,7 +257,7 @@ fn after_metadata_only_analysis(
     tcx: TyCtxt<'_>,
     host: HostCallbacks,
 ) -> Compilation {
-    if register_unit_outputs_only(tcx, host).is_err() {
+    if register_unit_outputs_only(tcx, host, &state.observed).is_err() {
         remove_aborted_outputs(tcx);
         state.aborted = true;
         return Compilation::Stop;
@@ -257,7 +270,7 @@ fn after_product_codegen_analysis(
     tcx: TyCtxt<'_>,
     host: HostCallbacks,
 ) -> Compilation {
-    if let Ok(unit) = compile_product_unit(tcx, host, &state.args) {
+    if let Ok(unit) = compile_product_unit(tcx, host, &state.args, &state.observed) {
         *state
             .prepared
             .lock()

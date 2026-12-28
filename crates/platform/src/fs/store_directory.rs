@@ -1,7 +1,13 @@
 //! The host store-directory rule.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::PathBuf;
+
+/// Returns the caller's raw `CRABINARY_STORE` environment variable, if set (even when empty).
+#[must_use]
+pub fn raw_store_environment() -> Option<OsString> {
+    std::env::var_os("CRABINARY_STORE")
+}
 
 /// The store directory selected for this process.
 ///

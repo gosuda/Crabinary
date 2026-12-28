@@ -1,24 +1,23 @@
-//! Session source digest enumeration, output filename discovery and aborted output cleanup.
+//! Output filename discovery, linked standard-library enumeration, and aborted output cleanup.
 
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 
-use instance::callback::{SourceDigest, VerifyRequest};
-use receipt::digest::Digest;
+use instance::callback::VerifyRequest;
 use rustc_hir::def_id::{CrateNum, LOCAL_CRATE};
 use rustc_middle::middle::dependency_format::{DependencyList, Linkage};
 use rustc_middle::ty::TyCtxt;
-use rustc_session::Session;
 use rustc_session::config::{OutFileName, OutputFilenames, OutputType};
 use rustc_session::filesearch;
 use rustc_session::output::{filename_for_metadata, out_filename};
-use rustc_span::{FileName, Symbol};
+use rustc_span::Symbol;
 
 use super::ProductAbort;
+use super::sources::{SharedObservedSources, collect_observed_sources};
 use crate::entry::{CallbackReply, HostCallbacks};
 
-/// Registers expected unit outputs with `host` when no `ProductCode` codegen runs.
+/// Registers expected unit outputs and observed source digests with `host` when no `ProductCode` codegen runs.
 ///
 /// # Errors
 ///
@@ -26,12 +25,14 @@ use crate::entry::{CallbackReply, HostCallbacks};
 pub fn register_unit_outputs_only(
     tcx: TyCtxt<'_>,
     host: HostCallbacks,
+    observed: &SharedObservedSources,
 ) -> Result<(), ProductAbort> {
     let req = VerifyRequest::UnitCapabilities {
         capabilities: Vec::new(),
         outputs: encoded_output_paths(tcx),
         created_outputs: encoded_created_output_paths(tcx),
         standard_library: linked_standard_library_rlibs(tcx),
+        sources: collect_observed_sources(tcx.sess, observed),
     };
     match host.verify(&req.encode_bytes()) {
         CallbackReply::Ok(_) => Ok(()),
@@ -125,54 +126,6 @@ fn linked_crate_order(
         .collect();
     used_crates.extend(compiler_builtins);
     (used_crates, compiler_builtins)
-}
-
-pub(super) fn session_sources(sess: &Session) -> Vec<SourceDigest> {
-    let cwd = platform::process::working_directory().unwrap_or_default();
-    let mut seen = BTreeSet::new();
-    let mut out = Vec::new();
-    for sf in sess.source_map().files().iter() {
-        if let Some(record) = read_source_digest(&sf.name, &cwd, &mut seen) {
-            out.push(record);
-        }
-    }
-    out
-}
-
-fn read_source_digest(
-    name: &FileName,
-    cwd: &Path,
-    seen: &mut BTreeSet<Vec<u8>>,
-) -> Option<SourceDigest> {
-    let FileName::Real(real) = name else {
-        return None;
-    };
-    let local = real.local_path()?;
-    let resolved = if local.is_relative() {
-        cwd.join(local)
-    } else {
-        local.to_path_buf()
-    };
-    if is_secret_path(&resolved) {
-        return None;
-    }
-    let encoded = platform::fs::encode_path(&resolved);
-    if !seen.insert(encoded.clone()) {
-        return None;
-    }
-    let bytes = fs::read(&resolved).ok()?;
-    Some(SourceDigest {
-        path: encoded,
-        digest: Digest::of(&bytes).to_hex(),
-    })
-}
-
-fn is_secret_path(path: &Path) -> bool {
-    let Some(name) = path.file_name().map(|n| n.to_string_lossy()) else {
-        return false;
-    };
-    let ext = path.extension();
-    name.starts_with(".env") || ext.is_some_and(|e| e == "pem" || e == "key")
 }
 
 pub(super) fn encoded_output_paths(tcx: TyCtxt<'_>) -> Vec<Vec<u8>> {

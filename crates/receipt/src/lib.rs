@@ -15,6 +15,8 @@ pub mod grant;
 pub mod keys;
 /// Front and generation lanes.
 pub mod lane;
+/// Keyed HMAC-SHA256 authentication built on the one SHA-256 digest (D43).
+pub mod mac;
 /// The receipt.
 pub mod receipt;
 /// The command request digest.

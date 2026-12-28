@@ -65,6 +65,12 @@ impl Digest {
         Digest(Sha256::digest(bytes).into())
     }
 
+    /// Returns the raw 32-byte SHA-256 value.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
     /// Hashes the remaining bytes of a reader with bounded scratch space.
     ///
     /// # Errors

@@ -8,7 +8,10 @@ use std::fs::OpenOptions;
 use std::io;
 use std::path::Path;
 
-pub use artifact::{ensure_trusted_artifact, is_owner_only_writable};
+pub use artifact::{
+    directory_allows_execution, ensure_trusted_artifact, ensure_trusted_temp_parent,
+    is_owned_by_effective_user, is_owner_only_writable,
+};
 
 /// Creates `path` recursively as a private directory of its current effective user.
 ///
