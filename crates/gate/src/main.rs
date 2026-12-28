@@ -21,6 +21,9 @@ mod scan_manifests;
 mod test_row;
 
 fn main() -> std::process::ExitCode {
+    if let Some(status) = generate::replay::record::maybe_record_wrapper() {
+        return status;
+    }
     let args: Vec<String> = std::env::args_os()
         .skip(1)
         .map(|arg| arg.to_string_lossy().into_owned())
