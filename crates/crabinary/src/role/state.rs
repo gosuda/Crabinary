@@ -77,6 +77,7 @@ pub struct RoleState {
     active_capability: Option<Capability>,
     failure: Option<FailureKind>,
     reply_buf: Vec<u8>,
+    generator: generate::Generator,
 }
 
 impl RoleState {
@@ -103,6 +104,7 @@ impl RoleState {
             active_capability: None,
             failure: None,
             reply_buf: Vec::new(),
+            generator: generate::Generator::default(),
         }
     }
 
@@ -215,6 +217,7 @@ impl RoleCallbacks for RoleState {
 
     fn on_generate(&mut self, request: &[u8]) -> CallbackOutcome {
         let Ok(packet) = GenerateRequest::decode_bytes(request) else {
+            self.generator = generate::Generator::default();
             self.failure = Some(FailureKind::VerifyFailed);
             return CallbackOutcome::Error;
         };
@@ -277,6 +280,7 @@ impl RoleCallbacks for RoleState {
     }
 
     fn on_generate_panic(&mut self) {
+        self.generator = generate::Generator::default();
         let capability = self
             .active_capability
             .take()

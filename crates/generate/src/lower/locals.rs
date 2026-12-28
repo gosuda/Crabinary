@@ -83,16 +83,17 @@ fn declare_memory_local(
 }
 
 /// Marks each local that requires an explicit Cranelift stack slot.
-pub(super) fn stack_locals(body: &Body, code: &Code) -> Lowered<Vec<bool>> {
-    let mut flags = Vec::with_capacity(code.locals.len());
+pub(super) fn stack_locals(body: &Body, code: &Code, flags: &mut Vec<bool>) -> Lowered<()> {
+    flags.clear();
+    flags.reserve(code.locals.len());
     for id in &code.locals {
         let layout = body.layouts.get(*id).ok_or_else(unsupported)?;
         flags.push(layout_needs_slot(layout));
     }
     for block in &code.blocks {
-        mark_block_places(block, &mut flags)?;
+        mark_block_places(block, flags)?;
     }
-    Ok(flags)
+    Ok(())
 }
 
 fn is_plain_single(variants: &Variants) -> bool {
