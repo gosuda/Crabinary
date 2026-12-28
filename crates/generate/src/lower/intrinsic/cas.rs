@@ -101,7 +101,8 @@ fn cas_address_compatible(
     if !matches!(layout.repr, Repr::Scalar(Scalar::Pointer)) {
         return Ok(false);
     }
-    if layout.size != u64::from(types::I64.bytes()) {
+    if layout.size != u64::from(types::I64.bytes()) || layout.align != u64::from(types::I64.bytes())
+    {
         return Ok(false);
     }
     if !layout
