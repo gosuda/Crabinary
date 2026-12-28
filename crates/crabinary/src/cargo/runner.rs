@@ -10,6 +10,7 @@ use std::process::{Command, Stdio};
 
 use platform::fs::{ContainedDirectory, ensure_trusted_temp_parent};
 
+use crate::cargo_1_101::remap_profile_library_subpath;
 use crate::policy::REMOVED_VARIABLES;
 use verified::{
     StageRemap, lookup_verified_target, open_pinned_doctest_target, pin_verified_pathname,
@@ -42,7 +43,7 @@ pub(crate) fn capture_runner(args: &[OsString]) -> io::Result<u8> {
     }
     let Some(control) = open_trusted_control_dir(&args[0]) else {
         return Ok(101);
-    };
+    }
     if !wait_for_release(&control) {
         return Ok(101);
     }
@@ -256,14 +257,11 @@ fn remap_single_library_entry(
     staged_root: &Path,
 ) -> Option<PathBuf> {
     let norm = canonical_or_lexical(&normalize_lexical_path(&cwd.join(&entry)));
-    if norm == canon_orig {
-        return Some(staged_root.to_path_buf());
-    }
     let Ok(rel) = norm.strip_prefix(canon_orig) else {
         return Some(entry);
     };
-    if matches!(rel.to_str(), Some("deps" | "examples")) {
-        return Some(staged_root.join(rel));
+    if let Some(mapped) = remap_profile_library_subpath(rel, staged_root) {
+        return Some(mapped);
     }
     std::fs::metadata(&norm)
         .is_ok_and(|meta| platform::fs::is_owner_only_writable(&meta))

@@ -11,17 +11,14 @@ use receipt::mac::KEY_LEN;
 use super::super::super::runner::normalize_lexical_path;
 use super::super::super::verify::{VerifiedArtifactFile, is_authenticated_neighbor_output};
 use super::StageRemap;
+use crate::cargo_1_101::{
+    classify_profile_executable_layout, is_compiler_intermediate_artifact,
+    is_profile_build_cache_dir,
+};
 
-const MAX_MIRROR_DEPTH: usize = 32;
+pub(super) const MAX_MIRROR_DEPTH: usize = 32;
 
-const SKIPPED_DIRS: [&str; 6] = [
-    "incremental",
-    ".fingerprint",
-    "build",
-    "crabinary",
-    "no-store",
-    "run-stage",
-];
+const INTERNAL_SKIPPED_DIRS: [&str; 3] = ["crabinary", "no-store", "run-stage"];
 
 #[derive(Clone, Copy)]
 pub(super) struct StageAuth<'a> {
@@ -79,7 +76,7 @@ pub(super) fn stage_verified_copy(
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("bin");
-    let (layout_root, nested_subdir) = detect_profile_layout(&item.path);
+    let (layout_root, nested_subdir) = classify_profile_executable_layout(&item.path);
     let (slot_contained, slot_path, remap) = prepare_profile_slot(
         stage_handle,
         stage_path,
@@ -133,19 +130,6 @@ fn prepare_profile_slot(
     Ok((slot_contained, slot_path, remap))
 }
 
-fn detect_profile_layout(exe_path: &Path) -> (Option<&Path>, Option<&str>) {
-    let Some(parent) = exe_path.parent().filter(|p| !p.as_os_str().is_empty()) else {
-        return (None, None);
-    };
-    if let Some(dir_name) = parent.file_name().and_then(|n| n.to_str())
-        && matches!(dir_name, "deps" | "examples")
-        && let Some(grandparent) = parent.parent().filter(|p| !p.as_os_str().is_empty())
-    {
-        return (Some(grandparent), Some(dir_name));
-    }
-    (Some(parent), None)
-}
-
 fn normalize_target_path(path: &Path) -> PathBuf {
     let base = platform::process::working_directory()
         .map_or_else(|_| path.to_path_buf(), |cwd| cwd.join(path));
@@ -188,9 +172,9 @@ fn mirror_one_neighbor_entry(
     let Some(name) = entry_path.file_name().and_then(|n| n.to_str()) else {
         return;
     };
-    if (depth == 0 && SKIPPED_DIRS.contains(&name))
+    if (depth == 0 && is_skipped_top_level_dir(name))
         || name.starts_with(".tmp-")
-        || is_build_only_ext(entry_path)
+        || is_compiler_intermediate_artifact(entry_path)
     {
         return;
     }
@@ -208,6 +192,10 @@ fn mirror_one_neighbor_entry(
         return;
     }
     mirror_owned_fs_node(entry_path, &link_meta, name, dst, (all_files, auth, depth));
+}
+
+fn is_skipped_top_level_dir(name: &str) -> bool {
+    INTERNAL_SKIPPED_DIRS.contains(&name) || is_profile_build_cache_dir(name)
 }
 
 fn mirror_owned_fs_node(
@@ -324,11 +312,4 @@ fn find_verified_bytes<'a>(
         .iter()
         .find(|item| normalize_target_path(&item.path) == entry_abs)
         .map(|item| item.bytes.as_slice())
-}
-
-fn is_build_only_ext(path: &Path) -> bool {
-    matches!(
-        path.extension().and_then(|ext| ext.to_str()),
-        Some("rlib" | "rmeta" | "d" | "pdb" | "o")
-    )
 }

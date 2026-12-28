@@ -3,6 +3,7 @@
 mod cli_flags;
 mod config;
 mod invocation;
+mod layout;
 mod run_scan;
 mod unit_profile;
 
@@ -24,6 +25,10 @@ pub(crate) use config::{
     configured_target_dir, configured_targets, synthesize_capture_runner_args,
 };
 pub(crate) use invocation::{normalize_cargo_invocation, split_command_args};
+pub(crate) use layout::{
+    classify_profile_executable_layout, is_compiler_intermediate_artifact,
+    is_profile_build_cache_dir, remap_profile_library_subpath,
+};
 pub(crate) use run_scan::{cargo_option_scan_len, run_cargo_option_len, run_double_dash_position};
 pub(crate) use unit_profile::extract_unit_profile;
 

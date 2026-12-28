@@ -4,6 +4,7 @@ mod file_ops;
 mod windows_acl;
 
 use std::ffi::OsStr;
+#[cfg(unix)]
 use std::fs::{File, Metadata, OpenOptions};
 use std::io;
 use std::path::Path;

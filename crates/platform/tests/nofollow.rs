@@ -143,9 +143,26 @@ fn check_portable_private_files_and_atomic_writes(root: &Path) -> io::Result<()>
     Ok(())
 }
 
+fn check_deep_nested_directory_sweep(root: &Path) -> io::Result<()> {
+    let deep_root = root.join("deep-sweep");
+    let handle = ContainedDirectory::open_root(&deep_root)?;
+    let mut cursor = deep_root.join("profile-0");
+    for level in 0..40 {
+        cursor = cursor.join(format!("d{level:02}"));
+    }
+    fs::create_dir_all(&cursor)?;
+    fs::write(cursor.join("leaf.txt"), b"deep-leaf")?;
+    handle.remove_children_except(None);
+    assert_eq!(handle.child_directory_names()?, Vec::<String>::new());
+    drop(handle);
+    fs::remove_dir(&deep_root)?;
+    Ok(())
+}
+
 fn run_containment_suite() -> io::Result<()> {
     let root = unique_test_dir("containment")?;
     check_portable_private_files_and_atomic_writes(&root)?;
+    check_deep_nested_directory_sweep(&root)?;
     #[cfg(unix)]
     {
         let victim = prepare_victim(&root)?;

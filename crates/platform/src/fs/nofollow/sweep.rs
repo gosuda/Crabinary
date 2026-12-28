@@ -8,9 +8,12 @@ use std::path::Path;
 use super::portable::{is_link_or_reparse, open_child_os_impl, verify_anchor_impl};
 use super::{ChildMode, ContainedDirectory};
 
-const MAX_SWEEP_DEPTH: usize = 16;
+const MAX_SWEEP_DEPTH: usize = 64;
 
 impl ContainedDirectory {
+    /// Maximum nested subdirectory depth traversed by [`ContainedDirectory::remove_children_except`].
+    pub const MAX_SWEEP_DEPTH: usize = MAX_SWEEP_DEPTH;
+
     /// Lists non-symlink direct child directory names relative to this open directory handle.
     ///
     /// # Errors
