@@ -43,7 +43,10 @@ pub(super) fn pointer_rmw_type_layouts(
     amount_layout: LayoutId,
     operation: AtomicRmwOp,
 ) -> Lowered<(Type, LayoutId, LayoutId, u64)> {
-    if !matches!(operation, AtomicRmwOp::Add | AtomicRmwOp::Sub) {
+    if !matches!(
+        operation,
+        AtomicRmwOp::Add | AtomicRmwOp::Sub | AtomicRmwOp::And | AtomicRmwOp::Or | AtomicRmwOp::Xor
+    ) {
         return Err(atomic());
     }
     let pointer = lowerer.layout_of(result_layout)?;

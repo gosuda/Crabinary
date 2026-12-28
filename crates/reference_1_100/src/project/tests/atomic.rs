@@ -237,20 +237,24 @@ fn check_atomic_pointer_rmw_projection() {
         use std::sync::atomic::{AtomicPtr, Ordering};
 
         #[unsafe(no_mangle)]
-        pub fn add_pointer(value: &AtomicPtr<u64>, amount: usize) -> *mut u64 {
-            value.fetch_byte_add(amount, Ordering::SeqCst)
-        }
-
+        pub fn add_pointer(value: &AtomicPtr<u64>, amount: usize) -> *mut u64 { value.fetch_byte_add(amount, Ordering::SeqCst) }
         #[unsafe(no_mangle)]
-        pub fn sub_pointer(value: &AtomicPtr<u64>, amount: usize) -> *mut u64 {
-            value.fetch_byte_sub(amount, Ordering::SeqCst)
-        }
+        pub fn sub_pointer(value: &AtomicPtr<u64>, amount: usize) -> *mut u64 { value.fetch_byte_sub(amount, Ordering::SeqCst) }
+        #[unsafe(no_mangle)]
+        pub fn and_pointer(value: &AtomicPtr<u64>, mask: usize) -> *mut u64 { value.fetch_and(mask, Ordering::SeqCst) }
+        #[unsafe(no_mangle)]
+        pub fn or_pointer(value: &AtomicPtr<u64>, mask: usize) -> *mut u64 { value.fetch_or(mask, Ordering::SeqCst) }
+        #[unsafe(no_mangle)]
+        pub fn xor_pointer(value: &AtomicPtr<u64>, mask: usize) -> *mut u64 { value.fetch_xor(mask, Ordering::SeqCst) }
     ";
     let projected = compile_and_project(source, &["-Copt-level=3"])
         .expect("atomic pointer RMW projection succeeds");
     for (symbol, intrinsic) in [
         ("add_pointer", "atomic_xadd"),
         ("sub_pointer", "atomic_xsub"),
+        ("and_pointer", "atomic_and"),
+        ("or_pointer", "atomic_or"),
+        ("xor_pointer", "atomic_xor"),
     ] {
         let body = projected
             .iter()
