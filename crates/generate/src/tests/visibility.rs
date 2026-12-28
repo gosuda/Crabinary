@@ -4,7 +4,8 @@ use object::read::ObjectSymbol as _;
 use object::{Architecture, BinaryFormat, Object, SymbolFlags, elf};
 
 use super::{
-    AARCH64_ANDROID, AARCH64_LINUX, X86_64_ANDROID, X86_64_LINUX, object_bytes, options, static_raw,
+    AARCH64_ANDROID, AARCH64_LINUX, X86_64_ANDROID, X86_64_LINUX, object_bytes, options, raw,
+    static_raw,
 };
 use crate::{CodeRecord, SymbolLinkage, generate};
 
@@ -40,11 +41,19 @@ fn protected_static_record(triple: &str) -> CodeRecord {
     generate(body, abis, options()).expect("protected static generation succeeds")
 }
 
-fn object_name(format: BinaryFormat) -> &'static str {
+fn protected_function_record(triple: &str) -> CodeRecord {
+    let mut raw = raw(triple, true);
+    raw.body.visibility = Visibility::Protected;
+    let pin = raw.pin;
+    let (body, abis) = verify(raw, &pin).expect("the protected function instance verifies");
+    generate(body, abis, options()).expect("protected function generation succeeds")
+}
+
+fn object_name(format: BinaryFormat, name: &str) -> String {
     if format == BinaryFormat::MachO {
-        "_static"
+        format!("_{name}")
     } else {
-        "static"
+        name.to_owned()
     }
 }
 
@@ -60,41 +69,68 @@ fn check_object_visibility(
     object: &object::File<'_>,
     format: BinaryFormat,
     architecture: Architecture,
+    name: &str,
+    kind: object::SymbolKind,
 ) {
     assert_eq!(object.format(), format);
     assert_eq!(object.architecture(), architecture);
+    let object_name = object_name(format, name);
     let symbol = object
         .symbols()
-        .find(|symbol| symbol.name() == Ok(object_name(format)))
-        .expect("the protected static object symbol exists");
-    assert_eq!(symbol.kind(), object::SymbolKind::Data);
+        .find(|symbol| symbol.name() == Ok(object_name.as_str()))
+        .expect("the protected object symbol exists");
+    assert_eq!(symbol.kind(), kind);
     assert!(!symbol.is_undefined());
     if format != BinaryFormat::Elf {
         return;
     }
     let SymbolFlags::Elf { st_other, .. } = symbol.flags() else {
-        panic!("the ELF static symbol carries ELF flags");
+        panic!("the ELF protected symbol carries ELF flags");
     };
     assert_eq!(st_other.0, elf::STV_PROTECTED.0);
 }
 
-fn check_protected_static_objects_match_target_oracles() {
+fn check_protected_record(
+    record: &CodeRecord,
+    format: BinaryFormat,
+    architecture: Architecture,
+    triple: &str,
+    name: &str,
+    kind: object::SymbolKind,
+) {
+    let symbol = record
+        .symbols()
+        .iter()
+        .find(|symbol| symbol.name == name)
+        .expect("the protected record symbol exists");
+    assert_eq!(symbol.linkage, expected_record_linkage(format), "{triple}");
+    let bytes = object_bytes(record);
+    let object = object::File::parse(bytes.as_slice()).expect("the protected object parses");
+    check_object_visibility(&object, format, architecture, name, kind);
+}
+
+fn check_protected_objects_match_target_oracles() {
     for (triple, format, architecture) in target_rows() {
-        let record = protected_static_record(triple);
-        let symbol = record
-            .symbols()
-            .iter()
-            .find(|symbol| symbol.name == "static")
-            .expect("the protected static record symbol exists");
-        assert_eq!(symbol.linkage, expected_record_linkage(format), "{triple}");
-        let bytes = object_bytes(&record);
-        let object =
-            object::File::parse(bytes.as_slice()).expect("the protected static object parses");
-        check_object_visibility(&object, format, architecture);
+        check_protected_record(
+            &protected_static_record(triple),
+            format,
+            architecture,
+            triple,
+            "static",
+            object::SymbolKind::Data,
+        );
+        check_protected_record(
+            &protected_function_record(triple),
+            format,
+            architecture,
+            triple,
+            "caller",
+            object::SymbolKind::Text,
+        );
     }
 }
 
 #[test]
-fn protected_static_objects_match_target_oracles() {
-    check_protected_static_objects_match_target_oracles();
+fn protected_objects_match_target_oracles() {
+    check_protected_objects_match_target_oracles();
 }

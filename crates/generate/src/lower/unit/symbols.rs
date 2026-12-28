@@ -1,9 +1,7 @@
 use instance::body::{Body, Linkage, Symbol, SymbolKind as BodySymbolKind, Visibility};
 
 use super::{Lowered, unsupported};
-use crate::record::{
-    ObjectFormat, SectionRecord, SymbolKind, SymbolLinkage, SymbolRecord,
-};
+use crate::record::{ObjectFormat, SectionRecord, SymbolKind, SymbolLinkage, SymbolRecord};
 
 /// The record linkage of the defined symbol. Protected visibility has an object
 /// representation only for ELF; other object formats use default external linkage.
