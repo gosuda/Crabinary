@@ -15,6 +15,7 @@ use super::terminator::{append_thunks, libcall_name};
 use super::{ALLOCATION_NAMESPACE, Lowered, unsupported, unwind};
 use crate::variadic::THUNK_NAMESPACE;
 mod allocations;
+mod section_shape;
 mod symbols;
 
 pub(in crate::lower) use symbols::imported_symbol_index;
@@ -29,8 +30,8 @@ pub(super) const TEXT_ALIGN: u64 = 16;
 /// The code record of a static body from its allocation.
 ///
 /// ELF x86-64/`AArch64`, Mach-O x86-64/`AArch64` and x86-64 COFF
-/// thread-local statics use initialized TLS data; other thread-local target
-/// formats are outside this lowering slice.
+/// thread-local statics use TLS data or zero-fill sections; other thread-local
+/// target formats are outside this lowering slice.
 pub(super) fn static_record(
     body: &Body,
     data: StaticData,
@@ -38,7 +39,8 @@ pub(super) fn static_record(
 ) -> Lowered<CodeRecord> {
     check_tls_static_target(body, data, format)?;
     let memory = body.allocation(data.alloc).ok_or_else(unsupported)?;
-    let (kind, default_name) = static_section_shape(data.thread_local, memory, format);
+    let (kind, default_name) =
+        section_shape::static_section_shape(data.thread_local, memory, format);
     let section = SectionRecord {
         name: section_name(body, default_name, format)?,
         kind,
@@ -69,32 +71,6 @@ fn check_tls_static_target(body: &Body, data: StaticData, format: ObjectFormat) 
         return Err(capability_for_generate_construct("thread-local"));
     }
     Ok(())
-}
-
-fn static_section_shape(
-    thread_local: bool,
-    memory: &instance::constant::Allocation,
-    format: ObjectFormat,
-) -> (SectionKind, &'static str) {
-    let relocated = !memory.relocations.is_empty();
-    if thread_local {
-        let name = match format.binary_format() {
-            object::BinaryFormat::Coff => ".tls$",
-            _ => ".tdata",
-        };
-        return (SectionKind::Tls, name);
-    }
-    if memory.mutable {
-        return (SectionKind::Data, ".data");
-    }
-    if relocated {
-        let name = match format.binary_format() {
-            object::BinaryFormat::Coff => ".rdata",
-            _ => ".data.rel.ro",
-        };
-        return (SectionKind::ReadOnlyDataWithRel, name);
-    }
-    (SectionKind::ReadOnlyData, immutable_data_name(format))
 }
 
 fn static_symbol_kind(thread_local: bool) -> SymbolKind {

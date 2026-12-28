@@ -7,6 +7,7 @@ mod merge;
 mod rows;
 mod x86_coff;
 mod x86_macho;
+mod zero;
 
 use instance::abi::{AbiId, AbiRecord, AbiRecords, ArgAbi, Convention, Extension, PassMode};
 use instance::body::{BodyKind, Symbol, SymbolId, SymbolKind};
