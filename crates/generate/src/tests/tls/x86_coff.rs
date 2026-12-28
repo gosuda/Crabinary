@@ -27,16 +27,20 @@ fn check_x86_coff_tls_address_matches_tls_index_oracle() {
     let record = tls_function_record(X86_64_WINDOWS, SymbolKind::ThreadLocal, false)
         .expect("x86-64 COFF TLS address generation succeeds");
     let text = &record.sections()[0].bytes;
-    assert!(
-        text.windows(COFF_TLS_SEQUENCE.len())
-            .any(|window| window == COFF_TLS_SEQUENCE),
-        "x86-64 COFF TLS address is not the tls-index oracle: {text:02x?}"
-    );
+    let sequence = text
+        .windows(COFF_TLS_SEQUENCE.len())
+        .position(|window| window == COFF_TLS_SEQUENCE)
+        .expect("x86-64 COFF TLS address is the tls-index oracle") as u64;
     assert_eq!(
         coff_relocation_evidence(&record),
         [
-            ("_tls_index".to_owned(), RelocKind::PcRel4, -4, 2),
-            ("tls_variable".to_owned(), RelocKind::SecRel4, 0, 22),
+            ("_tls_index".to_owned(), RelocKind::PcRel4, -4, sequence + 2),
+            (
+                "tls_variable".to_owned(),
+                RelocKind::SecRel4,
+                0,
+                sequence + 22,
+            ),
         ]
     );
 
