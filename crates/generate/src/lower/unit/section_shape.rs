@@ -9,6 +9,16 @@ fn zero_initialized(memory: &Allocation) -> bool {
         && memory.bytes.iter().all(|byte| *byte == 0)
 }
 
+fn zero_data_linkage(linkage: Linkage, format: ObjectFormat) -> bool {
+    match format.binary_format() {
+        object::BinaryFormat::Elf | object::BinaryFormat::Coff => {
+            matches!(linkage, Linkage::Internal | Linkage::External)
+        }
+        object::BinaryFormat::MachO => linkage == Linkage::Internal,
+        _ => false,
+    }
+}
+
 fn tls_section_shape(memory: &Allocation, format: ObjectFormat) -> (SectionKind, &'static str) {
     if zero_initialized(memory) && format.binary_format() != object::BinaryFormat::Coff {
         return (SectionKind::UninitializedTls, ".tbss");
@@ -32,7 +42,7 @@ pub(super) fn static_section_shape(
         return tls_section_shape(memory, format);
     }
     if memory.mutable {
-        if linkage == Linkage::Internal && !custom_section && zero_initialized(memory) {
+        if zero_data_linkage(linkage, format) && !custom_section && zero_initialized(memory) {
             return (SectionKind::UninitializedData, ".bss");
         }
         return (SectionKind::Data, ".data");
