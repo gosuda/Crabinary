@@ -1,0 +1,130 @@
+#!/usr/bin/env bash
+# Compare clean, store-free product builds on one Linux host.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+repo=$PWD
+base=$(git rev-parse --verify --end-of-options "$1^{commit}")
+git diff --exit-code "$base" HEAD -- rust-toolchain.toml vendor crates/reference_1_100 crates/instance crates/receipt
+export CARGO_NET_OFFLINE=true CARGO_INCREMENTAL=0
+unset RUSTFLAGS RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_TARGET
+temp=$(mktemp -d)
+trap 'rm -rf "$temp"' EXIT
+mkdir "$temp"/{base,head,tree,oracle,run}
+git archive "$base" .cargo Cargo.toml Cargo.lock crates rust-toolchain.toml | tar -x -C "$temp/tree"
+ln -s "$repo/vendor" "$temp/tree/vendor"
+cc -std=gnu11 -O2 -Wall -Wextra -Werror scripts/codegen/time_child.c -o "$temp/timed"
+./scripts/build_adapter --release
+export CRABINARY_ADAPTER_PATH="$repo/target/release-adapter/reference_1_100.so"
+export CARGO_TARGET_DIR="$temp/target"
+build_compiler() {
+    (cd "$1" && cargo build --release -p crabinary --locked --offline)
+    cp "$CARGO_TARGET_DIR/release/crab" "$temp/$2/crab"
+}
+build_compiler "$temp/tree" base
+build_compiler "$repo" head
+echo "codegen-revisions $base $(git rev-parse HEAD)"
+rustc -vV
+sha256sum "$temp"/{base,head}/crab "$CRABINARY_ADAPTER_PATH"
+rustc_bin="$(rustc --print sysroot)/bin/rustc"
+cd "$temp/run"
+printf '%s\n' '{"capabilities":["generate.abi-i128","generate.atomics","generate.core","generate.unwind"],"capability":"generate.core","front":"ReferenceFront","lane":"ProductCode"}' >candidate.json
+
+compile_library() {
+    local arm=$1
+    rm -f "$lib" report.json compile.stats
+    CRABINARY_ROLE=compiler CRABINARY_CANDIDATE_FD=0 CRABINARY_REPORT_FD=3 \
+    CRABINARY_ADAPTER_COPY="$CRABINARY_ADAPTER_PATH" CRABINARY_FORCE_LANE=ProductCode \
+        "$temp/timed" compile.stats "$temp/$arm/crab" "${args[@]}" \
+        <candidate.json 3>report.json || return $?
+    jq -se 'length == 1 and .[0].done.generation == "ProductCode" and
+            .[0].done.front == "ReferenceFront" and (.[0].done.outputs | length > 0)' \
+        report.json >/dev/null || return 2
+    test -s "$lib"
+}
+
+link_driver() {
+    "$rustc_bin" --edition 2024 -Copt-level=3 -Cpanic=abort -Clto=off \
+        --cfg "$name" --extern "$name=$temp/$1/$lib" "$repo/scripts/codegen/drivers.rs" \
+        -o "$temp/$1/run"
+}
+
+probe() {
+    local arm=$1
+    if compile_library "$arm"; then
+        cp "$lib" "$temp/$arm/$lib" || return 2
+        return 0
+    else
+        local status=$?
+        echo "codegen-refusal $name $arm $status"
+        head -c 500 report.json
+        echo
+        if ((status == 101)) && jq -e '.miss.capability' report.json >/dev/null; then
+            return 101
+        fi
+        return 2
+    fi
+}
+
+sample() {
+    local arm=$1 pair=$2
+    compile_library "$arm"
+    cmp "$lib" "$temp/base/$lib"
+    "$temp/timed" run.stats "$temp/$arm/run" >actual
+    cmp expected actual
+    echo "codegen-pair $name $pair $arm $(cat compile.stats) $(cat run.stats)"
+}
+
+measure() {
+    name=$1
+    lib=lib$name.rlib
+    args=(--crate-name "$name" --crate-type rlib --edition "$2" -Cpanic=abort
+          -Copt-level=3 -Cembed-bitcode=no -o "$lib" "$3")
+    "$rustc_bin" "${args[@]}"
+    mv "$lib" "$temp/oracle/$lib"
+    link_driver oracle
+    "$temp/oracle/run" >expected
+    grep -Eq '^[1-9][0-9]*$' expected
+    local left=0 right=0
+    probe base || left=$?
+    probe head || right=$?
+    if ((left == 101 && right == 101)); then
+        echo "codegen-unsupported $name"
+        return
+    fi
+    ((left == 0 && right == 0)) || exit 1
+    cmp "$temp/base/$lib" "$temp/head/$lib"
+    local objects
+    objects=$(ar t "$lib" | grep -c '\.o$')
+    ((objects > 0)) || exit 1
+    for arm in base head; do
+        link_driver "$arm"
+        "$temp/$arm/run" >actual
+        cmp expected actual
+    done
+    echo "codegen-validated $name $objects $(cat expected) $(sha256sum "$lib" | cut -d' ' -f1)"
+    for ((pair=1;pair<=30;pair++)); do
+        if ((pair%2)); then
+            sample base "$pair"
+            sample head "$pair"
+        else
+            sample head "$pair"
+            sample base "$pair"
+        fi
+    done
+    passed=$((passed+1))
+}
+
+passed=0
+corpus=$repo/crates/gate/corpus
+for archive in strsim-0.10.0 utf8parse-0.2.0 unicode-width-0.1.10; do
+    tar -xzf "$corpus/crates/$archive.crate" -C "$temp"
+done
+measure strsim 2015 "$temp/strsim-0.10.0/src/lib.rs"
+measure shlex 2018 "$corpus/vendor/shlex/src/lib.rs"
+measure oorandom 2018 "$corpus/vendor/oorandom/src/lib.rs"
+measure unicode_ident 2021 "$repo/vendor/unicode-ident/src/lib.rs"
+measure unicode_width 2015 "$temp/unicode-width-0.1.10/src/lib.rs"
+measure utf8parse 2018 "$temp/utf8parse-0.2.0/src/lib.rs"
+measure fastrand 2018 "$repo/vendor/fastrand/src/lib.rs"
+echo "codegen-measured $passed"
+((passed > 0))
