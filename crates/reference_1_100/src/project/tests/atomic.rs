@@ -317,7 +317,7 @@ pub(super) fn check_atomic_seqcst_intrinsic_projection() {
                 }
             };
         }
-        rmw!(swap_atomic, swap, AtomicU64, u64);
+        #[unsafe(no_mangle)] pub fn swap_atomic(value: &AtomicU64, next: u64) -> u64 { value.swap(next, Ordering::SeqCst) ^ value.swap(next, Ordering::AcqRel) ^ value.swap(next, Ordering::Release) ^ value.swap(next, Ordering::Acquire) ^ value.swap(next, Ordering::Relaxed) }
         rmw!(add_atomic, fetch_add, AtomicU64, u64);
         rmw!(sub_atomic, fetch_sub, AtomicU64, u64);
         rmw!(and_atomic, fetch_and, AtomicU64, u64);
@@ -356,7 +356,15 @@ pub(super) fn check_atomic_seqcst_intrinsic_projection() {
     assert_projected_ordering(&found, "atomic_store", &[ATOMIC_ORDERING_RELEASE, 0]);
     assert_projected_ordering(&found, "atomic_store", &[ATOMIC_ORDERING_RELAXED, 0]);
     assert_projected_ordering(&found, "atomic_fence", &[ATOMIC_ORDERING_SEQ_CST]);
-    assert_projected_ordering(&found, "atomic_xchg", &[ATOMIC_ORDERING_SEQ_CST]);
+    for ordering in [
+        ATOMIC_ORDERING_SEQ_CST,
+        ATOMIC_ORDERING_ACQ_REL,
+        ATOMIC_ORDERING_RELEASE,
+        ATOMIC_ORDERING_ACQUIRE,
+        ATOMIC_ORDERING_RELAXED,
+    ] {
+        assert_projected_ordering(&found, "atomic_xchg", &[ordering]);
+    }
     assert_projected_ordering(&found, "atomic_xadd", &[ATOMIC_ORDERING_SEQ_CST]);
     assert_projected_ordering(&found, "atomic_xsub", &[ATOMIC_ORDERING_SEQ_CST]);
     assert_projected_ordering(&found, "atomic_and", &[ATOMIC_ORDERING_SEQ_CST]);

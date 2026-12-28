@@ -13,6 +13,7 @@ use super::terminator::CallSite;
 
 mod cas;
 mod shape;
+mod xchg;
 use super::{Lowered, Lowerer, place, scalar_value_type, unsupported};
 use shape::{atomic_type, constant_address_compatible, pointer_rmw_type_layouts, scalar_width};
 
@@ -69,7 +70,7 @@ pub(super) fn call(
             site.destination,
             site.target,
         ),
-        "atomic_xchg" => atomic_xchg(
+        "atomic_xchg" => xchg::atomic_xchg(
             lowerer,
             type_args,
             const_args,
@@ -269,51 +270,6 @@ fn integer_rmw_type_layouts(
         return Err(atomic());
     }
     scalar_value_type(scalar).map(|ty| (ty, *result_layout, *amount_layout, width))
-}
-
-fn xchg_shapes_compatible(
-    lowerer: &Lowerer<'_>,
-    type_layout: LayoutId,
-    width: u64,
-    args: &[Operand],
-    destination: &Place,
-) -> Lowered<bool> {
-    if !atomic_address_compatible(lowerer, &args[0], type_layout, width, true)? {
-        return Ok(false);
-    }
-    let value = lowerer.operand_layout(&args[1])?;
-    let destination = lowerer.place_layout(destination)?;
-    Ok(lowerer.body.layouts.compatible(type_layout, value)
-        && lowerer.body.layouts.compatible(type_layout, destination))
-}
-
-fn atomic_xchg(
-    lowerer: &mut Lowerer<'_>,
-    type_args: &[LayoutId],
-    const_args: &[u128],
-    args: &[Operand],
-    destination: &Place,
-    target: Option<BlockId>,
-) -> Lowered<()> {
-    let target = target.ok_or_else(atomic)?;
-    if !exact_binary_rmw_shape(const_args, args) {
-        return Err(atomic());
-    }
-    let (ty, type_layout, width) = atomic_type(lowerer, type_args)?;
-    if !xchg_shapes_compatible(lowerer, type_layout, width, args, destination)? {
-        return Err(atomic());
-    }
-    let address = lowerer.typed_operand(&args[0], types::I64)?;
-    let value = lowerer.typed_operand(&args[1], ty)?;
-    let old = lowerer.builder.ins().atomic_rmw(
-        ty,
-        MemFlagsData::new(),
-        AtomicRmwOp::Xchg,
-        address,
-        value,
-    );
-    place::write_scalar_place(lowerer, destination, old)?;
-    lowerer.goto(target)
 }
 
 fn integer_rmw_shapes_compatible(
