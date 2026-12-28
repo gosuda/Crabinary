@@ -53,7 +53,7 @@ fn bin_assign(loc: SourceLoc, dst: u32, op: BinaryOp, lhs: u32, rhs: u32) -> Sta
     }
 }
 
-fn multiline_raw(triple: &str, symbol: &str, base: u32) -> RawInstance {
+pub(super) fn multiline_raw(triple: &str, symbol: &str, base: u32) -> RawInstance {
     let stmts = vec![
         bin_assign(loc(0, base, 5), 2, BinaryOp::Add, 1, 1),
         bin_assign(loc(1, base + 10, 9), 0, BinaryOp::Mul, 2, 1),

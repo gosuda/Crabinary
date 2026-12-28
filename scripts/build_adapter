@@ -6,18 +6,25 @@ export RUSTC_WRAPPER='' RUSTC_WORKSPACE_WRAPPER=''
 unset CARGO_BUILD_TARGET CARGO_BUILD_BUILD_DIR RUSTFLAGS
 export CARGO_TARGET_DIR="$PWD/target/adapter-target"
 
-RUSTC_BOOTSTRAP=reference_1_100 CARGO_TARGET_DIR="$PWD/target/adapter-target" cargo build -p reference_1_100 --locked --offline
+case "$#" in
+    0) profile=debug; output=target/adapter ;;
+    1) [ "$1" = --release ] || exit 2
+       profile=release; output=target/release-adapter ;;
+    *) exit 2 ;;
+esac
+
+RUSTC_BOOTSTRAP=reference_1_100 CARGO_TARGET_DIR="$PWD/target/adapter-target" cargo build -p reference_1_100 --locked --offline "$@"
 RUSTC_BOOTSTRAP=reference_1_100 CARGO_TARGET_DIR="$PWD/target/adapter-target" cargo clippy -p reference_1_100 --all-targets --locked --offline -- -D warnings
 RUSTC_BOOTSTRAP=reference_1_100 CARGO_TARGET_DIR="$PWD/target/adapter-target" cargo test -p reference_1_100 --locked --offline
 cargo --offline fmt --check -p reference_1_100
 
-mkdir -p target/adapter
+mkdir -p "$output"
 host=$(rustc --print host-tuple)
 case "$host" in
     *-windows-msvc)
         extension=dll
-        adapter=target/adapter/reference_1_100.dll
-        cp target/adapter-target/debug/reference_1_100.dll "$adapter"
+        adapter=$output/reference_1_100.dll
+        cp target/adapter-target/$profile/reference_1_100.dll "$adapter"
         sysroot=$(rustc --print sysroot)
         exports=$("$sysroot/lib/rustlib/$host/bin/llvm-readobj.exe" --coff-exports "$adapter")
         symbols=$(printf '%s\n' "$exports" | tr -d '\r' | awk '$1 == "Name:" {print $2}')
@@ -25,15 +32,15 @@ case "$host" in
         ;;
     *-apple-darwin)
         extension=dylib
-        adapter=target/adapter/reference_1_100.dylib
-        cp target/adapter-target/debug/libreference_1_100.dylib "$adapter"
+        adapter=$output/reference_1_100.dylib
+        cp target/adapter-target/$profile/libreference_1_100.dylib "$adapter"
         symbols=$(nm -gUj "$adapter")
         expected=_crabinary_adapter_v1
         ;;
     *)
         extension=so
-        adapter=target/adapter/reference_1_100.so
-        cp target/adapter-target/debug/libreference_1_100.so "$adapter"
+        adapter=$output/reference_1_100.so
+        cp target/adapter-target/$profile/libreference_1_100.so "$adapter"
         symbols=$(nm -D --defined-only --extern-only --format=just-symbols "$adapter")
         expected=crabinary_adapter_v1
         ;;

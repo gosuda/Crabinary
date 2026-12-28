@@ -16,6 +16,7 @@ mod compiler_rt;
 mod debug;
 mod debug_emit;
 mod discriminant;
+mod function;
 mod index;
 mod intrinsic;
 mod locals;
@@ -30,16 +31,13 @@ mod unwind;
 mod unwind_call;
 mod value;
 
-use cranelift_codegen::Context;
-use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::{
-    Block, Function, InstBuilder, MemFlagsData, StackSlot, StackSlotData, StackSlotKind, Type,
-    UserFuncName, Value, types,
+    Block, InstBuilder, MemFlagsData, StackSlot, StackSlotData, StackSlotKind, Type, Value, types,
 };
-use cranelift_codegen::isa::{CallConv, TargetIsa};
-use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext, Variable};
+use cranelift_codegen::isa::CallConv;
+use cranelift_frontend::{FunctionBuilder, Variable};
 use instance::abi::AbiRecords;
-use instance::body::{Body, BodyKind, Code};
+use instance::body::{Body, Code};
 use instance::key::Options;
 use instance::layout::{Layout, LayoutId, Repr, Scalar};
 use instance::mir::{Operand, Place, SourceLoc, Statement, StatementKind};
@@ -47,7 +45,10 @@ use instance::record::InstanceBody;
 use receipt::capability::{Capability, capability_for_generate_construct};
 
 use self::debug::DebugLocs;
-use self::target_format::CompilationTarget;
+pub use self::function::Generator;
+pub(crate) use self::function::generate_body;
+#[cfg(test)]
+pub(crate) use self::function::{Attempt, Reuse};
 pub(crate) use self::target_format::format_for_triple;
 use crate::abi::{CallSignature, Passing};
 use crate::record::CodeRecord;
@@ -126,89 +127,6 @@ pub(crate) fn generate(
     generate_body(&body.into_body(), abis, options)
 }
 
-/// Lowers an unboxed instance body to its code record.
-pub(crate) fn generate_body(
-    body: &Body,
-    abis: AbiRecords,
-    options: Options,
-) -> Lowered<CodeRecord> {
-    let target = target_format::compilation_target(body)?;
-    match &body.kind {
-        BodyKind::Static(data) => unit::static_record(body, *data, target.format),
-        BodyKind::Function(code) | BodyKind::Shim(code) => {
-            let isa = target_isa::build(body, &target.triple, options)?;
-            compile(body, code, abis, &*isa, &target, options.debug_lines)
-        }
-    }
-}
-
-fn compile(
-    body: &Body,
-    code: &Code,
-    abis: AbiRecords,
-    isa: &dyn TargetIsa,
-    target: &CompilationTarget,
-    debug_lines: bool,
-) -> Lowered<CodeRecord> {
-    let record = abis.get(code.abi).ok_or_else(unsupported)?;
-    let emit_unwind =
-        unwind_call::check_function_unwind(record, code, &abis, target.supports_unwind())?;
-    let default_call_conv = isa.default_call_conv();
-    let signature = crate::abi::lower(record, &body.layouts, default_call_conv, &target.triple)?;
-    let (func, debug_locs) =
-        lower_ir_function(body, code, abis, isa, target, &signature, debug_lines)?;
-    let mut context = Context::for_function(func);
-    context
-        .compile(isa, &mut ControlPlane::default())
-        .map_err(|_| unsupported())?;
-    let compiled = context.compiled_code().ok_or_else(unsupported)?;
-    unit::function_record(
-        body,
-        &context.func,
-        compiled,
-        target.format,
-        debug_locs.as_ref(),
-        emit_unwind.then_some(isa),
-    )
-}
-
-fn lower_ir_function(
-    body: &Body,
-    code: &Code,
-    abis: AbiRecords,
-    isa: &dyn TargetIsa,
-    target: &CompilationTarget,
-    signature: &CallSignature,
-    debug_lines: bool,
-) -> Lowered<(Function, Option<DebugLocs>)> {
-    let func_name = UserFuncName::user(1, 0);
-    let mut func = Function::with_name_signature(func_name, signature.signature.clone());
-    let mut frontend = FunctionBuilderContext::new();
-    let mut lowerer = Lowerer {
-        builder: FunctionBuilder::new(&mut func, &mut frontend),
-        body,
-        abis,
-        code,
-        locals: Vec::new(),
-        blocks: Vec::new(),
-        ret: signature.ret,
-        default_call_conv: isa.default_call_conv(),
-        target_triple: target.triple.clone(),
-        windows_x86_64_compiler_rt: target.is_windows_x86_64(),
-        supports_unwind: target.supports_unwind(),
-        exc_ptr_slot: None,
-        debug_locs: debug_lines.then(DebugLocs::new),
-    };
-    lowerer.init_entry_source_loc()?;
-    lowerer.declare_locals(signature)?;
-    lowerer.entry(signature)?;
-    lowerer.blocks()?;
-    lowerer.builder.seal_all_blocks();
-    lowerer.builder.finalize(isa.frontend_config());
-    let debug_locs = lowerer.debug_locs;
-    Ok((func, debug_locs))
-}
-
 pub(super) fn create_stack_slot(
     builder: &mut FunctionBuilder<'_>,
     size_bytes: u64,
@@ -268,8 +186,12 @@ impl Lowerer<'_> {
         align_runtime_address(self, raw, align)
     }
 
-    fn declare_locals(&mut self, signature: &CallSignature) -> Lowered<()> {
-        let on_stack = locals::stack_locals(self.body, self.code)?;
+    fn declare_locals(
+        &mut self,
+        signature: &CallSignature,
+        on_stack: &mut Vec<bool>,
+    ) -> Lowered<()> {
+        locals::stack_locals(self.body, self.code, on_stack)?;
         for (index, id) in self.code.locals.iter().copied().enumerate() {
             let force = on_stack.get(index).copied().unwrap_or(false);
             let indirect = params::indirect_memory_local(signature, index);
@@ -297,12 +219,8 @@ impl Lowerer<'_> {
             let addr = self.stack_slot_addr(slot);
             self.store_mem(zero, addr, 0);
         }
-        self.blocks = self
-            .code
-            .blocks
-            .iter()
-            .map(|_| self.builder.create_block())
-            .collect();
+        self.blocks
+            .extend(self.code.blocks.iter().map(|_| self.builder.create_block()));
         let first = *self.blocks.first().ok_or_else(unsupported)?;
         self.builder.ins().jump(first, &[]);
         Ok(())
