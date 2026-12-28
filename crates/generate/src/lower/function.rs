@@ -164,7 +164,9 @@ impl Attempt {
         if self.reuse == Reuse::Fresh {
             return fresh(job, abis);
         }
-        let frontend = self.frontend.get_or_insert_with(FunctionBuilderContext::new);
+        let frontend = self
+            .frontend
+            .get_or_insert_with(FunctionBuilderContext::new);
         if self.reuse == Reuse::Frontend {
             let mut func = job.new_function();
             let debug = job.lower(abis, &mut func, frontend)?;
