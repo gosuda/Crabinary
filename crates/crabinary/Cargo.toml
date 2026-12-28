@@ -14,13 +14,17 @@ name = "crab"
 path = "src/main.rs"
 
 [dependencies]
-receipt = { path = "../receipt" }
-instance = { path = "../instance" }
 generate = { path = "../generate" }
-store = { path = "../store" }
-libc = "0.2.192"
+instance = { path = "../instance" }
+platform = { path = "../platform" }
+receipt = { path = "../receipt" }
 serde = { version = "1.0.230", features = ["derive"] }
 sonic-rs = "0.5.12"
+store = { path = "../store" }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.192"
 
 [build-dependencies]
+platform = { path = "../platform" }
 receipt = { path = "../receipt" }

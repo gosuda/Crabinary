@@ -143,7 +143,8 @@ fn copy_one(root: &Path, target: &Path, path: &Path) -> Result<bool, Failure> {
 }
 
 fn copy_link(from: &Path, to: &Path) -> std::io::Result<()> {
-    std::os::unix::fs::symlink(std::fs::read_link(from)?, to)
+    let original = std::fs::read_link(from)?;
+    platform::fs::symlink(&original, to)
 }
 
 pub(super) fn create_parent(path: &Path) -> Result<(), Failure> {
@@ -164,4 +165,43 @@ fn refuse_linked_parent(root: &Path, path: &Path) -> Result<(), Failure> {
         )));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    use std::path::PathBuf;
+
+    #[cfg(unix)]
+    use super::{Inventory, copy};
+    #[cfg(unix)]
+    use crate::fixture::Scratch;
+
+    #[cfg(unix)]
+    #[test]
+    fn copied_inventory_preserves_relative_symbolic_links() {
+        check_copied_inventory_preserves_relative_symbolic_links();
+    }
+
+    #[cfg(unix)]
+    fn check_copied_inventory_preserves_relative_symbolic_links() {
+        let source = Scratch::new();
+        let target = Scratch::new();
+        source.write("target", "before");
+        platform::fs::symlink(std::path::Path::new("target"), &source.path().join("link")).unwrap();
+        assert!(source.path().join("link").is_symlink());
+        let inventory = Inventory {
+            paths: ["link", "target"].map(str::to_owned).into(),
+            before_clearance: false,
+        };
+
+        copy(source.path(), target.path(), &inventory).unwrap();
+
+        let copied = target.path().join("link");
+        let link_target = std::fs::read_link(&copied).unwrap();
+        std::fs::write(target.path().join("target"), b"after").unwrap();
+        assert!(copied.is_symlink());
+        assert_eq!(link_target, PathBuf::from("target"));
+        assert_eq!(std::fs::read(&copied).unwrap(), b"after");
+    }
 }

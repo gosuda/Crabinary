@@ -1,319 +1,305 @@
-//! Raw memory intrinsics.
+//! Raw memory, pointer and volatile intrinsic operations.
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{AbiParam, InstBuilder, MemFlagsData, Type, Value, types};
-use instance::layout::{Layout, Repr};
-use instance::mir::Operand;
+use cranelift_codegen::ir::{InstBuilder, MemFlagsData, Type, Value, types};
+use instance::layout::{LayoutId, Repr, Tail};
+use instance::mir::{Operand, Place};
+use receipt::capability::{Capability, capability_for_generate_construct};
 
-use super::intrinsic::{Handler, Intrinsic};
-use super::memory::{Val, Wide, wide_types};
-use super::{Lowered, Lowerer, construct, ensure, pair_types, register_type, unsupported};
+use super::builtins::{runtime, unit};
+use super::terminator::CallSite;
+use super::value::Signedness;
+use super::{
+    Lowered, Lowerer, bulk, memory, place, scalar_value_type, temporary_memory_address, unsupported,
+};
 
 const VOLATILE: MemFlagsData = MemFlagsData::new().with_volatile(true);
 
-pub(super) const HANDLERS: &[(&str, Handler)] = &[
-    ("copy_nonoverlapping", |lowerer, call| {
-        lowerer.copy_call(call, "memcpy")
-    }),
-    ("copy", |lowerer, call| lowerer.copy_call(call, "memmove")),
-    ("write_bytes", |lowerer, call| lowerer.write_bytes(call)),
-    ("volatile_load", |lowerer, call| lowerer.volatile_load(call)),
-    ("volatile_store", |lowerer, call| {
-        lowerer.volatile_store(call)
-    }),
-    ("ptr_offset_from", |lowerer, call| {
-        lowerer.signed_offset_from(call)
-    }),
-    ("ptr_offset_from_unsigned", |lowerer, call| {
-        lowerer.unsigned_offset_from(call)
-    }),
-    ("raw_eq", |lowerer, call| lowerer.raw_eq(call)),
-    ("ptr_guaranteed_cmp", |lowerer, call| {
-        lowerer.pointer_equal(call)
-    }),
-    ("compare_bytes", |lowerer, call| lowerer.compare_bytes(call)),
-    ("typed_swap_nonoverlapping", |lowerer, call| {
-        lowerer.swap(call)
-    }),
-    ("ptr_mask", |lowerer, call| {
-        let pointer = lowerer.scalar_argument(call, 0)?;
-        let mask = lowerer.scalar_argument(call, 1)?;
-        ensure(lowerer.type_of(pointer) == lowerer.type_of(mask))?;
-        Ok(Val::Scalar(lowerer.builder.ins().band(pointer, mask)))
-    }),
-];
+fn memory_access() -> Capability {
+    capability_for_generate_construct("memory-access")
+}
 
-impl Lowerer<'_> {
-    /// `copy(source, destination, count)` in elements of the source pointee.
-    fn copy_call(&mut self, call: &Intrinsic<'_>, routine: &'static str) -> Lowered<Val> {
-        let [source, destination, count] = call.args else {
-            return Err(construct("memory-access"));
-        };
-        self.copy_elements([destination, source, count], routine)?;
-        Ok(Val::None)
-    }
-
-    pub(super) fn copy_elements(
-        &mut self,
-        [destination, source, count]: [&Operand; 3],
-        routine: &'static str,
-    ) -> Lowered<()> {
-        let size = self.pointee_size(source)?;
-        let destination = self.value(destination)?;
-        let source = self.value(source)?;
-        let count = self.value(count)?;
-        self.memory_routine(routine, [destination, source], count, size)
-    }
-
-    fn write_bytes(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
-        let [destination, byte, count] = call.args else {
-            return Err(construct("memory-access"));
-        };
-        let size = self.pointee_size(destination)?;
-        let destination = self.value(destination)?;
-        let byte = self.value(byte)?;
-        let byte = self.resize_int(byte, types::I32, false)?;
-        let count = self.value(count)?;
-        self.memory_routine("memset", [destination, byte], count, size)?;
-        Ok(Val::None)
-    }
-
-    fn memory_routine(
-        &mut self,
-        routine: &'static str,
-        [destination, second]: [Value; 2],
-        count: Value,
-        size: u64,
-    ) -> Lowered<()> {
-        ensure(self.type_of(count) == types::I64)?;
-        let size = self.iconst(types::I64, size);
-        let bytes = self.builder.ins().imul(count, size);
-        let pointer = AbiParam::new(types::I64);
-        let second_param = AbiParam::new(self.type_of(second));
-        self.call_runtime(
-            routine,
-            &[pointer, second_param, pointer],
-            &[pointer],
-            &[destination, second, bytes],
-        )?;
-        Ok(())
-    }
-
-    /// Cranelift never elides an atomic access, and on x86-64 one of at most 64
-    /// bits is a plain move. A wider atomic needs `cmpxchg16b`, which writes even
-    /// to load, so every other value moves by plain accesses flagged volatile.
-    fn volatile_load(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
-        let pointer = self.scalar_argument(call, 0)?;
-        let layout = self.layout(call.dest)?;
-        match layout.repr {
-            Repr::Vector { .. } => self.volatile_vector_load(pointer, layout),
-            Repr::ScalarPair(..) => self.volatile_pair_load(pointer, layout),
-            Repr::Memory(_) => self.volatile_memory_load(pointer, layout),
-            Repr::Scalar(_) => register_type(layout)
-                .and_then(|ty| self.volatile_integer_load(ty, pointer))
-                .map(Val::Scalar),
+pub(super) fn call(lowerer: &mut Lowerer<'_>, name: &str, site: &CallSite<'_>) -> Lowered<()> {
+    match (name, site.args) {
+        ("volatile_load", [ptr]) => {
+            let addr = lowerer.typed_operand(ptr, types::I64)?;
+            volatile_load(lowerer, addr, site.destination)
+        }
+        ("volatile_store", [ptr, value]) => {
+            unit(lowerer, site.destination)?;
+            let addr = lowerer.typed_operand(ptr, types::I64)?;
+            volatile_store(lowerer, addr, value)
+        }
+        ("copy_nonoverlapping" | "copy" | "write_bytes" | "typed_swap_nonoverlapping", _) => {
+            unit(lowerer, site.destination)?;
+            transfer(lowerer, name, site.args)
+        }
+        _ => {
+            let value = pointer_value(lowerer, name, site.args)?;
+            place::write_scalar_place(lowerer, site.destination, value)
         }
     }
+}
 
-    fn volatile_store(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
-        let pointer = self.scalar_argument(call, 0)?;
-        let operand = call.args.get(1).ok_or_else(unsupported)?;
-        let layout = self.layout(self.operand_layout(operand)?)?;
-        let value = self.argument_value(call, 1)?;
-        self.volatile_write(pointer, value, layout)?;
-        Ok(Val::None)
-    }
-
-    fn volatile_write(&mut self, pointer: Value, value: Val, layout: &Layout) -> Lowered<()> {
-        match value {
-            Val::None => Ok(()),
-            Val::Memory(source) => {
-                self.volatile_memory_copy(pointer, source, layout);
-                Ok(())
-            }
-            Val::Pair(first, second) => self.volatile_pair_store(pointer, [first, second], layout),
-            Val::Scalar(scalar) if !matches!(layout.repr, Repr::Vector { .. }) => {
-                self.volatile_integer_store(pointer, scalar)
-            }
-            value => self.volatile_vector_store(pointer, value),
+fn transfer(lowerer: &mut Lowerer<'_>, name: &str, args: &[Operand]) -> Lowered<()> {
+    match (name, args) {
+        ("copy_nonoverlapping", [src, dst, count]) => {
+            bulk::copy_non_overlapping(lowerer, src, dst, count)
         }
-    }
-
-    fn volatile_integer_load(&mut self, ty: Type, pointer: Value) -> Lowered<Value> {
-        ensure(ty.is_int())?;
-        if ty.bits() > 64 {
-            return Ok(self.volatile_register_load(ty, pointer, 0));
+        ("copy", [src, dst, count]) => {
+            let src = lowerer.typed_operand(src, types::I64)?;
+            memory_routine(lowerer, "memmove", [dst, count], src)
         }
-        let flags = MemFlagsData::new();
-        Ok(self.builder.ins().atomic_load(ty, flags, pointer))
-    }
-
-    fn volatile_integer_store(&mut self, pointer: Value, value: Value) -> Lowered<()> {
-        let ty = self.type_of(value);
-        ensure(ty.is_int())?;
-        if ty.bits() > 64 {
-            self.builder.ins().store(VOLATILE, value, pointer, 0);
-        } else {
-            let flags = MemFlagsData::new();
-            self.builder.ins().atomic_store(flags, value, pointer);
+        ("write_bytes", [dst, byte, count]) => {
+            let byte = lowerer.typed_operand(byte, types::I8)?;
+            let byte = lowerer.resize_int(byte, types::I32, Signedness::Unsigned)?;
+            memory_routine(lowerer, "memset", [dst, count], byte)
         }
-        Ok(())
+        ("typed_swap_nonoverlapping", [left, right]) => swap(lowerer, left, right),
+        _ => Err(memory_access()),
     }
+}
 
-    fn volatile_vector_load(&mut self, pointer: Value, layout: &Layout) -> Lowered<Val> {
-        let Some(types) = wide_types(layout) else {
-            let ty = register_type(layout)?;
-            return Ok(Val::Scalar(self.volatile_register_load(ty, pointer, 0)));
-        };
-        types
-            .try_map(|offset, ty| Ok(self.volatile_register_load(ty, pointer, offset)))
-            .map(Val::Wide)
+fn memory_routine(
+    lowerer: &mut Lowerer<'_>,
+    routine: &str,
+    [dst, count]: [&Operand; 2],
+    value: Value,
+) -> Lowered<()> {
+    let size = lowerer.pointee_stride(dst)?;
+    if size == 0 {
+        return Ok(());
     }
+    let dst = lowerer.typed_operand(dst, types::I64)?;
+    let count = lowerer.typed_operand(count, types::I64)?;
+    let scale = place::iconst_u64(lowerer, size)?;
+    let bytes = lowerer.builder.ins().imul(count, scale);
+    runtime(lowerer, routine, [dst, value, bytes], types::I64)?;
+    Ok(())
+}
 
-    fn volatile_pair_load(&mut self, pointer: Value, layout: &Layout) -> Lowered<Val> {
-        let parts = pair_types(layout)?;
-        let first = self.volatile_register_load(parts.first, pointer, 0);
-        let second = self.volatile_register_load(parts.second, pointer, parts.offset);
-        Ok(Val::Pair(first, second))
+fn swap(lowerer: &mut Lowerer<'_>, left: &Operand, right: &Operand) -> Lowered<()> {
+    let size = lowerer.pointee_stride(left)?;
+    if size == 0 {
+        return Ok(());
     }
+    let left = lowerer.typed_operand(left, types::I64)?;
+    let right = lowerer.typed_operand(right, types::I64)?;
+    let spare = temporary_memory_address(lowerer, size, 8)?;
+    bulk::copy_bytes(lowerer, left, spare, size)?;
+    bulk::copy_bytes(lowerer, right, left, size)?;
+    bulk::copy_bytes(lowerer, spare, right, size)
+}
 
-    fn volatile_pair_store(
-        &mut self,
-        pointer: Value,
-        [first, second]: [Value; 2],
-        layout: &Layout,
-    ) -> Lowered<()> {
-        let parts = pair_types(layout)?;
-        self.builder.ins().store(VOLATILE, first, pointer, 0);
-        let at = self.add_offset(pointer, parts.offset);
-        self.builder.ins().store(VOLATILE, second, at, 0);
-        Ok(())
+fn pointer_value(lowerer: &mut Lowerer<'_>, name: &str, args: &[Operand]) -> Lowered<Value> {
+    match (name, args) {
+        ("vtable_size" | "vtable_align", [vtable]) => {
+            let addr = lowerer.typed_operand(vtable, types::I64)?;
+            let offset = if name == "vtable_size" { 8 } else { 16 };
+            Ok(lowerer.load_mem(types::I64, addr, offset))
+        }
+        ("compare_bytes", [left, right, count]) => {
+            let count = lowerer.typed_operand(count, types::I64)?;
+            memcmp(lowerer, left, right, count)
+        }
+        ("raw_eq", [left, right]) => raw_eq(lowerer, left, right),
+        _ => pointer_binary(lowerer, name, args),
     }
+}
 
-    fn volatile_memory_load(&mut self, pointer: Value, layout: &Layout) -> Lowered<Val> {
-        let slot = self.slot(layout.size, layout.align)?;
-        self.volatile_memory_copy(slot, pointer, layout);
-        Ok(Val::Memory(slot))
+fn raw_eq(lowerer: &mut Lowerer<'_>, left: &Operand, right: &Operand) -> Lowered<Value> {
+    let size = lowerer.pointee_stride(left)?;
+    let count = place::iconst_u64(lowerer, size)?;
+    let diff = memcmp(lowerer, left, right, count)?;
+    let zero = lowerer.builder.ins().iconst(types::I32, 0);
+    Ok(lowerer.builder.ins().icmp(IntCC::Equal, diff, zero))
+}
+
+fn memcmp(
+    lowerer: &mut Lowerer<'_>,
+    left: &Operand,
+    right: &Operand,
+    count: Value,
+) -> Lowered<Value> {
+    let a = lowerer.typed_operand(left, types::I64)?;
+    let b = lowerer.typed_operand(right, types::I64)?;
+    runtime(lowerer, "memcmp", [a, b, count], types::I32)
+}
+
+fn pointer_binary(lowerer: &mut Lowerer<'_>, name: &str, args: &[Operand]) -> Lowered<Value> {
+    if !matches!(
+        name,
+        "ptr_guaranteed_cmp" | "ptr_mask" | "ptr_offset_from" | "ptr_offset_from_unsigned"
+    ) {
+        return Err(unsupported());
     }
-
-    fn volatile_memory_copy(&mut self, destination: Value, source: Value, layout: &Layout) {
-        let align = u8::try_from(layout.align.clamp(1, 8)).unwrap_or(1);
-        self.builder.emit_small_memory_copy(
-            self.config,
-            destination,
-            source,
-            layout.size,
-            align,
-            align,
-            false,
-            VOLATILE,
-        );
+    let [left, right] = args else {
+        return Err(unsupported());
+    };
+    let a = lowerer.typed_operand(left, types::I64)?;
+    let b = lowerer.typed_operand(right, types::I64)?;
+    match name {
+        "ptr_guaranteed_cmp" => Ok(lowerer.builder.ins().icmp(IntCC::Equal, a, b)),
+        "ptr_mask" => Ok(lowerer.builder.ins().band(a, b)),
+        "ptr_offset_from" | "ptr_offset_from_unsigned" => {
+            let size = lowerer.pointee_stride(left)?;
+            offset_from(lowerer, name, [a, b], size)
+        }
+        _ => Err(unsupported()),
     }
+}
 
-    fn volatile_register_load(&mut self, ty: Type, pointer: Value, offset: u64) -> Value {
-        let at = self.add_offset(pointer, offset);
-        self.builder.ins().load(ty, VOLATILE, at, 0)
+fn offset_from(
+    lowerer: &mut Lowerer<'_>,
+    name: &str,
+    [left, right]: [Value; 2],
+    size: u64,
+) -> Lowered<Value> {
+    if size == 0 {
+        return Err(memory_access());
     }
+    let bytes = lowerer.builder.ins().isub(left, right);
+    let stride = place::iconst_u64(lowerer, size)?;
+    if name == "ptr_offset_from_unsigned" {
+        Ok(lowerer.builder.ins().udiv(bytes, stride))
+    } else {
+        Ok(lowerer.builder.ins().sdiv(bytes, stride))
+    }
+}
 
-    fn volatile_vector_store(&mut self, pointer: Value, value: Val) -> Lowered<()> {
-        let registers = match value {
-            Val::Wide(registers) => registers,
-            value => {
-                Wide::new(&[value.scalar(construct("memory-access"))?]).ok_or_else(unsupported)?
-            }
-        };
-        registers.try_map(|offset, register| {
-            let at = self.add_offset(pointer, offset);
-            self.builder.ins().store(VOLATILE, register, at, 0);
+pub(super) fn volatile_load(
+    lowerer: &mut Lowerer<'_>,
+    pointer: Value,
+    destination: &Place,
+) -> Lowered<()> {
+    let id = lowerer.place_layout(destination)?;
+    let layout = lowerer.layout_of(id)?;
+    if layout.size == 0 {
+        return Ok(());
+    }
+    match layout.repr {
+        Repr::Scalar(scalar) => {
+            let ty = scalar_value_type(scalar)?;
+            let value = lowerer.builder.ins().load(ty, VOLATILE, pointer, 0);
+            place::write_scalar_place(lowerer, destination, value)
+        }
+        Repr::ScalarPair(..) => load_pair(lowerer, pointer, destination, id),
+        Repr::Memory(Tail::Sized) | Repr::Vector { .. } => {
+            let dest = place::expect_memory_place(lowerer, destination)?;
+            volatile_copy(
+                lowerer,
+                [pointer, dest],
+                id,
+                [VOLATILE, MemFlagsData::new()],
+            )
+        }
+        Repr::Memory(_) => Err(memory_access()),
+    }
+}
+
+pub(super) fn volatile_store(
+    lowerer: &mut Lowerer<'_>,
+    pointer: Value,
+    operand: &Operand,
+) -> Lowered<()> {
+    let id = lowerer.operand_layout(operand)?;
+    let layout = lowerer.layout_of(id)?;
+    if layout.size == 0 {
+        return Ok(());
+    }
+    match layout.repr {
+        Repr::Scalar(_) => {
+            let value = lowerer.operand(operand)?;
+            lowerer.builder.ins().store(VOLATILE, value, pointer, 0);
             Ok(())
-        })?;
-        Ok(())
+        }
+        Repr::ScalarPair(..) => store_pair(lowerer, pointer, operand, id),
+        Repr::Memory(Tail::Sized) | Repr::Vector { .. } => {
+            let src = operand_address(lowerer, operand, id)?;
+            volatile_copy(lowerer, [src, pointer], id, [MemFlagsData::new(), VOLATILE])
+        }
+        Repr::Memory(_) => Err(memory_access()),
     }
+}
 
-    fn offset_bytes(&mut self, call: &Intrinsic<'_>) -> Lowered<(Value, Value)> {
-        let [left, right] = call.args else {
-            return Err(construct("memory-access"));
+fn operand_address(lowerer: &mut Lowerer<'_>, operand: &Operand, id: LayoutId) -> Lowered<Value> {
+    if let Operand::Copy(source) | Operand::Move(source) = operand {
+        return place::expect_memory_place(lowerer, source);
+    }
+    let layout = lowerer.layout_of(id)?;
+    let (size, align) = (layout.size, layout.align);
+    let addr = temporary_memory_address(lowerer, size, align)?;
+    memory::copy_operand_to_addr(lowerer, addr, operand, id)?;
+    Ok(addr)
+}
+
+fn pair_layout(lowerer: &Lowerer<'_>, id: LayoutId) -> Lowered<((Type, Type), i32)> {
+    let Repr::ScalarPair(first, second) = lowerer.layout_of(id)?.repr else {
+        return Err(memory_access());
+    };
+    let types = (scalar_value_type(first)?, scalar_value_type(second)?);
+    let offset = memory::pair_second_offset(types.0, types.1);
+    Ok((types, i32::try_from(offset).map_err(|_| memory_access())?))
+}
+
+fn load_pair(lowerer: &mut Lowerer<'_>, pointer: Value, dest: &Place, id: LayoutId) -> Lowered<()> {
+    let (types, offset) = pair_layout(lowerer, id)?;
+    let first = lowerer.builder.ins().load(types.0, VOLATILE, pointer, 0);
+    let second = lowerer
+        .builder
+        .ins()
+        .load(types.1, VOLATILE, pointer, offset);
+    memory::write_pair_place(lowerer, dest, (first, second), types)
+}
+
+fn store_pair(
+    lowerer: &mut Lowerer<'_>,
+    pointer: Value,
+    operand: &Operand,
+    id: LayoutId,
+) -> Lowered<()> {
+    let (types, offset) = pair_layout(lowerer, id)?;
+    let (first, second) = memory::read_pair_operand(lowerer, operand, types)?;
+    lowerer.builder.ins().store(VOLATILE, first, pointer, 0);
+    lowerer
+        .builder
+        .ins()
+        .store(VOLATILE, second, pointer, offset);
+    Ok(())
+}
+
+fn volatile_copy(
+    lowerer: &mut Lowerer<'_>,
+    [src, dst]: [Value; 2],
+    id: LayoutId,
+    [load, store]: [MemFlagsData; 2],
+) -> Lowered<()> {
+    let layout = lowerer.layout_of(id)?;
+    let size = usize::try_from(layout.size).map_err(|_| memory_access())?;
+    let vector = matches!(layout.repr, Repr::Vector { .. });
+    let mut cursor = 0;
+    while cursor < size {
+        let width = if vector && size - cursor >= 16 {
+            16
+        } else {
+            bulk::chunk_width(size - cursor)
         };
-        let size = self.pointee_size(left)?;
-        ensure(size > 0)?;
-        let left = self.value(left)?;
-        let right = self.value(right)?;
-        let bytes = self.builder.ins().isub(left, right);
-        let size = self.iconst(types::I64, size);
-        Ok((bytes, size))
+        let ty = memory_chunk(width)?;
+        let offset = i32::try_from(cursor).map_err(|_| memory_access())?;
+        let value = lowerer.builder.ins().load(ty, load, src, offset);
+        lowerer.builder.ins().store(store, value, dst, offset);
+        cursor += width;
     }
+    Ok(())
+}
 
-    fn signed_offset_from(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
-        let (bytes, size) = self.offset_bytes(call)?;
-        Ok(Val::Scalar(self.builder.ins().sdiv(bytes, size)))
-    }
-
-    fn unsigned_offset_from(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
-        let (bytes, size) = self.offset_bytes(call)?;
-        Ok(Val::Scalar(self.builder.ins().udiv(bytes, size)))
-    }
-
-    fn raw_eq(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
-        let [left, right] = call.args else {
-            return Err(construct("memory-access"));
-        };
-        let size = self.pointee_size(left)?;
-        let left = self.value(left)?;
-        let right = self.value(right)?;
-        let size = self.iconst(types::I64, size);
-        let difference = self.memcmp(left, right, size)?;
-        let zero = self.iconst(types::I32, 0);
-        Ok(Val::Scalar(self.builder.ins().icmp(
-            IntCC::Equal,
-            difference,
-            zero,
-        )))
-    }
-
-    fn memcmp(&mut self, left: Value, right: Value, size: Value) -> Lowered<Value> {
-        let pointer = AbiParam::new(types::I64);
-        let results = self.call_runtime(
-            "memcmp",
-            &[pointer, pointer, pointer],
-            &[AbiParam::new(types::I32)],
-            &[left, right, size],
-        )?;
-        results.first().copied().ok_or_else(unsupported)
-    }
-
-    fn pointer_equal(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
-        let a = self.scalar_argument(call, 0)?;
-        let b = self.scalar_argument(call, 1)?;
-        ensure(self.type_of(a) == self.type_of(b))?;
-        Ok(Val::Scalar(self.builder.ins().icmp(IntCC::Equal, a, b)))
-    }
-
-    fn compare_bytes(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
-        let [left, right, count] = call.args else {
-            return Err(construct("memory-access"));
-        };
-        let left = self.value(left)?;
-        let right = self.value(right)?;
-        let count = self.value(count)?;
-        ensure(self.type_of(count) == types::I64)?;
-        let result = self.memcmp(left, right, count)?;
-        Ok(Val::Scalar(result))
-    }
-
-    fn swap(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
-        let [left, right] = call.args else {
-            return Err(construct("memory-access"));
-        };
-        let size = self.pointee_size(left)?;
-        let layout = self.layout(self.operand_layout(left)?)?;
-        let pointee = layout.pointee.ok_or_else(unsupported)?;
-        let align = self.layout(pointee)?.align;
-        let left = self.value(left)?;
-        let right = self.value(right)?;
-        let spare = self.slot(size, align)?;
-        self.copy(spare, left, size, align);
-        self.copy(left, right, size, align);
-        self.copy(right, spare, size, align);
-        Ok(Val::None)
+fn memory_chunk(width: usize) -> Lowered<Type> {
+    match width {
+        16 => Ok(types::I8X16),
+        8 => Ok(types::I64),
+        4 => Ok(types::I32),
+        2 => Ok(types::I16),
+        1 => Ok(types::I8),
+        _ => Err(memory_access()),
     }
 }

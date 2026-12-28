@@ -2,10 +2,9 @@
 //! rule 13).
 
 use std::io::Write;
-use std::os::unix::ffi::OsStrExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
+use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex};
 
 use receipt::canonical;
 use receipt::capability::Capability;
@@ -17,20 +16,18 @@ use crate::failure::{Failure, read};
 use crate::manifest::{Case, Kind};
 use crate::run::{Lane, Outcome, Pair};
 
-/// The object of one execution. The tested capability is not part of it, so
-/// each capability of the permitted set can use the execution. The pin, the
-/// corpus manifest, both executable digests, the forced lanes, the invocation
-/// and the digest of the scrubbed environment are part of it, so a changed
-/// input is a different object and never reuses an earlier result.
-#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// The tested capability is not part of the key, so each capability of the
+/// permitted set can use the execution. A withheld control is never shared.
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(super) struct Key {
+struct Key {
     id: String,
     digest: Digest,
     lock: Option<Digest>,
     owner: String,
     permitted: Vec<Capability>,
     pin: Digest,
+    target: String,
     corpus: Digest,
     gate: Digest,
     role: Digest,
@@ -42,31 +39,33 @@ pub(super) struct Key {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct ResultFile {
-    key: Key,
-    reference: Outcome,
-    candidate: Outcome,
+struct ResultFile<K = Key, O = Outcome> {
+    key: K,
+    reference: O,
+    candidate: O,
 }
 
-/// The shared executions of one gate run.
+/// Inputs observed once per group of cases, not cached by mutable pathname.
+pub(super) struct Inputs<'a> {
+    directory: &'a Path,
+    pin: Digest,
+    corpus: Digest,
+    gate: Digest,
+    role: Digest,
+    env: Digest,
+}
+
+/// The shared execution of one case.
 pub(super) struct Shared<'a> {
     directory: &'a Path,
     key: Key,
     name: String,
 }
 
-fn file_digest(path: &Path) -> Digest {
-    std::fs::read(path).map_or_else(
-        |_| Digest::of(path.as_os_str().as_bytes()),
-        |bytes| Digest::of(&bytes),
-    )
-}
-
-fn pin_digest() -> Digest {
-    static PIN: LazyLock<Digest> = LazyLock::new(|| {
-        crate::pin::current().map_or_else(|_| Digest::of(b""), receipt::keys::Pin::digest)
-    });
-    *PIN
+fn file_digest(path: &Path) -> Result<Digest, Failure> {
+    std::fs::File::open(path)
+        .and_then(Digest::from_reader)
+        .map_err(|error| Failure::at(path, error))
 }
 
 /// The names and bytes of the JSON files of the manifest directory, whatever
@@ -84,62 +83,14 @@ fn json_digest(corpus: &Path) -> Result<Digest, Failure> {
             .is_some_and(|extension| extension == "json")
             && path.file_name().is_some_and(|name| name != "grants.json")
     });
-    files.sort();
+    files.sort_unstable();
     let mut bytes = Vec::new();
     for path in &files {
-        bytes.extend_from_slice(path.as_os_str().as_bytes());
+        bytes.extend_from_slice(path.as_os_str().as_encoded_bytes());
         bytes.push(0);
-        bytes.extend_from_slice(Digest::of(&read(path)?).to_hex().as_bytes());
+        bytes.extend_from_slice(file_digest(path)?.as_bytes());
     }
     Ok(Digest::of(&bytes))
-}
-
-fn corpus_digest(corpus: &Path) -> Result<Digest, Failure> {
-    static CACHE: Mutex<Option<(PathBuf, Digest)>> = Mutex::new(None);
-    {
-        let cache = CACHE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((known, value)) = cache.as_ref()
-            && known == corpus
-        {
-            return Ok(*value);
-        }
-    }
-    let digest = json_digest(corpus)?;
-    let mut cache = CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *cache = Some((corpus.to_path_buf(), digest));
-    Ok(digest)
-}
-
-fn gate_digest() -> Digest {
-    static GATE: LazyLock<Digest> = LazyLock::new(|| match std::env::current_exe() {
-        Ok(path) => file_digest(&path),
-        Err(_) => Digest::of(b"gate"),
-    });
-    *GATE
-}
-
-fn role_digest(role: &Path) -> Digest {
-    static CACHE: Mutex<Option<(PathBuf, Digest)>> = Mutex::new(None);
-    {
-        let cache = CACHE
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if let Some((known, value)) = cache.as_ref()
-            && known == role
-        {
-            return *value;
-        }
-    }
-    let digest = file_digest(role);
-    let mut cache = CACHE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    *cache = Some((role.to_path_buf(), digest));
-    digest
 }
 
 fn env_digest() -> Digest {
@@ -149,21 +100,15 @@ fn env_digest() -> Digest {
             .chain(&super::EXECUTION)
             .any(|entry| name.to_str() == Some(*entry))
     };
-    let mut entries: Vec<(Vec<u8>, Vec<u8>)> = std::env::vars_os()
+    let mut entries: Vec<_> = std::env::vars_os()
         .filter(|(name, _)| !scrubbed(name))
-        .map(|(name, value)| {
-            (
-                name.as_os_str().as_bytes().to_vec(),
-                value.as_os_str().as_bytes().to_vec(),
-            )
-        })
         .collect();
-    entries.sort();
+    entries.sort_unstable();
     let mut bytes = Vec::new();
-    for (name, value) in &entries {
-        bytes.extend_from_slice(name);
+    for (name, value) in entries {
+        bytes.extend_from_slice(name.as_encoded_bytes());
         bytes.push(0);
-        bytes.extend_from_slice(value);
+        bytes.extend_from_slice(value.as_encoded_bytes());
         bytes.push(0);
     }
     Digest::of(&bytes)
@@ -179,40 +124,62 @@ fn invocation(case: &Case) -> String {
     }
 }
 
-impl<'a> Shared<'a> {
-    /// The result of `case` below `directory`. A withheld-capability control
-    /// is its own execution, so it gets none.
-    pub(super) fn of(
-        case: &Case,
-        candidate: &Candidate<'_>,
+impl<'a> Inputs<'a> {
+    pub(super) fn new(
         tools: &Tools,
-        directory: Option<&'a Path>,
-    ) -> Result<Option<Shared<'a>>, Failure> {
-        let Some(directory) = directory.filter(|_| candidate.permitted.contains(candidate.tested))
+        candidate: &Candidate<'_>,
+        results: Option<&'a Path>,
+    ) -> Result<Option<Self>, Failure> {
+        static GATE: LazyLock<Result<Digest, Failure>> = LazyLock::new(|| {
+            let path = platform::process::current_executable()
+                .map_err(|error| Failure::tool(format!("own executable: {error}")))?;
+            file_digest(&path)
+        });
+        let Some(directory) = results.filter(|_| candidate.permitted.contains(candidate.tested))
         else {
             return Ok(None);
         };
-        let mut permitted = candidate.permitted.to_vec();
-        permitted.sort_unstable();
-        permitted.dedup();
+        Ok(Some(Self {
+            directory,
+            pin: crate::pin::current()?.digest(),
+            corpus: json_digest(candidate.corpus)?,
+            gate: *GATE
+                .as_ref()
+                .map_err(|error| Failure::tool(&error.message))?,
+            role: file_digest(&tools.role)?,
+            env: env_digest(),
+        }))
+    }
+}
+
+impl<'a> Shared<'a> {
+    pub(super) fn of(
+        case: &Case,
+        candidate: &Candidate<'_>,
+        inputs: Option<&Inputs<'a>>,
+    ) -> Result<Option<Shared<'a>>, Failure> {
+        let Some(inputs) = inputs else {
+            return Ok(None);
+        };
         let key = Key {
             id: case.id.clone(),
             digest: case.digest,
             lock: case.lock_digest,
             owner: format!("{:?}", candidate.tested.owner()),
-            permitted,
-            pin: pin_digest(),
-            corpus: corpus_digest(candidate.corpus)?,
-            gate: gate_digest(),
-            role: role_digest(&tools.role),
+            permitted: candidate.permitted.to_vec(),
+            pin: inputs.pin,
+            target: receipt::grant::BOOTSTRAP_TARGET.to_owned(),
+            corpus: inputs.corpus,
+            gate: inputs.gate,
+            role: inputs.role,
             reference_lane: format!("{:?}", Lane::ReferenceCode),
             candidate_lane: format!("{:?}", Lane::ProductCode),
             invocation: invocation(case),
-            env: env_digest(),
+            env: inputs.env,
         };
         let bytes = canonical::to_vec(&key).map_err(|error| Failure::tool(error.to_string()))?;
         Ok(Some(Shared {
-            directory,
+            directory: inputs.directory,
             name: Digest::of(&bytes).to_hex(),
             key,
         }))
@@ -221,7 +188,10 @@ impl<'a> Shared<'a> {
     /// The execution that the directory holds for this object.
     pub(super) fn load(&self) -> Result<Option<Pair>, Failure> {
         let path = self.directory.join(&self.name);
-        if !path.exists() {
+        if !path
+            .try_exists()
+            .map_err(|error| Failure::at(&path, error))?
+        {
             return Ok(None);
         }
         let file: ResultFile =
@@ -230,7 +200,7 @@ impl<'a> Shared<'a> {
             return Err(Failure::at(&path, "the result holds another object"));
         }
         Ok(Some(Pair {
-            id: self.key.id.clone(),
+            id: file.key.id,
             reference: file.reference,
             candidate: file.candidate,
         }))
@@ -242,35 +212,26 @@ impl<'a> Shared<'a> {
     pub(super) fn store(self, reference: &Outcome, product: &Outcome) -> Result<(), Failure> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let file = ResultFile {
-            key: self.key.clone(),
-            reference: reference.clone(),
-            candidate: product.clone(),
+            key: &self.key,
+            reference,
+            candidate: product,
         };
         let path = self.directory.join(&self.name);
         let temporary = self.directory.join(format!(
             ".{}.tmp-{}-{}",
             self.name,
-            std::process::id(),
+            platform::process::current_process_id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ));
         let bytes = canonical::to_vec(&file).map_err(|error| Failure::at(&path, error))?;
-        let stored = self.write(&temporary, &path, &bytes);
-        if stored.is_err() {
+        let mut output = std::fs::File::create_new(&temporary)
+            .map_err(|error| Failure::at(&temporary, error))?;
+        let written = output.write_all(&bytes).and_then(|()| output.sync_all());
+        drop(output);
+        if let Err(error) = written.and_then(|()| std::fs::rename(&temporary, &path)) {
             let _ = std::fs::remove_file(&temporary);
+            return Err(Failure::at(&path, error));
         }
-        stored
-    }
-
-    fn write(&self, temporary: &Path, path: &Path, bytes: &[u8]) -> Result<(), Failure> {
-        let mut file =
-            std::fs::File::create(temporary).map_err(|error| Failure::at(path, error))?;
-        file.write_all(bytes)
-            .and_then(|()| file.sync_all())
-            .map_err(|error| Failure::at(path, error))?;
-        drop(file);
-        std::fs::rename(temporary, path).map_err(|error| Failure::at(path, error))?;
-        std::fs::File::open(self.directory)
-            .and_then(|directory| directory.sync_all())
-            .map_err(|error| Failure::at(path, error))
+        platform::fs::sync_directory(self.directory).map_err(|error| Failure::at(&path, error))
     }
 }

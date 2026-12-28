@@ -12,7 +12,6 @@ use receipt::keys::Pin;
 #[path = "src/binding_inputs.rs"]
 mod binding_inputs;
 
-const TOOLCHAIN: &str = "toolchains/1.100.1-x86_64-unknown-linux-gnu";
 const CORPUS: &str = "../gate/corpus";
 
 fn variable(name: &str) -> Result<PathBuf, String> {
@@ -21,16 +20,14 @@ fn variable(name: &str) -> Result<PathBuf, String> {
 }
 
 fn toolchain() -> Result<PathBuf, String> {
-    let home = match variable("RUSTUP_HOME") {
-        Ok(home) => home,
-        Err(_) => variable("HOME")?.join(".rustup"),
-    };
-    Ok(home.join(TOOLCHAIN))
+    let home =
+        platform::host::rustup_home().ok_or_else(|| "rustup home is unavailable".to_owned())?;
+    Ok(platform::host::pin_in(home))
 }
 
 /// The pin digest: the SHA-256 of the output of `PIN/bin/rustc -vV`.
 fn pin_digest() -> Result<Digest, String> {
-    let rustc = toolchain()?.join("bin/rustc");
+    let rustc = platform::artifact::toolchain_executable(&toolchain()?, "rustc");
     let output = Command::new(&rustc)
         .arg("-vV")
         .output()
@@ -92,12 +89,19 @@ fn generator_version() -> Result<String, String> {
     Ok(version.to_owned())
 }
 
+fn expected_rows(
+    pin: Digest,
+    inputs: &binding_inputs::Inputs,
+) -> Result<Vec<(String, &'static str, String, bool)>, String> {
+    binding_inputs::bootstrap_rows(&inputs.rows, Pin::new(pin))
+}
+
 fn source(
     pin: Digest,
     inputs: &binding_inputs::Inputs,
     adapter_digest: &str,
     generator_version: &str,
-) -> String {
+) -> Result<String, String> {
     let mut source = String::new();
     writeln!(source, "const PIN_DIGEST: &str = \"{}\";", pin.to_hex()).unwrap_or_default();
     writeln!(source, "const ADAPTER_DIGEST: &str = {adapter_digest:?};").unwrap_or_default();
@@ -112,12 +116,12 @@ fn source(
     let corpus = inputs.corpus.as_ref().map(Digest::to_hex);
     source.push_str("#[cfg(test)]\n");
     writeln!(source, "const CORPUS_DIGEST: Option<&str> = {corpus:?};").unwrap_or_default();
-    source.push_str("const EXPECTED: &[(&str, &str, bool)] = &[\n");
-    for row in &inputs.rows {
+    source.push_str("const EXPECTED: &[(&str, &str, &str, bool)] = &[\n");
+    for row in expected_rows(pin, inputs)? {
         writeln!(source, "    {row:?},").unwrap_or_default();
     }
     source.push_str("];\n");
-    source
+    Ok(source)
 }
 
 fn main() -> Result<(), String> {
@@ -131,10 +135,11 @@ fn main() -> Result<(), String> {
     }
     println!("cargo:rerun-if-env-changed=RUSTUP_HOME");
     println!("cargo:rerun-if-env-changed=HOME");
+    println!("cargo:rerun-if-env-changed=USERPROFILE");
     println!("cargo:rerun-if-env-changed=CRABINARY_ADAPTER_PATH");
     println!("cargo:rerun-if-changed=grants.json");
     let pin = pin_digest()?;
-    let inputs = binding_inputs::read(Path::new(CORPUS), Pin::new(pin))?;
+    let inputs = binding_inputs::read(Path::new(CORPUS))?;
     let (adapter_path, adapter_digest, adapter_bytes) = adapter()?;
     let generator_version = generator_version()?;
     write_outputs(
@@ -165,7 +170,7 @@ fn write_outputs(
     let adapter_target = variable("OUT_DIR")?.join("adapter.so");
     fs::write(&adapter_target, adapter_bytes)
         .map_err(|error| format!("{}: {error}", adapter_target.display()))?;
-    let source = source(pin, inputs, adapter_digest, generator_version);
+    let source = source(pin, inputs, adapter_digest, generator_version)?;
     let target = variable("OUT_DIR")?.join("binding.rs");
     fs::write(&target, source).map_err(|error| format!("{}: {error}", target.display()))
 }

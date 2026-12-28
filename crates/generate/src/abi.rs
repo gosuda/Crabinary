@@ -1,264 +1,356 @@
 //! Call ABI records lowered to Cranelift signatures (S1 task 14).
+//!
+//! The producer supplies register shapes and C default argument promotions.
 
 use cranelift_codegen::ir::{AbiParam, ArgumentPurpose, Signature, Type, types};
 use cranelift_codegen::isa::CallConv;
-use instance::abi::{AbiRecord, ArgAbi, CastTarget, Convention, Extension, PassMode, Reg, RegKind};
-use instance::layout::{Layout, LayoutTable, Repr, Scalar};
-use receipt::capability::{Capability, capability_for_generate_construct};
+use instance::abi::{AbiRecord, ArgAbi, Convention, Extension, PassMode};
+use instance::layout::{LayoutId, LayoutTable, Repr, Tail};
+use receipt::capability::capability_for_generate_construct;
+use target_lexicon::{Architecture, CallingConvention, Triple};
 
-use crate::lower::{Lowered, ensure, pair_types, register_type, scalar_type, unsupported};
+use crate::lower::{Lowered, register_type, scalar_type, scalar_value_type, unsupported};
 
-/// The registers of a cast value with their byte offsets in the value; each register carries its declared byte count.
-#[derive(Clone, PartialEq, Eq)]
-pub(crate) struct CastPlan {
-    pub(crate) regs: Vec<(u64, u64, Type)>,
-    pub(crate) size: u64,
-}
+mod cast;
+mod registers;
 
-/// How one record value maps to Cranelift values.
-#[derive(Clone, PartialEq, Eq)]
+pub(crate) use cast::CastPlan;
+
+/// How one ABI value is passed in machine registers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Passing {
+    /// The value is ignored.
     Ignore,
-    Direct,
-    /// A variadic scalar, widened to the type the callee reads.
+    /// The value occupies one scalar register.
+    One(Type),
+    /// An outgoing scalar widened by the recorded C default promotion.
     Promoted {
+        from: Type,
         to: Type,
-        signed: bool,
+        extension: Extension,
     },
-    Pair,
+    /// The value occupies two scalar registers in order.
+    Pair(Type, Type),
+    /// The value memory is reinterpreted as scalar machine pieces.
     Cast(CastPlan),
-    Indirect,
+    /// The value is passed behind one pointer to caller-owned temporary memory.
+    Indirect {
+        /// The memory layout behind the pointer.
+        layout: LayoutId,
+    },
+    /// The value bytes are copied into a fixed outgoing stack argument area.
+    StackArgument {
+        /// The memory layout copied into the stack argument.
+        layout: LayoutId,
+        /// The rounded byte size copied into the stack argument.
+        copy_size: u64,
+    },
 }
 
-/// A call signature with the plan of each record value.
-#[derive(Clone)]
+/// A call signature with the register passing shape of each record argument.
 pub(crate) struct CallSignature {
-    pub(crate) signature: Signature,
-    pub(crate) args: Vec<Passing>,
-    pub(crate) ret: Passing,
-    pub(crate) can_unwind: bool,
-    /// The `AL` value of a variadic call: the vector registers that hold arguments.
-    pub(crate) vector_registers: u8,
+    /// The Cranelift signature.
+    pub signature: Signature,
+    /// The register passing shape of each record argument.
+    pub args: Vec<Passing>,
+    /// The register passing shape of the return value.
+    pub ret: Passing,
+    /// The vector-register count in AL, only for System V variadic calls.
+    pub vector_registers: Option<u8>,
 }
 
-/// Lowers one ABI record. An indirect return is the first parameter.
-pub(crate) fn lower(record: &AbiRecord, layouts: &LayoutTable) -> Lowered<CallSignature> {
-    let mut signature = Signature::new(call_conv(record.convention)?);
-    let indirect_return = matches!(record.ret.mode, PassMode::Indirect { .. });
+/// Lowers one ABI record.
+pub(crate) fn lower(
+    record: &AbiRecord,
+    layouts: &LayoutTable,
+    default_call_conv: CallConv,
+    triple: &Triple,
+) -> Lowered<CallSignature> {
+    let conv = call_conv(record.convention, default_call_conv)?;
+    let target = register_target(layouts, triple, conv, record)?;
+    let mut signature = Signature::new(conv);
+    let (ret, returns) = register(&record.ret, RegisterRole::Return, target)?;
+    let indirect_return = matches!(ret, Passing::Indirect { .. });
     if indirect_return {
-        let param = AbiParam::special(types::I64, ArgumentPurpose::StructReturn);
-        signature.params.push(param);
+        let hidden = returns.first().copied().ok_or_else(unsupported)?;
+        signature.params.push(hidden);
+    } else {
+        signature.returns.extend(returns);
     }
-    let fixed =
-        usize::try_from(record.fixed_count).map_err(|_| refusal_capability(record.variadic))?;
-    let args = record
-        .args
-        .iter()
-        .enumerate()
-        .map(|(index, arg)| {
-            let variadic = index.checked_sub(fixed);
-            let variadic_extra = is_variadic_extra(record, variadic);
-            match variadic.and_then(|index| record.promoted.get(index).copied().flatten()) {
-                Some(scalar) => promoted(&mut signature.params, arg, scalar, layouts),
-                None => value(&mut signature.params, arg, layouts, variadic_extra),
-            }
-        })
-        .collect::<Lowered<Vec<_>>>()?;
-    let ret = if indirect_return {
-        Passing::Indirect
-    } else {
-        value(&mut signature.returns, &record.ret, layouts, false)?
+    let (integer_capacity, float_capacity) = argument_capacities(triple);
+    let mut register_state = registers::ArgumentRegisterState {
+        integer_slots: u32::from(indirect_return && target.fixed_stack_arguments),
+        float_slots: 0,
+        integer_capacity,
+        float_capacity,
+        integer_abi: integer_register_abi(triple, conv),
+        spilled_wide_boundary: false,
+        windows_wide_spill_padding: 0,
     };
-    let vector_registers = if record.variadic {
-        crate::variadic::vector_registers(&signature.params)
-    } else {
-        0
-    };
+    let args = lower_arguments(record, &mut signature, &mut register_state, target)?;
     Ok(CallSignature {
+        vector_registers: record
+            .variadic
+            .then(|| crate::variadic::vector_registers(&signature.params)),
         signature,
         args,
         ret,
-        can_unwind: record.can_unwind,
-        vector_registers,
     })
 }
 
-fn call_conv(convention: Convention) -> Lowered<CallConv> {
-    match convention {
-        Convention::Rust | Convention::C | Convention::Cold | Convention::SysV64 => {
-            Ok(CallConv::SystemV)
-        }
-        Convention::PreserveNone | Convention::Win64 => {
-            Err(capability_for_generate_construct("call"))
-        }
+fn fixed_stack_argument_target(triple: &Triple, conv: CallConv) -> bool {
+    triple.architecture == Architecture::X86_64
+        && conv == CallConv::SystemV
+        && triple.default_calling_convention() == Ok(CallingConvention::SystemV)
+}
+
+fn integer_register_abi(triple: &Triple, conv: CallConv) -> registers::IntegerRegisterAbi {
+    if triple.architecture == Architecture::X86_64 && conv == CallConv::SystemV {
+        return registers::IntegerRegisterAbi::X86_64SysV;
+    }
+    if !matches!(triple.architecture, Architecture::Aarch64(_)) {
+        return registers::IntegerRegisterAbi::Other;
+    }
+    if conv == CallConv::AppleAarch64 {
+        registers::IntegerRegisterAbi::Aarch64Unaligned
+    } else if conv == CallConv::WindowsFastcall {
+        registers::IntegerRegisterAbi::Aarch64Windows
+    } else {
+        registers::IntegerRegisterAbi::Aarch64Aligned
     }
 }
 
-/// Appends the parameters of one record value.
-fn value(
-    params: &mut Vec<AbiParam>,
+fn argument_capacities(triple: &Triple) -> (u32, u32) {
+    if matches!(triple.architecture, Architecture::Aarch64(_)) {
+        return (
+            registers::AARCH64_INTEGER_ARGUMENT_REGISTERS,
+            registers::AARCH64_FLOAT_ARGUMENT_REGISTERS,
+        );
+    }
+    (
+        registers::SYSV_X64_INTEGER_ARGUMENT_REGISTERS,
+        registers::SYSV_X64_FLOAT_ARGUMENT_REGISTERS,
+    )
+}
+
+#[derive(Clone, Copy)]
+struct RegisterTarget<'a> {
+    layouts: &'a LayoutTable,
+    fixed_stack_arguments: bool,
+    consecutive_float_casts: bool,
+    linux_sysv: bool,
+}
+
+fn register_target<'a>(
+    layouts: &'a LayoutTable,
+    triple: &Triple,
+    conv: CallConv,
+    record: &AbiRecord,
+) -> Lowered<RegisterTarget<'a>> {
+    let target = RegisterTarget {
+        layouts,
+        fixed_stack_arguments: fixed_stack_argument_target(triple, conv),
+        consecutive_float_casts: matches!(triple.architecture, Architecture::Aarch64(_)),
+        linux_sysv: conv == CallConv::SystemV && crate::variadic::supported(triple),
+    };
+    if record.variadic && !target.linux_sysv {
+        return Err(capability_for_generate_construct("c-variadic-call"));
+    }
+    Ok(target)
+}
+
+fn lower_arguments(
+    record: &AbiRecord,
+    signature: &mut Signature,
+    state: &mut registers::ArgumentRegisterState,
+    target: RegisterTarget<'_>,
+) -> Lowered<Vec<Passing>> {
+    let mut args = Vec::with_capacity(record.args.len());
+    let fixed = usize::try_from(record.fixed_count).map_err(|_| unsupported())?;
+    for (index, arg) in record.args.iter().enumerate() {
+        let (mut passing, mut params) = register(arg, RegisterRole::Argument, target)?;
+        if let Some(extra) = index.checked_sub(fixed)
+            && let Some(scalar) = record.promoted.get(extra).copied().flatten()
+        {
+            passing = crate::variadic::promote(passing, &mut params, scalar)?;
+        }
+        let forced_stack =
+            registers::force_uniform_word_cast_stack(&mut passing, &mut params, state);
+        if !forced_stack && registers::wide_integer_boundary(passing, state) {
+            return Err(unsupported());
+        }
+        signature.params.extend(params);
+        args.push(passing);
+    }
+    Ok(args)
+}
+
+fn call_conv(convention: Convention, default: CallConv) -> Lowered<CallConv> {
+    match convention {
+        Convention::Rust | Convention::C | Convention::Cold => Ok(default),
+        Convention::SysV64 => Ok(CallConv::SystemV),
+        Convention::Win64 => Ok(CallConv::WindowsFastcall),
+        Convention::PreserveNone => Err(unsupported()),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RegisterRole {
+    Argument,
+    Return,
+}
+
+fn register(
     arg: &ArgAbi,
-    layouts: &LayoutTable,
-    variadic_extra: bool,
-) -> Lowered<Passing> {
-    let layout = layouts.get(arg.layout).ok_or_else(unsupported)?;
-    match &arg.mode {
-        PassMode::Ignore => Ok(Passing::Ignore),
-        PassMode::Direct(extension) => direct(params, layout, *extension),
-        PassMode::Pair(first, second) => pair(params, layout, [*first, *second]),
-        PassMode::Cast { pad_i32, cast } => cast_value(params, *pad_i32, cast, variadic_extra),
+    role: RegisterRole,
+    target: RegisterTarget<'_>,
+) -> Lowered<(Passing, Vec<AbiParam>)> {
+    let layouts = target.layouts;
+    match arg.mode {
+        PassMode::Ignore => Ok((Passing::Ignore, Vec::new())),
+        PassMode::Direct(extension) => direct_register(arg, target, extension),
+        PassMode::Pair(first_extension, second_extension) => {
+            pair_register(arg, layouts, first_extension, second_extension)
+        }
         PassMode::Indirect {
             stack_align,
             unsized_meta,
-        } => indirect(params, layout, *stack_align, *unsized_meta, variadic_extra),
+        } if role == RegisterRole::Argument => {
+            indirect_register(arg, target, stack_align, unsized_meta)
+        }
+        PassMode::Indirect {
+            stack_align,
+            unsized_meta,
+        } if role == RegisterRole::Return => {
+            indirect_return_register(arg, target, stack_align, unsized_meta)
+        }
+        PassMode::Cast { pad_i32, ref cast } => {
+            cast::cast_register(arg, layouts, pad_i32, cast, target.consecutive_float_casts)
+        }
+        PassMode::Indirect { .. } => Err(unsupported()),
     }
 }
 
-fn extended(ty: Type, extension: Extension) -> AbiParam {
+fn direct_register(
+    arg: &ArgAbi,
+    target: RegisterTarget<'_>,
+    extension: Extension,
+) -> Lowered<(Passing, Vec<AbiParam>)> {
+    let layout = target.layouts.get(arg.layout).ok_or_else(unsupported)?;
+    let ty = if target.linux_sysv && matches!(layout.repr, Repr::Vector { .. }) {
+        register_type(layout)?
+    } else {
+        scalar_type(layout)?.ok_or_else(unsupported)?
+    };
+    let param = scalar_param(ty, extension);
+    Ok((Passing::One(ty), vec![param]))
+}
+
+fn pair_register(
+    arg: &ArgAbi,
+    layouts: &LayoutTable,
+    first_extension: Extension,
+    second_extension: Extension,
+) -> Lowered<(Passing, Vec<AbiParam>)> {
+    let layout = layouts.get(arg.layout).ok_or_else(unsupported)?;
+    let Repr::ScalarPair(first, second) = layout.repr else {
+        return Err(unsupported());
+    };
+    let first_ty = scalar_value_type(first)?;
+    let second_ty = scalar_value_type(second)?;
+    if first_ty == types::I128 || second_ty == types::I128 {
+        return Err(unsupported());
+    }
+    let params = vec![
+        scalar_param(first_ty, first_extension),
+        scalar_param(second_ty, second_extension),
+    ];
+    Ok((Passing::Pair(first_ty, second_ty), params))
+}
+
+fn indirect_register(
+    arg: &ArgAbi,
+    target: RegisterTarget<'_>,
+    stack_align: Option<u64>,
+    unsized_meta: bool,
+) -> Lowered<(Passing, Vec<AbiParam>)> {
+    indirect_memory_layout(arg, target, unsized_meta)?;
+    if stack_align.is_none() {
+        let passing = Passing::Indirect { layout: arg.layout };
+        return Ok((passing, vec![AbiParam::new(types::I64)]));
+    }
+    fixed_stack_register(
+        arg,
+        target.layouts,
+        stack_align,
+        target.fixed_stack_arguments,
+    )
+}
+
+fn fixed_stack_register(
+    arg: &ArgAbi,
+    layouts: &LayoutTable,
+    stack_align: Option<u64>,
+    fixed_stack_arguments: bool,
+) -> Lowered<(Passing, Vec<AbiParam>)> {
+    if !fixed_stack_arguments {
+        return Err(unsupported());
+    }
+    let layout = layouts.get(arg.layout).ok_or_else(unsupported)?;
+    let align = stack_align.ok_or_else(unsupported)?;
+    if align != layout.align || align > 8 || !align.is_power_of_two() {
+        return Err(unsupported());
+    }
+    let copy_size = layout.size.checked_add(7).ok_or_else(unsupported)? & !7;
+    let copy_size32 = u32::try_from(copy_size).map_err(|_| unsupported())?;
+    let passing = Passing::StackArgument {
+        layout: arg.layout,
+        copy_size,
+    };
+    let param = AbiParam::special(types::I64, ArgumentPurpose::StructArgument(copy_size32));
+    Ok((passing, vec![param]))
+}
+
+fn indirect_return_register(
+    arg: &ArgAbi,
+    target: RegisterTarget<'_>,
+    stack_align: Option<u64>,
+    unsized_meta: bool,
+) -> Lowered<(Passing, Vec<AbiParam>)> {
+    if stack_align.is_some() {
+        return Err(unsupported());
+    }
+    indirect_memory_layout(arg, target, unsized_meta)?;
+    let passing = Passing::Indirect { layout: arg.layout };
+    let hidden = AbiParam::special(types::I64, ArgumentPurpose::StructReturn);
+    Ok((passing, vec![hidden]))
+}
+
+fn indirect_memory_layout(
+    arg: &ArgAbi,
+    target: RegisterTarget<'_>,
+    unsized_meta: bool,
+) -> Lowered<()> {
+    if unsized_meta {
+        return Err(unsupported());
+    }
+    let layout = target.layouts.get(arg.layout).ok_or_else(unsupported)?;
+    let sized = match layout.repr {
+        Repr::Memory(Tail::Sized) => true,
+        Repr::Vector { .. } => target.linux_sysv,
+        _ => false,
+    };
+    if !sized || layout.size == 0 {
+        return Err(unsupported());
+    }
+    Ok(())
+}
+
+fn scalar_param(ty: Type, extension: Extension) -> AbiParam {
     let param = AbiParam::new(ty);
     match extension {
         Extension::Zero if ty.is_int() => param.uext(),
         Extension::Sign if ty.is_int() => param.sext(),
         Extension::None | Extension::Zero | Extension::Sign => param,
-    }
-}
-
-fn direct(params: &mut Vec<AbiParam>, layout: &Layout, extension: Extension) -> Lowered<Passing> {
-    params.push(extended(register_type(layout)?, extension));
-    Ok(Passing::Direct)
-}
-
-/// A variadic scalar in the register type of its promoted C type.
-fn promoted(
-    params: &mut Vec<AbiParam>,
-    arg: &ArgAbi,
-    scalar: Scalar,
-    layouts: &LayoutTable,
-) -> Lowered<Passing> {
-    let PassMode::Direct(extension) = arg.mode else {
-        return Err(capability_for_generate_construct("c-variadic-call"));
-    };
-    let layout = layouts.get(arg.layout).ok_or_else(unsupported)?;
-    let to = scalar_type(scalar)?;
-    params.push(extended(to, extension));
-    let signed = matches!(layout.repr, Repr::Scalar(Scalar::Int { signed: true, .. }));
-    Ok(Passing::Promoted { to, signed })
-}
-
-fn pair(params: &mut Vec<AbiParam>, layout: &Layout, ext: [Extension; 2]) -> Lowered<Passing> {
-    ensure(matches!(layout.repr, Repr::ScalarPair(..)))?;
-    let parts = pair_types(layout)?;
-    params.push(extended(parts.first, ext[0]));
-    params.push(extended(parts.second, ext[1]));
-    Ok(Passing::Pair)
-}
-
-fn is_variadic_extra(record: &AbiRecord, variadic: Option<usize>) -> bool {
-    record.variadic && variadic.is_some()
-}
-
-fn refusal_capability(variadic_extra: bool) -> Capability {
-    if variadic_extra {
-        capability_for_generate_construct("c-variadic-call")
-    } else {
-        capability_for_generate_construct("call")
-    }
-}
-
-fn cast_value(
-    params: &mut Vec<AbiParam>,
-    pad: bool,
-    cast: &CastTarget,
-    variadic_extra: bool,
-) -> Lowered<Passing> {
-    if pad {
-        return Err(refusal_capability(variadic_extra));
-    }
-    let plan = cast_plan(cast)?;
-    params.extend(plan.regs.iter().map(|(_, _, ty)| AbiParam::new(*ty)));
-    Ok(Passing::Cast(plan))
-}
-
-/// A by-value stack copy (`byval`), or a plain pointer to a caller copy.
-fn indirect(
-    params: &mut Vec<AbiParam>,
-    layout: &Layout,
-    stack_align: Option<u64>,
-    unsized_meta: bool,
-    variadic_extra: bool,
-) -> Lowered<Passing> {
-    if unsized_meta {
-        return Err(refusal_capability(variadic_extra));
-    }
-    let param = match stack_align {
-        None => AbiParam::new(types::I64),
-        Some(align) => {
-            if align > 8 {
-                return Err(refusal_capability(variadic_extra));
-            }
-            let size = u32::try_from(layout.size.next_multiple_of(8))
-                .map_err(|_| refusal_capability(variadic_extra))?;
-            AbiParam::special(types::I64, ArgumentPurpose::StructArgument(size))
-        }
-    };
-    params.push(param);
-    Ok(Passing::Indirect)
-}
-
-fn cast_plan(cast: &CastTarget) -> Lowered<CastPlan> {
-    let mut regs = Vec::new();
-    let mut offset = 0u64;
-    for reg in &cast.prefix {
-        offset = offset.next_multiple_of(reg.size.max(1));
-        regs.push((offset, reg.size, reg_type(*reg)?));
-        offset += reg.size;
-    }
-    if cast.rest_size > 0 {
-        let unit = cast.rest;
-        let start = cast
-            .rest_offset
-            .unwrap_or_else(|| offset.next_multiple_of(unit.size.max(1)));
-        let count = cast.rest_size.div_ceil(unit.size.max(1));
-        regs.extend(rest_regs(start, count, unit, cast.rest_size)?);
-    }
-    let size = regs
-        .iter()
-        .map(|(offset, bytes, _)| offset + bytes)
-        .max()
-        .unwrap_or(0);
-    Ok(CastPlan { regs, size })
-}
-
-fn rest_regs(start: u64, count: u64, unit: Reg, rest_size: u64) -> Lowered<Vec<(u64, u64, Type)>> {
-    let ty = reg_type(unit)?;
-    Ok((0..count)
-        .map(|index| {
-            (
-                start + index * unit.size,
-                rest_bytes(index, count, unit, rest_size),
-                ty,
-            )
-        })
-        .collect())
-}
-
-fn rest_bytes(index: u64, count: u64, unit: Reg, rest_size: u64) -> u64 {
-    if index + 1 == count {
-        (rest_size - index * unit.size).min(unit.size.max(1))
-    } else {
-        unit.size
-    }
-}
-
-fn reg_type(reg: Reg) -> Lowered<Type> {
-    match (reg.kind, reg.size) {
-        (RegKind::Integer, 1) => Ok(types::I8),
-        (RegKind::Integer, 2) => Ok(types::I16),
-        (RegKind::Integer, 3 | 4) => Ok(types::I32),
-        (RegKind::Integer, 5..=8) => Ok(types::I64),
-        (RegKind::Float, 4) => Ok(types::F32),
-        (RegKind::Float, 8) => Ok(types::F64),
-        (RegKind::Vector, 16) => Ok(types::I8X16),
-        _ => Err(capability_for_generate_construct("call")),
     }
 }

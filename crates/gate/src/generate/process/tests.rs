@@ -73,3 +73,39 @@ fn check_a_colliding_acquire_leaves_the_stale_file_unchanged() {
     assert!(Scratch::acquire(leaf.clone()).is_err());
     assert_eq!(std::fs::read(leaf.join("stale.o")).unwrap(), contents);
 }
+
+#[cfg(target_os = "linux")]
+fn shell_status(arguments: &[&str]) -> std::process::ExitStatus {
+    Command::new("sh")
+        .args(arguments)
+        .status()
+        .expect("the shell status probe runs")
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn a_signalled_child_is_a_timeout_outcome() {
+    check_a_signalled_child_is_a_timeout_outcome();
+}
+
+#[cfg(target_os = "linux")]
+fn check_a_signalled_child_is_a_timeout_outcome() {
+    let status = shell_status(&["-c", "kill -TERM $$"]);
+    let found = super::outcome(status, super::Lane::ReferenceCode, String::new());
+    assert_eq!(found.kind, super::OutcomeKind::Timeout);
+    assert_eq!(found.exit_status, 143);
+}
+
+#[test]
+#[cfg(target_os = "linux")]
+fn status_101_is_a_capability_fallback_outcome() {
+    check_status_101_is_a_capability_fallback_outcome();
+}
+
+#[cfg(target_os = "linux")]
+fn check_status_101_is_a_capability_fallback_outcome() {
+    let status = shell_status(&["-c", "exit 101"]);
+    let found = super::outcome(status, super::Lane::ReferenceCode, String::new());
+    assert_eq!(found.kind, super::OutcomeKind::Fallback);
+    assert_eq!(found.exit_status, 101);
+}

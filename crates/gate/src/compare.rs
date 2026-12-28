@@ -1,11 +1,11 @@
 //! The comparator and the gate typestate that yields a `GatePass`.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 use receipt::capability::{Capability, Owner};
 use receipt::digest::Digest;
-use receipt::grant::{Binding, GrantTable};
+use receipt::grant::{BOOTSTRAP_TARGET, Binding, GrantTable};
 use receipt::keys::Pin;
 
 use crate::failure::Failure;
@@ -181,7 +181,7 @@ impl GatePass {
     /// The bytes of a table that holds the row of this pass alone.
     pub(crate) fn table(&self) -> Result<Vec<u8>, Failure> {
         let row = (self.capability.clone(), self.binding.clone());
-        GrantTable::new(BTreeMap::from([row]))
+        GrantTable::new([row])
             .to_vec()
             .map_err(|error| Failure::tool(error.to_string()))
     }
@@ -242,6 +242,7 @@ impl Gate<Running> {
 pub(crate) fn fixture_binding(pin: Pin, corpus: &Corpus) -> Binding {
     Binding::new(
         pin,
+        BOOTSTRAP_TARGET.to_owned(),
         corpus.manifest,
         corpus.population,
         FIXTURE_STAGE_VERSION.to_owned(),

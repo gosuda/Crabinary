@@ -13,7 +13,6 @@ use super::record::{self, Invocation, RECORD_DIR};
 use super::replay::REFERENCE_LIMIT;
 use super::run::Tools;
 use crate::failure::Failure;
-use crate::generate::execution::CONTROL;
 use crate::generate::process::{outcome, run_within};
 use crate::run::{Lane, Outcome};
 
@@ -45,7 +44,7 @@ pub(super) fn record_build(
         .env("RUSTC_WRAPPER", &recorder)
         .env(RECORD_DIR, &records)
         .env("CARGO_INCREMENTAL", "0");
-    for name in CONTROL.iter().chain(&["CARGO_MAKEFLAGS", "MAKEFLAGS"]) {
+    for name in ["CARGO_MAKEFLAGS", "MAKEFLAGS"] {
         command.env_remove(name);
     }
     let build = built(&mut command)?;

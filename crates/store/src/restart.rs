@@ -5,6 +5,18 @@ use receipt::digest::Digest;
 use receipt::keys::UnitKey;
 use std::path::{Path, PathBuf};
 
+/// The lossless host-local path encoding of restart records.
+///
+/// The store owns record ordering and integrity. The host implementation owns
+/// conversion between `PathBuf` and the persistent byte representation.
+pub trait PathCodec: std::fmt::Debug + Send + Sync {
+    /// Encodes `path` as host-local persistent bytes.
+    fn encode_path(&self, path: &Path) -> Vec<u8>;
+
+    /// Decodes bytes produced by `encode_path` on this host.
+    fn decode_path(&self, bytes: &[u8]) -> Option<PathBuf>;
+}
+
 /// The digest of the file at `path`, or `None` when it cannot be read.
 /// Callers apply the secret-path rule of Cargo compatibility rule 10
 /// before asking for a path they must not open.
@@ -24,31 +36,44 @@ pub fn sources_match(
         .all(|(path, digest)| digest_of(path) == Some(*digest))
 }
 
-/// Sorts entries by capability, then by the source list, and drops
-/// duplicates. The source-list order follows canonical JSON bytes
-/// with `digest` before `path`, matching `{"digest":...,"path":...}`.
-pub fn sort_entries(entries: &mut Vec<CapabilityMiss>) {
-    entries.sort_by(|left, right| {
-        left.capability()
-            .cmp(right.capability())
-            .then_with(|| source_key(left.sources()).cmp(&source_key(right.sources())))
-    });
+/// Sorts entries by unit key, capability and encoded source list, and drops
+/// duplicates. Each source compares digest bytes before encoded path bytes;
+/// shorter prefixes sort first.
+pub fn sort_entries(entries: &mut Vec<CapabilityMiss>, path_codec: &dyn PathCodec) {
+    entries.sort_by(|left, right| compare_entries(left, right, path_codec));
     entries.dedup();
 }
 
-fn source_key(sources: &[(PathBuf, Digest)]) -> Vec<u8> {
-    use std::os::unix::ffi::OsStrExt as _;
-    let mut key = Vec::new();
-    for (path, digest) in sources {
-        key.extend_from_slice(digest.to_hex().as_bytes());
-        key.push(0);
-        key.extend_from_slice(path.as_os_str().as_bytes());
-        key.push(0);
-    }
-    key
+pub(crate) fn compare_entries(
+    left: &CapabilityMiss,
+    right: &CapabilityMiss,
+    path_codec: &dyn PathCodec,
+) -> std::cmp::Ordering {
+    left.unit_key()
+        .cmp(&right.unit_key())
+        .then_with(|| left.capability().cmp(right.capability()))
+        .then_with(|| compare_sources(left.sources(), right.sources(), path_codec))
 }
 
-pub(crate) fn encode(entries: &[CapabilityMiss]) -> Vec<u8> {
+fn compare_sources(
+    left: &[(PathBuf, Digest)],
+    right: &[(PathBuf, Digest)],
+    path_codec: &dyn PathCodec,
+) -> std::cmp::Ordering {
+    left.iter()
+        .zip(right)
+        .map(|((l_path, l_digest), (r_path, r_digest))| {
+            l_digest.cmp(r_digest).then_with(|| {
+                path_codec
+                    .encode_path(l_path)
+                    .cmp(&path_codec.encode_path(r_path))
+            })
+        })
+        .find(|ordering| *ordering != std::cmp::Ordering::Equal)
+        .unwrap_or_else(|| left.len().cmp(&right.len()))
+}
+
+pub(crate) fn encode(entries: &[CapabilityMiss], path_codec: &dyn PathCodec) -> Vec<u8> {
     let mut out = Vec::new();
     push_u32(&mut out, u32::try_from(entries.len()).unwrap_or(u32::MAX));
     for entry in entries {
@@ -62,15 +87,14 @@ pub(crate) fn encode(entries: &[CapabilityMiss]) -> Vec<u8> {
             u32::try_from(entry.sources().len()).unwrap_or(u32::MAX),
         );
         for (path, digest) in entry.sources() {
-            use std::os::unix::ffi::OsStrExt as _;
-            push_bytes(&mut out, path.as_os_str().as_bytes());
+            push_bytes(&mut out, &path_codec.encode_path(path));
             out.extend_from_slice(&digest.to_hex().into_bytes());
         }
     }
     out
 }
 
-pub(crate) fn decode(payload: &[u8]) -> Option<Vec<CapabilityMiss>> {
+pub(crate) fn decode(payload: &[u8], path_codec: &dyn PathCodec) -> Option<Vec<CapabilityMiss>> {
     let mut reader = Reader {
         bytes: payload,
         at: 0,
@@ -78,13 +102,13 @@ pub(crate) fn decode(payload: &[u8]) -> Option<Vec<CapabilityMiss>> {
     let count = usize::try_from(reader.u32()?).ok()?;
     let mut entries = Vec::with_capacity(count.min(1 << 20));
     for _ in 0..count {
-        entries.push(decode_entry(&mut reader)?);
+        entries.push(decode_entry(&mut reader, path_codec)?);
     }
     if reader.at != payload.len() {
         return None;
     }
-    sort_entries(&mut entries);
-    if encode(&entries) != payload {
+    sort_entries(&mut entries, path_codec);
+    if encode(&entries, path_codec) != payload {
         return None;
     }
     Some(entries)
@@ -100,11 +124,14 @@ fn decode_capability(reader: &mut Reader) -> Option<Capability> {
     reader.bytes_string()?.parse().ok()
 }
 
-fn decode_sources(reader: &mut Reader) -> Option<Vec<(PathBuf, Digest)>> {
+fn decode_sources(
+    reader: &mut Reader,
+    path_codec: &dyn PathCodec,
+) -> Option<Vec<(PathBuf, Digest)>> {
     let source_count = usize::try_from(reader.u32()?).ok()?;
     let mut sources = Vec::with_capacity(source_count.min(1 << 20));
     for _ in 0..source_count {
-        let path = reader.path()?;
+        let path = reader.path(path_codec)?;
         let digest_hex = reader.take(64)?;
         let text = std::str::from_utf8(digest_hex).ok()?;
         let digest = Digest::from_hex(text).ok()?;
@@ -113,10 +140,10 @@ fn decode_sources(reader: &mut Reader) -> Option<Vec<(PathBuf, Digest)>> {
     Some(sources)
 }
 
-fn decode_entry(reader: &mut Reader) -> Option<CapabilityMiss> {
+fn decode_entry(reader: &mut Reader, path_codec: &dyn PathCodec) -> Option<CapabilityMiss> {
     let unit_key = decode_unit_key(reader)?;
     let capability = decode_capability(reader)?;
-    let sources = decode_sources(reader)?;
+    let sources = decode_sources(reader, path_codec)?;
     Some(CapabilityMiss::new(unit_key, capability, sources))
 }
 
@@ -152,18 +179,16 @@ impl Reader<'_> {
         String::from_utf8(self.take(len)?.to_vec()).ok()
     }
 
-    fn path(&mut self) -> Option<PathBuf> {
-        use std::os::unix::ffi::OsStringExt as _;
+    fn path(&mut self, path_codec: &dyn PathCodec) -> Option<PathBuf> {
         let len = usize::try_from(self.u32()?).ok()?;
-        Some(PathBuf::from(std::ffi::OsString::from_vec(
-            self.take(len)?.to_vec(),
-        )))
+        path_codec.decode_path(self.take(len)?)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{CapabilityMiss, decode, digest_of, encode, sort_entries, sources_match};
+    use crate::test_codec::TEST_PATH_CODEC;
     use receipt::digest::Digest;
     use receipt::keys::UnitKey;
     use std::path::PathBuf;
@@ -183,8 +208,34 @@ mod tests {
 
     fn check_round_trips_sorted_entries() {
         let mut entries = vec![miss("generate.core", "b.rs"), miss("generate.core", "a.rs")];
-        sort_entries(&mut entries);
-        assert_eq!(decode(&encode(&entries)), Some(entries));
+        sort_entries(&mut entries, &TEST_PATH_CODEC);
+        assert_eq!(
+            decode(&encode(&entries, &TEST_PATH_CODEC), &TEST_PATH_CODEC),
+            Some(entries)
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn nonunicode_source_paths_round_trip() {
+        check_nonunicode_source_paths_round_trip();
+    }
+
+    #[cfg(unix)]
+    fn check_nonunicode_source_paths_round_trip() {
+        use std::os::unix::ffi::OsStringExt as _;
+
+        let path = PathBuf::from(std::ffi::OsString::from_vec(b"src-\xff.rs".to_vec()));
+        let mut entries = vec![CapabilityMiss::new(
+            UnitKey::new(Digest::of(b"unit")),
+            "generate.core".parse().expect("capability parses"),
+            vec![(path, Digest::of(b"source"))],
+        )];
+        sort_entries(&mut entries, &TEST_PATH_CODEC);
+        assert_eq!(
+            decode(&encode(&entries, &TEST_PATH_CODEC), &TEST_PATH_CODEC),
+            Some(entries)
+        );
     }
 
     #[test]
@@ -215,10 +266,9 @@ mod tests {
     fn check_matching_requires_each_source_digest() {
         let entry = miss("generate.core", "a.rs");
         let digest = Digest::of(b"a.rs");
-        assert!(sources_match(entry.sources(), |path| (path
-            == std::path::Path::new("a.rs"))
-        .then_some(digest)));
-        assert!(!sources_match(entry.sources(), |_| None));
+        assert!(entry.matches(|path| (path == std::path::Path::new("a.rs")).then_some(digest)));
+        assert!(!entry.matches(|_| None));
+        assert!(sources_match(entry.sources(), |_| Some(digest)));
         assert_eq!(
             digest_of(std::path::Path::new("/nonexistent-crabinary"),),
             None
@@ -244,8 +294,26 @@ mod tests {
             vec![(PathBuf::from("a.rs"), ff_digest)],
         );
         let mut entries = vec![ff_entry, zero_entry.clone()];
-        sort_entries(&mut entries);
+        sort_entries(&mut entries, &TEST_PATH_CODEC);
         assert_eq!(entries[0], zero_entry);
         assert_eq!(entries[0].sources()[0].0, PathBuf::from("z.rs"));
+    }
+
+    #[test]
+    fn sort_entries_orders_by_unit_key() {
+        check_sort_entries_orders_by_unit_key();
+    }
+
+    fn check_sort_entries_orders_by_unit_key() {
+        let cap: receipt::capability::Capability =
+            "generate.core".parse().expect("capability parses");
+        let d = Digest::of(b"src");
+        let u1 = UnitKey::new(Digest::from_hex(&"00".repeat(32)).expect("digest parses"));
+        let u2 = UnitKey::new(Digest::from_hex(&"ff".repeat(32)).expect("digest parses"));
+        let m1 = CapabilityMiss::new(u1, cap.clone(), vec![(PathBuf::from("a.rs"), d)]);
+        let m2 = CapabilityMiss::new(u2, cap, vec![(PathBuf::from("a.rs"), d)]);
+        let mut entries = vec![m2.clone(), m1.clone(), m2.clone()];
+        sort_entries(&mut entries, &TEST_PATH_CODEC);
+        assert_eq!(entries, vec![m1, m2]);
     }
 }

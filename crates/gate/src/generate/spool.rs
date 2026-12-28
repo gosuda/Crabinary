@@ -71,7 +71,8 @@ impl Spool {
             source: case.digest,
         };
         let bytes = canonical::to_vec(&kept).map_err(|error| Failure::at(&path, error))?;
-        let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
+        let temporary =
+            path.with_extension(format!("tmp-{}", platform::process::current_process_id()));
         std::fs::create_dir_all(&self.directory)
             .and_then(|()| std::fs::write(&temporary, bytes))
             .and_then(|()| std::fs::rename(&temporary, &path))

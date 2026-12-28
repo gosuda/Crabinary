@@ -1,15 +1,22 @@
 //! One corpus case: unpack, build with pinned Cargo, run each test alone.
 
 use std::collections::BTreeSet;
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus, Output};
 
+use platform::artifact::{
+    DYNAMIC_LIBRARY_PATH_VARIABLE, dynamic_library_search_path, target_library_dir,
+    toolchain_executable,
+};
+use platform::process::exit_code;
+use receipt::grant::BOOTSTRAP_TARGET;
 use serde::Serialize;
 
 use super::output::{Build, Executable, listed_tests, outcome};
 use super::package::{Package, library_path};
 use crate::failure::Failure;
+use crate::generate::execution::scrub;
+use crate::generate::process::Scratch;
 
 const OFFLINE_FAILURES: [&str; 4] = [
     "attempting to make an HTTP request",
@@ -96,32 +103,6 @@ struct Suite<'a> {
     attempts: Attempts,
 }
 
-/// A directory below `TMPDIR` that lives as long as one case.
-struct Scratch(PathBuf);
-
-impl Scratch {
-    fn new(name: &std::ffi::OsStr) -> Result<Scratch, Failure> {
-        let mut unique = std::ffi::OsString::from(format!("gate-corpus-{}-", std::process::id()));
-        unique.push(name);
-        let path = std::env::temp_dir().join(unique);
-        std::fs::create_dir(&path).map_err(|error| Failure::at(&path, error))?;
-        Ok(Scratch(path))
-    }
-}
-
-impl Drop for Scratch {
-    fn drop(&mut self) {
-        if let Err(error) = std::fs::remove_dir_all(&self.0) {
-            eprintln!("gate: {}: {error}", self.0.display());
-        }
-    }
-}
-
-pub(super) fn status_code(status: ExitStatus) -> i32 {
-    let signalled = || status.signal().map(|signal| 128 + signal);
-    status.code().or_else(signalled).unwrap_or(-1)
-}
-
 fn output(command: &mut Command) -> Result<Output, Failure> {
     command
         .output()
@@ -138,10 +119,7 @@ impl Tools {
     }
 
     pub(super) fn run(&self, archive: &Path, lock: &Path) -> Result<CaseRun, Failure> {
-        let stem = archive
-            .file_stem()
-            .ok_or_else(|| Failure::at(archive, "no file name"))?;
-        let scratch = Scratch::new(stem)?;
+        let scratch = Scratch::new("crate")?;
         let package = unpack(archive, lock, &scratch.0)?;
         self.test(&package, &scratch.0)
     }
@@ -149,7 +127,7 @@ impl Tools {
     pub(super) fn cargo_test(&self, package: &Package, scratch: &Path) -> Result<Command, Failure> {
         let vendor = sonic_rs::to_string(&self.vendor.display().to_string())
             .map_err(|error| Failure::at(&self.vendor, error))?;
-        let mut command = Command::new(self.pin.join("bin/cargo"));
+        let mut command = Command::new(toolchain_executable(&self.pin, "cargo"));
         command
             .args(["test", "--no-run", "--locked", "--offline"])
             .arg("--message-format=json")
@@ -159,10 +137,11 @@ impl Tools {
             .current_dir(&package.root)
             .env("CARGO_HOME", scratch.join("home"))
             .env("CARGO_TARGET_DIR", scratch.join("target"))
-            .env("RUSTC", self.pin.join("bin/rustc"))
-            .env("RUSTDOC", self.pin.join("bin/rustdoc"))
+            .env("RUSTC", toolchain_executable(&self.pin, "rustc"))
+            .env("RUSTDOC", toolchain_executable(&self.pin, "rustdoc"))
             .env("RUSTC_WRAPPER", "")
             .env("RUSTC_WORKSPACE_WRAPPER", "");
+        scrub(&mut command);
         for name in INHERITED {
             command.env_remove(name);
         }
@@ -171,7 +150,7 @@ impl Tools {
 
     fn test(&self, package: &Package, scratch: &Path) -> Result<CaseRun, Failure> {
         let compiled = output(&mut self.cargo_test(package, scratch)?)?;
-        let run = CaseRun::unbuilt(status_code(compiled.status));
+        let run = CaseRun::unbuilt(exit_code(compiled.status));
         if run.build != 0 {
             return unless_offline(run, &compiled.stderr);
         }
@@ -194,10 +173,11 @@ impl Tools {
         let libraries = library_path(
             build,
             target,
-            &self.pin.join("lib/rustlib/x86_64-unknown-linux-gnu/lib"),
-            std::env::var_os("LD_LIBRARY_PATH").as_deref(),
-        );
-        let libraries = crate::cargo_compat::join_paths(&libraries)?;
+            &target_library_dir(&self.pin, BOOTSTRAP_TARGET),
+            std::env::var_os(DYNAMIC_LIBRARY_PATH_VARIABLE).as_deref(),
+        )?;
+        let libraries = dynamic_library_search_path(&libraries)
+            .map_err(|error| Failure::tool(format!("library path: {error}")))?;
         let suite = Suite {
             package,
             build,
@@ -222,14 +202,17 @@ impl Tools {
         let mut env = suite.package.test_env(suite.build, executable);
         env.push((
             "CARGO".to_owned(),
-            self.pin.join("bin/cargo").display().to_string(),
+            toolchain_executable(&self.pin, "cargo")
+                .display()
+                .to_string(),
         ));
         let launch = || {
             let mut command = Command::new(&executable.path);
             command
                 .current_dir(&suite.package.root)
                 .envs(env.iter().map(|(name, value)| (name, value)))
-                .env("LD_LIBRARY_PATH", &suite.libraries);
+                .env(DYNAMIC_LIBRARY_PATH_VARIABLE, &suite.libraries);
+            scrub(&mut command);
             command
         };
         let target = &executable.target;
@@ -291,10 +274,9 @@ pub(super) fn whole(
     command: &mut Command,
     attempts: Attempts,
 ) -> Result<TestRun, Failure> {
-    let status = status_code(attempts.ran(command)?.0);
-    let unstable = attempts == Attempts::Classified
-        && status != 0
-        && status_code(attempts.ran(command)?.0) == 0;
+    let status = exit_code(attempts.ran(command)?.0);
+    let unstable =
+        attempts == Attempts::Classified && status != 0 && exit_code(attempts.ran(command)?.0) == 0;
     Ok(TestRun {
         target: label(executable),
         name: executable.target.name.clone(),
@@ -323,7 +305,7 @@ pub(super) fn listed(
                 target: label(executable),
                 name: "--list".to_owned(),
                 outcome: "failed",
-                status: status_code(list_status),
+                status: exit_code(list_status),
             });
             return Ok(());
         }
@@ -349,7 +331,7 @@ fn exact(
 ) -> Result<TestRun, Failure> {
     let mut command = launch();
     let (ran_status, ran_stdout) = attempts.ran(command.args(["--exact", name]))?;
-    let status = status_code(ran_status);
+    let status = exit_code(ran_status);
     let mut outcome = outcome(name, status, &String::from_utf8_lossy(&ran_stdout));
     if attempts == Attempts::Classified
         && status != 0

@@ -1,7 +1,6 @@
 //! `gate docs`: the generated blocks equal the executable output.
 
 use std::fs;
-use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -9,7 +8,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use self::quickstart::quickstart;
 use crate::failure::Failure;
 
-const TOOLCHAIN: &str = "toolchains/1.100.1-x86_64-unknown-linux-gnu";
 const HELP_MARKER: &str = "<!-- crab --help -->";
 const DOCTOR_MARKER: &str = "<!-- crab doctor -->";
 const QUICKSTART_MARKER: &str = "<!-- quickstart -->";
@@ -23,8 +21,11 @@ pub(crate) fn command(args: &[String]) -> Result<(), Failure> {
         [] => {}
         _ => return Err(Failure::tool("usage: gate docs [--quickstart <project>]")),
     }
-    let root = std::env::current_dir().map_err(|error| Failure::tool(error.to_string()))?;
-    let crab = root.join("target/debug/crab");
+    let root =
+        platform::process::working_directory().map_err(|error| Failure::tool(error.to_string()))?;
+    let crab = root
+        .join("target/debug")
+        .join(platform::artifact::executable_name("crab"));
     if !crab.is_file() {
         return Err(Failure::tool("target/debug/crab is missing"));
     }
@@ -145,20 +146,9 @@ impl FixtureEnv {
     }
 }
 
-/// The pin below `$RUSTUP_HOME`, else below `$HOME/.rustup`.
 fn pin_directory() -> Result<PathBuf, Failure> {
-    let rustup = match std::env::var_os("RUSTUP_HOME") {
-        Some(value) if !value.is_empty() => PathBuf::from(value),
-        _ => {
-            let home = std::env::var_os("HOME").filter(|value| !value.is_empty());
-            let Some(home) = home else {
-                return Err(Failure::tool("HOME is unset"));
-            };
-            PathBuf::from(home).join(".rustup")
-        }
-    };
-    let path = rustup.join(TOOLCHAIN);
-    Ok(fs::canonicalize(path.clone()).unwrap_or(path))
+    let path = crate::pin::toolchain()?;
+    Ok(fs::canonicalize(&path).unwrap_or(path))
 }
 
 /// Creates the private fixture tree; the caller removes `env.root`.
@@ -167,7 +157,12 @@ fn fixture_env(repo: &Path) -> Result<FixtureEnv, Failure> {
         .duration_since(UNIX_EPOCH)
         .map_err(|error| Failure::tool(error.to_string()))?
         .as_nanos();
-    let root = std::env::temp_dir().join(format!("crabinary-docs-{}-{stamp}", std::process::id()));
+    let root = platform::fs::temporary_root()
+        .map_err(|error| Failure::tool(format!("temporary root: {error}")))?
+        .join(format!(
+            "crabinary-docs-{}-{stamp}",
+            platform::process::current_process_id()
+        ));
     let env = FixtureEnv {
         fixture: repo.join("crates/gate/cases/doctor_healthy"),
         home: root.join("home"),
@@ -188,14 +183,16 @@ fn create_fixture(env: &FixtureEnv) -> Result<(), Failure> {
     }
 
     create(&env.root)?;
-    let _ = fs::set_permissions(&env.root, fs::Permissions::from_mode(0o700));
+    platform::fs::make_directory_private(&env.root)
+        .map_err(|error| Failure::at(&env.root, error))?;
     for dir in [&env.home, &env.state, &env.cache, &env.store] {
         create(dir)?;
     }
     let toolchains = env.rustup.join("toolchains");
     create(&toolchains)?;
-    let link = toolchains.join("1.100.1-x86_64-unknown-linux-gnu");
-    symlink(pin_directory()?, &link).map_err(|error| Failure::at(&link, error.to_string()))
+    let link = toolchains.join(platform::host::pinned_toolchain());
+    platform::fs::symlink(&pin_directory()?, &link)
+        .map_err(|error| Failure::at(&link, error.to_string()))
 }
 
 /// Runs `crab doctor` in the healthy fixture and returns its standard output.

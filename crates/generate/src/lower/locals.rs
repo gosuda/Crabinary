@@ -1,343 +1,233 @@
-//! Local storage selection, parameters and whole-local access.
+//! Pre-pass and Cranelift storage declaration for MIR locals.
 
-use cranelift_codegen::ir::{Block, Type, Value};
-use cranelift_frontend::Variable;
-use instance::body::Code;
-use instance::layout::{Layout, LayoutId, Repr};
-use instance::mir::{LocalId, Operand, Place, ProjectionKind, Rvalue, StatementKind};
+use cranelift_codegen::ir::types;
+use cranelift_frontend::FunctionBuilder;
+use instance::body::{Body, Code};
+use instance::layout::{Fields, Layout, LayoutId, Repr, Scalar, Tail, Variants};
+use instance::mir::{Block, LocalId, Operand, Place, ProjectionKind, Rvalue, StatementKind};
 use instance::terminator::{Callee, TerminatorKind};
 
-mod exact;
-use super::memory::{Val, Wide, wide_types};
-use super::{Local, Lowered, Lowerer, construct, ensure, pair_types, register_type, unsupported};
-use crate::abi::{CastPlan, Passing};
+use super::{
+    LocalStorage, Lowered, create_stack_slot, scalar_type, scalar_value_type, unsupported,
+};
 
-/// How a statement reaches a place.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Access {
-    Whole,
-    Address,
-    Tag,
+/// Whether `layout` is a 16-byte wide pointer `(data_ptr, metadata)`.
+pub(super) fn is_wide_pointer(layout: &Layout) -> Lowered<bool> {
+    if layout.pointee.is_none() || layout.size != 16 {
+        return Ok(false);
+    }
+    let Repr::ScalarPair(Scalar::Pointer, second) = layout.repr else {
+        return Ok(false);
+    };
+    Ok(scalar_value_type(second)? == types::I64)
 }
 
-/// A place forces memory when it is projected other than through a leading
-/// deref, when its address is taken or when its tag is accessed.
-fn forces_memory(place: &Place, access: Access) -> bool {
-    let deref = place
-        .projection
-        .iter()
-        .any(|step| step.kind == ProjectionKind::Deref);
-    let leading = place
+/// Declares Cranelift storage (SSA variable, stack slot, or zero-sized marker) for one local.
+pub(super) fn declare_argument_local(
+    builder: &mut FunctionBuilder<'_>,
+    body: &Body,
+    id: LayoutId,
+    force_stack: bool,
+    indirect: bool,
+) -> Lowered<LocalStorage> {
+    if indirect {
+        return Ok(LocalStorage::ZeroSized);
+    }
+    declare_one_local(builder, body, id, force_stack)
+}
+
+fn checked_local_layout(body: &Body, id: LayoutId) -> Lowered<&Layout> {
+    let layout = body.layouts.get(id).ok_or_else(unsupported)?;
+    match layout.repr {
+        Repr::Memory(Tail::Slice | Tail::TraitObject) => Err(unsupported()),
+        Repr::Vector { .. } => {
+            super::vector::check_layout(layout)?;
+            Ok(layout)
+        }
+        Repr::Scalar(_) | Repr::ScalarPair(_, _) | Repr::Memory(Tail::Sized) => Ok(layout),
+    }
+}
+
+fn declare_one_local(
+    builder: &mut FunctionBuilder<'_>,
+    body: &Body,
+    id: LayoutId,
+    force_stack: bool,
+) -> Lowered<LocalStorage> {
+    let layout = checked_local_layout(body, id)?;
+    let scalar = scalar_type(layout)?;
+    if !force_stack {
+        if layout.size == 0 {
+            return Ok(LocalStorage::ZeroSized);
+        }
+        if let Some(ty) = scalar {
+            return Ok(LocalStorage::Var(builder.declare_var(ty)));
+        }
+    }
+    declare_memory_local(builder, layout)
+}
+
+fn declare_memory_local(
+    builder: &mut FunctionBuilder<'_>,
+    layout: &Layout,
+) -> Lowered<LocalStorage> {
+    if layout.align <= 16 {
+        let slot = create_stack_slot(builder, layout.size, layout.align)?;
+        return Ok(LocalStorage::Slot(slot));
+    }
+    let padded_size = layout
+        .size
+        .checked_add(layout.align - 1)
+        .ok_or_else(unsupported)?;
+    let slot = create_stack_slot(builder, padded_size, 16)?;
+    Ok(LocalStorage::AlignedSlot {
+        slot,
+        align: layout.align,
+    })
+}
+
+/// Marks each local that requires an explicit Cranelift stack slot.
+pub(super) fn stack_locals(body: &Body, code: &Code, flags: &mut Vec<bool>) -> Lowered<()> {
+    flags.clear();
+    flags.reserve(code.locals.len());
+    for id in &code.locals {
+        let layout = body.layouts.get(*id).ok_or_else(unsupported)?;
+        flags.push(layout_needs_slot(layout));
+    }
+    for block in &code.blocks {
+        mark_block_places(block, flags)?;
+    }
+    Ok(())
+}
+
+fn is_plain_single(variants: &Variants) -> bool {
+    let Variants::Single {
+        index,
+        discriminant,
+    } = *variants
+    else {
+        return false;
+    };
+    index == 0 && discriminant == 0
+}
+
+fn is_compound_repr(repr: &Repr) -> bool {
+    matches!(
+        repr,
+        Repr::Memory(Tail::Sized) | Repr::ScalarPair(_, _) | Repr::Vector { .. }
+    )
+}
+
+fn layout_needs_slot(layout: &Layout) -> bool {
+    if layout.size == 0 {
+        return false;
+    }
+    let non_primitive_fields = !matches!(layout.fields, Fields::Primitive);
+    is_compound_repr(&layout.repr) || non_primitive_fields || !is_plain_single(&layout.variants)
+}
+
+fn mark_local(flags: &mut [bool], local: LocalId) -> Lowered<()> {
+    let index = usize::try_from(local.0).map_err(|_| unsupported())?;
+    let slot = flags.get_mut(index).ok_or_else(unsupported)?;
+    *slot = true;
+    Ok(())
+}
+
+fn starts_with_deref(place: &Place) -> bool {
+    place
         .projection
         .first()
-        .is_some_and(|step| step.kind == ProjectionKind::Deref);
-    let projected = !place.projection.is_empty() && !leading;
-    let direct = match access {
-        Access::Whole => false,
-        Access::Address => !deref,
-        Access::Tag => place.projection.is_empty(),
-    };
-    projected || direct
+        .is_some_and(|step| step.kind == ProjectionKind::Deref)
 }
 
-struct Marks(Vec<bool>);
-
-impl Marks {
-    fn place(&mut self, place: &Place, access: Access) {
-        if !forces_memory(place, access) {
-            return;
-        }
-        let index = usize::try_from(place.local.0).unwrap_or(usize::MAX);
-        if let Some(mark) = self.0.get_mut(index) {
-            *mark = true;
-        }
+fn mark_place(place: &Place, force_base: bool, flags: &mut [bool]) -> Lowered<()> {
+    if !starts_with_deref(place) && (force_base || !place.projection.is_empty()) {
+        mark_local(flags, place.local)?;
     }
+    Ok(())
+}
 
-    fn operand(&mut self, operand: &Operand) {
-        if let Operand::Copy(place) | Operand::Move(place) = operand {
-            self.place(place, Access::Whole);
-        }
+fn mark_operand(operand: &Operand, flags: &mut [bool]) -> Lowered<()> {
+    if let Operand::Copy(place) | Operand::Move(place) = operand {
+        mark_place(place, false, flags)?;
     }
+    Ok(())
+}
 
-    fn operands<'o>(&mut self, operands: impl IntoIterator<Item = &'o Operand>) {
-        for operand in operands {
-            self.operand(operand);
-        }
+fn mark_operands(operands: &[Operand], flags: &mut [bool]) -> Lowered<()> {
+    for operand in operands {
+        mark_operand(operand, flags)?;
     }
+    Ok(())
+}
 
-    fn statement(&mut self, kind: &StatementKind) {
-        match kind {
-            StatementKind::Assign { place, value } => {
-                self.place(place, Access::Whole);
-                self.rvalue(value);
-            }
-            StatementKind::SetDiscriminant { place, .. } => self.place(place, Access::Tag),
-            StatementKind::Assume(operand) => self.operand(operand),
-            StatementKind::CopyNonOverlapping {
-                source,
-                destination,
-                count,
-            } => self.operands([source, destination, count]),
+fn mark_rvalue(value: &Rvalue, flags: &mut [bool]) -> Lowered<()> {
+    match value {
+        Rvalue::Use(op)
+        | Rvalue::Repeat { value: op, .. }
+        | Rvalue::Cast { operand: op, .. }
+        | Rvalue::Unary { operand: op, .. } => mark_operand(op, flags),
+        Rvalue::Binary { left, right, .. }
+        | Rvalue::WidePointer {
+            data: left,
+            metadata: right,
+        } => {
+            mark_operand(left, flags)?;
+            mark_operand(right, flags)
         }
+        Rvalue::AddressOf(place) | Rvalue::Discriminant(place) => mark_place(place, true, flags),
+        Rvalue::Aggregate { fields, .. } => mark_operands(fields, flags),
+        Rvalue::ThreadLocalAddress(_) => Ok(()),
     }
+}
 
-    fn rvalue(&mut self, value: &Rvalue) {
-        match value {
-            Rvalue::AddressOf(place) => self.place(place, Access::Address),
-            Rvalue::Discriminant(place) => self.place(place, Access::Tag),
-            Rvalue::Use(operand)
-            | Rvalue::Repeat { value: operand, .. }
-            | Rvalue::Cast { operand, .. }
-            | Rvalue::Unary { operand, .. } => self.operand(operand),
-            Rvalue::Binary { left, right, .. } => self.operands([left, right]),
-            Rvalue::Aggregate { fields, .. } => self.operands(fields),
-            Rvalue::WidePointer { data, metadata } => self.operands([data, metadata]),
-            Rvalue::ThreadLocalAddress(_) => {}
+fn mark_block_places(block: &Block, flags: &mut [bool]) -> Lowered<()> {
+    for statement in &block.statements {
+        mark_statement_places(&statement.kind, flags)?;
+    }
+    mark_terminator_places(&block.terminator.kind, flags)
+}
+
+fn mark_statement_places(kind: &StatementKind, flags: &mut [bool]) -> Lowered<()> {
+    match kind {
+        StatementKind::Assign { place, value } => {
+            mark_place(place, false, flags)?;
+            mark_rvalue(value, flags)
         }
-    }
-
-    fn callee(&mut self, callee: &Callee) {
-        if let Callee::Indirect { pointer, .. } = callee {
-            self.operand(pointer);
-        }
-    }
-
-    fn terminator(&mut self, kind: &TerminatorKind) {
-        match kind {
-            TerminatorKind::Switch { value, .. } => self.operand(value),
-            TerminatorKind::Call {
-                callee,
-                args,
-                destination,
-                ..
-            } => {
-                self.callee(callee);
-                self.operands(args);
-                self.place(destination, Access::Whole);
-            }
-            _ => {}
+        StatementKind::SetDiscriminant { place, .. } => mark_place(place, true, flags),
+        StatementKind::Assume(op) => mark_operand(op, flags),
+        StatementKind::CopyNonOverlapping {
+            source,
+            destination,
+            count,
+        } => {
+            mark_operand(source, flags)?;
+            mark_operand(destination, flags)?;
+            mark_operand(count, flags)
         }
     }
 }
 
-fn memory_locals(code: &Code) -> Vec<bool> {
-    let mut marks = Marks(vec![false; code.locals.len()]);
-    for block in &code.blocks {
-        for statement in &block.statements {
-            marks.statement(&statement.kind);
-        }
-        marks.terminator(&block.terminator.kind);
-    }
-    marks.0
-}
-
-/// The next block parameter.
-fn next(params: &mut impl Iterator<Item = Value>) -> Lowered<Value> {
-    params.next().ok_or_else(unsupported)
-}
-
-impl Lowerer<'_> {
-    pub(super) fn declare_locals(&mut self) -> Lowered<()> {
-        let marks = memory_locals(self.code);
-        for (id, memory) in self.code.locals.iter().zip(marks) {
-            let local = self.declare_local(*id, memory)?;
-            self.locals.push(local);
-        }
-        Ok(())
-    }
-
-    fn declare_local(&mut self, id: LayoutId, memory: bool) -> Lowered<Local> {
-        let layout = self.layout(id)?;
-        if layout.size == 0 {
-            return Ok(Local::Memory(
-                self.iconst(cranelift_codegen::ir::types::I64, layout.align.max(1)),
-            ));
-        }
-        if let Some(types) = wide_types(layout).filter(|_| !memory) {
-            return self.declare_wide(types);
-        }
-        match layout.repr {
-            Repr::ScalarPair(..) if !memory => self.declare_pair(layout),
-            Repr::Scalar(_) | Repr::Vector { .. } if !memory => {
-                let ty = register_type(layout)?;
-                Ok(Local::Scalar(self.builder.declare_var(ty)))
+fn mark_terminator_places(kind: &TerminatorKind, flags: &mut [bool]) -> Lowered<()> {
+    match kind {
+        TerminatorKind::Switch { value, .. } => mark_operand(value, flags),
+        TerminatorKind::Call {
+            callee,
+            args,
+            destination,
+            target: _,
+            unwind: _,
+        } => {
+            if let Callee::Indirect { pointer, .. } = callee {
+                mark_operand(pointer, flags)?;
             }
-            _ => Ok(Local::Memory(self.slot(layout.size, layout.align)?)),
+            mark_operands(args, flags)?;
+            mark_place(destination, false, flags)
         }
-    }
-
-    fn declare_pair(&mut self, layout: &Layout) -> Lowered<Local> {
-        let parts = pair_types(layout)?;
-        Ok(Local::Pair(
-            self.builder.declare_var(parts.first),
-            self.builder.declare_var(parts.second),
-        ))
-    }
-
-    fn declare_wide(&mut self, types: Wide<Type>) -> Lowered<Local> {
-        types
-            .try_map(|_, ty| Ok(self.builder.declare_var(ty)))
-            .map(Local::Wide)
-    }
-
-    pub(super) fn define_params(&mut self, entry: Block) -> Lowered<()> {
-        let signature = self.signature;
-        let mut params = self.builder.block_params(entry).to_vec().into_iter();
-        if signature.ret == Passing::Indirect {
-            self.set_local(0, Local::Memory(next(&mut params)?))?;
-        }
-        for (index, passing) in signature.args.iter().enumerate() {
-            self.define_param(index + 1, passing, &mut params)?;
-        }
-        Ok(())
-    }
-
-    fn define_param(
-        &mut self,
-        index: usize,
-        passing: &Passing,
-        params: &mut impl Iterator<Item = Value>,
-    ) -> Lowered<()> {
-        match passing {
-            Passing::Ignore => Ok(()),
-            Passing::Promoted { .. } => Err(construct("call")),
-            Passing::Direct => self.assign_local(index, Val::Scalar(next(params)?)),
-            Passing::Pair => self.define_pair(index, params),
-            Passing::Cast(plan) => self.define_cast(index, plan, params),
-            Passing::Indirect => self.set_local(index, Local::Memory(next(params)?)),
-        }
-    }
-
-    fn define_pair(
-        &mut self,
-        index: usize,
-        params: &mut impl Iterator<Item = Value>,
-    ) -> Lowered<()> {
-        let pair = Val::Pair(next(params)?, next(params)?);
-        self.assign_local(index, pair)
-    }
-
-    fn define_cast(
-        &mut self,
-        index: usize,
-        plan: &CastPlan,
-        params: &mut impl Iterator<Item = Value>,
-    ) -> Lowered<()> {
-        let regs: Vec<Value> = params.by_ref().take(plan.regs.len()).collect();
-        let id = self.local_layout(index)?;
-        let value = self.spread(plan, &regs, id)?;
-        self.assign_local(index, value)
-    }
-
-    fn set_local(&mut self, index: usize, local: Local) -> Lowered<()> {
-        *self.locals.get_mut(index).ok_or_else(unsupported)? = local;
-        Ok(())
-    }
-
-    pub(super) fn local_layout(&self, index: usize) -> Lowered<LayoutId> {
-        let index = u32::try_from(index).map_err(|_| construct("memory-access"))?;
-        self.code.local(LocalId(index)).ok_or_else(unsupported)
-    }
-
-    pub(super) fn read_local(&mut self, index: usize) -> Lowered<Val> {
-        match *self.locals.get(index).ok_or_else(unsupported)? {
-            Local::Scalar(var) => Ok(Val::Scalar(self.use_var(var)?)),
-            Local::Pair(first, second) => {
-                Ok(Val::Pair(self.use_var(first)?, self.use_var(second)?))
-            }
-            Local::Wide(vars) => vars.try_map(|_, var| self.use_var(var)).map(Val::Wide),
-            Local::Memory(address) => self.read_memory_local(index, address),
-        }
-    }
-
-    fn read_memory_local(&mut self, index: usize, address: Value) -> Lowered<Val> {
-        let id = self.local_layout(index)?;
-        let layout = self.layout(id)?;
-        match layout.repr {
-            Repr::ScalarPair(..) => self.read_pair_local(address, layout),
-            _ => self.load(address, id),
-        }
-    }
-
-    fn read_pair_local(&mut self, address: Value, layout: &Layout) -> Lowered<Val> {
-        let parts = pair_types(layout)?;
-        ensure(layout.size >= parts.offset + u64::from(parts.second.bytes()))?;
-        let first = self.load_as(parts.first, address);
-        let second_at = self.add_offset(address, parts.offset);
-        let second = self.load_as(parts.second, second_at);
-        Ok(Val::Pair(first, second))
-    }
-
-    fn use_var(&mut self, var: Variable) -> Lowered<Value> {
-        self.builder
-            .try_use_var(var)
-            .map_err(|_| construct("memory-access"))
-    }
-
-    fn def_var(&mut self, var: Variable, value: Value) -> Lowered<()> {
-        self.builder
-            .try_def_var(var, value)
-            .map_err(|_| construct("memory-access"))
-    }
-
-    fn def_pair(&mut self, first: Variable, second: Variable, value: Val) -> Lowered<()> {
-        let (left, right) = value.pair(construct("memory-access"))?;
-        self.def_var(first, left)?;
-        self.def_var(second, right)
-    }
-
-    fn def_wide(&mut self, vars: Wide<Variable>, value: Wide<Value>) -> Lowered<()> {
-        ensure(vars.as_slice().len() == value.as_slice().len())?;
-        for (var, register) in vars.as_slice().iter().zip(value.as_slice()) {
-            self.def_var(*var, *register)?;
-        }
-        Ok(())
-    }
-
-    pub(super) fn assign_local(&mut self, index: usize, value: Val) -> Lowered<()> {
-        match *self.locals.get(index).ok_or_else(unsupported)? {
-            Local::Scalar(var) => self.def_var(var, value.scalar(construct("memory-access"))?),
-            Local::Pair(first, second) => self.def_pair(first, second, value),
-            Local::Wide(vars) => self.def_wide(vars, value.wide(construct("memory-access"))?),
-            Local::Memory(address) => {
-                let id = self.local_layout(index)?;
-                self.store(address, id, value)
-            }
-        }
-    }
-
-    /// A slot large enough for the value and for every cast register.
-    fn cast_slot(&mut self, plan: &CastPlan, id: LayoutId) -> Lowered<Value> {
-        let layout = self.layout(id)?;
-        self.slot(layout.size.max(plan.size), layout.align.max(8))
-    }
-
-    /// Writes cast registers into memory and reads the value back.
-    pub(super) fn spread(&mut self, plan: &CastPlan, regs: &[Value], id: LayoutId) -> Lowered<Val> {
-        let address = self.cast_slot(plan, id)?;
-        for ((offset, bytes, _), value) in plan.regs.iter().zip(regs) {
-            let at = self.add_offset(address, *offset);
-            self.store_exact(at, *value, *bytes);
-        }
-        self.load(address, id)
-    }
-
-    /// The cast registers of a value.
-    pub(super) fn gather(
-        &mut self,
-        plan: &CastPlan,
-        value: Val,
-        id: LayoutId,
-    ) -> Lowered<Vec<Value>> {
-        let address = self.cast_slot(plan, id)?;
-        self.store(address, id, value)?;
-        Ok(plan
-            .regs
-            .iter()
-            .map(|(offset, bytes, ty)| {
-                let at = self.add_offset(address, *offset);
-                self.load_exact(*ty, *bytes, at)
-            })
-            .collect())
+        TerminatorKind::Goto(_)
+        | TerminatorKind::Return
+        | TerminatorKind::Unreachable
+        | TerminatorKind::Resume
+        | TerminatorKind::Abort(_) => Ok(()),
     }
 }

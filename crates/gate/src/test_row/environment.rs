@@ -12,7 +12,6 @@ use super::parse::{Executable, tool};
 use crate::cargo_compat;
 use crate::failure::Failure;
 
-const TARGET_LIBDIR: &str = "lib/rustlib/x86_64-unknown-linux-gnu/lib";
 /// `CARGO_PKG_*` variables taken from a string field of `cargo metadata`.
 const PACKAGE_FIELDS: [(&str, &str); 8] = [
     ("CARGO_PKG_DESCRIPTION", "description"),
@@ -35,7 +34,7 @@ struct PackageData {
 /// Fills the `env` of each executable.
 pub(super) fn apply(executables: &mut [Executable]) -> Result<(), Failure> {
     let sysroot = sysroot()?;
-    let cargo = sysroot.join("bin/cargo");
+    let cargo = platform::artifact::toolchain_executable(&sysroot, "cargo");
     let config = config_env()?;
     let mut packages = BTreeMap::new();
     for exe in executables {
@@ -44,7 +43,7 @@ pub(super) fn apply(executables: &mut [Executable]) -> Result<(), Failure> {
         }
         let package = packages.get(&exe.manifest).ok_or_else(tool)?;
         let mut env = vec![(
-            "LD_LIBRARY_PATH".to_owned(),
+            platform::artifact::DYNAMIC_LIBRARY_PATH_VARIABLE.to_owned(),
             search_path(exe, &sysroot, &package.target)?,
         )];
         env.extend(exe.script_env.iter().map(|(k, v)| (k.clone(), v.into())));
@@ -83,15 +82,17 @@ pub(super) fn search_path(
 ) -> Result<OsString, Failure> {
     let build_root = cargo_compat::artifact_root(&exe.path)?;
     let artifact_root = target.join("debug");
-    let dependencies = cargo_compat::dependency_outputs(&build_root, &exe.dylib_files);
+    let dependencies = cargo_compat::dependency_outputs(&build_root, &exe.dylib_files)?;
     let paths = cargo_compat::search_paths(
         exe.native.iter().cloned(),
         &artifact_root,
         &dependencies,
-        &sysroot.join(TARGET_LIBDIR),
-        std::env::var_os("LD_LIBRARY_PATH").as_deref(),
+        &platform::artifact::target_library_dir(sysroot, receipt::grant::BOOTSTRAP_TARGET),
+        std::env::var_os(platform::artifact::DYNAMIC_LIBRARY_PATH_VARIABLE).as_deref(),
+        platform::artifact::dynamic_library_fallback_dirs(),
     );
-    cargo_compat::join_paths(&paths)
+    platform::artifact::dynamic_library_search_path(&paths)
+        .map_err(|error| Failure::tool(format!("library path: {error}")))
 }
 
 fn target_directory(metadata: &sonic_rs::Object) -> Result<PathBuf, Failure> {
@@ -185,10 +186,8 @@ struct Setting {
 
 /// The `[env]` tables that apply to the working directory, nearest first.
 fn config_env() -> Result<Vec<Setting>, Failure> {
-    let cwd = std::env::current_dir().map_err(|_| tool())?;
-    let home = std::env::var_os("CARGO_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| Path::new(&home).join(".cargo")));
+    let cwd = platform::process::working_directory().map_err(|_| tool())?;
+    let home = platform::artifact::cargo_home().ok();
     let files = cwd
         .ancestors()
         .map(|dir| dir.join(".cargo"))

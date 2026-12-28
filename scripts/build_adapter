@@ -3,37 +3,59 @@ set -eu
 
 cd "$(dirname "$0")/.."
 export RUSTC_WRAPPER='' RUSTC_WORKSPACE_WRAPPER=''
-unset CARGO_BUILD_BUILD_DIR RUSTFLAGS
+unset CARGO_BUILD_TARGET CARGO_BUILD_BUILD_DIR RUSTFLAGS
 export CARGO_TARGET_DIR="$PWD/target/adapter-target"
 
-RUSTC_BOOTSTRAP=reference_1_100 CARGO_TARGET_DIR="$PWD/target/adapter-target" cargo build -p reference_1_100 --features reference --locked --offline
-RUSTC_BOOTSTRAP=reference_1_100 CARGO_TARGET_DIR="$PWD/target/adapter-target" cargo clippy -p reference_1_100 --features reference --all-targets --locked --offline -- -D warnings
-RUSTC_BOOTSTRAP=reference_1_100 CARGO_TARGET_DIR="$PWD/target/adapter-target" cargo test -p reference_1_100 --features reference --locked --offline
+case "$#" in
+    0) profile=debug; output=target/adapter ;;
+    1) [ "$1" = --release ] || exit 2
+       profile=release; output=target/release-adapter ;;
+    *) exit 2 ;;
+esac
+
+RUSTC_BOOTSTRAP=reference_1_100 cargo build -p reference_1_100 --features reference --locked --offline "$@"
+RUSTC_BOOTSTRAP=reference_1_100 cargo clippy -p reference_1_100 --features reference --all-targets --locked --offline -- -D warnings
+RUSTC_BOOTSTRAP=reference_1_100 cargo test -p reference_1_100 --features reference --locked --offline
 cargo --offline fmt --check -p reference_1_100
 
-target=target/adapter/reference_1_100.so
-staged=target/adapter-target/debug/libreference_1_100.so
-sha256_file=target/adapter/reference_1_100.so.sha256
-mkdir -p target/adapter
-new_digest=$(sha256sum "$staged" | cut -d' ' -f1)
-old_digest=''
-if [ -f "$target" ]; then
-    old_digest=$(sha256sum "$target" | cut -d' ' -f1)
-fi
-if [ "$new_digest" != "$old_digest" ]; then
-    cp "$staged" "$target"
-fi
-symbols=$(nm -D --defined-only --extern-only "$target" | awk '{print $3}')
-if [ "$symbols" != "crabinary_adapter_v1" ]; then
+host=$(rustc --print host-tuple)
+expected=crabinary_adapter_v1
+case "$host" in
+    *-windows-msvc)
+        filename=reference_1_100.dll
+        staged=$CARGO_TARGET_DIR/$profile/$filename
+        sysroot=$(rustc --print sysroot)
+        exports=$("$sysroot/lib/rustlib/$host/bin/llvm-readobj.exe" --coff-exports "$staged")
+        symbols=$(printf '%s\n' "$exports" | tr -d '\r' | awk '$1 == "Name:" {print $2}')
+        ;;
+    *-apple-darwin)
+        filename=reference_1_100.dylib
+        staged=$CARGO_TARGET_DIR/$profile/lib$filename
+        symbols=$(nm -gUj "$staged")
+        expected=_crabinary_adapter_v1
+        ;;
+    *)
+        filename=reference_1_100.so
+        staged=$CARGO_TARGET_DIR/$profile/lib$filename
+        symbols=$(nm -D --defined-only --extern-only --format=just-symbols "$staged")
+        ;;
+esac
+if [ "$symbols" != "$expected" ]; then
     echo "adapter export check failed: $symbols" >&2
     exit 1
 fi
-digest=$(sha256sum "$target" | cut -d' ' -f1)
-existing=''
-if [ -f "$sha256_file" ]; then
-    existing=$(cat "$sha256_file")
+
+mkdir -p "$output"
+adapter=$output/$filename
+if ! cmp -s "$staged" "$adapter"; then
+    cp "$staged" "$adapter"
 fi
-if [ "$existing" != "$digest" ] || [ "$(wc -c < "$sha256_file" 2>/dev/null || echo 0)" -ne "${#digest}" ]; then
-    printf '%s' "$digest" > "$sha256_file"
+case "$host" in
+    *-apple-darwin) checksum=$(shasum -a 256 "$adapter") ;;
+    *) checksum=$(sha256sum "$adapter") ;;
+esac
+digest=${checksum%% *}
+if ! printf '%s' "$digest" | cmp -s - "$adapter.sha256"; then
+    printf '%s' "$digest" > "$adapter.sha256"
 fi
-printf 'adapter %s %s\n' "$digest" "$PWD/$target"
+printf 'adapter %s %s\n' "$digest" "$PWD/$adapter"

@@ -1,399 +1,313 @@
-//! MIR projection from pinned rustc MIR to the B5 body form.
+//! MIR place, operand, statement and temporary-binding projection.
 
-use rustc_middle::mir::{
-    AssertMessage, BasicBlock, Body as MirBody, ConstOperand, Operand as MirOperand,
-    Statement as MirStatement, StatementKind as MirStatementKind, SwitchTargets,
-    Terminator as MirTerminator, TerminatorKind as MirTerminatorKind,
-    UnwindAction as MirUnwindAction, UnwindTerminateReason,
-};
-use rustc_span::Span;
-
-use instance::body::SymbolKind;
-use instance::layout::LayoutId;
-use instance::mir::{Block, BlockId, LocalId, Operand, SourceLoc, Statement, StatementKind};
-use instance::terminator::{SwitchCase, Terminator, TerminatorKind, UnwindAction};
-
-mod assert;
-mod call;
-mod callee;
-mod coercion;
 mod coroutine;
-mod dispatch;
-mod drop_term;
-mod place;
-mod value;
-use self::place::variant_u32;
-use super::Projection;
-use super::error::ProjectError;
 
-pub(super) fn narrow_u32(value: usize) -> Result<u32, ProjectError> {
-    u32::try_from(value).map_err(|_| ProjectError::Unsupported("index above u32"))
-}
+use std::collections::BTreeSet;
 
-pub(super) fn block_id(block: rustc_middle::mir::BasicBlock) -> Result<BlockId, ProjectError> {
-    Ok(BlockId(narrow_u32(block.as_usize())?))
-}
+use instance::constant::{ConstScalar, ConstValue, Constant};
+use instance::layout::LayoutId;
+use instance::mir::{
+    Operand, Place, Projection, ProjectionKind, Rvalue, SourceLoc, Statement, StatementKind,
+};
+use receipt::capability::{
+    Capability, capability_for_generate_construct, generate_arch_capability,
+};
+use rustc_attr_ir::lang_items::LangItem;
+use rustc_hir::def_id::DefId;
+use rustc_middle::middle::codegen_fn_attrs::TargetFeatureKind;
+use rustc_middle::mir::{self, NonDivergingIntrinsic, ProjectionElem};
+use rustc_middle::ty::{Instance, Ty, TyCtxt};
 
-pub(super) fn push_local(
-    locals: &mut Vec<LayoutId>,
-    layout: LayoutId,
-) -> Result<u32, ProjectError> {
-    let index = narrow_u32(locals.len())?;
-    locals.push(layout);
-    Ok(index)
-}
+use super::ProjectionError;
+use super::constant::intern_const_operand;
+use super::function::FnLowerer;
+use super::layout::{intern_layout, variant_layout_id};
+use super::rvalue::lower_rvalue;
 
-struct AssertTerm<'a, 'tcx> {
-    cond: &'a MirOperand<'tcx>,
-    expected: bool,
-    msg: &'a AssertMessage<'tcx>,
-    target: &'a BasicBlock,
-    unwind: &'a MirUnwindAction,
-    info: rustc_middle::mir::SourceInfo,
-    loc: SourceLoc,
-}
-
-struct BlockContext<'a> {
-    locals: &'a mut Vec<LayoutId>,
-    panic_local: LocalId,
-    pending_blocks: Vec<Block>,
-    next_block_id: u32,
-    caller: Option<LocalId>,
-    cleanup: bool,
-    live: bool,
-}
-
-impl BlockContext<'_> {
-    /// Appends a block after the MIR blocks.
-    fn push_block(&mut self, block: Block) -> Result<BlockId, ProjectError> {
-        let id = BlockId(self.next_block_id);
-        self.next_block_id = self
-            .next_block_id
-            .checked_add(1)
-            .ok_or(ProjectError::Unsupported("too many blocks"))?;
-        self.pending_blocks.push(block);
-        Ok(id)
-    }
-}
-
-impl<'tcx> Projection<'tcx> {
-    pub(super) fn convert_code(
-        &mut self,
-        tables: &mut super::Tables,
-        instance: rustc_middle::ty::Instance<'tcx>,
-        body: &MirBody<'tcx>,
-        caller: Option<LocalId>,
-    ) -> Result<(Vec<LayoutId>, u32, Vec<Block>), ProjectError> {
-        let mut locals = Vec::with_capacity(body.local_decls.len());
-        for decl in &body.local_decls {
-            locals.push(self.layout_id(&mut tables.layouts, decl.ty)?);
-        }
-        let panic_layout = self.layout_id(&mut tables.layouts, self.tcx.types.never)?;
-        let panic_index = push_local(&mut locals, panic_layout)?;
-        let arg_count = narrow_u32(body.arg_count)?;
-        let mut context = BlockContext {
-            locals: &mut locals,
-            panic_local: LocalId(panic_index),
-            pending_blocks: Vec::new(),
-            next_block_id: narrow_u32(body.basic_blocks.len())?,
-            caller,
-            cleanup: false,
-            live: true,
-        };
-        let mut blocks = Vec::with_capacity(body.basic_blocks.len());
-        let reachable =
-            rustc_middle::mir::traversal::mono_reachable_as_bitset(body, self.tcx, instance);
-        for (index, block) in body.basic_blocks.iter_enumerated() {
-            context.live = reachable.contains(index);
-            let converted = self
-                .block(tables, body, block, &mut context)
-                .inspect_err(|_| self.record_assembly(body, reachable.iter()))?;
-            blocks.push(converted);
-        }
-        blocks.extend(context.pending_blocks);
-        Ok((locals, arg_count, blocks))
-    }
-
-    /// A block that no monomorphization of this body reaches. The reference
-    /// collector skips its callees, so none of its content is projected.
-    fn unreachable_block(
-        &mut self,
-        tables: &mut super::Tables,
-        block: &rustc_middle::mir::BasicBlockData<'tcx>,
-    ) -> Result<Block, ProjectError> {
-        let span = block.terminator().source_info.span;
-        Ok(Block {
-            statements: Vec::new(),
-            terminator: Terminator {
-                loc: self.source_loc(tables, span)?,
-                kind: TerminatorKind::Unreachable,
-            },
-            cleanup: block.is_cleanup,
-        })
-    }
-
-    fn block(
-        &mut self,
-        tables: &mut super::Tables,
-        body: &MirBody<'tcx>,
-        block: &rustc_middle::mir::BasicBlockData<'tcx>,
-        context: &mut BlockContext<'_>,
-    ) -> Result<Block, ProjectError> {
-        if !context.live {
-            return self.unreachable_block(tables, block);
-        }
-        let mut statements = Vec::with_capacity(block.statements.len());
-        for statement in &block.statements {
-            self.push_statement(tables, body, statement, &mut statements)?;
-        }
-        let terminator = block
-            .terminator
-            .as_ref()
-            .ok_or(ProjectError::Unsupported("missing MIR terminator"))?;
-        context.cleanup = block.is_cleanup;
-        let (prefix, terminator) = self.block_terminator(tables, body, terminator, context)?;
-        statements.extend(prefix);
-        Ok(Block {
-            statements,
-            terminator,
-            cleanup: block.is_cleanup,
-        })
-    }
-
-    fn block_terminator(
-        &mut self,
-        tables: &mut super::Tables,
-        body: &MirBody<'tcx>,
-        terminator: &MirTerminator<'tcx>,
-        context: &mut BlockContext<'_>,
-    ) -> Result<(Vec<Statement>, Terminator), ProjectError> {
-        match &terminator.kind {
-            MirTerminatorKind::Drop { .. } => {
-                self.drop_terminator(tables, body, terminator, context)
-            }
-            MirTerminatorKind::Call { .. } => {
-                self.call_terminator(tables, body, terminator, context)
-            }
-            _ => Ok((
-                Vec::new(),
-                self.terminator(tables, body, terminator, context)?,
-            )),
-        }
-    }
-
-    pub(super) fn source_loc(
-        &mut self,
-        tables: &mut super::Tables,
-        span: Span,
-    ) -> Result<SourceLoc, ProjectError> {
-        let loc = self.tcx.sess.source_map().lookup_char_pos(span.lo());
-        let name = loc
-            .file
-            .name
-            .prefer_remapped_unconditionally()
-            .to_string_lossy()
-            .into_owned();
-        let file = if let Some(index) = tables.files.iter().position(|item| *item == name) {
-            narrow_u32(index)?
-        } else {
-            tables.files.push(name);
-            narrow_u32(tables.files.len() - 1)?
-        };
-        let line = narrow_u32(loc.line)?;
-        let column = narrow_u32(loc.col_display + 1)?;
-        Ok(SourceLoc { file, line, column })
-    }
-
-    fn statement(
-        &mut self,
-        tables: &mut super::Tables,
-        body: &MirBody<'tcx>,
-        statement: &MirStatement<'tcx>,
-    ) -> Result<Option<Statement>, ProjectError> {
-        let loc = self.source_loc(tables, statement.source_info.span)?;
-        let kind = match &statement.kind {
-            MirStatementKind::Assign(assign) => {
-                let (place, rvalue) = &**assign;
-                StatementKind::Assign {
-                    place: self.place(tables, body, place)?,
-                    value: self.rvalue(tables, body, rvalue)?,
-                }
-            }
-            MirStatementKind::SetDiscriminant {
-                place,
-                variant_index,
-            } => StatementKind::SetDiscriminant {
-                place: self.place(tables, body, place)?,
-                variant: variant_u32(*variant_index),
-            },
-            MirStatementKind::Intrinsic(intrinsic) => {
-                return self.intrinsic_statement(tables, body, intrinsic, loc);
-            }
-            MirStatementKind::Nop
-            | MirStatementKind::StorageLive(_)
-            | MirStatementKind::StorageDead(_)
-            | MirStatementKind::FakeRead(_)
-            | MirStatementKind::PlaceMention(_)
-            | MirStatementKind::AscribeUserType(_, _)
-            | MirStatementKind::Coverage(_)
-            | MirStatementKind::ConstEvalCounter
-            | MirStatementKind::BackwardIncompatibleDropHint { .. } => return Ok(None),
-        };
-        Ok(Some(Statement { loc, kind }))
-    }
-
-    fn intrinsic_statement(
-        &mut self,
-        tables: &mut super::Tables,
-        body: &MirBody<'tcx>,
-        intrinsic: &rustc_middle::mir::NonDivergingIntrinsic<'tcx>,
-        loc: SourceLoc,
-    ) -> Result<Option<Statement>, ProjectError> {
-        match intrinsic {
-            rustc_middle::mir::NonDivergingIntrinsic::Assume(operand) => Ok(Some(Statement {
+/// Projects one MIR statement, appending zero or more B5 statements to `out`.
+pub(super) fn lower_statement<'tcx>(
+    cx: &mut FnLowerer<'_, 'tcx>,
+    stmt: &mir::Statement<'tcx>,
+    out: &mut Vec<Statement>,
+) -> Result<(), ProjectionError> {
+    let loc = cx.loc(stmt.source_info)?;
+    match &stmt.kind {
+        mir::StatementKind::Assign(pair) => lower_assignment(cx, loc, pair, out),
+        mir::StatementKind::SetDiscriminant {
+            place,
+            variant_index,
+        } => {
+            let lowered = lower_place(cx, **place)?;
+            out.push(Statement {
                 loc,
-                kind: StatementKind::Assume(self.operand(tables, body, operand)?),
-            })),
-            rustc_middle::mir::NonDivergingIntrinsic::CopyNonOverlapping(copy) => {
-                Ok(Some(Statement {
-                    loc,
-                    kind: StatementKind::CopyNonOverlapping {
-                        source: self.operand(tables, body, &copy.src)?,
-                        destination: self.operand(tables, body, &copy.dst)?,
-                        count: self.operand(tables, body, &copy.count)?,
-                    },
-                }))
-            }
-        }
-    }
-
-    pub(super) fn operand(
-        &mut self,
-        tables: &mut super::Tables,
-        body: &MirBody<'tcx>,
-        operand: &MirOperand<'tcx>,
-    ) -> Result<Operand, ProjectError> {
-        match operand {
-            MirOperand::Copy(place) => Ok(Operand::Copy(self.place(tables, body, place)?)),
-            MirOperand::Move(place) => Ok(Operand::Move(self.place(tables, body, place)?)),
-            MirOperand::Constant(constant) => {
-                Ok(Operand::Constant(self.const_id(tables, constant)?))
-            }
-            MirOperand::RuntimeChecks(checks) => {
-                let value = checks.value(self.tcx.sess);
-                Ok(Operand::Constant(self.bool_constant(tables, value)?))
-            }
-        }
-    }
-
-    fn const_id(
-        &mut self,
-        tables: &mut super::Tables,
-        constant: &ConstOperand<'tcx>,
-    ) -> Result<instance::constant::ConstId, ProjectError> {
-        self.constant_id(tables, constant.const_)
-    }
-
-    fn terminator(
-        &mut self,
-        tables: &mut super::Tables,
-        body: &MirBody<'tcx>,
-        terminator: &MirTerminator<'tcx>,
-        context: &mut BlockContext<'_>,
-    ) -> Result<Terminator, ProjectError> {
-        let loc = self.source_loc(tables, terminator.source_info.span)?;
-        if let MirTerminatorKind::Assert {
-            cond,
-            expected,
-            msg,
-            target,
-            unwind,
-        } = &terminator.kind
-        {
-            let term = AssertTerm {
-                cond,
-                expected: *expected,
-                msg,
-                target,
-                unwind,
-                info: terminator.source_info,
-                loc,
-            };
-            return self.assert_terminator(tables, body, &term, context);
-        }
-        let kind = self.terminator_kind(tables, body, &terminator.kind)?;
-        Ok(Terminator { loc, kind })
-    }
-
-    fn terminator_kind(
-        &mut self,
-        tables: &mut super::Tables,
-        body: &MirBody<'tcx>,
-        kind: &MirTerminatorKind<'tcx>,
-    ) -> Result<TerminatorKind, ProjectError> {
-        match kind {
-            MirTerminatorKind::Goto { target } => Ok(TerminatorKind::Goto(block_id(*target)?)),
-            MirTerminatorKind::SwitchInt { discr, targets } => {
-                self.switch(tables, body, discr, targets)
-            }
-            MirTerminatorKind::UnwindResume => Ok(TerminatorKind::Resume),
-            MirTerminatorKind::Return => Ok(TerminatorKind::Return),
-            MirTerminatorKind::Unreachable => Ok(TerminatorKind::Unreachable),
-            MirTerminatorKind::FalseEdge { real_target, .. }
-            | MirTerminatorKind::FalseUnwind { real_target, .. } => {
-                Ok(TerminatorKind::Goto(block_id(*real_target)?))
-            }
-            other => self.special_terminator_kind(tables, other),
-        }
-    }
-
-    fn switch(
-        &mut self,
-        tables: &mut super::Tables,
-        body: &MirBody<'tcx>,
-        discr: &MirOperand<'tcx>,
-        targets: &SwitchTargets,
-    ) -> Result<TerminatorKind, ProjectError> {
-        let value = self.operand(tables, body, discr)?;
-        let mut cases = Vec::new();
-        for (value, target) in targets.iter() {
-            cases.push(SwitchCase {
-                value,
-                target: block_id(target)?,
+                kind: StatementKind::SetDiscriminant {
+                    place: lowered,
+                    variant: variant_index.as_u32(),
+                },
             });
+            Ok(())
         }
-        Ok(TerminatorKind::Switch {
+        mir::StatementKind::Intrinsic(intrinsic) => lower_non_diverging(cx, loc, intrinsic, out),
+        mir::StatementKind::Coverage(_) => Err(ProjectionError::construct(
+            "instrument-coverage",
+            "MIR coverage statement requires coverage instrumentation",
+        )),
+        _ => Ok(()),
+    }
+}
+
+fn lower_assignment<'tcx>(
+    cx: &mut FnLowerer<'_, 'tcx>,
+    loc: SourceLoc,
+    pair: &(mir::Place<'tcx>, mir::Rvalue<'tcx>),
+    out: &mut Vec<Statement>,
+) -> Result<(), ProjectionError> {
+    if let mir::Rvalue::Aggregate(kind, fields) = &pair.1
+        && matches!(**kind, mir::AggregateKind::Coroutine(..))
+        && !fields.is_empty()
+    {
+        return coroutine::lower_captures(cx, loc, (pair.0, &fields.raw), out);
+    }
+    let place = lower_place(cx, pair.0)?;
+    let dest_ty = cx.place_ty(pair.0);
+    let value = lower_rvalue(cx, loc, dest_ty, &pair.1, out)?;
+    out.push(Statement {
+        loc,
+        kind: StatementKind::Assign { place, value },
+    });
+    Ok(())
+}
+
+fn lower_non_diverging<'tcx>(
+    cx: &mut FnLowerer<'_, 'tcx>,
+    loc: SourceLoc,
+    intrinsic: &NonDivergingIntrinsic<'tcx>,
+    out: &mut Vec<Statement>,
+) -> Result<(), ProjectionError> {
+    let kind = match intrinsic {
+        NonDivergingIntrinsic::Assume(op) => StatementKind::Assume(lower_operand(cx, op)?),
+        NonDivergingIntrinsic::CopyNonOverlapping(copy) => StatementKind::CopyNonOverlapping {
+            source: lower_operand(cx, &copy.src)?,
+            destination: lower_operand(cx, &copy.dst)?,
+            count: lower_operand(cx, &copy.count)?,
+        },
+    };
+    out.push(Statement { loc, kind });
+    Ok(())
+}
+
+/// Projects one MIR [`mir::Place`] with layout-resolved projection steps.
+pub(super) fn lower_place<'tcx>(
+    cx: &mut FnLowerer<'_, 'tcx>,
+    place: mir::Place<'tcx>,
+) -> Result<Place, ProjectionError> {
+    let local = cx.local_map[place.local.as_usize()];
+    let mut current_ty = cx.mono_ty(cx.mir.local_decls[place.local].ty);
+    let mut current_variant: Option<rustc_abi::VariantIdx> = None;
+    let mut projection = Vec::with_capacity(place.projection.len());
+    for elem in place.projection {
+        let step = lower_projection_step(cx, &mut current_ty, &mut current_variant, elem)?;
+        if let Some(step) = step {
+            projection.push(step);
+        }
+    }
+    Ok(Place { local, projection })
+}
+
+fn lower_projection_step<'tcx>(
+    cx: &mut FnLowerer<'_, 'tcx>,
+    current_ty: &mut Ty<'tcx>,
+    current_variant: &mut Option<rustc_abi::VariantIdx>,
+    elem: ProjectionElem<mir::Local, Ty<'tcx>>,
+) -> Result<Option<Projection>, ProjectionError> {
+    if let ProjectionElem::OpaqueCast(ty) | ProjectionElem::UnwrapUnsafeBinder(ty) = elem {
+        *current_ty = cx.mono_ty(ty);
+        *current_variant = None;
+        return Ok(None);
+    }
+    if let ProjectionElem::Downcast(_, variant) = elem {
+        *current_variant = Some(variant);
+        let layout = variant_layout_id(cx.tables, *current_ty, variant)?;
+        return Ok(Some(Projection {
+            kind: ProjectionKind::Downcast(variant.as_u32()),
+            layout,
+        }));
+    }
+    let next_place_ty = mir::PlaceTy {
+        ty: *current_ty,
+        variant_index: *current_variant,
+    }
+    .projection_ty(cx.tables.tcx, elem);
+    let step_ty = cx.mono_ty(next_place_ty.ty);
+    let layout = intern_layout(cx.tables, step_ty)?;
+    let kind = lower_elem_kind(cx, elem)?;
+    *current_ty = step_ty;
+    *current_variant = next_place_ty.variant_index;
+    Ok(Some(Projection { kind, layout }))
+}
+
+fn lower_elem_kind<'tcx>(
+    cx: &FnLowerer<'_, 'tcx>,
+    elem: ProjectionElem<mir::Local, Ty<'tcx>>,
+) -> Result<ProjectionKind, ProjectionError> {
+    match elem {
+        ProjectionElem::Deref => Ok(ProjectionKind::Deref),
+        ProjectionElem::Field(field, _) => Ok(ProjectionKind::Field(field.as_u32())),
+        ProjectionElem::Index(local) => Ok(ProjectionKind::Index(cx.local_map[local.as_usize()])),
+        ProjectionElem::ConstantIndex {
+            offset,
+            from_end,
+            min_length: _,
+        } => Ok(ProjectionKind::ConstantIndex { offset, from_end }),
+        ProjectionElem::Subslice { from, to, from_end } => {
+            Ok(ProjectionKind::Subslice { from, to, from_end })
+        }
+        other => Err(ProjectionError::unknown(format!(
+            "unsupported place projection {other:?}"
+        ))),
+    }
+}
+
+/// Projects one MIR [`mir::Operand`].
+pub(super) fn lower_operand<'tcx>(
+    cx: &mut FnLowerer<'_, 'tcx>,
+    operand: &mir::Operand<'tcx>,
+) -> Result<Operand, ProjectionError> {
+    match operand {
+        mir::Operand::Copy(place) => lower_place(cx, *place).map(Operand::Copy),
+        mir::Operand::Move(place) => lower_place(cx, *place).map(Operand::Move),
+        mir::Operand::Constant(constant) => {
+            intern_const_operand(cx.tables, cx.instance, constant).map(Operand::Constant)
+        }
+        mir::Operand::RuntimeChecks(checks) => lower_runtime_checks(cx, *checks),
+    }
+}
+
+fn lower_runtime_checks(
+    cx: &mut FnLowerer<'_, '_>,
+    checks: mir::RuntimeChecks,
+) -> Result<Operand, ProjectionError> {
+    let flag = checks.value(cx.tables.tcx.sess);
+    let layout = intern_layout(cx.tables, cx.tables.tcx.types.bool)?;
+    let value = ConstValue::Scalar(ConstScalar::Int(u128::from(flag)));
+    cx.tables
+        .push_constant(Constant { layout, value })
+        .map(Operand::Constant)
+}
+
+pub(super) fn bind_temp<'tcx>(
+    cx: &mut FnLowerer<'_, 'tcx>,
+    loc: SourceLoc,
+    ty: Ty<'tcx>,
+    value: Rvalue,
+    out: &mut Vec<Statement>,
+) -> Result<Place, ProjectionError> {
+    let layout = intern_layout(cx.tables, ty)?;
+    bind_temp_with_layout(cx, loc, layout, value, out)
+}
+
+pub(super) fn bind_temp_with_layout(
+    cx: &mut FnLowerer<'_, '_>,
+    loc: SourceLoc,
+    layout: LayoutId,
+    value: Rvalue,
+    out: &mut Vec<Statement>,
+) -> Result<Place, ProjectionError> {
+    let local = cx.alloc_temp_layout(layout)?;
+    let place = Place {
+        local,
+        projection: Vec::new(),
+    };
+    out.push(Statement {
+        loc,
+        kind: StatementKind::Assign {
+            place: place.clone(),
             value,
-            cases,
-            otherwise: block_id(targets.otherwise())?,
-        })
-    }
+        },
+    });
+    Ok(place)
+}
 
-    pub(super) fn unwind_action(
-        &self,
-        tables: &mut super::Tables,
-        action: MirUnwindAction,
-    ) -> Result<UnwindAction, ProjectError> {
-        match action {
-            MirUnwindAction::Continue => Ok(UnwindAction::Continue),
-            MirUnwindAction::Unreachable => Ok(UnwindAction::Unreachable),
-            MirUnwindAction::Cleanup(block) => Ok(UnwindAction::Cleanup(block_id(block)?)),
-            MirUnwindAction::Terminate(reason) => {
-                Ok(UnwindAction::Terminate(Projection::symbol_id(
-                    tables,
-                    self.terminate_symbol(reason),
-                    SymbolKind::Function,
-                    false,
-                )))
-            }
+pub(super) fn usize_const_operand(
+    cx: &mut FnLowerer<'_, '_>,
+    bits: u128,
+) -> Result<Operand, ProjectionError> {
+    let layout = intern_layout(cx.tables, cx.tables.tcx.types.usize)?;
+    let value = ConstValue::Scalar(ConstScalar::Int(bits));
+    cx.tables
+        .push_constant(Constant { layout, value })
+        .map(Operand::Constant)
+}
+
+pub(super) fn record_requirements<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    instance: Instance<'tcx>,
+    body: &mir::Body<'tcx>,
+    required: &mut BTreeSet<Capability>,
+) {
+    let inlined = body
+        .source_scopes
+        .iter()
+        .filter_map(|scope| scope.inlined.map(|(callee, _)| callee));
+    let mut coroutine = body.coroutine.is_some();
+    for function in std::iter::once(instance).chain(inlined) {
+        coroutine = coroutine || tcx.is_coroutine(function.def_id());
+        let attrs = tcx.codegen_instance_attrs(function.def);
+        if !attrs.target_features.is_empty() && core_arch_item(tcx, function.def_id()) {
+            required.extend(
+                attrs
+                    .target_features
+                    .iter()
+                    .filter(|feature| feature.kind != TargetFeatureKind::Implied)
+                    .map(|feature| generate_arch_capability(feature.name.as_str())),
+            );
         }
     }
+    if coroutine {
+        required.insert(capability_for_generate_construct("coroutine"));
+    }
+}
 
-    fn terminate_symbol(&self, reason: UnwindTerminateReason) -> String {
-        let def_id = self
-            .tcx
-            .require_lang_item(reason.lang_item(), rustc_span::DUMMY_SP);
-        let instance = rustc_middle::ty::Instance::mono(self.tcx, def_id);
-        self.tcx.symbol_name(instance).name.to_owned()
+fn core_arch_item(tcx: TyCtxt<'_>, mut item: DefId) -> bool {
+    if tcx
+        .lang_items()
+        .get(LangItem::Sized)
+        .is_none_or(|id| id.krate != item.krate)
+    {
+        return false;
+    }
+    while let Some(parent) = tcx.opt_parent(item) {
+        if tcx
+            .opt_item_name(parent)
+            .is_some_and(|name| name.as_str() == "core_arch")
+        {
+            return tcx
+                .opt_item_name(item)
+                .is_some_and(|name| matches!(name.as_str(), "x86" | "x86_64"));
+        }
+        item = parent;
+    }
+    false
+}
+
+pub(super) fn record_assembly<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    instance: Instance<'tcx>,
+    body: &mir::Body<'tcx>,
+    required: &mut BTreeSet<Capability>,
+) {
+    let reachable = mir::traversal::mono_reachable_as_bitset(body, tcx, instance);
+    for index in reachable.iter() {
+        if let mir::TerminatorKind::InlineAsm {
+            asm_macro,
+            operands,
+            targets,
+            ..
+        } = &body.basic_blocks[index].terminator().kind
+        {
+            let construct =
+                super::terminator::assembly_construct(*asm_macro, operands, targets.len());
+            required.insert(capability_for_generate_construct(construct));
+        }
     }
 }

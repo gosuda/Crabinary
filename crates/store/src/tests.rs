@@ -1,15 +1,23 @@
-use super::{RecordKey, RecordKind, Store, resolve_dir_from};
+use super::{RecordKey, RecordKind, Store};
 use crate::restart::CapabilityMiss;
+use crate::test_codec::TEST_PATH_CODEC;
 use proptest::prelude::*;
 use receipt::digest::Digest;
 use receipt::keys::UnitKey;
 use std::path::PathBuf;
 
-fn temp_store(tag: &str) -> (Store, PathBuf) {
+fn temp_store(tag: &str) -> (Store<'static>, PathBuf) {
+    temp_store_with(tag, &TEST_PATH_CODEC)
+}
+
+fn temp_store_with<'a>(
+    tag: &str,
+    codec: &'a dyn crate::restart::PathCodec,
+) -> (Store<'a>, PathBuf) {
     let root =
         std::env::temp_dir().join(format!("crabinary-store-test-{}-{tag}", std::process::id()));
     let _ = std::fs::remove_dir_all(&root);
-    (Store::new(root.clone()), root)
+    (Store::new(root.clone(), codec), root)
 }
 
 fn miss(unit: &UnitKey, capability: &str, source: &str) -> CapabilityMiss {
@@ -18,42 +26,6 @@ fn miss(unit: &UnitKey, capability: &str, source: &str) -> CapabilityMiss {
         capability.parse().expect("capability parses"),
         vec![(PathBuf::from(source), Digest::of(source.as_bytes()))],
     )
-}
-
-#[test]
-fn resolves_store_dir_in_order() {
-    check_resolves_store_dir_in_order();
-}
-
-fn check_resolves_store_dir_in_order() {
-    let s = std::ffi::OsString::from("/s");
-    let x = std::ffi::OsString::from("/x");
-    let h = std::ffi::OsString::from("/h");
-    assert_eq!(
-        resolve_dir_from(
-            Some(s.as_os_str()),
-            Some(x.as_os_str()),
-            Some(h.as_os_str())
-        ),
-        Some(PathBuf::from("/s"))
-    );
-    assert_eq!(
-        resolve_dir_from(None, Some(x.as_os_str()), Some(h.as_os_str())),
-        Some(PathBuf::from("/x/crabinary/store"))
-    );
-    assert_eq!(
-        resolve_dir_from(None, None, Some(h.as_os_str())),
-        Some(PathBuf::from("/h/.cache/crabinary/store"))
-    );
-    assert_eq!(resolve_dir_from(None, None, None), None);
-    assert_eq!(
-        resolve_dir_from(
-            Some(std::ffi::OsString::new().as_os_str()),
-            Some(x.as_os_str()),
-            None
-        ),
-        Some(PathBuf::from("/x/crabinary/store"))
-    );
 }
 
 #[test]
@@ -132,6 +104,32 @@ fn check_concurrent_miss_writers_keep_both_entries() {
     assert_eq!(entries[0].capability().name(), "core");
     assert_eq!(entries[1].capability().name(), "unwind");
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn verified_duplicate_skips_staging_but_a_changed_digest_does_not() {
+    check_duplicate_publication();
+}
+
+fn check_duplicate_publication() {
+    let (store, root) = temp_store("duplicate");
+    let unit = UnitKey::new(Digest::of(b"unit"));
+    let key = RecordKey::new(RecordKind::Restart, unit.digest());
+    let first = miss(&unit, "generate.core", "a.rs");
+    store.record_miss(key, first.clone()).expect("first miss");
+    let other = miss(&unit, "generate.unwind", "b.rs");
+    let expected = store.record_miss(key, other).expect("second miss");
+    let temp = super::temp_path(&root.join("restart"), key);
+    std::fs::create_dir(&temp).expect("block staging");
+    let kept = store.record_miss(key, first.clone()).expect("repeat");
+    assert_eq!(kept, expected);
+    let (_, capability, mut sources) = first.into_parts();
+    sources[0].1 = Digest::of(b"edited");
+    let changed = CapabilityMiss::new(unit, capability, sources);
+    let error = store.record_miss(key, changed).expect_err("needs staging");
+    assert_eq!(error.path(), Some(&temp));
+    assert_eq!(store.read_restart(key).expect("intact"), Some(expected));
+    std::fs::remove_dir_all(root).expect("clean up");
 }
 
 #[test]
@@ -256,4 +254,128 @@ fn check_prop_instance_roundtrip(bytes: &[u8]) {
         ));
     }
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[derive(Debug)]
+struct Utf16LeCodec;
+
+impl crate::restart::PathCodec for Utf16LeCodec {
+    fn encode_path(&self, path: &std::path::Path) -> Vec<u8> {
+        let mut out = Vec::new();
+        for unit in path.to_string_lossy().encode_utf16() {
+            out.extend_from_slice(&unit.to_le_bytes());
+        }
+        out
+    }
+
+    fn decode_path(&self, bytes: &[u8]) -> Option<PathBuf> {
+        if !bytes.len().is_multiple_of(2) {
+            return None;
+        }
+        let units: Vec<u16> = bytes
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|pair| u16::from_le_bytes(*pair))
+            .collect();
+        String::from_utf16(&units).ok().map(PathBuf::from)
+    }
+}
+
+fn utf16le_collision_pair(unit: UnitKey) -> (CapabilityMiss, CapabilityMiss) {
+    let cap: receipt::capability::Capability = "generate.core".parse().expect("capability parses");
+    let d1 = Digest::of(b"d1");
+    let d2 = Digest::from_hex(&"00".repeat(32)).expect("digest parses");
+    let single = format!("a\u{3000}{}0b", "\u{3030}".repeat(31));
+    assert!(!single.contains('\0'));
+    let first = CapabilityMiss::new(
+        unit,
+        cap.clone(),
+        vec![(PathBuf::from("a"), d1), (PathBuf::from("b"), d2)],
+    );
+    let second = CapabilityMiss::new(unit, cap, vec![(PathBuf::from(single), d1)]);
+    (first, second)
+}
+
+#[test]
+fn utf16le_collision_pair_is_canonical_and_deduplicated() {
+    check_utf16le_collision_pair(&Utf16LeCodec, "utf16le");
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_codec_collision_pair_is_canonical_and_deduplicated() {
+    check_utf16le_collision_pair(&TEST_PATH_CODEC, "windows-codec");
+}
+
+fn check_utf16le_collision_pair(codec: &dyn crate::restart::PathCodec, tag: &str) {
+    let unit = UnitKey::new(Digest::of(b"unit"));
+    let key = RecordKey::new(RecordKind::Restart, unit.digest());
+    let (first, second) = utf16le_collision_pair(unit);
+    let (store_a, root_a) = temp_store_with(&format!("{tag}-a"), codec);
+    store_a.record_miss(key, first.clone()).expect("first");
+    store_a.record_miss(key, second.clone()).expect("second");
+    store_a.record_miss(key, first.clone()).expect("dup first");
+    let read_a = store_a
+        .read_restart(key)
+        .expect("read a")
+        .expect("present a");
+    assert_eq!(read_a, vec![first.clone(), second.clone()]);
+
+    let (store_b, root_b) = temp_store_with(&format!("{tag}-b"), codec);
+    store_b.record_miss(key, second.clone()).expect("second");
+    store_b.record_miss(key, first.clone()).expect("first");
+    let path_a = root_a.join("restart").join(key.digest().to_hex());
+    let path_b = root_b.join("restart").join(key.digest().to_hex());
+    assert_eq!(
+        std::fs::read(path_a).expect("bytes a"),
+        std::fs::read(path_b).expect("bytes b")
+    );
+    let non_canonical = crate::restart::encode(&[second, first], codec);
+    assert_eq!(crate::restart::decode(&non_canonical, codec), None);
+    let _ = std::fs::remove_dir_all(root_a);
+    let _ = std::fs::remove_dir_all(root_b);
+}
+
+#[derive(Debug)]
+struct RawCodec;
+
+impl crate::restart::PathCodec for RawCodec {
+    fn encode_path(&self, path: &std::path::Path) -> Vec<u8> {
+        path.as_os_str().as_encoded_bytes().to_vec()
+    }
+
+    fn decode_path(&self, bytes: &[u8]) -> Option<PathBuf> {
+        std::str::from_utf8(bytes).ok().map(PathBuf::from)
+    }
+}
+
+#[test]
+fn nul_byte_paths_keep_total_order_and_dedup() {
+    check_nul_byte_paths_keep_total_order_and_dedup();
+}
+
+fn check_nul_byte_paths_keep_total_order_and_dedup() {
+    let unit = UnitKey::new(Digest::of(b"unit"));
+    let cap: receipt::capability::Capability = "generate.core".parse().expect("capability parses");
+    let d1 = Digest::of(b"d1");
+    let d2 = Digest::from_hex(&"00".repeat(32)).expect("digest parses");
+    let single = format!("a\0{}\0b", "0".repeat(64));
+    let first = CapabilityMiss::new(
+        unit,
+        cap.clone(),
+        vec![(PathBuf::from("a"), d1), (PathBuf::from("b"), d2)],
+    );
+    let second = CapabilityMiss::new(unit, cap, vec![(PathBuf::from(single), d1)]);
+    let mut fwd = vec![first.clone(), second.clone()];
+    let mut rev = vec![second.clone(), first.clone()];
+    crate::restart::sort_entries(&mut fwd, &RawCodec);
+    crate::restart::sort_entries(&mut rev, &RawCodec);
+    assert_eq!(fwd, rev);
+    assert_eq!(fwd, vec![first.clone(), second.clone()]);
+    let mut dup = vec![first.clone(), second.clone(), first.clone()];
+    crate::restart::sort_entries(&mut dup, &RawCodec);
+    assert_eq!(dup, vec![first.clone(), second.clone()]);
+    let non_canonical = crate::restart::encode(&[second, first], &RawCodec);
+    assert_eq!(crate::restart::decode(&non_canonical, &RawCodec), None);
 }

@@ -1,209 +1,23 @@
-#![expect(unsafe_code, reason = "adapter loader uses dlopen and dlsym under D24")]
-//! Loading the embedded compiler adapter into a role process (D24, D51).
+#![expect(
+    unsafe_code,
+    reason = "adapter loader loads the verified native library under D24"
+)]
+//! Loading the embedded compiler adapter into a role process and dispatching FFI callbacks (D24, D51).
 
-use std::ffi::{CString, c_char, c_int, c_void};
-use std::fs::{self, File};
-use std::io::{Read as _, Seek as _};
+use std::ffi::{CString, OsString, c_char, c_int, c_void};
+#[cfg(unix)]
+use std::fs;
+use std::fs::File;
+use std::io::{Read as _, Seek as _, Write as _};
+#[cfg(unix)]
 use std::os::fd::AsRawFd as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-/// One callback of the compiler adapter.
-pub type Callback = extern "C" fn(
-    state: *mut c_void,
-    request: *const u8,
-    request_len: usize,
-    reply: *mut Reply,
-) -> c_int;
+use super::abi::{CallbackOutcome, CallbackTable, Reply, RoleCallbacks};
+pub use super::adapter_io::{AdapterDamageKind, LoadError, write_descriptor};
+use super::adapter_io::{create_private_temp_file, hash_file, verified_adapter};
 
-/// The callback table passed to the adapter entry.
-#[repr(C)]
-pub struct CallbackTable {
-    /// The role state pointer.
-    pub state: *mut c_void,
-    /// Verify an instance body.
-    pub verify: Callback,
-    /// Generate code from a verified body.
-    pub generate: Callback,
-    /// Read an instance record.
-    pub read_instance: Callback,
-    /// Publish an instance record.
-    pub publish_instance: Callback,
-    /// Report a capability miss.
-    pub report_miss: Callback,
-}
-
-/// A reply owned by the role until the next callback call.
-#[repr(C)]
-pub struct Reply {
-    /// The reply bytes.
-    pub ptr: *const u8,
-    /// The reply length.
-    pub len: usize,
-}
-
-/// Returns the borrowed request bytes for a callback, if present.
-pub fn request_bytes<'a>(ptr: *const u8, len: usize) -> Option<&'a [u8]> {
-    if len == 0 {
-        return Some(&[]);
-    }
-    if ptr.is_null() {
-        return None;
-    }
-    // SAFETY: the adapter provides `ptr` as valid for `len` reads for the
-    // duration of the callback that received it, and the non-null pointer
-    // has `u8` alignment, so it can be borrowed as a byte slice.
-    Some(unsafe { std::slice::from_raw_parts(ptr, len) })
-}
-
-/// Writes the borrowed reply bytes into `reply`.
-pub fn set_reply(reply: *mut Reply, bytes: &[u8]) {
-    if reply.is_null() {
-        return;
-    }
-    // SAFETY: the adapter provides `reply` as valid for writes for the
-    // duration of the callback that received it, so assigning its fields
-    // through the non-null pointer is sound while `bytes` remains borrowed.
-    unsafe {
-        (*reply).ptr = bytes.as_ptr();
-        (*reply).len = bytes.len();
-    }
-}
-
-/// Writes all of `bytes` to `fd`, retrying after interruption.
-///
-/// Returns `false` if `fd` is negative or if writing fails.
-pub fn write_descriptor(fd: c_int, bytes: &[u8]) -> bool {
-    if fd < 0 {
-        return false;
-    }
-    let mut remaining = bytes;
-    while !remaining.is_empty() {
-        let ptr = remaining.as_ptr().cast::<c_void>();
-        let len = remaining.len();
-        // SAFETY: ptr is valid for len readable bytes and fd was checked non-negative.
-        let written = unsafe { libc::write(fd, ptr, len) };
-        let interrupted =
-            written < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR);
-        if interrupted {
-            continue;
-        }
-        if written < 0 {
-            return false;
-        }
-        let Ok(written) = usize::try_from(written) else {
-            return false;
-        };
-        if written == 0 || written > remaining.len() {
-            return false;
-        }
-        remaining = &remaining[written..];
-    }
-    true
-}
-
-/// Stderr redirected to a temporary file until captured output is flushed or discarded.
-pub struct CapturedStderr {
-    saved: c_int,
-    file: File,
-    path: PathBuf,
-}
-
-fn create_temp_file(directory: &Path) -> Option<(PathBuf, File)> {
-    static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    let path = directory.join(format!("crabinary-stderr-{}-{id}.tmp", std::process::id()));
-    let file = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .ok()?;
-    Some((path, file))
-}
-
-impl CapturedStderr {
-    /// Redirects stderr to a unique temporary file, if possible.
-    pub fn begin() -> Option<Self> {
-        let (path, file) = create_temp_file(&std::env::temp_dir())?;
-        // SAFETY: STDERR_FILENO is the process stderr descriptor to duplicate.
-        let saved = unsafe { libc::dup(libc::STDERR_FILENO) };
-        if saved < 0 {
-            let _ = fs::remove_file(&path);
-            return None;
-        }
-        let target = file.as_raw_fd();
-        // SAFETY: `saved` and `target` are valid open descriptors for this redirection.
-        let redirected = unsafe { libc::dup2(target, libc::STDERR_FILENO) };
-        if redirected < 0 {
-            // SAFETY: `saved` is a valid owned descriptor to close on this path.
-            unsafe {
-                libc::close(saved);
-            }
-            let _ = fs::remove_file(&path);
-            return None;
-        }
-        Some(Self { saved, file, path })
-    }
-
-    /// Restores stderr, optionally flushing the captured output to it.
-    pub fn finish(mut self, flush: bool) {
-        // SAFETY: `saved` is a valid duplicated stderr descriptor to restore onto STDERR_FILENO.
-        unsafe {
-            libc::dup2(self.saved, libc::STDERR_FILENO);
-        }
-        // SAFETY: `saved` is valid, owned here, and unused after this close.
-        unsafe {
-            libc::close(self.saved);
-        }
-        self.saved = -1;
-        if flush {
-            self.write_captured();
-        }
-        let _ = fs::remove_file(&self.path);
-    }
-
-    /// Returns the captured output, reading the whole file from the start.
-    pub fn captured_bytes(&self) -> Vec<u8> {
-        let mut bytes = Vec::new();
-        if (&self.file).seek(std::io::SeekFrom::Start(0)).is_ok()
-            && (&self.file).read_to_end(&mut bytes).is_ok()
-        {
-            bytes
-        } else {
-            Vec::new()
-        }
-    }
-
-    fn write_captured(&self) {
-        let _ = write_descriptor(libc::STDERR_FILENO, &self.captured_bytes());
-    }
-
-    /// Discards the captured output and restores stderr.
-    pub fn discard(self) {
-        self.finish(false);
-    }
-
-    /// Flushes the captured output to stderr and restores stderr.
-    pub fn flush(self) {
-        self.finish(true);
-    }
-}
-
-impl Drop for CapturedStderr {
-    fn drop(&mut self) {
-        if self.saved >= 0 {
-            // SAFETY: `saved` is a valid duplicated stderr descriptor to restore onto STDERR_FILENO.
-            unsafe {
-                libc::dup2(self.saved, libc::STDERR_FILENO);
-            }
-            // SAFETY: `saved` is valid, owned here, and unused after this close.
-            unsafe {
-                libc::close(self.saved);
-            }
-            let _ = fs::remove_file(&self.path);
-        }
-    }
-}
+const CAPTURE_FAILED: &[u8] = b"crab: EffectFailed: effect failed: check the effect receipt\n";
 
 /// The entry context of the adapter.
 #[repr(C)]
@@ -216,31 +30,6 @@ pub struct EntryContext {
     pub lane: u8,
 }
 
-/// Why the adapter could not be loaded.
-#[derive(Debug)]
-pub enum LoadError {
-    /// The pinned `librustc_driver` library is absent or cannot load.
-    AdapterDamaged,
-    /// A store path could not be written.
-    StoreWriteFailed(PathBuf),
-    /// The store directory could not be resolved.
-    StoreMissing,
-}
-
-impl std::fmt::Display for LoadError {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            LoadError::AdapterDamaged => formatter.write_str("adapter digest or load failure"),
-            LoadError::StoreWriteFailed(path) => {
-                write!(formatter, "store write failed: {}", path.display())
-            }
-            LoadError::StoreMissing => formatter.write_str("store directory is unavailable"),
-        }
-    }
-}
-
-impl std::error::Error for LoadError {}
-
 type Entry = unsafe extern "C" fn(c_int, *const *const c_char, c_int) -> c_int;
 
 /// A loaded adapter entry.
@@ -248,65 +37,52 @@ pub struct Adapter {
     entry: Entry,
 }
 
+#[cfg(unix)]
+fn cstring(path: &Path) -> Result<CString, LoadError> {
+    CString::new(path.as_os_str().as_encoded_bytes())
+        .map_err(|_| LoadError::StoreWriteFailed(path.to_path_buf()))
+}
+
 fn open_driver() -> Result<(), LoadError> {
-    let path = super::install::driver_library().ok_or(LoadError::AdapterDamaged)?;
-    let name = super::install::cstring(&path)?;
+    let path = platform::readiness::pinned_driver(&platform::host::pin_directory())
+        .ok_or(LoadError::AdapterDamaged(AdapterDamageKind::Load))?;
+    load_driver(&path)
+}
+
+#[cfg(unix)]
+fn load_driver(path: &Path) -> Result<(), LoadError> {
+    let name = cstring(path)?;
     // SAFETY: the path is a nul-terminated absolute library path and dlopen has no Rust aliasing requirement.
     let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_GLOBAL) };
     if handle.is_null() {
-        return Err(LoadError::AdapterDamaged);
+        return Err(LoadError::AdapterDamaged(AdapterDamageKind::Load));
     }
     Ok(())
 }
 
-fn open_adapter(path: &Path) -> Result<(File, Vec<u8>), LoadError> {
-    match super::install::read_file(path) {
-        Ok(result) => Ok(result),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            super::install::write_replacement(path, crate::ADAPTER_BYTES)?;
-            super::install::read_file(path).map_err(|_| LoadError::StoreWriteFailed(path.into()))
-        }
-        Err(_) => Err(LoadError::StoreWriteFailed(path.into())),
-    }
-}
-
-fn verify_and_load(path: &Path) -> Result<Entry, LoadError> {
-    let (file, bytes) = open_adapter(path)?;
-    if super::install::digest_of(&bytes) != crate::ADAPTER_DIGEST {
-        drop(file);
-        super::install::write_replacement(path, crate::ADAPTER_BYTES)?;
-        let (file, bytes) = super::install::read_file(path)
-            .map_err(|_| LoadError::StoreWriteFailed(path.into()))?;
-        if super::install::digest_of(&bytes) != crate::ADAPTER_DIGEST {
-            drop(file);
-            return Err(LoadError::AdapterDamaged);
-        }
-        return load_from_file(&file);
-    }
-    load_from_file(&file)
-}
-
+#[cfg(unix)]
 fn load_from_file(file: &File) -> Result<Entry, LoadError> {
-    let fd = file.as_raw_fd();
-    let path = format!("/proc/self/fd/{fd}");
-    let name = CString::new(path).map_err(|_| LoadError::AdapterDamaged)?;
-    // SAFETY: the path is a valid nul-terminated procfs descriptor path and keeps the verified descriptor open.
+    let path = platform::process::descriptor_path(file)
+        .map_err(|_| LoadError::AdapterDamaged(AdapterDamageKind::Load))?;
+    let name = cstring(&path)?;
+    // SAFETY: the path is a valid nul-terminated descriptor path and keeps the verified descriptor open.
     let handle = unsafe { libc::dlopen(name.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
     if handle.is_null() {
-        return Err(LoadError::AdapterDamaged);
+        return Err(LoadError::AdapterDamaged(AdapterDamageKind::Load));
     }
-    let symbol = CString::new("crabinary_adapter_v1").map_err(|_| LoadError::AdapterDamaged)?;
+    let symbol = CString::new("crabinary_adapter_v1")
+        .map_err(|_| LoadError::AdapterDamaged(AdapterDamageKind::Load))?;
     // SAFETY: the handle came from dlopen and the symbol name is a valid nul-terminated string.
     let pointer = unsafe { libc::dlsym(handle, symbol.as_ptr()) };
     if pointer.is_null() {
-        return Err(LoadError::AdapterDamaged);
+        return Err(LoadError::AdapterDamaged(AdapterDamageKind::Load));
     }
     // SAFETY: dlsym returned a pointer to the adapter entry with the documented C signature.
     Ok(unsafe { std::mem::transmute::<*mut c_void, Entry>(pointer) })
 }
 
 impl Adapter {
-    /// Loads the adapter from `<store>/adapter/<digest>.so` or repairs it once.
+    /// Loads the adapter from `<store>/adapter/<digest>.<host extension>` or repairs it once.
     ///
     /// # Errors
     ///
@@ -314,17 +90,39 @@ impl Adapter {
     pub fn load(store_root: Option<&Path>) -> Result<Adapter, LoadError> {
         open_driver()?;
         let root = store_root.ok_or(LoadError::StoreMissing)?;
-        let path = root
-            .join("adapter")
-            .join(format!("{}.so", crate::ADAPTER_DIGEST));
-        let entry = verify_and_load(&path)?;
+        let path = root.join("adapter").join(format!(
+            "{}{}",
+            crate::ADAPTER_DIGEST,
+            platform::artifact::DYNAMIC_LIBRARY_EXTENSION
+        ));
+        let file = verified_adapter(&path)?;
+        let entry = load_from_file(&file)?;
+        Ok(Adapter { entry })
+    }
+
+    /// Loads a coordinator-extracted adapter copy read-only without touching the store (D51).
+    ///
+    /// # Errors
+    ///
+    /// The pinned driver is missing, the copy cannot be read or its digest differs.
+    pub fn load_copy(path: &Path) -> Result<Adapter, LoadError> {
+        open_driver()?;
+        if path.as_os_str().is_empty() {
+            return Err(LoadError::AdapterDamaged(AdapterDamageKind::Load));
+        }
+        let (file, digest) =
+            hash_file(path).map_err(|_| LoadError::AdapterDamaged(AdapterDamageKind::Load))?;
+        if digest.to_hex() != crate::ADAPTER_DIGEST {
+            return Err(LoadError::AdapterDamaged(AdapterDamageKind::Digest));
+        }
+        let entry = load_from_file(&file)?;
         Ok(Adapter { entry })
     }
 
     /// Calls the entry with the leading context argument directly after `argv[0]`.
     pub fn invoke(
         &self,
-        args: &[std::ffi::OsString],
+        args: &[OsString],
         lane: u8,
         callbacks: &CallbackTable,
         report_fd: c_int,
@@ -353,4 +151,239 @@ impl Adapter {
         // SAFETY: pointers reference nul-terminated strings held in `values` and the context lives through the call.
         unsafe { (self.entry)(argument_count, pointers.as_ptr(), report_fd) }
     }
+}
+
+#[cfg(unix)]
+pub(super) fn write_chunk(fd: c_int, rest: &[u8]) -> std::io::Result<usize> {
+    // SAFETY: `rest` points to `rest.len()` initialized bytes for the duration of the syscall.
+    let rc = unsafe { libc::write(fd, rest.as_ptr().cast(), rest.len()) };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Interrupted {
+            return Ok(0);
+        }
+        return Err(err);
+    }
+    let step = usize::try_from(rc).unwrap_or(0);
+    if step == 0 {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::WriteZero,
+            "descriptor write returned zero",
+        ));
+    }
+    Ok(step)
+}
+
+pub(super) fn invoke_capturing_stderr(
+    adapter: &Adapter,
+    args: &[OsString],
+    lane: u8,
+    table: &CallbackTable,
+    report_fd: c_int,
+) -> (c_int, Vec<u8>) {
+    let Some((mut capture_file, saved_fd)) = redirect_stderr() else {
+        return (101, CAPTURE_FAILED.to_vec());
+    };
+    let code = adapter.invoke(args, lane, table, report_fd);
+    let _ = std::io::stderr().flush();
+    restore_stderr(saved_fd);
+    let mut captured = Vec::new();
+    match capture_file
+        .rewind()
+        .and_then(|()| capture_file.read_to_end(&mut captured))
+    {
+        Ok(_) => (code, captured),
+        Err(_) => (101, CAPTURE_FAILED.to_vec()),
+    }
+}
+
+#[cfg(unix)]
+pub(super) fn try_open_private_temp(path: &Path) -> Option<File> {
+    let file = File::options()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .ok()?;
+    // SAFETY: `file` is an open owned file descriptor; tightening its mode to 0600 has no aliasing risk.
+    unsafe {
+        libc::fchmod(file.as_raw_fd(), 0o600);
+    }
+    let _ = fs::remove_file(path);
+    Some(file)
+}
+
+#[cfg(unix)]
+fn redirect_stderr() -> Option<(File, c_int)> {
+    let root = platform::fs::temporary_root().ok()?;
+    let file = create_private_temp_file(&root)?;
+    // SAFETY: duplicating STDERR_FILENO returns a new descriptor or -1 on error.
+    let saved = unsafe { libc::dup(libc::STDERR_FILENO) };
+    if saved < 0 {
+        return None;
+    }
+    // SAFETY: `file` is open and `STDERR_FILENO` is redirected to `file.as_raw_fd()`.
+    let rc = unsafe { libc::dup2(file.as_raw_fd(), libc::STDERR_FILENO) };
+    if rc < 0 {
+        // SAFETY: `saved` is a valid duplicated descriptor that must be closed on failure.
+        unsafe {
+            libc::close(saved);
+        }
+        return None;
+    }
+    Some((file, saved))
+}
+
+#[cfg(unix)]
+fn restore_stderr(saved_fd: c_int) {
+    // SAFETY: `saved_fd` came from `libc::dup(STDERR_FILENO)` and is restored and closed once.
+    unsafe {
+        libc::dup2(saved_fd, libc::STDERR_FILENO);
+        libc::close(saved_fd);
+    }
+}
+
+pub(super) fn dispatch<S: RoleCallbacks>(
+    state: *mut c_void,
+    request: *const u8,
+    request_len: usize,
+    reply: *mut Reply,
+    is_generate: bool,
+    handler: fn(&mut S, &[u8]) -> CallbackOutcome,
+) -> c_int {
+    if state.is_null() || reply.is_null() || (request_len > 0 && request.is_null()) {
+        return 2;
+    }
+    // SAFETY: `state` was constructed from `&mut S` in `invoke_role` and callbacks are synchronous.
+    let role = unsafe { &mut *(state.cast::<S>()) };
+    let payload = if request_len == 0 {
+        &[][..]
+    } else {
+        // SAFETY: `request` is non-null and valid for `request_len` bytes during the callback call.
+        unsafe { std::slice::from_raw_parts(request, request_len) }
+    };
+    let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| handler(role, payload)));
+    match caught {
+        Ok(outcome) => write_outcome(role, reply, outcome),
+        Err(_) => handle_callback_panic(role, reply, is_generate),
+    }
+}
+
+fn handle_callback_panic<S: RoleCallbacks>(
+    role: &mut S,
+    reply: *mut Reply,
+    is_generate: bool,
+) -> c_int {
+    if is_generate {
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            role.on_generate_panic();
+        }));
+    }
+    // SAFETY: `reply` was checked non-null and points to caller stack memory.
+    unsafe {
+        *reply = Reply {
+            ptr: std::ptr::null(),
+            len: 0,
+        };
+    }
+    2
+}
+
+fn write_outcome<S: RoleCallbacks>(
+    role: &mut S,
+    reply: *mut Reply,
+    outcome: CallbackOutcome,
+) -> c_int {
+    let (status, bytes) = match outcome {
+        CallbackOutcome::Ok(bytes) => (0, bytes),
+        CallbackOutcome::Refuse(bytes) => (1, bytes),
+        CallbackOutcome::Error => (2, Vec::new()),
+    };
+    let (ptr, len) = role.set_reply(bytes);
+    // SAFETY: `reply` was checked non-null and points to caller stack memory.
+    unsafe {
+        *reply = Reply { ptr, len };
+    }
+    status
+}
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetStdHandle(kind: u32) -> *mut c_void;
+    fn SetStdHandle(kind: u32, handle: *mut c_void) -> i32;
+    fn LoadLibraryExW(name: *const u16, file: *mut c_void, flags: u32) -> *mut c_void;
+    fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
+    fn GetFinalPathNameByHandleW(file: *mut c_void, path: *mut u16, size: u32, flags: u32) -> u32;
+}
+
+#[cfg(windows)]
+fn load_driver(path: &Path) -> Result<(), LoadError> {
+    const LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR: u32 = 0x100;
+    let file = File::open(path).map_err(|_| LoadError::AdapterDamaged(AdapterDamageKind::Load))?;
+    load_library(&file, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR).map(|_| ())
+}
+
+#[cfg(windows)]
+fn load_library(file: &File, extra_flags: u32) -> Result<*mut c_void, LoadError> {
+    use std::os::windows::io::AsRawHandle as _;
+
+    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x800;
+    const CAPACITY: u32 = 32768;
+    let mut path = vec![0_u16; CAPACITY as usize];
+    let handle = file.as_raw_handle();
+    // SAFETY: the handle stays open and the buffer holds CAPACITY wide units.
+    let len = unsafe { GetFinalPathNameByHandleW(handle, path.as_mut_ptr(), CAPACITY, 0) };
+    if len == 0 || len >= CAPACITY {
+        return Err(LoadError::AdapterDamaged(AdapterDamageKind::Load));
+    }
+    let flags = LOAD_LIBRARY_SEARCH_SYSTEM32 | extra_flags;
+    // SAFETY: the resolved path is NUL-terminated. The driver comes from the pin and the
+    // verified adapter handle denies writes and deletion until the image is mapped.
+    let module = unsafe { LoadLibraryExW(path.as_ptr(), std::ptr::null_mut(), flags) };
+    if module.is_null() {
+        return Err(LoadError::AdapterDamaged(AdapterDamageKind::Load));
+    }
+    Ok(module)
+}
+
+#[cfg(windows)]
+fn load_from_file(file: &File) -> Result<Entry, LoadError> {
+    let module = load_library(file, 0)?;
+    // SAFETY: the module remains loaded for the role lifetime and the export name is terminated.
+    let pointer = unsafe { GetProcAddress(module, c"crabinary_adapter_v1".as_ptr()) };
+    if pointer.is_null() {
+        return Err(LoadError::AdapterDamaged(AdapterDamageKind::Load));
+    }
+    // SAFETY: the digest-verified adapter exports this symbol with the D24 C entry signature.
+    Ok(unsafe { std::mem::transmute::<*mut c_void, Entry>(pointer) })
+}
+
+#[cfg(windows)]
+const STD_ERROR_HANDLE: u32 = (-12_i32).cast_unsigned();
+
+#[cfg(windows)]
+pub(super) fn try_open_private_temp(path: &Path) -> Option<File> {
+    platform::fs::temporary_capture(path).ok()
+}
+
+#[cfg(windows)]
+fn redirect_stderr() -> Option<(File, *mut c_void)> {
+    use std::os::windows::io::AsRawHandle as _;
+
+    let file = create_private_temp_file(&platform::fs::temporary_root().ok()?)?;
+    // SAFETY: the compiler role owns process stderr until the adapter returns.
+    let saved = unsafe { GetStdHandle(STD_ERROR_HANDLE) };
+    if saved.is_null() || saved.addr() == usize::MAX {
+        return None;
+    }
+    // SAFETY: the capture file stays alive until the saved handle is restored.
+    let ok = unsafe { SetStdHandle(STD_ERROR_HANDLE, file.as_raw_handle()) };
+    (ok != 0).then_some((file, saved))
+}
+
+#[cfg(windows)]
+fn restore_stderr(saved: *mut c_void) {
+    // SAFETY: redirect_stderr retained the original process handle without closing it.
+    unsafe { SetStdHandle(STD_ERROR_HANDLE, saved) };
 }

@@ -1,54 +1,37 @@
 //! The S0 command grammar through the built `crab` executable.
 
-mod scratch;
-
 use std::fs;
-use std::io::{self, Write as _};
+use std::io;
 use std::ops::Deref;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Command, Output};
 
 use receipt::canonical;
 use receipt::digest::Digest;
 use receipt::receipt::{Receipt, ReceiptId};
 use receipt::snapshot::Saved;
 
+mod scratch;
+mod support;
+#[path = "grammar/targets.rs"]
+mod targets;
+use support::{canonical_by_jq, empty_directory};
+
 fn crab(args: &[&str], cwd: &Path) -> io::Result<Output> {
     Command::new(env!("CARGO_BIN_EXE_crab"))
         .args(args)
         .current_dir(cwd)
         .env_remove("CRABINARY_ROLE")
+        .env_remove("CARGO")
+        .env_remove("CARGO_BUILD_TARGET")
+        .env("CARGO_BUILD_BUILD_DIR", cwd.join("build"))
+        .env("CRABINARY_STORE", cwd.join("store"))
+        .env("XDG_STATE_HOME", cwd.join("state"))
         .output()
 }
 
-fn pinned_rustc() -> io::Result<PathBuf> {
-    let rustup = match std::env::var_os("RUSTUP_HOME") {
-        Some(rustup_home) => PathBuf::from(rustup_home),
-        None => PathBuf::from(
-            std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is unset"))?,
-        )
-        .join(".rustup"),
-    };
-    let rustc = rustup.join("toolchains/1.100.1-x86_64-unknown-linux-gnu/bin/rustc");
-    Ok(rustc)
-}
-
-fn canonical_by_jq(json: &str, cwd: &Path) -> io::Result<String> {
-    let mut jq = Command::new("jq")
-        .args(["-jcS", "."])
-        .current_dir(cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()?;
-    if let Some(mut stdin) = jq.stdin.take() {
-        stdin.write_all(json.as_bytes())?;
-    }
-    String::from_utf8(jq.wait_with_output()?.stdout).map_err(io::Error::other)
-}
-
 fn check_help_exits_zero_without_a_receipt() -> io::Result<()> {
-    let cwd = scratch::directory("help")?;
-    let output = crab(&["--help"], cwd.as_path())?;
+    let output = crab(&["--help"], &empty_directory("help")?)?;
     assert_eq!(output.status.code(), Some(0));
     assert!(output.stdout.starts_with(b"Usage: crab <command>\n"));
     assert_eq!(output.stderr, b"");
@@ -60,22 +43,20 @@ fn help_exits_zero_without_a_receipt() -> io::Result<()> {
     check_help_exits_zero_without_a_receipt()
 }
 
+fn pinned_rustc(cwd: &Path, query: &str) -> io::Result<Output> {
+    let pin = platform::host::pin_directory();
+    let exe = platform::artifact::toolchain_executable(&pin, "rustc");
+    Command::new(exe).arg(query).current_dir(cwd).output()
+}
+
 fn check_every_version_query_is_answered_by_the_pinned_compiler() -> io::Result<()> {
     let cwd = scratch::directory("version")?;
-    let rustc = pinned_rustc()?;
     for query in ["-vV", "-Vv", "--version", "-V"] {
-        let pinned = Command::new(&rustc)
-            .arg(query)
-            .current_dir(cwd.as_path())
-            .output()?;
+        let pinned = pinned_rustc(cwd.as_path(), query)?;
         let output = crab(&[query], cwd.as_path())?;
         let stderr = String::from_utf8_lossy(&output.stderr);
         assert_eq!(output.status.code(), Some(0), "{query}: {stderr}");
-        assert_eq!(
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&pinned.stdout),
-            "{query}"
-        );
+        assert_eq!(output.stdout, pinned.stdout, "{query}");
         assert_eq!(stderr, "", "{query}");
     }
     Ok(())
@@ -127,11 +108,7 @@ fn check_every_refusal_prints_its_diagnostic_and_one_receipt_and_writes_no_file(
             .and_then(|rest| rest.strip_suffix('\n'))
             .ok_or_else(|| io::Error::other(format!("{args:?}: {stderr}")))?;
         assert!(!receipt.contains('\n'), "{args:?}: {stderr}");
-        assert_eq!(
-            canonical_by_jq(receipt, cwd.as_path())?,
-            receipt,
-            "{args:?}"
-        );
+        assert_eq!(canonical_by_jq(receipt)?, receipt, "{args:?}");
     }
     assert_eq!(fs::read_dir(cwd.as_path())?.count(), 0);
     Ok(())
@@ -144,12 +121,7 @@ fn every_refusal_prints_its_diagnostic_and_one_receipt_and_writes_no_file() -> i
 
 fn check_the_receipt_pin_is_the_digest_of_the_pinned_rustc_version() -> io::Result<()> {
     let cwd = scratch::directory("pin")?;
-    let rustc = pinned_rustc()?;
-    let version = Command::new(rustc)
-        .arg("-vV")
-        .current_dir(cwd.as_path())
-        .output()?
-        .stdout;
+    let version = pinned_rustc(cwd.as_path(), "-vV")?.stdout;
 
     let output = crab(&["repl"], cwd.as_path())?;
 
@@ -182,7 +154,7 @@ fn blocked_destination(path: &Path) -> io::Result<PathBuf> {
     Ok(sentinel)
 }
 
-fn failure_receipt(output: Output, destination: &Path, cwd: &Path) -> io::Result<ReceiptId> {
+fn failure_receipt(output: Output, destination: &Path) -> io::Result<ReceiptId> {
     assert_eq!(output.status.code(), Some(101));
     assert_eq!(output.stdout, b"");
     let stderr = String::from_utf8(output.stderr).map_err(io::Error::other)?;
@@ -200,7 +172,7 @@ fn failure_receipt(output: Output, destination: &Path, cwd: &Path) -> io::Result
         !lines.any(|line| line.starts_with('{') || line.starts_with("crab:")),
         "{stderr}"
     );
-    assert_eq!(canonical_by_jq(receipt, cwd)?, receipt, "{stderr}");
+    assert_eq!(canonical_by_jq(receipt)?, receipt, "{stderr}");
     let parsed: Receipt<Saved> =
         canonical::from_slice(receipt.as_bytes()).map_err(io::Error::other)?;
     assert!(matches!(parsed.id(), ReceiptId::Command { .. }));
@@ -211,15 +183,13 @@ fn failure_receipt(output: Output, destination: &Path, cwd: &Path) -> io::Result
 fn check_unwritable_policy_destination_names_the_policy_in_the_receipt() -> io::Result<()> {
     let project = offline_project("policy_destination_project")?;
     let target = project.join("target");
-    let policy = target.join("crabinary/policy");
+    let policy = target.join("crabinary").join("policy");
     let sentinel = blocked_destination(&policy)?;
     fs::create_dir_all(target.join("crabinary/receipts"))?;
-    let output = crab(
-        &["build", "--offline", "--target-dir", "target"],
-        project.as_path(),
-    )?;
+    let args = ["build", "--offline", "--target-dir", "target"];
+    let output = crab(&args, project.as_path())?;
     assert!(output.stderr.starts_with(b"crab: StoreWriteFailed:"));
-    failure_receipt(output, &policy, project.as_path())?;
+    failure_receipt(output, &policy)?;
     assert_eq!(fs::read(&sentinel)?, b"sentinel\n");
     assert!(!target.join("debug/app").exists());
     Ok(())
@@ -265,7 +235,7 @@ fn check_receipt_rename_preserves_the_destination() -> io::Result<()> {
     assert!(!String::from_utf8_lossy(&first.stderr).contains("StoreWriteFailed"));
     let (path, id) = block_command_receipt(&receipts)?;
     let output = crab(&args, project.as_path())?;
-    assert_eq!(failure_receipt(output, &path, project.as_path())?, id);
+    assert_eq!(failure_receipt(output, &path)?, id);
     assert_eq!(fs::read(path.join("sentinel"))?, b"sentinel\n");
     assert!(project.join("target/crabinary/policy").is_file());
     assert_eq!(fs::read_dir(receipts)?.count(), 1);

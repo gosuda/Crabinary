@@ -6,23 +6,16 @@ use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
-use receipt::canonical;
 use receipt::capability::{Capability, capability_for_generate_construct};
-use serde::{Deserialize, Serialize};
+use serde::Deserialize;
 
 use super::replay::{Forced, detect_units, recorded};
 use crate::failure::Failure;
 use crate::manifest::{Case, Document, Kind};
 use crate::pin;
 
-/// The candidate record of one detection replay (D51).
-#[derive(Serialize)]
-struct CandidateLine<'a> {
-    capabilities: &'a BTreeSet<Capability>,
-    capability: &'a Capability,
-    front: &'static str,
-    lane: &'static str,
-}
+use crate::generate::execution::{Candidate, role};
+use crate::run::Lane;
 
 #[derive(Deserialize)]
 struct Miss {
@@ -88,17 +81,6 @@ fn redetected(manifest: &Path) -> Result<(PathBuf, Document, Vec<String>), Failu
     Ok((manifest, document, changes))
 }
 
-/// The compiler role executable beside `gate`.
-fn role() -> Result<PathBuf, Failure> {
-    let role = std::env::current_exe()
-        .map_err(|error| Failure::tool(format!("own executable: {error}")))?
-        .with_file_name("crab");
-    if !role.is_file() {
-        return Err(Failure::at(&role, "the compiler role executable is absent"));
-    }
-    Ok(role)
-}
-
 /// The set under which every recorded invocation of `case` ends with success.
 /// It starts empty, and each replay adds the capability that it misses.
 fn needed(
@@ -113,36 +95,28 @@ fn needed(
     let unpacked =
         recorded(forced, &directory.join(&case.path), &directory.join(lock)).map_err(named)?;
     let unknown = capability_for_generate_construct("unknown");
-    let mut permitted = BTreeSet::new();
+    let mut permitted = Vec::new();
     loop {
-        let line = candidate_line(&unknown, &permitted)?;
+        let line = Candidate {
+            tested: &unknown,
+            permitted: &permitted,
+            corpus: directory,
+        }
+        .line_for(Lane::ReferenceCode)?;
         let root = unpacked.replay_root(&format!("detect-{}", permitted.len()));
         let miss = detect_units(forced, unpacked.invocations(), &root, &line).map_err(named)?;
         let Some(capability) = miss else {
-            return Ok(permitted);
+            return Ok(permitted.into_iter().collect());
         };
         if capability == unknown {
             let name = String::from(capability);
             return Err(Failure::finding(format!("case {}: {name}", case.id)));
         }
-        if !permitted.insert(capability) {
+        let Err(at) = permitted.binary_search(&capability) else {
             return Err(named(Failure::tool("a permitted capability is missed")));
-        }
+        };
+        permitted.insert(at, capability);
     }
-}
-
-/// The canonical line of the candidate descriptor that withholds `tested`.
-fn candidate_line(
-    tested: &Capability,
-    permitted: &BTreeSet<Capability>,
-) -> Result<Vec<u8>, Failure> {
-    canonical::to_line(&CandidateLine {
-        capabilities: permitted,
-        capability: tested,
-        front: "ReferenceFront",
-        lane: "ReferenceCode",
-    })
-    .map_err(|error| Failure::tool(error.to_string()))
 }
 
 /// One line for each capability that only one of `case` and `found` holds.
@@ -165,7 +139,10 @@ fn differences(case: &Case, found: &BTreeSet<Capability>) -> Vec<String> {
 
 /// Replaces `manifest` by the canonical bytes of `document` through a rename.
 fn replace(manifest: &Path, document: &Document) -> Result<(), Failure> {
-    let staged = manifest.with_extension(format!("json.tmp-{}", std::process::id()));
+    let staged = manifest.with_extension(format!(
+        "json.tmp-{}",
+        platform::process::current_process_id()
+    ));
     super::save(&staged, document)?;
     std::fs::rename(&staged, manifest).map_err(|error| Failure::at(manifest, error))
 }

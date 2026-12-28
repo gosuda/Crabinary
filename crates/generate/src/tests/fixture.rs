@@ -7,7 +7,7 @@ use instance::body::{
     Body, BodyKind, Code, Linkage, Symbol, SymbolKind, TargetDescriptor, Visibility,
 };
 use instance::constant::{Allocation, Constant};
-use instance::key::{OptLevel, Options};
+use instance::key::Options;
 use instance::layout::{
     Field, Fields, Layout, LayoutId, LayoutTable, Repr, Scalar, Tail, Variants,
 };
@@ -21,20 +21,20 @@ use receipt::keys::Pin;
 
 use crate::generate;
 
-pub(super) const UNIT: LayoutId = LayoutId(0);
-pub(super) const U64: LayoutId = LayoutId(1);
-pub(super) const BOOL: LayoutId = LayoutId(2);
-pub(super) const U128: LayoutId = LayoutId(3);
-pub(super) const F64: LayoutId = LayoutId(4);
-pub(super) const CHECKED: LayoutId = LayoutId(5);
-pub(super) const ARRAY: LayoutId = LayoutId(6);
-pub(super) const POINTER: LayoutId = LayoutId(7);
-pub(super) const U32: LayoutId = LayoutId(8);
-pub(super) const TRIPLE: LayoutId = LayoutId(9);
-pub(super) const PAIR: LayoutId = LayoutId(10);
-pub(super) const F32: LayoutId = LayoutId(11);
+pub(crate) const UNIT: LayoutId = LayoutId(0);
+pub(crate) const U64: LayoutId = LayoutId(1);
+pub(crate) const BOOL: LayoutId = LayoutId(2);
+pub(crate) const U128: LayoutId = LayoutId(3);
+pub(crate) const F64: LayoutId = LayoutId(4);
+pub(crate) const CHECKED: LayoutId = LayoutId(5);
+pub(crate) const ARRAY: LayoutId = LayoutId(6);
+pub(crate) const POINTER: LayoutId = LayoutId(7);
+pub(crate) const U32: LayoutId = LayoutId(8);
+pub(crate) const TRIPLE: LayoutId = LayoutId(9);
+pub(crate) const PAIR: LayoutId = LayoutId(10);
+pub(crate) const F32: LayoutId = LayoutId(11);
 
-pub(super) const LOC: SourceLoc = SourceLoc {
+pub(crate) const LOC: SourceLoc = SourceLoc {
     file: 0,
     line: 7,
     column: 3,
@@ -84,7 +84,7 @@ fn tuple(size: u64, repr: Repr, fields: &[(u64, LayoutId)]) -> Layout {
     layout
 }
 
-pub(super) fn layouts() -> LayoutTable {
+pub(crate) fn layouts() -> LayoutTable {
     let word = Scalar::Int {
         bits: 64,
         signed: false,
@@ -117,7 +117,7 @@ pub(super) fn layouts() -> LayoutTable {
     ])
 }
 
-pub(super) fn arg(layout: LayoutId) -> ArgAbi {
+pub(crate) fn arg(layout: LayoutId) -> ArgAbi {
     let mode = match layout {
         UNIT => PassMode::Ignore,
         CHECKED | PAIR => PassMode::Pair(Extension::None, Extension::None),
@@ -131,7 +131,7 @@ pub(super) fn arg(layout: LayoutId) -> ArgAbi {
     ArgAbi { layout, mode }
 }
 
-pub(super) fn abi(args: &[LayoutId], ret: LayoutId, can_unwind: bool) -> AbiRecord {
+pub(crate) fn abi(args: &[LayoutId], ret: LayoutId, can_unwind: bool) -> AbiRecord {
     AbiRecord {
         convention: Convention::Rust,
         args: args.iter().copied().map(arg).collect(),
@@ -143,18 +143,18 @@ pub(super) fn abi(args: &[LayoutId], ret: LayoutId, can_unwind: bool) -> AbiReco
     }
 }
 
-pub(super) fn place(local: u32) -> Place {
+pub(crate) fn place(local: u32) -> Place {
     Place {
         local: LocalId(local),
         projection: Vec::new(),
     }
 }
 
-pub(super) fn copy(local: u32) -> Operand {
+pub(crate) fn copy(local: u32) -> Operand {
     Operand::Copy(place(local))
 }
 
-pub(super) fn assign(local: u32, value: Rvalue) -> Statement {
+pub(crate) fn assign(local: u32, value: Rvalue) -> Statement {
     Statement {
         loc: LOC,
         kind: StatementKind::Assign {
@@ -164,7 +164,7 @@ pub(super) fn assign(local: u32, value: Rvalue) -> Statement {
     }
 }
 
-pub(super) fn block(statements: Vec<Statement>, kind: TerminatorKind) -> Block {
+pub(crate) fn block(statements: Vec<Statement>, kind: TerminatorKind) -> Block {
     Block {
         statements,
         terminator: Terminator { loc: LOC, kind },
@@ -172,24 +172,24 @@ pub(super) fn block(statements: Vec<Statement>, kind: TerminatorKind) -> Block {
     }
 }
 
-pub(super) fn goto(target: u32) -> TerminatorKind {
+pub(crate) fn goto(target: u32) -> TerminatorKind {
     TerminatorKind::Goto(BlockId(target))
 }
 
 /// One function fixture; the first ABI record is its own signature.
-pub(super) struct Fixture {
-    pub(super) symbol: &'static str,
-    pub(super) abis: Vec<AbiRecord>,
-    pub(super) locals: Vec<LayoutId>,
-    pub(super) blocks: Vec<Block>,
-    pub(super) constants: Vec<Constant>,
-    pub(super) allocations: Vec<Allocation>,
-    pub(super) symbols: Vec<&'static str>,
+pub(crate) struct Fixture {
+    pub(crate) symbol: &'static str,
+    pub(crate) abis: Vec<AbiRecord>,
+    pub(crate) locals: Vec<LayoutId>,
+    pub(crate) blocks: Vec<Block>,
+    pub(crate) constants: Vec<Constant>,
+    pub(crate) allocations: Vec<Allocation>,
+    pub(crate) symbols: Vec<&'static str>,
 }
 
 impl Fixture {
-    pub(super) fn raw(self) -> (RawInstance, Pin) {
-        let pin = Pin::new(Digest::of(b"rustc 1.100.1"));
+    pub(crate) fn raw(self) -> (RawInstance, Pin) {
+        let pin = Pin::new(Digest::of(b"crab generate execution test"));
         let arg_count = self.abis.first().map_or(0, |record| record.args.len());
         let code = Code {
             abi: AbiId(0),
@@ -216,10 +216,11 @@ impl Fixture {
             constants: self.constants,
             allocations: self.allocations,
             symbols,
+            comp_dir: ".".to_owned(),
             files: vec!["src/main.rs".to_owned()],
             target: TargetDescriptor {
-                triple: "x86_64-unknown-linux-gnu".to_owned(),
-                cpu: "x86-64".to_owned(),
+                triple: super::X86_64_LINUX.to_owned(),
+                cpu: super::cpu_for_triple(super::X86_64_LINUX).to_owned(),
                 features: Vec::new(),
                 pic: true,
             },
@@ -233,20 +234,18 @@ impl Fixture {
     }
 
     /// Verifies, generates and emits the relocatable object.
-    pub(super) fn object(self) -> io::Result<Vec<u8>> {
+    pub(crate) fn object(self) -> io::Result<Vec<u8>> {
         let symbol = self.symbol;
         let (raw, pin) = self.raw();
         let (verified, abis) = instance::verify::verify(raw, &pin)
             .map_err(|error| io::Error::other(format!("verify {symbol}: {error:?}")))?;
         let options = Options {
             debug_lines: true,
-            enable_verifier: true,
-            opt_level: OptLevel::Speed,
-            regalloc_checker: true,
+            ..super::checked_options()
         };
         generate(verified, abis, options)
             .map_err(|capability| io::Error::other(format!("generate {symbol}: {capability:?}")))?
             .emit()
-            .map_err(|error| io::Error::other(error.to_string()))
+            .map_err(io::Error::other)
     }
 }

@@ -2,8 +2,8 @@
 //! `ProductCode` object names no `rustc version`, a `ReferenceCode` object
 //! names one (S1 task 17).
 
+use platform::object::{ElfComments, elf_comments};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 use serde::{Deserialize, Serialize};
 
@@ -21,49 +21,16 @@ pub(crate) enum Comment {
     Reference,
 }
 
-fn dump(object: &Path) -> Result<String, Failure> {
-    let output = Command::new("readelf")
-        .env("LC_ALL", "C")
-        .args(["-p", ".comment"])
-        .arg(object)
-        .output()
-        .map_err(|error| Failure::at(object, error))?;
-    if !output.status.success() {
-        return Err(Failure::at(object, output.status));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
 fn is_object(path: &str) -> bool {
     Path::new(path)
         .extension()
         .is_some_and(|extension| extension == "o")
 }
 
-fn marked(line: &str) -> bool {
-    line.split_once(']')
-        .is_some_and(|(_, text)| text.trim().starts_with(PREFIX))
-}
-
-fn member(header: &str, archive: &Path) -> Result<Option<Comment>, Failure> {
-    let path = archive.to_string_lossy();
-    let name = header
-        .strip_prefix(path.as_ref())
-        .and_then(|rest| rest.strip_prefix('('))
-        .and_then(|rest| rest.strip_suffix(')'))
-        .ok_or_else(|| Failure::at(archive, "malformed archive member header"))?;
-    Ok(is_object(name).then_some(Comment::Product))
-}
-
-fn fold(
-    lane: Option<Comment>,
-    seen: Option<Comment>,
-    path: &Path,
-) -> Result<Option<Comment>, Failure> {
-    match (lane, seen) {
-        (_, None) => Ok(lane),
-        (None, Some(seen)) => Ok(Some(seen)),
-        (Some(lane), Some(seen)) if lane == seen => Ok(Some(lane)),
+fn fold(lane: Option<Comment>, seen: Comment, path: &Path) -> Result<Option<Comment>, Failure> {
+    match lane {
+        None => Ok(Some(seen)),
+        Some(previous) if previous == seen => Ok(lane),
         _ => Err(Failure::finding(format!(
             "{}: mixed .comment evidence",
             path.display()
@@ -71,42 +38,30 @@ fn fold(
     }
 }
 
-fn archive_lane(path: &Path) -> Result<Comment, Failure> {
-    let dumped = dump(path)?;
-    let mut lane = None;
-    let mut current = None;
-    for line in dumped.lines() {
-        if let Some(header) = line.strip_prefix("File: ") {
-            lane = fold(lane, current.take(), path)?;
-            current = member(header, path)?;
-        } else if current == Some(Comment::Product) && marked(line) {
-            current = Some(Comment::Reference);
-        }
-    }
-    fold(lane, current, path)?
-        .ok_or_else(|| Failure::at(path, "rlib archive holds no object member"))
-}
-
-fn plain_lane(path: &Path) -> Result<Comment, Failure> {
-    let dumped = dump(path)?;
-    if dumped.lines().any(|line| line.starts_with("File: ")) {
-        return Err(Failure::tool(format!(
-            "{}: plain object dump names archive members",
-            path.display()
-        )));
-    }
-    Ok(if dumped.lines().any(marked) {
+fn producer(strings: &[String]) -> Comment {
+    if strings.iter().any(|text| text.starts_with(PREFIX)) {
         Comment::Reference
     } else {
         Comment::Product
-    })
+    }
 }
 
 fn object_lane(path: &Path) -> Result<Comment, Failure> {
-    if path.extension().is_some_and(|ext| ext == "rlib") {
-        archive_lane(path)
-    } else {
-        plain_lane(path)
+    let archive = path.extension().is_some_and(|ext| ext == "rlib");
+    let evidence = elf_comments(path).map_err(|error| Failure::at(path, error))?;
+    match evidence {
+        ElfComments::Object(strings) if !archive => Ok(producer(&strings)),
+        ElfComments::Archive(members) if archive => members
+            .iter()
+            .filter(|(name, _)| is_object(name))
+            .try_fold(None, |lane, (_, strings)| {
+                fold(lane, producer(strings), path)
+            })?
+            .ok_or_else(|| Failure::at(path, "rlib archive holds no object member")),
+        ElfComments::Object(_) => Err(Failure::at(path, "rlib archive holds no object member")),
+        ElfComments::Archive(_) => {
+            Err(Failure::at(path, "plain object dump names archive members"))
+        }
     }
 }
 
@@ -134,7 +89,7 @@ pub(crate) fn comment(out: &Path) -> Result<Comment, Failure> {
     let found = files(out)?;
     let mut lane = None;
     for path in &found {
-        lane = fold(lane, Some(object_lane(path)?), path)?;
+        lane = fold(lane, object_lane(path)?, path)?;
     }
     match lane {
         Some(lane) => Ok(lane),

@@ -85,7 +85,7 @@ fn build() -> Result<Built, Box<dyn Error>> {
 fn errors(built: &Built, dir: &Path, fixture: &str) -> Result<Vec<String>, Box<dyn Error>> {
     let source = dir.join("fixture.rs");
     std::fs::write(&source, format!("{HEADER}{fixture}"))?;
-    let mut rustc = Command::new("rustc");
+    let mut rustc = Command::new(std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into()));
     rustc
         .args(["--edition=2024", "--crate-type=lib", "--emit=metadata"])
         .args(["--error-format=short", "--crate-name=fixture"])

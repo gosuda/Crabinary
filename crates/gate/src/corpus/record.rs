@@ -5,7 +5,6 @@
 //! own directory below `GATE_RECORD_DIR`, then runs the compiler.
 
 use std::ffi::{OsStr, OsString};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -70,13 +69,25 @@ fn split(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
         .flat_map(|text| text.split(|byte| *byte == 0))
 }
 
-fn pair(entry: &[u8]) -> (OsString, OsString) {
+/// The recorder writes native shell words, including non-UTF-8 path bytes.
+fn word(bytes: &[u8]) -> Result<OsString, Failure> {
+    platform::fs::decode_path(bytes)
+        .map(PathBuf::into_os_string)
+        .ok_or_else(|| Failure::tool("invalid recorded shell word"))
+}
+
+fn pair(entry: &[u8]) -> Result<(OsString, OsString), Failure> {
     let split = entry.iter().position(|byte| *byte == b'=');
     let (name, value) = split.map_or((entry, &[][..]), |at| (&entry[..at], &entry[at + 1..]));
-    (
-        OsStr::from_bytes(name).to_owned(),
-        OsStr::from_bytes(value).to_owned(),
-    )
+    Ok((word(name)?, word(value)?))
+}
+
+/// Splits Cargo's ASCII `name=` prefix from the native path of an option.
+pub(super) fn path_option(value: &OsStr) -> Option<(&str, PathBuf)> {
+    let bytes = value.as_encoded_bytes();
+    let at = bytes.iter().position(|byte| *byte == b'=')? + 1;
+    let name = std::str::from_utf8(&bytes[..at]).ok()?;
+    Some((name, platform::fs::decode_path(&bytes[at..])?))
 }
 
 fn invocation(directory: &Path) -> Result<Invocation, Failure> {
@@ -85,12 +96,9 @@ fn invocation(directory: &Path) -> Result<Invocation, Failure> {
     let mut cwd = read(&directory.join("cwd"))?;
     cwd.pop_if(|byte| *byte == b'\n');
     Ok(Invocation {
-        args: split(&args)
-            .skip(1)
-            .map(|arg| OsStr::from_bytes(arg).to_owned())
-            .collect(),
-        env: split(&env).map(pair).collect(),
-        cwd: PathBuf::from(OsString::from_vec(cwd)),
+        args: split(&args).skip(1).map(word).collect::<Result<_, _>>()?,
+        env: split(&env).map(pair).collect::<Result<_, _>>()?,
+        cwd: PathBuf::from(word(&cwd)?),
     })
 }
 

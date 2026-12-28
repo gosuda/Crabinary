@@ -31,7 +31,7 @@ const fn row(
 const OWN_FRONT: &[&str] = &["syntax", "resolve", "typing", "body", "instantiate"];
 const JSON: &[&str] = &["sonic-rs", "serde"];
 
-pub(super) const CRATES: [Row; 21] = [
+pub(super) const CRATES: [Row; 22] = [
     row(
         "crabinary",
         0,
@@ -39,6 +39,7 @@ pub(super) const CRATES: [Row; 21] = [
             "instance",
             "generate",
             "store",
+            "platform",
             "derive",
             "effect",
             "package",
@@ -64,6 +65,7 @@ pub(super) const CRATES: [Row; 21] = [
             "instance",
             "generate",
             "store",
+            "platform",
             "derive",
             "effect",
             "package",
@@ -82,10 +84,13 @@ pub(super) const CRATES: [Row; 21] = [
         outside: &["sonic-rs", "serde", "toml", "libc"],
         dev: &["proptest", "rustsec"],
     },
+    row("platform", 1, &[], &[]),
     row(
         "reference_1_100",
         1,
-        &["instance", "syntax", "resolve", "typing", "body"],
+        &[
+            "instance", "platform", "syntax", "resolve", "typing", "body",
+        ],
         &[],
     ),
     row("instance", 1, &[], &[]),

@@ -153,17 +153,16 @@ fn link_llvm(copy: &Path) -> Result<String, Failure> {
          println!(\"cargo:rustc-link-arg-bins=-Wl,--no-as-needed\");\n    \
          println!(\"cargo:rustc-link-arg-bins=-L{{lib}}\");\n    \
          println!(\"cargo:rustc-link-arg-bins=-Wl,-rpath,{{lib}}\");\n    \
-         println!(\"cargo:rustc-link-arg-bins=-lLLVM-23-rust-1.100.1-stable\");"
+         println!(\"cargo:rustc-link-arg-bins=-lLLVM-23-rust-1.101.0-stable\");"
     );
     after(copy, BUILD_RS, "fn main(", &lines)?;
     Ok(BUILD_RS.to_string())
 }
 
 fn pin_lib() -> Result<String, Failure> {
-    let home = std::env::var("RUSTUP_HOME")
-        .or_else(|_| std::env::var("HOME").map(|home| format!("{home}/.rustup")))
-        .map_err(|error| Failure::tool(format!("infrastructure: HOME: {error}")))?;
-    Ok(format!(
-        "{home}/toolchains/1.100.1-x86_64-unknown-linux-gnu/lib"
-    ))
+    let Some(home) = platform::host::rustup_home() else {
+        return Err(Failure::tool("infrastructure: rustup home is unavailable"));
+    };
+    let lib = platform::host::pin_in(home).join("lib");
+    Ok(lib.to_string_lossy().into_owned())
 }

@@ -6,7 +6,6 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -65,15 +64,16 @@ pub(super) fn capture(args: &[OsString]) -> io::Result<Option<Capture>> {
     if stdout && another_stdout(args, &outputs) {
         return Ok(None);
     }
-    let pid = std::process::id();
+    let pid = platform::process::current_process_id();
     let id = NEXT.fetch_add(1, Ordering::SeqCst);
-    let temporary = std::env::temp_dir();
+    let temporary = platform::fs::temporary_root()?;
     let parent = match temporary.to_str() {
         Some(path) if !path.contains(',') => path,
         _ => "/tmp",
     };
-    let directory = Path::new(parent).join(format!(".crabinary-deps-{pid}-{id}"));
-    fs::DirBuilder::new().mode(0o700).create(&directory)?;
+    let name = format!(".crabinary-deps-{pid}-{id}");
+    platform::fs::ContainedDirectory::create_new_private_child(Path::new(parent), &name)?;
+    let directory = Path::new(parent).join(name);
     Ok(Some(Capture {
         path: directory.join("inputs"),
         stdout,
@@ -202,7 +202,7 @@ fn explicit_output(path: &Path, outputs: &BTreeMap<&str, Option<&str>>) -> io::R
 
 fn rebase(text: &str, tag: &str, omit: Option<&str>) -> String {
     let mut rebased = String::with_capacity(text.len());
-    let component = format!("{tag}/");
+    let component = format!("{tag}{}", std::path::MAIN_SEPARATOR);
     let mut lines = text.split_inclusive('\n').peekable();
     while let Some(line) = lines.next() {
         let Some((target, _)) = line.rsplit_once(": ") else {
@@ -214,7 +214,7 @@ fn rebase(text: &str, tag: &str, omit: Option<&str>) -> String {
             continue;
         }
         if let Some((prefix, _)) = target.rsplit_once(&component)
-            && (prefix.is_empty() || prefix.ends_with('/'))
+            && (prefix.is_empty() || prefix.ends_with(std::path::is_separator))
             && !line.starts_with("# env-dep:")
         {
             rebased.push_str(prefix);

@@ -73,7 +73,7 @@ fn check_each_case_keeps_the_outcome_of_its_own_program() {
     cases.reverse();
     let root = root(&directory);
     let build = Build {
-        compiler: pin::toolchain().unwrap().join("bin/rustc"),
+        compiler: platform::artifact::toolchain_executable(&pin::toolchain().unwrap(), "rustc"),
         lane: Lane::ReferenceCode,
         candidate: None,
         root: root.clone(),

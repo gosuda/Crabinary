@@ -5,7 +5,6 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
-use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
@@ -17,12 +16,12 @@ use super::detect::missed;
 use super::order::identity;
 use super::output::Build;
 use super::package::Package;
-use super::record::{Invocation, RECORD_DIR};
+use super::record::{Invocation, RECORD_DIR, path_option};
 use super::recording::{record_build, refused};
 use super::run::{Attempts, CaseRun, Tools, unpack};
 use crate::failure::Failure;
 use crate::generate::comment::{Comment, comment};
-use crate::generate::execution::{CONTROL, PROXY};
+use crate::generate::execution::scrub;
 use crate::generate::process::{Scratch, outcome, run, run_within};
 use crate::run::{Lane, Outcome, OutcomeKind};
 
@@ -84,14 +83,15 @@ impl Files {
 
     /// `name=path` of `--extern` with the replayed path.
     fn external(&self, value: &OsStr) -> OsString {
-        let bytes = value.as_bytes();
-        let Some(at) = bytes.iter().position(|byte| *byte == b'=') else {
+        let Some((prefix, path)) = path_option(value) else {
             return value.to_owned();
         };
-        let path = self.redirected(OsStr::from_bytes(&bytes[at + 1..]));
-        let mut joined = bytes[..=at].to_vec();
-        joined.extend(path.into_vec());
-        OsString::from_vec(joined)
+        let Some(replayed) = self.replaced(&path) else {
+            return value.to_owned();
+        };
+        let mut joined = OsString::from(prefix);
+        joined.push(replayed);
+        joined
     }
 }
 
@@ -113,11 +113,9 @@ impl Replay<'_> {
     /// The value of `-L`: a search of a reference output directory becomes a
     /// search of the replayed ones.
     fn search(&self, value: &OsStr) -> Vec<OsString> {
-        let searched = value
-            .as_bytes()
-            .strip_prefix(b"dependency=")
-            .map(|path| Path::new(OsStr::from_bytes(path)));
-        if !searched.is_some_and(|path| self.references.contains(path)) {
+        if !path_option(value).is_some_and(|(prefix, path)| {
+            prefix == "dependency=" && self.references.contains(&path)
+        }) {
             return vec!["-L".into(), value.to_owned()];
         }
         let replayed = self.files.directories.iter();
@@ -187,7 +185,8 @@ fn role_command(
         .current_dir(&invocation.cwd)
         .env_clear()
         .envs(redirected);
-    for name in CONTROL.iter().chain(&RECORDING).chain(&[PROXY]) {
+    scrub(&mut command);
+    for name in RECORDING {
         command.env_remove(name);
     }
     command

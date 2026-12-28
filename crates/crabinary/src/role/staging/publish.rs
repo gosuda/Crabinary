@@ -4,8 +4,6 @@ use std::collections::BTreeSet;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
-use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 
 use receipt::digest::Digest;
@@ -66,7 +64,7 @@ fn inputs(args: &[OsString]) -> impl Iterator<Item = &Path> {
             return false;
         }
         value = arg.to_str().is_some_and(takes_separate_value);
-        !arg.as_bytes().starts_with(b"-")
+        !arg.as_encoded_bytes().starts_with(b"-")
     });
     positional
         .chain(args.iter().skip(flags.len() + 1))
@@ -74,14 +72,27 @@ fn inputs(args: &[OsString]) -> impl Iterator<Item = &Path> {
         .map(Path::new)
 }
 
-fn identity(metadata: &fs::Metadata) -> (u64, u64) {
-    (metadata.dev(), metadata.ino())
+#[cfg(unix)]
+type Identity = (u64, u64);
+
+#[cfg(not(unix))]
+type Identity = PathBuf;
+
+#[cfg(unix)]
+fn identity(path: &Path, metadata: &fs::Metadata) -> Result<Identity, PathBuf> {
+    let id = platform::artifact::file_identity(metadata).map_err(|_| path.to_owned())?;
+    Ok((id.device(), id.node()))
+}
+
+#[cfg(not(unix))]
+fn identity(path: &Path, _metadata: &fs::Metadata) -> Result<Identity, PathBuf> {
+    path.canonicalize().map_err(|_| path.to_owned())
 }
 
 fn replacing(
     path: &Path,
     kind: fs::FileType,
-    sources: &BTreeSet<(u64, u64)>,
+    sources: &BTreeSet<Identity>,
 ) -> Result<bool, PathBuf> {
     let metadata = match fs::symlink_metadata(path) {
         Ok(metadata) => metadata,
@@ -93,7 +104,7 @@ fn replacing(
     } else {
         metadata
     };
-    if !kind.is_file() || !target.is_file() || sources.contains(&identity(&target)) {
+    if !kind.is_file() || !target.is_file() || sources.contains(&identity(path, &target)?) {
         return Err(path.to_owned());
     }
     Ok(true)
@@ -118,10 +129,9 @@ fn inventory(staging: &Staging) -> Result<Vec<Output>, PathBuf> {
     Ok(files)
 }
 
-fn source_identity(path: &Path) -> Result<(u64, u64), PathBuf> {
-    fs::metadata(path)
-        .map(|metadata| identity(&metadata))
-        .map_err(|_| path.to_owned())
+fn source_identity(path: &Path) -> Result<Identity, PathBuf> {
+    let metadata = fs::metadata(path).map_err(|_| path.to_owned())?;
+    identity(path, &metadata)
 }
 
 fn protect_sources(
@@ -158,7 +168,11 @@ fn digests(files: &[Output], args: &[OsString]) -> Result<Vec<(PathBuf, Digest)>
     let mut outputs = Vec::new();
     for file in files {
         if !file.kind.is_file()
-            || (file.staged.as_os_str().as_bytes().ends_with(b".rcgu.o")
+            || (file
+                .staged
+                .as_os_str()
+                .as_encoded_bytes()
+                .ends_with(b".rcgu.o")
                 && !requested.contains(&file.staged))
         {
             continue;
@@ -231,9 +245,6 @@ impl Staging {
 
     /// Reports only files installed from this attempt's private directories.
     pub(in crate::role) fn publish_report(mut self) -> Result<Vec<(PathBuf, Digest)>, PathBuf> {
-        if self.tag.is_empty() {
-            return super::outputs(&self.args);
-        }
         let (files, dependencies) = self.prepare()?;
         let outputs = digests(&files, &self.args)?;
         install(&mut self, &files, dependencies, &mut io::stdout())?;

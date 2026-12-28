@@ -1,5 +1,6 @@
 //! The quickstart command runner and outcome comparison.
 
+use std::ffi::OsStr;
 use std::path::Path;
 use std::process::Command;
 
@@ -28,8 +29,11 @@ fn quickstart_commands(root: &Path) -> Result<Vec<String>, Failure> {
 /// Runs the quickstart block in the project and compares its last command
 /// with pinned `cargo test` on the same project.
 pub(super) fn quickstart(project: &Path) -> Result<(), Failure> {
-    let root = std::env::current_dir().map_err(|error| Failure::tool(error.to_string()))?;
-    let crab = root.join("target/debug/crab");
+    let root =
+        platform::process::working_directory().map_err(|error| Failure::tool(error.to_string()))?;
+    let crab = root
+        .join("target/debug")
+        .join(platform::artifact::executable_name("crab"));
     if !crab.is_file() {
         return Err(Failure::tool("target/debug/crab is missing"));
     }
@@ -128,24 +132,22 @@ fn run_line(line: &str, crab: &Path, dir: &Path, root: &Path) -> Result<QuickRun
         Path::new(program)
     };
     let debug = root.join("target/debug");
-    let path = match std::env::var_os("PATH") {
-        Some(old) => format!("{}:{}", debug.display(), old.to_string_lossy()),
-        None => debug.display().to_string(),
-    };
+    let path = platform::artifact::executable_search_path_with_first(&debug)
+        .map_err(|error| Failure::tool(format!("executable search path: {error}")))?;
     capture(
         line,
         program_path,
         args,
         &Place {
             dir,
-            path: Some(path.as_str()),
+            path: Some(&path),
         },
     )
 }
 
 struct Place<'a> {
     dir: &'a Path,
-    path: Option<&'a str>,
+    path: Option<&'a OsStr>,
 }
 
 /// Runs `program` with `args` in `place`, keeping diagnostics out of test outcomes.
@@ -172,7 +174,7 @@ fn capture(
 
 /// Runs pinned `cargo test` in the project.
 fn run_pinned(dir: &Path) -> Result<QuickRun, Failure> {
-    let cargo = crate::pin::toolchain()?.join("bin/cargo");
+    let cargo = platform::artifact::toolchain_executable(&crate::pin::toolchain()?, "cargo");
     capture("cargo test", &cargo, &["test"], &Place { dir, path: None })
 }
 

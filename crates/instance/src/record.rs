@@ -12,7 +12,7 @@ use crate::verify::{VerifyError, verify};
 use crate::wire::{Reader, Wire};
 
 /// The header of instance bytes: a magic number and the format version.
-const HEADER: &[u8] = b"CRABB5\x00\x01";
+const HEADER: &[u8] = b"CRABB5\x00\x02";
 
 /// A producer's instance before [`verify`](crate::verify::verify).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -29,7 +29,7 @@ impl RawInstance {
     /// The instance bytes, for example a generator callback request.
     #[must_use]
     pub fn encode(&self) -> Vec<u8> {
-        encode_parts(&self.body, &self.abis, self.pin)
+        encode_parts(&self.body, &self.abis, self.pin).0
     }
 
     /// Parses instance bytes without verification.
@@ -80,7 +80,7 @@ impl InstanceBody {
 /// The instance bytes of a verified instance, for a store record.
 #[must_use]
 pub fn encode(body: &InstanceBody, abis: &AbiRecords, pin: Pin) -> Vec<u8> {
-    encode_parts(body.body(), abis, pin)
+    encode_parts(body.body(), abis, pin).0
 }
 
 /// Parses and verifies instance bytes made under `pin`.
@@ -98,11 +98,13 @@ pub(crate) fn canonical_bytes(body: &Body, abis: &AbiRecords, out: &mut Vec<u8>)
     abis.encode(out);
 }
 
-fn encode_parts(body: &Body, abis: &AbiRecords, pin: Pin) -> Vec<u8> {
+/// Returns the frame and the offset of the body and ABI bytes covered by the key.
+pub(crate) fn encode_parts(body: &Body, abis: &AbiRecords, pin: Pin) -> (Vec<u8>, usize) {
     let mut out = HEADER.to_vec();
     pin.digest().to_hex().encode(&mut out);
+    let body_start = out.len();
     canonical_bytes(body, abis, &mut out);
-    out
+    (out, body_start)
 }
 
 /// Bytes that are not an instance.

@@ -3,12 +3,9 @@
 //! only reads through `CARGO_BIN_EXE_<name>`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::ffi::OsStr;
-use std::os::unix::ffi::OsStrExt;
-use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
-use super::record::Invocation;
+use super::record::{Invocation, path_option};
 use crate::failure::Failure;
 
 #[cfg(test)]
@@ -18,7 +15,8 @@ mod tests;
 pub(super) fn identity(path: &Path) -> Option<(u64, u64)> {
     std::fs::metadata(path)
         .ok()
-        .map(|found| (found.dev(), found.ino()))
+        .and_then(|metadata| platform::artifact::file_identity(&metadata).ok())
+        .map(|found| (found.device(), found.node()))
 }
 
 /// The unit that wrote each output file, by path and by file identity.
@@ -76,22 +74,20 @@ impl Producers {
     }
 }
 
-/// The paths that a unit reads: each `--extern` file and each environment
-/// value, which holds the uplifted binaries of `CARGO_BIN_EXE_<name>`.
-fn reads(invocation: &Invocation) -> impl Iterator<Item = &Path> {
+/// The units read through `--extern` and uplifted `CARGO_BIN_EXE_<name>` paths.
+fn dependencies<'a>(
+    invocation: &'a Invocation,
+    producers: &'a Producers,
+) -> impl Iterator<Item = usize> + 'a {
     let externs = invocation
         .args
         .windows(2)
         .filter(|pair| pair[0] == "--extern")
-        .filter_map(|pair| {
-            let bytes = pair[1].as_bytes();
-            let at = bytes.iter().position(|byte| *byte == b'=')?;
-            Some(Path::new(OsStr::from_bytes(&bytes[at + 1..])))
-        });
+        .filter_map(|pair| producers.of(&path_option(&pair[1])?.1));
     let values = invocation
         .env
         .iter()
-        .map(|(_, value)| Path::new(value.as_os_str()));
+        .filter_map(|(_, value)| producers.of(Path::new(value)));
     externs.chain(values)
 }
 
@@ -106,8 +102,7 @@ pub(super) fn dependency_order(invocations: Vec<Invocation>) -> Result<Vec<Invoc
         .into_iter()
         .enumerate()
         .map(|(unit, invocation)| {
-            let needed = reads(&invocation)
-                .filter_map(|path| producers.of(path))
+            let needed = dependencies(&invocation, &producers)
                 .filter(|producer| *producer != unit)
                 .collect();
             (unit, needed, invocation)

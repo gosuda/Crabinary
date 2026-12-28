@@ -48,14 +48,18 @@ fn key(raw: &RawInstance, generator: &str, options: Options) -> InstanceKey {
     let bytes = raw.encode();
     let (body, abis) = decode(&bytes, &raw.pin).expect("the seed decodes");
     assert_eq!(encode(&body, &abis, raw.pin), bytes);
-    InstanceKey::new(&KeyInputs {
+    let inputs = KeyInputs {
         body: &body,
         abis: &abis,
         generator,
         options,
         pin: raw.pin,
-    })
-    .expect("the key object is JSON")
+    };
+    let expected = InstanceKey::new(&inputs).expect("the key object is JSON");
+    let (key, record) = InstanceKey::with_record(&inputs).expect("the paired encoding succeeds");
+    assert_eq!(record, bytes);
+    assert_eq!(key, expected);
+    key
 }
 
 /// The key is the SHA-256 of the D53 canonical object with sorted keys.
@@ -79,6 +83,8 @@ fn check_instance_key() {
     assert_eq!(key(&seed::raw(), "0.1.0", options()), base);
     let mut renamed = seed::raw();
     renamed.body.symbol.push('x');
+    let mut moved_dir = seed::raw();
+    moved_dir.body.comp_dir.push_str("/sub");
     let mut changed_abi = seed::raw();
     changed_abi.abis.0[0].can_unwind = false;
     let other_options = Options {
@@ -87,11 +93,27 @@ fn check_instance_key() {
     };
     let keys = [
         key(&renamed, "0.1.0", options()),
+        key(&moved_dir, "0.1.0", options()),
         key(&changed_abi, "0.1.0", options()),
         key(&raw, "0.1.1", options()),
         key(&raw, "0.1.0", other_options),
     ];
     assert!(keys.iter().all(|other| *other != base), "{keys:?}");
+}
+
+#[test]
+fn key_and_wire_agree_across_pins_and_body_sizes() {
+    check_paired_records();
+}
+
+fn check_paired_records() {
+    let mut raw = seed::raw();
+    let first = key(&raw, "0.1.0", options());
+    raw.pin = receipt::keys::Pin::new(Digest::of(b"other pin"));
+    let second = key(&raw, "0.1.0", options());
+    assert_ne!(first, second);
+    raw.body.comp_dir.push_str(&"x".repeat(16_384));
+    assert_ne!(second, key(&raw, "0.1.0", options()));
 }
 
 #[test]

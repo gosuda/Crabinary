@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use receipt::capability::Capability;
 
-use super::{CASE_LIMIT, CONTROL, Candidate, EXECUTION, Tools, lane_name};
+use super::{CASE_LIMIT, Candidate, Tools, lane_name, scrub};
 use crate::failure::Failure;
 use crate::generate::comment::{Comment, comment};
 use crate::generate::process::{Scratch, run_within};
@@ -48,12 +48,6 @@ fn note(output: &Output) -> String {
     let text = String::from_utf8_lossy(&output.stderr);
     let snippet: String = text.chars().take(300).collect();
     format!("{}: {snippet}", output.status)
-}
-
-fn scrub(command: &mut Command) {
-    for name in CONTROL.iter().chain(&EXECUTION) {
-        command.env_remove(name);
-    }
 }
 
 fn check_output(label: &str, output: &[u8], baseline: Option<&[u8]>) -> Option<String> {

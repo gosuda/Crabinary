@@ -3,8 +3,6 @@
 
 use std::collections::VecDeque;
 use std::io::Read;
-use std::os::unix::fs::DirBuilderExt;
-use std::os::unix::process::ExitStatusExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Output, Stdio};
 use std::sync::Mutex;
@@ -15,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use crate::failure::Failure;
 use crate::run::{Lane, Outcome, OutcomeKind};
+use platform::process::{ExitKind, current_process_id, exit_code, exit_kind};
 
 #[cfg(test)]
 mod tests;
@@ -30,7 +29,9 @@ pub(crate) struct Scratch(pub(crate) PathBuf);
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if let Err(error) = std::fs::remove_dir_all(&self.0) {
+            eprintln!("gate: {}: {error}", self.0.display());
+        }
     }
 }
 
@@ -38,15 +39,21 @@ impl Scratch {
     pub(crate) fn new(tag: &str) -> Result<Scratch, Failure> {
         static NEXT: AtomicU64 = AtomicU64::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("gate-generated-{}-{tag}-{n}", std::process::id()));
+        let root = platform::fs::temporary_root()
+            .map_err(|error| Failure::tool(format!("temporary root: {error}")))?;
+        let path = root.join(format!("gate-generated-{}-{tag}-{n}", current_process_id()));
         Self::acquire(path)
     }
 
     fn acquire(path: PathBuf) -> Result<Scratch, Failure> {
-        std::fs::DirBuilder::new()
-            .mode(0o700)
-            .create(&path)
+        let parent = path
+            .parent()
+            .ok_or_else(|| Failure::at(&path, "missing scratch parent"))?;
+        let name = path
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .ok_or_else(|| Failure::at(&path, "invalid scratch name"))?;
+        platform::fs::ContainedDirectory::create_new_private_child(parent, name)
             .map_err(|error| Failure::at(&path, error))?;
         Ok(Scratch(path))
     }
@@ -66,16 +73,13 @@ pub(super) fn with<T, R>(locked: &Mutex<T>, action: impl FnOnce(&mut T) -> R) ->
 /// a nonzero status is `crash`, and status 101 of the compiler role is a
 /// capability miss under a forced lane.
 pub(crate) fn outcome(status: std::process::ExitStatus, lane: Lane, stdout: String) -> Outcome {
-    let kind = match (status.success(), status.code()) {
-        (true, _) => OutcomeKind::Ok,
-        (false, Some(101)) => OutcomeKind::Fallback,
-        (false, Some(_)) => OutcomeKind::Crash,
-        (false, None) => OutcomeKind::Timeout,
+    let kind = match exit_kind(status) {
+        ExitKind::Code(0) => OutcomeKind::Ok,
+        ExitKind::Code(101) => OutcomeKind::Fallback,
+        ExitKind::Code(_) => OutcomeKind::Crash,
+        ExitKind::Signal(_) | ExitKind::Unknown => OutcomeKind::Timeout,
     };
-    let code = status
-        .code()
-        .or_else(|| status.signal().map(|signal| 128 + signal))
-        .unwrap_or(-1);
+    let code = exit_code(status);
     Outcome {
         exit_status: code,
         kind,

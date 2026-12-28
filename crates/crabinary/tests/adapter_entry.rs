@@ -10,18 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn toolchain_rustc() -> PathBuf {
-    let rustup = std::env::var_os("RUSTUP_HOME")
-        .filter(|value| !value.is_empty())
-        .map_or_else(
-            || {
-                let home = std::env::var_os("HOME")
-                    .filter(|value| !value.is_empty())
-                    .map_or_else(|| PathBuf::from("/"), PathBuf::from);
-                home.join(".rustup")
-            },
-            PathBuf::from,
-        );
-    rustup.join("toolchains/1.100.1-x86_64-unknown-linux-gnu/bin/rustc")
+    platform::artifact::toolchain_executable(&platform::host::pin_directory(), "rustc")
 }
 
 fn store_dir() -> io::Result<PathBuf> {
@@ -117,12 +106,12 @@ fn run_role(dir: &Path, out: &Path) -> io::Result<()> {
 
 fn check_role_metadata_matches_pinned_rustc() -> io::Result<()> {
     let dir = metadata_scratch()?;
-    let role = dir.join("role.rmeta");
-    run_role(&dir, &role)?;
-    let reference = dir.join("reference.rmeta");
-    run_rustc(&dir, &reference)?;
-    let role_bytes = std::fs::read(&role)?;
-    let reference_bytes = std::fs::read(&reference)?;
+    let path = dir.join("unit.rmeta");
+    run_role(&dir, &path)?;
+    let role_bytes = std::fs::read(&path)?;
+    std::fs::remove_file(&path)?;
+    run_rustc(&dir, &path)?;
+    let reference_bytes = std::fs::read(&path)?;
     if role_bytes != reference_bytes {
         return Err(io::Error::other(format!(
             "role metadata has {} bytes and pinned rustc has {}",

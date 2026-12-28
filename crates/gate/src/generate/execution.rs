@@ -14,21 +14,21 @@ use receipt::capability::Capability;
 use crate::corpus::{Forced, compile_text, crate_pair};
 use crate::failure::Failure;
 use crate::generate::comment::{Comment, comment};
-use crate::generate::process::{Scratch, bounded, outcome, run_within};
+use crate::generate::process::{Scratch, outcome, run_within};
 use crate::manifest::{Case, Kind};
 use crate::pin;
-use crate::run::{Lane, Outcome, OutcomeKind, Pair};
-
-use cache::Shared;
+use crate::run::{Lane, Outcome, OutcomeKind};
 
 mod cache;
 mod mixed;
+mod pairing;
 pub(crate) use mixed::mixed_abi;
+pub(crate) use pairing::pairs;
 #[cfg(test)]
 mod tests;
 
 const SOURCE: &str = "crates/gate/corpus/generated/";
-pub(crate) const CONTROL: [&str; 6] = [
+const CONTROL: [&str; 6] = [
     "CRABINARY_FORCE_LANE",
     "CRABINARY_CANDIDATE_FD",
     "CRABINARY_REPORT_FD",
@@ -36,14 +36,14 @@ pub(crate) const CONTROL: [&str; 6] = [
     "CRABINARY_RESTART",
     "CRABINARY_REQUEST_POLICY",
 ];
-/// Variables that only the children of a forced-lane execution lose.
+/// Other controls removed before invoking a child of the gate.
 const EXECUTION: [&str; 3] = ["CRABINARY_ADAPTER_COPY", "CRABINARY_ROLE", PROXY];
 /// The 60 s limit of the comparison path; the detection replay uses its own 300 s limit.
 const CASE_LIMIT: Duration = Duration::from_secs(60);
 
 /// A toolchain that the environment names for a rustup proxy is not the pin,
 /// so the pinned compiler starts with its own sysroot.
-pub(crate) const PROXY: &str = "RUSTUP_TOOLCHAIN";
+const PROXY: &str = "RUSTUP_TOOLCHAIN";
 
 /// The pinned compiler and the compiler role executable.
 pub(crate) struct Tools {
@@ -68,6 +68,40 @@ pub(super) struct Build {
     pub(super) root: PathBuf,
 }
 
+/// Computes the sorted D20 permitted set, optionally withholding only `tested`.
+#[must_use]
+pub(crate) fn permitted_for_case(
+    case: &Case,
+    tested: &Capability,
+    withhold_tested: bool,
+) -> Vec<Capability> {
+    let mut permitted = case.capabilities.clone();
+    permitted.sort_unstable();
+    permitted.dedup();
+    if withhold_tested {
+        permitted.retain(|capability| capability != tested);
+    }
+    permitted
+}
+
+/// The compiler role executable beside `gate`.
+pub(crate) fn role() -> Result<PathBuf, Failure> {
+    let role = platform::process::current_executable()
+        .map_err(|error| Failure::tool(format!("own executable: {error}")))?
+        .with_file_name(platform::artifact::executable_name("crab"));
+    if !role.is_file() {
+        return Err(Failure::at(&role, "the compiler role executable is absent"));
+    }
+    Ok(role)
+}
+
+/// Removes inherited role controls before configuring a child of the gate.
+pub(crate) fn scrub(command: &mut Command) {
+    for name in CONTROL.iter().chain(&EXECUTION) {
+        command.env_remove(name);
+    }
+}
+
 impl Tools {
     /// The tools for a run whose command starts in the working directory.
     pub(crate) fn detect() -> Result<Tools, Failure> {
@@ -76,17 +110,9 @@ impl Tools {
 
     /// The tools for a run whose command starts in `root`.
     pub(crate) fn in_root(root: &Path) -> Result<Tools, Failure> {
-        let role = std::env::current_exe()
-            .map_err(|error| Failure::tool(format!("own executable: {error}")))?
-            .parent()
-            .unwrap_or(Path::new("/"))
-            .join("crab");
-        if !role.is_file() {
-            return Err(Failure::at(&role, "the compiler role executable is absent"));
-        }
         Ok(Tools {
             pin: pin::toolchain()?,
-            role,
+            role: role()?,
             root: root.to_path_buf(),
         })
     }
@@ -97,7 +123,7 @@ impl Tools {
             compiler: if role {
                 self.role.clone()
             } else {
-                self.pin.join("bin/rustc")
+                platform::artifact::toolchain_executable(&self.pin, "rustc")
             },
             lane,
             candidate: candidate_line,
@@ -124,7 +150,7 @@ fn lane_name(lane: Lane) -> &'static str {
 
 impl Candidate<'_> {
     /// The one canonical line of the candidate descriptor.
-    fn line(&self) -> Result<Vec<u8>, Failure> {
+    pub(crate) fn line(&self) -> Result<Vec<u8>, Failure> {
         self.line_for(Lane::ProductCode)
     }
 
@@ -165,9 +191,7 @@ fn compile(build: &Build, seed: u64, out: &Path, limit: Duration) -> Result<Outc
         ])
         .arg(out.join(&name))
         .arg(format!("{SOURCE}{seed}.rs"));
-    for name in CONTROL.iter().chain(&EXECUTION) {
-        command.env_remove(name);
-    }
+    scrub(&mut command);
     command.current_dir(&build.root);
     if let Some(line) = &build.candidate {
         command
@@ -225,9 +249,7 @@ pub(super) fn observe(build: &Build, seed: u64) -> Result<Outcome, Failure> {
     }
     let binary = scratch.0.join(format!("case_{seed}"));
     let mut program = Command::new(&binary);
-    for name in CONTROL.iter().chain(&EXECUTION) {
-        program.env_remove(name);
-    }
+    scrub(&mut program);
     let output = run_within(
         &mut program,
         None,
@@ -332,49 +354,4 @@ fn executed(
             case.id
         ))),
     }
-}
-
-/// Observes both lanes of `case`, or reuses the qualifying execution that
-/// `results` holds for its object (Promotion and revocation rule 13).
-fn pair(
-    tools: &Tools,
-    case: &Case,
-    candidate: &Candidate<'_>,
-    results: Option<&Path>,
-) -> Result<Pair, Failure> {
-    let line = candidate.line()?;
-    let shared = Shared::of(case, candidate, tools, results)?;
-    if let Some(cached) = shared.as_ref().map(Shared::load).transpose()?.flatten() {
-        return Ok(cached);
-    }
-    let (reference, product) = executed(tools, case, candidate.corpus, line)?;
-    if let Some(shared) = shared {
-        shared.store(&reference, &product)?;
-    }
-    Ok(Pair {
-        id: case.id.clone(),
-        reference,
-        candidate: product,
-    })
-}
-
-fn create(results: Option<&Path>) -> Result<(), Failure> {
-    if let Some(directory) = results {
-        std::fs::create_dir_all(directory).map_err(|error| Failure::at(directory, error))?;
-    }
-    Ok(())
-}
-
-/// Observes every crate and generated case of `cases` in id order with at most
-/// `nproc` case children. A difference never stops the other cases.
-pub(crate) fn pairs(
-    tools: &Tools,
-    cases: &[&Case],
-    candidate: &Candidate<'_>,
-    results: Option<&Path>,
-) -> Result<Vec<Pair>, Failure> {
-    create(results)?;
-    let mut seen = bounded(cases.to_vec(), |case| pair(tools, case, candidate, results))?;
-    seen.sort_unstable_by(|left, right| left.id.cmp(&right.id));
-    Ok(seen)
 }

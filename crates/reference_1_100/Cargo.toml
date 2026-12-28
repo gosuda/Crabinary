@@ -11,7 +11,7 @@ crate-type = ["cdylib"]
 
 # Builds the adapter against the compiler-private crates; needs the scoped bootstrap variable.
 [features]
-reference = []
+reference = ["dep:platform"]
 
 [lints]
 workspace = true
@@ -19,3 +19,4 @@ workspace = true
 [dependencies]
 instance = { path = "../instance" }
 receipt = { path = "../receipt" }
+platform = { path = "../platform", optional = true }

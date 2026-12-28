@@ -200,7 +200,8 @@ fn check_words(path: &Path, token: &Token<'_>, findings: &mut Vec<Finding>) {
 }
 
 fn check_literal(path: &Path, line: u32, word: &str, findings: &mut Vec<Finding>) {
-    if compiler_name(word, path) {
+    let host_driver = word == "rustc_driver" && path.starts_with("crates/platform/");
+    if compiler_name(word, path) && !host_driver {
         let detail = format!("`{word}` in a string literal");
         findings.push(Finding::new(path, line, COMPILER, detail));
     }

@@ -13,7 +13,6 @@ mod scratch;
 use std::ffi::OsStr;
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 use std::process::{Command, ExitStatus};
 use std::sync::LazyLock;
@@ -22,20 +21,27 @@ use std::sync::LazyLock;
 /// 3, a duplicate of the forwarded standard-output description, writes 1 MiB, waits for `make`,
 /// checks that descriptor 3 now carries `O_APPEND`, then writes one more line.
 const WRITER_THAT_RUNS_MAKE_MID_COPY: &str = r#"use std::io::Write as _;
+#[cfg(target_os = "linux")]
 use std::process::{Command, Stdio};
 
 fn main() {
     let mut out = std::io::stdout();
-    let mut make = Command::new("sh");
-    make.args(["-c", "exec make --version 2>&3"]).stdout(Stdio::null());
-    let mut child = make.spawn().unwrap();
+    #[cfg(target_os = "linux")]
+    let mut child = {
+        let mut make = Command::new("sh");
+        make.args(["-c", "exec make --version 2>&3"]).stdout(Stdio::null());
+        make.spawn().unwrap()
+    };
     out.write_all(&vec![b'x'; 1 << 20]).unwrap();
     out.flush().unwrap();
-    assert!(child.wait().unwrap().success());
-    let fdinfo = std::fs::read_to_string("/proc/self/fdinfo/3").unwrap();
-    let text = fdinfo.lines().find_map(|line| line.strip_prefix("flags:")).unwrap();
-    let flags = u32::from_str_radix(text.trim(), 8).unwrap();
-    assert_ne!(flags & 0o2000, 0, "fd 3 lacks O_APPEND after make: {fdinfo}");
+    #[cfg(target_os = "linux")]
+    {
+        assert!(child.wait().unwrap().success());
+        let fdinfo = std::fs::read_to_string("/proc/self/fdinfo/3").unwrap();
+        let text = fdinfo.lines().find_map(|line| line.strip_prefix("flags:")).unwrap();
+        let flags = u32::from_str_radix(text.trim(), 8).unwrap();
+        assert_ne!(flags & 0o2000, 0, "fd 3 lacks O_APPEND after make: {fdinfo}");
+    }
     out.write_all(b"\nwritten-after-make\n").unwrap();
 }
 "#;
@@ -51,8 +57,7 @@ struct Run {
 static RUNS: LazyLock<io::Result<[Run; 2]>> = LazyLock::new(run_twice);
 
 /// A library with a build script that derives from a path proc-macro, unit tests and doctests of
-/// the derived item, and the writer test target. `path/rustdoc` runs the rustup default toolchain's `rustdoc`, which fails with
-/// `E0786` when that is not the pin; a default equal to the pin is stood in for by a failure.
+/// the derived item, and the writer test target. The first rustdoc on PATH always fails.
 fn derived_package(package: &Path) -> io::Result<()> {
     for dir in ["src", "tests", "derive/src", "path"] {
         fs::create_dir_all(package.join(dir))?;
@@ -89,19 +94,12 @@ fn derived_package(package: &Path) -> io::Result<()> {
         ),
         (
             "path/rustdoc",
-            "#!/bin/sh\n\
-             default=$(rustup default | cut -d' ' -f1)\n\
-             rustdoc=$(rustup which --toolchain \"$default\" rustdoc)\n\
-             case $(\"$rustdoc\" -V) in 'rustdoc 1.100.1 '*) echo 'foreign rustdoc from PATH' >&2; exit 1 ;; esac\n\
-             exec \"$rustdoc\" \"$@\"\n",
+            "#!/bin/sh\necho 'foreign rustdoc from PATH' >&2\nexit 1\n",
         ),
     ] {
         fs::write(package.join(file), text)?;
     }
-    fs::set_permissions(
-        package.join("path/rustdoc"),
-        fs::Permissions::from_mode(0o755),
-    )?;
+    platform::fs::mark_executable(&package.join("path/rustdoc"))?;
     Ok(())
 }
 
@@ -110,23 +108,34 @@ fn crab_test(package: &Path, path: &OsStr, target: &str) -> io::Result<Run> {
     let stderr_path = package.join(format!("{target}-stderr.log"));
     let stdout_file = File::create(&stdout_path)?;
     let stderr_file = File::create(&stderr_path)?;
-    let mut command = Command::new("sh");
-    command
-        .args([
+    let mut command = if cfg!(target_os = "linux") {
+        let mut sh = Command::new("sh");
+        sh.args([
             "-c",
             "exec 3>&1; exec \"$@\"",
             "sh",
             env!("CARGO_BIN_EXE_crab"),
-            "test",
-            "--offline",
-        ])
+        ]);
+        sh
+    } else {
+        Command::new(env!("CARGO_BIN_EXE_crab"))
+    };
+    command
+        .args(["test", "--offline"])
         .current_dir(package)
         .env_clear()
         .env("PATH", path);
     if let Some(home) = std::env::var_os("HOME") {
         command.env("HOME", home);
     }
+    if let Some(rustup) = platform::host::rustup_home() {
+        command.env("RUSTUP_HOME", rustup);
+    }
     let status = command
+        .env(
+            "CARGO",
+            platform::artifact::toolchain_executable(&platform::host::pin_directory(), "cargo"),
+        )
         .env("CARGO_NET_OFFLINE", "true")
         .env("CARGO_BUILD_BUILD_DIR", package.join("build"))
         .env("CARGO_TARGET_DIR", package.join(target))
@@ -150,11 +159,11 @@ fn describe(run: &Run) -> String {
 fn run_twice() -> io::Result<[Run; 2]> {
     let package = scratch::directory("fresh-units")?;
     derived_package(package.as_path())?;
-    let mut path = package.join("path").into_os_string();
-    if let Some(inherited) = std::env::var_os("PATH") {
-        path.push(":");
-        path.push(inherited);
-    }
+    let inherited = std::env::var_os("PATH").unwrap_or_default();
+    let path = std::env::join_paths(
+        std::iter::once(package.join("path")).chain(std::env::split_paths(&inherited)),
+    )
+    .map_err(io::Error::other)?;
     Ok([
         crab_test(package.as_path(), &path, "first")?,
         crab_test(package.as_path(), &path, "second")?,

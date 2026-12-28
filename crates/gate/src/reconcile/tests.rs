@@ -10,11 +10,15 @@ fn pin() -> Pin {
 
 /// The canonical row of `capability` in a tree whose epoch is `epoch`.
 fn row(capability: &str, epoch: u64) -> String {
+    row_for(capability, epoch, "x86_64-unknown-linux-gnu")
+}
+
+fn row_for(capability: &str, epoch: u64, target: &str) -> String {
     let corpus = Digest::of(br#"{"cases":[]}"#).to_hex();
     let population = Digest::of(population(capability, &[]).as_bytes()).to_hex();
     let pin = pin().digest().to_hex();
     format!(
-        r#"{{"binding":{{"corpus":"{corpus}","epoch":{epoch},"pin":"{pin}","population":"{population}","stage_version":"0.1.0"}},"capability":"{capability}"}}"#
+        r#"{{"binding":{{"corpus":"{corpus}","epoch":{epoch},"pin":"{pin}","population":"{population}","stage_version":"0.1.0","target":"{target}"}},"capability":"{capability}"}}"#
     )
 }
 
@@ -121,4 +125,54 @@ fn check_a_withdrawal_removes_only_the_changed_row_and_writes_the_packaging_line
         scratch.read("target/gate/packaging.txt"),
         packaging.as_bytes()
     );
+}
+
+#[test]
+fn preserves_a_current_row_of_another_compilation_target() {
+    check_preserves_a_current_row_of_another_compilation_target();
+}
+
+fn check_preserves_a_current_row_of_another_compilation_target() {
+    let scratch = tree();
+    let row = row_for("syntax.c", 1, "aarch64-unknown-linux-gnu");
+    let before = table(&[row]);
+    scratch.write(TABLE, &before);
+    assert_eq!(
+        reconcile(&request(&scratch, &[], false)).unwrap(),
+        Vec::<String>::new()
+    );
+    assert_eq!(scratch.read(TABLE), before.into_bytes());
+}
+
+#[test]
+fn reconciling_a_stale_row_keeps_both_targets_of_a_live_capability() {
+    check_reconciling_a_stale_row_keeps_both_targets_of_a_live_capability();
+}
+
+fn check_reconciling_a_stale_row_keeps_both_targets_of_a_live_capability() {
+    let scratch = tree();
+    let stale = row("syntax.a", 1);
+    let foreign = row_for("syntax.b", 1, "aarch64-unknown-linux-gnu");
+    let bootstrap = row("syntax.b", 1);
+    let before = table(&[stale.clone(), foreign.clone(), bootstrap.clone()]);
+    scratch.write(TABLE, &before);
+    assert_eq!(
+        reconcile(&request(&scratch, &[], false)).unwrap(),
+        [format!("removed {stale}")]
+    );
+    assert_eq!(scratch.read(TABLE), table(&[foreign, bootstrap]).as_bytes());
+}
+
+#[test]
+fn duplicate_target_rows_are_refused_before_withdrawal() {
+    check_duplicate_target_rows_are_refused_before_withdrawal();
+}
+
+fn check_duplicate_target_rows_are_refused_before_withdrawal() {
+    let scratch = tree();
+    let before = table(&[row("syntax.b", 1), row("syntax.b", 2)]);
+    scratch.write(TABLE, &before);
+    let failure = reconcile(&request(&scratch, &["syntax.b"], false)).unwrap_err();
+    assert_eq!(failure.code, 2);
+    assert_eq!(scratch.read(TABLE), before.as_bytes());
 }

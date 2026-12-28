@@ -5,7 +5,9 @@ use instance::constant::{AllocId, Allocation, ConstId, ConstScalar, ConstValue, 
 use instance::mir::{
     BinaryOp, BlockId, CastKind, LocalId, Operand, Place, Projection, ProjectionKind, Rvalue,
 };
-use instance::terminator::{Callee, SwitchCase, TerminatorKind, UnwindAction};
+use instance::terminator::{
+    ATOMIC_ORDERING_SEQ_CST, Callee, SwitchCase, TerminatorKind, UnwindAction,
+};
 
 use super::fixture::{
     ARRAY, BOOL, CHECKED, F64, Fixture, PAIR, POINTER, TRIPLE, U32, U64, U128, UNIT, abi, assign,
@@ -176,12 +178,19 @@ fn element(local: u32, index: u32) -> Operand {
     })
 }
 
-fn intrinsic(name: &str, args: Vec<Operand>, destination: u32, target: u32) -> TerminatorKind {
+fn intrinsic(
+    name: &str,
+    type_args: Vec<LayoutId>,
+    const_args: Vec<u128>,
+    args: Vec<Operand>,
+    destination: u32,
+    target: u32,
+) -> TerminatorKind {
     TerminatorKind::Call {
         callee: Callee::Intrinsic {
             name: name.to_owned(),
-            type_args: vec![U64],
-            const_args: Vec::new(),
+            type_args,
+            const_args,
         },
         args,
         destination: place(destination),
@@ -195,6 +204,23 @@ fn intrinsic(name: &str, args: Vec<Operand>, destination: u32, target: u32) -> T
 const LOCALS: [LayoutId; 14] = [
     U64, U64, U64, U64, BOOL, CHECKED, ARRAY, U64, U64, U128, F64, POINTER, U64, U64,
 ];
+
+fn arithmetic_constants() -> Vec<Constant> {
+    vec![
+        number(0, U64),
+        number(1, U64),
+        number(7, U128),
+        number(19, U64),
+        number(13, U32),
+        Constant {
+            layout: U64,
+            value: ConstValue::Indirect {
+                alloc: AllocId(0),
+                offset: 8,
+            },
+        },
+    ]
+}
 
 /// Loops with a checked add, then exercises arrays, an atomic, 128-bit
 /// arithmetic, float casts, a rotate and an allocation read.
@@ -252,29 +278,33 @@ pub(super) fn arithmetic() -> Fixture {
             block(body, goto(1)),
             block(
                 after,
-                intrinsic("atomic_xadd", vec![copy(11), constant(1)], 12, 4),
+                intrinsic(
+                    "atomic_xadd",
+                    vec![U64, U64],
+                    vec![ATOMIC_ORDERING_SEQ_CST],
+                    vec![copy(11), constant(1)],
+                    12,
+                    4,
+                ),
             ),
-            block(store, intrinsic("sqrtf64", vec![copy(10)], 10, 5)),
+            block(
+                store,
+                intrinsic("sqrtf64", Vec::new(), Vec::new(), vec![copy(10)], 10, 5),
+            ),
             block(
                 finish,
-                intrinsic("rotate_left", vec![copy(8), constant(4)], 8, 6),
+                intrinsic(
+                    "rotate_left",
+                    vec![U64],
+                    Vec::new(),
+                    vec![copy(8), constant(4)],
+                    8,
+                    6,
+                ),
             ),
             block(result, TerminatorKind::Return),
         ],
-        constants: vec![
-            number(0, U64),
-            number(1, U64),
-            number(7, U128),
-            number(19, U64),
-            number(13, U32),
-            Constant {
-                layout: U64,
-                value: ConstValue::Indirect {
-                    alloc: AllocId(0),
-                    offset: 8,
-                },
-            },
-        ],
+        constants: arithmetic_constants(),
         allocations: vec![Allocation {
             bytes: [11u64, 22, 33]
                 .iter()

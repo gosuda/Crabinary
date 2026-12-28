@@ -1,11 +1,16 @@
 //! The `crab` command.
 #![deny(unsafe_code)]
 
+mod authority_host;
 #[cfg(test)]
 mod binding_inputs;
 mod cargo;
+mod cargo_1_101;
 mod cli;
+mod compiler_1_101;
 mod policy;
+mod receipt_auth;
+mod receipt_io;
 mod role;
 mod command {
     pub mod doctor;
@@ -19,7 +24,7 @@ use std::process::ExitCode;
 use receipt::canonical;
 use receipt::capability::{Capability, Uses};
 use receipt::digest::Digest;
-use receipt::grant::{ExpectedBindings, Grant};
+use receipt::grant::{BOOTSTRAP_TARGET, ExpectedBindings, Grant};
 use receipt::keys::Pin;
 use receipt::receipt::{Receipt, ReceiptId};
 use receipt::request::{CommandRequest, RequestDigest};
@@ -40,8 +45,8 @@ fn main() -> ExitCode {
 }
 
 fn run(args: &[OsString]) -> io::Result<u8> {
-    if std::env::var_os("CRABINARY_ROLE") == Some(OsString::from("compiler")) {
-        return Ok(role::run(args));
+    if let Some(status) = internal_role(args)? {
+        return Ok(status);
     }
     let pin = Pin::new(Digest::from_hex(PIN_DIGEST).map_err(io::Error::other)?);
     match cli::parse(args) {
@@ -49,9 +54,9 @@ fn run(args: &[OsString]) -> io::Result<u8> {
             print!("{}", cli::HELP);
             Ok(0)
         }
-        cli::Invocation::Version => role::pinned_version(args),
+        cli::Invocation::Version => pinned_version(args),
         cli::Invocation::Doctor => doctor(pin),
-        cli::Invocation::Cargo => Ok(cargo::run(args, policy_snapshot(pin).as_deref(), pin)),
+        cli::Invocation::Cargo => cargo_invocation(pin, args),
         cli::Invocation::Refuse(refusal) => {
             receipt_line(&refusal.command, &args[refusal.words..], pin).map(|line| {
                 eprint!("{}{line}", refusal.diagnostic());
@@ -61,42 +66,118 @@ fn run(args: &[OsString]) -> io::Result<u8> {
     }
 }
 
-/// The expected bindings from the rows that `build.rs` generated.
-fn expected_bindings(rows: &[(&str, &str, bool)]) -> io::Result<ExpectedBindings> {
-    let mut explicit = BTreeMap::new();
-    let mut prospective = BTreeMap::new();
-    for (capability, binding, entry) in rows {
+fn pinned_version(args: &[OsString]) -> io::Result<u8> {
+    let rustc = platform::artifact::toolchain_executable(&platform::host::pin_directory(), "rustc");
+    let status = std::process::Command::new(rustc).args(args).status()?;
+    Ok(u8::try_from(platform::process::exit_code(status)).unwrap_or(101))
+}
+
+fn internal_role(args: &[OsString]) -> io::Result<Option<u8>> {
+    if args.first().and_then(|arg| arg.to_str()) == Some(cargo::CAPTURE_INVOCATION) {
+        return cargo::capture_runner(&args[1..]).map(Some);
+    }
+    if std::env::var_os("CRABINARY_ROLE") == Some(OsString::from("compiler")) {
+        return compiler_role(args).map(Some);
+    }
+    if std::env::var_os("CRABINARY_RUSTDOC_REAL").is_some() {
+        return cargo::rustdoc_proxy(args).map(Some);
+    }
+    Ok(None)
+}
+
+fn compiler_role(args: &[OsString]) -> io::Result<u8> {
+    if std::env::var_os("CRABINARY_RUSTDOC_REAL").is_some()
+        && compiler_1_101::is_rustdoc_invocation(args)
+    {
+        return cargo::rustdoc_proxy(args);
+    }
+    Ok(role::run(args))
+}
+
+fn cargo_invocation(pin: Pin, args: &[OsString]) -> io::Result<u8> {
+    let environment_target = cargo::cargo_build_target();
+    let requested = cargo::requested_compilation_targets(args, environment_target.as_deref())?;
+    if let Some(target) = requested.iter().find(|target| !cargo::matrix_row(target)) {
+        return foreign_target(pin, args, target);
+    }
+    let targets = if requested.is_empty() {
+        vec![platform::host::HOST_TRIPLE.to_owned()]
+    } else {
+        requested
+    };
+    if let Some(target) = targets.iter().find(|target| {
+        !platform::readiness::target_stdlib_present(&platform::host::pin_directory(), target)
+    }) {
+        return target_standard_library_missing(pin, args, target);
+    }
+    let grants = parsed_grants_for_targets(pin, &targets);
+    cargo::run(pin, &grants, &targets, args)
+}
+
+fn foreign_target(pin: Pin, args: &[OsString], target: &str) -> io::Result<u8> {
+    let command = args[0].to_string_lossy();
+    receipt_line(&command, &args[1..], pin).map(|line| {
+        eprint!(
+            "crab: ForeignTarget: {} is outside the compilation-target matrix: use a target triple of the D61 matrix\n{line}",
+            cli::escaped(target)
+        );
+        101
+    })
+}
+
+fn target_standard_library_missing(pin: Pin, args: &[OsString], target: &str) -> io::Result<u8> {
+    let command = args[0].to_string_lossy();
+    receipt_line(&command, &args[1..], pin).map(|line| {
+        eprint!(
+            "crab: TargetPrerequisiteMissing: {} is missing target standard library: install rust-std for {} in the pinned toolchain\n{line}",
+            cli::escaped(target),
+            cli::escaped(target),
+        );
+        101
+    })
+}
+
+fn expected_bindings(
+    rows: &[(&str, &str, &str, bool)],
+    targets: &[impl AsRef<str>],
+) -> io::Result<ExpectedBindings> {
+    let mut explicit = Vec::new();
+    let mut prospective = Vec::new();
+    for (capability, row_target, binding, entry) in rows {
+        if !targets.iter().any(|target| target.as_ref() == *row_target) {
+            continue;
+        }
         let capability: Capability = capability.parse().map_err(io::Error::other)?;
         let binding = canonical::from_slice(binding.as_bytes()).map_err(io::Error::other)?;
-        let map = if *entry {
-            &mut explicit
+        if *entry {
+            explicit.push((capability, binding));
         } else {
-            &mut prospective
-        };
-        map.insert(capability, binding);
+            prospective.push((capability, binding));
+        }
     }
     Ok(ExpectedBindings::new(explicit).with_prospective(prospective))
 }
 
-/// The shipped grants, parsed against the pin.
-pub(crate) fn live_grants(pin: Pin) -> io::Result<Vec<Grant>> {
-    let expected = expected_bindings(EXPECTED)?;
-    Grant::parse(GRANTS, &pin, &expected).map_err(io::Error::other)
+fn parsed_grants_for_targets(pin: Pin, targets: &[impl AsRef<str>]) -> Vec<Grant> {
+    let Ok(expected) = expected_bindings(EXPECTED, targets) else {
+        return Vec::new();
+    };
+    Grant::parse(GRANTS, &pin, &expected).unwrap_or_default()
 }
 
-/// The policy snapshot computed from the live grants, if they parse.
-pub(crate) fn policy_snapshot(pin: Pin) -> Option<String> {
-    let grants = live_grants(pin).ok()?;
-    policy::compute(&grants).ok()
+pub(crate) fn live_grants_lookup_for_target(pin: Pin, target: &str) -> (Vec<Grant>, bool) {
+    let grants = parsed_grants_for_targets(pin, &[target]);
+    let (lookup, failed_closed) = authority_host::lookup(&grants);
+    (lookup.effective, failed_closed)
 }
 
-/// Runs `doctor`: 0 without a finding, 1 with one (D50).
 fn doctor(pin: Pin) -> io::Result<u8> {
-    let expected = expected_bindings(EXPECTED)?;
+    let bootstrap_target = [BOOTSTRAP_TARGET];
+    let expected = expected_bindings(EXPECTED, &bootstrap_target)?;
     let grants = Grant::parse(GRANTS, &pin, &expected).map_err(io::Error::other)?;
     let table = canonical::from_slice(GRANTS).map_err(io::Error::other)?;
-    let effective = receipt::revoke::lookup(&grants).effective;
-    let report = command::doctor::run(&table, &grants, &effective);
+    let (lookup, _) = authority_host::lookup(&grants);
+    let report = command::doctor::run(&table, &grants, &lookup.effective);
     let line = receipt_line("doctor", &[], pin)?;
     print!("{}", report.stdout);
     let status = report.failed.map_or(0, |label| {
@@ -107,10 +188,8 @@ fn doctor(pin: Pin) -> io::Result<u8> {
     Ok(status)
 }
 
-/// The receipt line of a command that ran no unit and wrote no receipt file.
-/// It discovers no project: the invocation directory stands for the workspace.
 fn receipt_line(command: &str, args: &[OsString], pin: Pin) -> io::Result<String> {
-    let cwd = std::env::current_dir()?;
+    let cwd = platform::process::working_directory()?;
     let request_digest = RequestDigest::of(&CommandRequest {
         command,
         args,
@@ -134,160 +213,4 @@ fn receipt_line(command: &str, args: &[OsString], pin: Pin) -> io::Result<String
 }
 
 #[cfg(test)]
-mod tests {
-    use std::collections::BTreeMap;
-    use std::path::{Path, PathBuf};
-    use std::process::Command;
-
-    use receipt::canonical;
-    use receipt::capability::Capability;
-    use receipt::digest::Digest;
-    use receipt::grant::{Binding, Grant, GrantTable};
-    use receipt::keys::Pin;
-
-    use super::{CORPUS_DIGEST, PIN_DIGEST, binding_inputs, expected_bindings};
-
-    const CAPABILITY: &str = "generate.core";
-
-    /// A corpus tree with one population of `generate.core`, removed on drop.
-    struct Corpus(PathBuf);
-
-    impl Corpus {
-        fn new(name: &str, epochs: &str) -> Corpus {
-            let directory = format!("crabinary-binding-{name}-{}", std::process::id());
-            let corpus = Corpus(std::env::temp_dir().join(directory));
-            std::fs::create_dir_all(corpus.0.join("population")).unwrap();
-            corpus.write("manifest.json", r#"{"cases":[]}"#);
-            corpus.write("epochs.json", epochs);
-            corpus.write("stage_versions.json", r#"{"generate":"0.1.0"}"#);
-            corpus.write("population/generate.core.json", r#"{"cases":[]}"#);
-            corpus
-        }
-
-        fn write(&self, name: &str, text: &str) {
-            std::fs::write(self.0.join(name), text).unwrap();
-        }
-
-        /// The grants that a table of one row gets from this tree.
-        fn grants(&self, binding: &Binding) -> usize {
-            let inputs = binding_inputs::read(&self.0, pin()).unwrap();
-            let rows: Vec<(&str, &str, bool)> = inputs
-                .rows
-                .iter()
-                .map(|row| (row.0.as_str(), row.1.as_str(), row.2))
-                .collect();
-            let expected = expected_bindings(&rows).unwrap();
-            let rows = BTreeMap::from([(capability(), binding.clone())]);
-            let table = GrantTable::new(rows).to_vec().unwrap();
-            Grant::parse(&table, &pin(), &expected).unwrap().len()
-        }
-    }
-
-    impl Drop for Corpus {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn pin() -> Pin {
-        Pin::new(Digest::from_hex(PIN_DIGEST).unwrap())
-    }
-
-    fn capability() -> Capability {
-        CAPABILITY.parse().unwrap()
-    }
-
-    fn digest(json: &str) -> Digest {
-        canonical::digest_json(json.as_bytes()).unwrap()
-    }
-
-    /// The binding that the fresh tree of `Corpus::new` expects.
-    fn binding(corpus: &str, population: &str, version: &str, epoch: u64) -> Binding {
-        let (corpus, population) = (digest(corpus), digest(population));
-        Binding::new(pin(), corpus, population, version.to_owned(), epoch)
-    }
-
-    fn current() -> Binding {
-        binding(r#"{"cases":[]}"#, r#"{"cases":[]}"#, "0.1.0", 1)
-    }
-
-    #[test]
-    fn an_absent_epoch_entry_gives_epoch_one_and_no_grant() {
-        check_an_absent_epoch_entry_gives_epoch_one_and_no_grant();
-    }
-
-    fn check_an_absent_epoch_entry_gives_epoch_one_and_no_grant() {
-        let corpus = Corpus::new("prospective", "{}");
-        let inputs = binding_inputs::read(&corpus.0, pin()).unwrap();
-        let row = &inputs.rows[0];
-        let expected = expected_bindings(&[(&row.0, &row.1, row.2)]).unwrap();
-        assert_eq!(inputs.corpus, Some(digest(r#"{"cases":[]}"#)));
-        assert_eq!(expected.get(&capability()), Some((&current(), false)));
-        assert_eq!(corpus.grants(&current()), 0);
-        assert_eq!(std::fs::read(corpus.0.join("epochs.json")).unwrap(), b"{}");
-    }
-
-    #[test]
-    fn a_row_of_another_value_gets_no_grant() {
-        check_a_row_of_another_value_gets_no_grant();
-    }
-
-    fn check_a_row_of_another_value_gets_no_grant() {
-        let corpus = Corpus::new("values", r#"{"generate.core":1}"#);
-        assert_eq!(corpus.grants(&current()), 1);
-        let (same, other) = (r#"{"cases":[]}"#, r#"{"cases":[1]}"#);
-        for stale in [
-            binding(other, same, "0.1.0", 1),
-            binding(same, other, "0.1.0", 1),
-            binding(same, same, "0.2.0", 1),
-            binding(same, same, "0.1.0", 2),
-        ] {
-            assert_eq!(corpus.grants(&stale), 0, "{stale:?}");
-        }
-    }
-
-    #[test]
-    fn a_changed_population_voids_the_old_row() {
-        check_a_changed_population_voids_the_old_row();
-    }
-
-    fn check_a_changed_population_voids_the_old_row() {
-        let corpus = Corpus::new("changed", r#"{"generate.core":1}"#);
-        assert_eq!(corpus.grants(&current()), 1);
-        corpus.write("population/generate.core.json", r#"{"cases":[1]}"#);
-        assert_eq!(corpus.grants(&current()), 0);
-    }
-
-    fn jq_digest(path: &Path) -> String {
-        let script = "jq -jcS . \"$0\" | sha256sum";
-        let output = Command::new("sh").args(["-c", script]).arg(path).output();
-        let output = output.unwrap().stdout;
-        String::from_utf8_lossy(&output[..64]).into_owned()
-    }
-
-    #[test]
-    fn the_build_digests_are_those_of_the_jq_bytes() {
-        check_the_build_digests_are_those_of_the_jq_bytes();
-    }
-
-    fn check_the_build_digests_are_those_of_the_jq_bytes() {
-        let gate = Path::new(env!("CARGO_MANIFEST_DIR")).join("../gate");
-        let fixture = gate.join("cases/population_digest/generate.core.json");
-        let corpus = Corpus::new("fixture", "{}");
-        let copy = corpus.0.join("population/generate.core.json");
-        std::fs::copy(&fixture, copy).unwrap();
-        let rows = binding_inputs::read(&corpus.0, pin()).unwrap().rows;
-        let binding: Binding = canonical::from_slice(rows[0].1.as_bytes()).unwrap();
-        let population = Digest::from_hex(&jq_digest(&fixture)).unwrap();
-        let expected = Binding::new(
-            pin(),
-            digest(r#"{"cases":[]}"#),
-            population,
-            "0.1.0".to_owned(),
-            1,
-        );
-        assert_eq!(binding, expected);
-        let manifest = jq_digest(&gate.join("corpus/manifest.json"));
-        assert_eq!(CORPUS_DIGEST, Some(manifest.as_str()));
-    }
-}
+mod tests;

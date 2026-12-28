@@ -5,9 +5,9 @@ use instance::constant::{Allocation, ConstScalar, ConstValue, Constant, Relocati
 use instance::layout::{Repr, Scalar};
 use instance::mir::Operand;
 
-use super::super::intrinsic::Intrinsic;
-use super::super::memory::Val;
+use super::super::temporary_memory_address;
 use super::wide::{Shape, permute_bytes};
+use super::{Intrinsic, Val};
 use super::{
     Lowered, Lowerer, MAX_REGISTERS, ensure, first_register, register_type, unsupported,
     vector_value,
@@ -57,7 +57,7 @@ impl Lowerer<'_> {
         let dest = match self.dest_shape(call)? {
             Some(shape) => shape,
             None => Shape {
-                ty: register_type(self.layout(call.dest)?)?,
+                ty: register_type(self.layout_of(call.dest)?)?,
                 count: 1,
             },
         };
@@ -97,9 +97,9 @@ impl Lowerer<'_> {
         if dest.bits() == 128 {
             return Ok(self.retype(shuffled, dest));
         }
-        let address = self.slot(16, 16)?;
-        self.store_at(address, shuffled);
-        Ok(self.load_as(dest, address))
+        let address = temporary_memory_address(self, 16, 16)?;
+        self.store_mem(shuffled, address, 0);
+        Ok(self.load_mem(dest, address, 0))
     }
 
     fn shuffle_indices(
@@ -112,7 +112,7 @@ impl Lowerer<'_> {
             return Err(unsupported());
         };
         let constant = self.body.constant(*id).ok_or_else(unsupported)?;
-        let layout = self.layout(constant.layout)?;
+        let layout = self.layout_of(constant.layout)?;
         let Repr::Vector { element, count } = layout.repr else {
             return Err(unsupported());
         };

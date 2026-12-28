@@ -1,4 +1,5 @@
 //! Cargo rebuild inputs of the pin-binding build script.
+#![cfg(unix)]
 
 use std::fs;
 use std::io;
@@ -8,9 +9,8 @@ use std::process::{Command, Output};
 
 use receipt::digest::Digest;
 
-const TOOLCHAIN: &str = "toolchains/1.100.1-x86_64-unknown-linux-gnu";
-const FIRST_VERSION: &[u8] = b"rustc 1.100.1 (0000000000000000000000000000000000000001 2026-11-25)\nbinary: rustc\ncommit-hash: 0000000000000000000000000000000000000001\ncommit-date: 2026-11-25\nhost: x86_64-unknown-linux-gnu\nrelease: 1.100.1\nLLVM version: 23.1.5\n";
-const SECOND_VERSION: &[u8] = b"rustc 1.100.1 (0000000000000000000000000000000000000002 2026-11-25)\nbinary: rustc\ncommit-hash: 0000000000000000000000000000000000000002\ncommit-date: 2026-11-25\nhost: x86_64-unknown-linux-gnu\nrelease: 1.100.1\nLLVM version: 23.1.5\n";
+const FIRST_VERSION: &[u8] = b"rustc 1.101.0 (0000000000000000000000000000000000000001 2026-12-22)\nbinary: rustc\ncommit-hash: 0000000000000000000000000000000000000001\ncommit-date: 2026-12-22\nhost: x86_64-unknown-linux-gnu\nrelease: 1.101.0\nLLVM version: 23.1.8\n";
+const SECOND_VERSION: &[u8] = b"rustc 1.101.0 (0000000000000000000000000000000000000002 2026-12-22)\nbinary: rustc\ncommit-hash: 0000000000000000000000000000000000000002\ncommit-date: 2026-12-22\nhost: x86_64-unknown-linux-gnu\nrelease: 1.101.0\nLLVM version: 23.1.8\n";
 
 fn repository() -> io::Result<PathBuf> {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -34,7 +34,7 @@ fn real_rustc() -> io::Result<PathBuf> {
         let home = std::env::var_os("HOME").ok_or_else(|| io::Error::other("HOME is unset"))?;
         PathBuf::from(home).join(".rustup")
     };
-    Ok(rustup.join(TOOLCHAIN).join("bin/rustc"))
+    Ok(platform::host::pin_in(rustup).join("bin/rustc"))
 }
 
 fn fake_home(root: &Path, name: &str, output: &[u8]) -> io::Result<PathBuf> {
@@ -42,7 +42,7 @@ fn fake_home(root: &Path, name: &str, output: &[u8]) -> io::Result<PathBuf> {
     if home.exists() {
         fs::remove_dir_all(&home)?;
     }
-    let rustc = home.join(".rustup").join(TOOLCHAIN).join("bin/rustc");
+    let rustc = platform::host::pin_in(home.join(".rustup")).join("bin/rustc");
     fs::create_dir_all(
         rustc
             .parent()
@@ -87,8 +87,9 @@ fn write_package(repository: &Path, package: &Path) -> io::Result<()> {
         package.join("Cargo.toml"),
         format!(
             "[package]\nname = \"home-cache-probe\"\nversion = \"0.1.0\"\nedition = \"2024\"\n[workspace]\n\
-             [build-dependencies]\nreceipt = {{ path = \"{}\" }}\n",
-            repository.join("crates/receipt").display()
+             [build-dependencies]\nreceipt = {{ path = \"{}\" }}\nplatform = {{ path = \"{}\" }}\n",
+            repository.join("crates/receipt").display(),
+            repository.join("crates/platform").display()
         ),
     )
 }
@@ -121,8 +122,17 @@ fn write_fixture(root: &Path) -> io::Result<PathBuf> {
 }
 
 fn build(fixture: &Path, home: &Path) -> io::Result<Output> {
+    build_with_rustup_home(fixture, home, None)
+}
+
+fn build_with_rustup_home(
+    fixture: &Path,
+    home: &Path,
+    rustup_home: Option<&Path>,
+) -> io::Result<Output> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    Command::new(cargo)
+    let mut command = Command::new(cargo);
+    command
         .args([
             "build",
             "--offline",
@@ -133,8 +143,11 @@ fn build(fixture: &Path, home: &Path) -> io::Result<Output> {
         .env("CARGO_NET_OFFLINE", "true")
         .env("CARGO_TARGET_DIR", fixture.join("target"))
         .env("RUSTC", real_rustc()?)
-        .env_remove("RUSTUP_HOME")
-        .output()
+        .env_remove("RUSTUP_HOME");
+    if let Some(rustup_home) = rustup_home {
+        command.env("RUSTUP_HOME", rustup_home);
+    }
+    command.output()
 }
 
 #[derive(serde::Deserialize)]
@@ -183,10 +196,10 @@ fn build_digest(fixture: &Path, home: &Path) -> io::Result<String> {
 }
 
 fn check_a_changed_home_rebuilds_the_embedded_pin() -> io::Result<()> {
-    let root = Path::new(env!("CARGO_TARGET_TMPDIR"));
-    let fixture = write_fixture(root)?;
-    let first_home = fake_home(root, "first", FIRST_VERSION)?;
-    let second_home = fake_home(root, "second", SECOND_VERSION)?;
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("changed-home");
+    let fixture = write_fixture(&root)?;
+    let first_home = fake_home(&root, "first", FIRST_VERSION)?;
+    let second_home = fake_home(&root, "second", SECOND_VERSION)?;
     assert_eq!(
         build_digest(&fixture, &first_home)?,
         Digest::of(FIRST_VERSION).to_hex()
@@ -196,6 +209,25 @@ fn check_a_changed_home_rebuilds_the_embedded_pin() -> io::Result<()> {
         Digest::of(SECOND_VERSION).to_hex()
     );
     Ok(())
+}
+
+fn check_an_empty_rustup_home_falls_back_to_the_user_home() -> io::Result<()> {
+    let root = Path::new(env!("CARGO_TARGET_TMPDIR")).join("empty-rustup-home");
+    let fixture = write_fixture(&root)?;
+    let home = fake_home(&root, "home", FIRST_VERSION)?;
+    let output = build_with_rustup_home(&fixture, &home, Some(Path::new("")))?;
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{stderr}");
+    assert_eq!(
+        pin_digest(&binding_text(&output.stdout)?)?,
+        Digest::of(FIRST_VERSION).to_hex()
+    );
+    Ok(())
+}
+
+#[test]
+fn an_empty_rustup_home_falls_back_to_the_user_home() -> io::Result<()> {
+    check_an_empty_rustup_home_falls_back_to_the_user_home()
 }
 
 #[test]

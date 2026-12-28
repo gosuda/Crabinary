@@ -1,287 +1,386 @@
-//! Intrinsic calls. An intrinsic without a lowering is a capability miss,
-//! never a run-time trap (D45).
+//! Exact bounded intrinsic lowerings.
 
-use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{InstBuilder, Value, types};
-use instance::layout::{Layout, LayoutId};
-use instance::mir::{BinaryOp, Operand};
+use cranelift_codegen::ir::{AtomicRmwOp, InstBuilder, MemFlagsData, Type, types};
+use instance::layout::{LayoutId, Repr, Scalar};
+use instance::mir::{BlockId, Operand, Place};
+use instance::terminator::{
+    ATOMIC_ORDERING_ACQ_REL, ATOMIC_ORDERING_ACQUIRE, ATOMIC_ORDERING_RELAXED,
+    ATOMIC_ORDERING_RELEASE, ATOMIC_ORDERING_SEQ_CST, Callee, UnwindAction,
+};
 use receipt::capability::{Capability, capability_for_generate_construct};
 
-use super::call::CallTerm;
-use super::memory::{Val, Wide};
-use super::place::deref_value;
-use super::{Lowered, Lowerer, atomic, float, pointer, unsupported, vector};
+use super::terminator::CallSite;
 
-/// One intrinsic call: its type arguments, operands and result layout.
-pub(super) struct Intrinsic<'t> {
-    pub(super) name: &'t str,
-    pub(super) type_args: &'t [LayoutId],
-    pub(super) args: &'t [Operand],
-    pub(super) dest: LayoutId,
+mod cas;
+mod shape;
+mod xchg;
+use super::{Lowered, Lowerer, place, scalar_value_type, unsupported};
+use shape::{atomic_type, constant_address_compatible, pointer_rmw_type_layouts, scalar_width};
+
+fn atomic() -> Capability {
+    capability_for_generate_construct("atomic")
 }
 
-pub(super) type Handler = fn(&mut Lowerer<'_>, &Intrinsic<'_>) -> Lowered<Val>;
-
-/// Intrinsics that are MIR binary operators.
-const BINARY: &[(&str, BinaryOp)] = &[
-    ("wrapping_add", BinaryOp::Add),
-    ("wrapping_sub", BinaryOp::Sub),
-    ("wrapping_mul", BinaryOp::Mul),
-    ("unchecked_add", BinaryOp::AddUnchecked),
-    ("unchecked_sub", BinaryOp::SubUnchecked),
-    ("unchecked_mul", BinaryOp::MulUnchecked),
-    ("unchecked_div", BinaryOp::Div),
-    ("exact_div", BinaryOp::Div),
-    ("unchecked_rem", BinaryOp::Rem),
-    ("unchecked_shl", BinaryOp::ShlUnchecked),
-    ("unchecked_shr", BinaryOp::ShrUnchecked),
-    ("add_with_overflow", BinaryOp::AddWithOverflow),
-    ("sub_with_overflow", BinaryOp::SubWithOverflow),
-    ("mul_with_overflow", BinaryOp::MulWithOverflow),
-    ("disjoint_bitor", BinaryOp::BitOr),
-    ("three_way_compare", BinaryOp::Cmp),
-    ("offset", BinaryOp::Offset),
-    ("arith_offset", BinaryOp::Offset),
-    ("fadd_fast", BinaryOp::Add),
-    ("fsub_fast", BinaryOp::Sub),
-    ("fmul_fast", BinaryOp::Mul),
-    ("fdiv_fast", BinaryOp::Div),
-    ("frem_fast", BinaryOp::Rem),
-    ("fadd_algebraic", BinaryOp::Add),
-    ("fsub_algebraic", BinaryOp::Sub),
-    ("fmul_algebraic", BinaryOp::Mul),
-    ("fdiv_algebraic", BinaryOp::Div),
-    ("frem_algebraic", BinaryOp::Rem),
-];
-
-const GENERAL: &[(&str, Handler)] = &[
-    ("black_box", |lowerer, call| lowerer.argument_value(call, 0)),
-    ("likely", |lowerer, call| lowerer.argument_value(call, 0)),
-    ("unlikely", |lowerer, call| lowerer.argument_value(call, 0)),
-    ("assume", |_, _| Ok(Val::None)),
-    ("cold_path", |_, _| Ok(Val::None)),
-    ("forget", |_, _| Ok(Val::None)),
-    ("abort", |_, _| Ok(Val::None)),
-    ("unreachable", |_, _| Ok(Val::None)),
-    ("size_of", |lowerer, call| lowerer.size_constant(call)),
-    ("align_of", |lowerer, call| lowerer.align_constant(call)),
-    ("discriminant_value", |lowerer, call| {
-        lowerer.discriminant_value(call)
-    }),
-    ("prefetch_read_data", |_, _| Ok(Val::None)),
-    ("prefetch_write_data", |_, _| Ok(Val::None)),
-    ("prefetch_read_instruction", |_, _| Ok(Val::None)),
-    ("prefetch_write_instruction", |_, _| Ok(Val::None)),
-    ("is_val_statically_known", |lowerer, _| {
-        Ok(Val::Scalar(lowerer.iconst(types::I8, 0)))
-    }),
-    ("select_unpredictable", |lowerer, call| {
-        lowerer.select_value(call)
-    }),
-    ("size_of_val", |lowerer, call| lowerer.size_of_val(call)),
-    ("align_of_val", |lowerer, call| lowerer.align_of_val(call)),
-    ("vtable_size", |lowerer, call| lowerer.vtable_entry(call, 8)),
-    ("vtable_align", |lowerer, call| {
-        lowerer.vtable_entry(call, 16)
-    }),
-    ("transmute_unchecked", |lowerer, call| {
-        let operand = call.args.first().ok_or_else(unsupported)?;
-        lowerer.reinterpret(operand, call.dest)
-    }),
-    ("assert_inhabited", |_, _| Ok(Val::None)),
-    ("assert_zero_valid", |_, _| Ok(Val::None)),
-    ("integer_max", |lowerer, call| {
-        lowerer.integer_extreme(call, Ordering::Maximum)
-    }),
-    ("integer_min", |lowerer, call| {
-        lowerer.integer_extreme(call, Ordering::Minimum)
-    }),
-];
-
-fn missing(name: &str) -> Capability {
-    if name.starts_with("atomic_") {
-        capability_for_generate_construct("atomic")
-    } else {
-        unsupported()
+pub(super) fn call(
+    lowerer: &mut Lowerer<'_>,
+    callee: &Callee,
+    unwind: UnwindAction,
+    site: &CallSite<'_>,
+) -> Lowered<()> {
+    let Callee::Intrinsic {
+        name,
+        type_args,
+        const_args,
+    } = callee
+    else {
+        return Err(unsupported());
+    };
+    if name.starts_with("simd_") || name.starts_with("llvm.x86.") {
+        return super::vector::call(lowerer, name, site);
     }
-}
-
-/// The capability of an intrinsic operand read.
-pub(super) fn operand_capability(name: &str) -> Capability {
-    if name.starts_with("atomic_") {
-        capability_for_generate_construct("atomic")
-    } else {
-        capability_for_generate_construct("arithmetic")
+    if !name.starts_with("atomic_") {
+        return super::builtins::call(lowerer, callee, unwind, site);
     }
+    if unwind != UnwindAction::Unreachable {
+        return Err(capability_for_generate_construct("unwind"));
+    }
+    emit_atomic(lowerer, name, type_args, const_args, site)
 }
 
-fn find<T: Copy>(table: &[(&str, T)], name: &str) -> Option<T> {
-    table
-        .iter()
-        .find(|(known, _)| *known == name)
-        .map(|(_, value)| *value)
-}
-
-fn handler(name: &str) -> Option<Handler> {
-    find(GENERAL, name)
-        .or_else(|| find(super::bits::HANDLERS, name))
-        .or_else(|| find(pointer::HANDLERS, name))
-        .or_else(|| find(float::HANDLERS, name))
-        .or_else(|| find(atomic::HANDLERS, name))
-        .or_else(|| find(vector::HANDLERS, name))
-        .or_else(|| find(super::vector::X86_HANDLERS, name))
-}
-
-/// Selects which operand an integer extreme returns.
-#[derive(Clone, Copy)]
-enum Ordering {
-    Minimum,
-    Maximum,
-}
-
-impl<'a> Lowerer<'a> {
-    pub(super) fn intrinsic(
-        &mut self,
-        name: &str,
-        type_args: &[LayoutId],
-        term: &CallTerm<'_>,
-    ) -> Lowered<()> {
-        if name == "catch_unwind" {
-            return self.catch_unwind(term);
-        }
-        let dest = self
-            .code
-            .place_layout(term.destination)
-            .ok_or_else(unsupported)?;
-        let call = Intrinsic {
-            name,
+fn emit_atomic(
+    lowerer: &mut Lowerer<'_>,
+    name: &str,
+    type_args: &[LayoutId],
+    const_args: &[u128],
+    site: &CallSite<'_>,
+) -> Lowered<()> {
+    if let Some(operation) = integer_rmw_operation(name) {
+        return atomic_integer_rmw(
+            lowerer,
             type_args,
-            args: term.args,
-            dest,
-        };
-        let value = match find(BINARY, name) {
-            Some(op) => self.intrinsic_binary(op, &call)?,
-            None => handler(name).ok_or_else(|| missing(name))?(self, &call)?,
-        };
-        self.finish_intrinsic(term, value)
+            const_args,
+            site.args,
+            site.destination,
+            site.target,
+            operation,
+        );
     }
+    match name {
+        "atomic_load" => atomic_load(
+            lowerer,
+            type_args,
+            const_args,
+            site.args,
+            site.destination,
+            site.target,
+        ),
+        "atomic_store" => atomic_store(lowerer, type_args, const_args, site.args, site.target),
+        "atomic_fence" => atomic_fence(
+            lowerer,
+            type_args,
+            const_args,
+            site.args,
+            site.destination,
+            site.target,
+        ),
+        "atomic_xchg" => xchg::atomic_xchg(
+            lowerer,
+            type_args,
+            const_args,
+            site.args,
+            site.destination,
+            site.target,
+        ),
+        "atomic_cxchg" | "atomic_cxchgweak" => cas::atomic_cxchg(
+            lowerer,
+            type_args,
+            const_args,
+            site.args,
+            site.destination,
+            site.target,
+        ),
+        _ => Err(atomic()),
+    }
+}
 
-    /// Writes the result and continues, or traps a diverging intrinsic.
-    pub(super) fn finish_intrinsic(&mut self, term: &CallTerm<'_>, value: Val) -> Lowered<()> {
-        let Some(target) = term.target else {
-            return self.trap();
-        };
-        let id = self
-            .code
-            .place_layout(term.destination)
-            .ok_or_else(unsupported)?;
-        if self.layout(id)?.size != 0 {
-            self.write(term.destination, value)?;
-        }
-        self.goto(target)
-    }
+const INTEGER_RMW_OPERATIONS: [(&str, AtomicRmwOp); 10] = [
+    ("atomic_xadd", AtomicRmwOp::Add),
+    ("atomic_xsub", AtomicRmwOp::Sub),
+    ("atomic_and", AtomicRmwOp::And),
+    ("atomic_or", AtomicRmwOp::Or),
+    ("atomic_xor", AtomicRmwOp::Xor),
+    ("atomic_nand", AtomicRmwOp::Nand),
+    ("atomic_umax", AtomicRmwOp::Umax),
+    ("atomic_umin", AtomicRmwOp::Umin),
+    ("atomic_max", AtomicRmwOp::Smax),
+    ("atomic_min", AtomicRmwOp::Smin),
+];
 
-    fn intrinsic_binary(&mut self, op: BinaryOp, call: &Intrinsic<'_>) -> Lowered<Val> {
-        let [left, right] = call.args else {
-            return Err(capability_for_generate_construct("arithmetic"));
-        };
-        self.binary(op, left, right)
-    }
+fn integer_rmw_operation(name: &str) -> Option<AtomicRmwOp> {
+    INTEGER_RMW_OPERATIONS
+        .iter()
+        .find_map(|(intrinsic, operation)| (*intrinsic == name).then_some(*operation))
+}
 
-    pub(super) fn argument_value(&mut self, call: &Intrinsic<'_>, index: usize) -> Lowered<Val> {
-        let operand = call.args.get(index).ok_or_else(unsupported)?;
-        Ok(self.operand(operand)?.0)
-    }
+fn exact_memory_ordering(const_args: &[u128], accepted_orderings: &[u128]) -> bool {
+    matches!(const_args, [ordering, 0] if accepted_orderings.contains(ordering))
+}
 
-    /// The scalar value of one intrinsic operand.
-    pub(super) fn scalar_argument(&mut self, call: &Intrinsic<'_>, index: usize) -> Lowered<Value> {
-        self.argument_value(call, index)?
-            .scalar(operand_capability(call.name))
-    }
+fn exact_seqcst_fence(const_args: &[u128]) -> bool {
+    const_args == [ATOMIC_ORDERING_SEQ_CST]
+}
 
-    fn type_layout(&self, call: &Intrinsic<'_>) -> Lowered<&'a Layout> {
-        let [id] = call.type_args else {
-            return Err(unsupported());
-        };
-        self.layout(*id)
-    }
+fn exact_seqcst_cas(const_args: &[u128]) -> bool {
+    const_args == [ATOMIC_ORDERING_SEQ_CST, ATOMIC_ORDERING_SEQ_CST]
+}
 
-    fn size_constant(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
-        let size = self.type_layout(call)?.size;
-        Ok(Val::Scalar(self.iconst(types::I64, size)))
+fn atomic_address_compatible(
+    lowerer: &Lowerer<'_>,
+    operand: &Operand,
+    type_layout: LayoutId,
+    width: u64,
+    requires_mutable: bool,
+) -> Lowered<bool> {
+    let unprojected = match operand {
+        Operand::Copy(place) | Operand::Move(place) => place.projection.is_empty(),
+        Operand::Constant(_) => true,
+    };
+    if !unprojected {
+        return Ok(false);
     }
+    let layout = lowerer.layout_of(lowerer.operand_layout(operand)?)?;
+    let pointer_width = u64::from(types::I64.bytes());
+    if !matches!(layout.repr, Repr::Scalar(Scalar::Pointer))
+        || layout.size != pointer_width
+        || layout.align != pointer_width
+    {
+        return Ok(false);
+    }
+    if !layout
+        .pointee
+        .is_some_and(|pointee| lowerer.body.layouts.compatible(pointee, type_layout))
+    {
+        return Ok(false);
+    }
+    constant_address_compatible(lowerer, operand, width, requires_mutable)
+}
 
-    fn align_constant(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
-        let align = self.type_layout(call)?.align;
-        Ok(Val::Scalar(self.iconst(types::I64, align)))
+fn atomic_address_value(
+    lowerer: &mut Lowerer<'_>,
+    type_args: &[LayoutId],
+    const_args: &[u128],
+    accepted_orderings: &[u128],
+    args: &[Operand],
+    value_count: usize,
+    requires_mutable: bool,
+) -> Lowered<(Type, LayoutId, cranelift_codegen::ir::Value)> {
+    if !exact_memory_ordering(const_args, accepted_orderings) || args.len() != value_count {
+        return Err(atomic());
     }
+    let (ty, type_layout, width) = atomic_type(lowerer, type_args)?;
+    if !atomic_address_compatible(lowerer, &args[0], type_layout, width, requires_mutable)? {
+        return Err(atomic());
+    }
+    let address = lowerer.typed_operand(&args[0], types::I64)?;
+    Ok((ty, type_layout, address))
+}
 
-    fn discriminant_value(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
-        let [reference] = call.args else {
-            return Err(capability_for_generate_construct("memory-access"));
-        };
-        let id = self.operand_layout(reference)?;
-        let pointee = self.layout(id)?.pointee.ok_or_else(unsupported)?;
-        let value = self.operand(reference)?.0;
-        let cursor = deref_value(value, pointee)?;
-        self.discriminant_at(cursor.addr, cursor.layout, call.dest)
+fn atomic_load(
+    lowerer: &mut Lowerer<'_>,
+    type_args: &[LayoutId],
+    const_args: &[u128],
+    args: &[Operand],
+    destination: &Place,
+    target: Option<BlockId>,
+) -> Lowered<()> {
+    let target = target.ok_or_else(atomic)?;
+    let (ty, type_layout, address) = atomic_address_value(
+        lowerer,
+        type_args,
+        const_args,
+        &[
+            ATOMIC_ORDERING_RELAXED,
+            ATOMIC_ORDERING_ACQUIRE,
+            ATOMIC_ORDERING_SEQ_CST,
+        ],
+        args,
+        1,
+        false,
+    )?;
+    if !lowerer
+        .body
+        .layouts
+        .compatible(type_layout, lowerer.place_layout(destination)?)
+    {
+        return Err(atomic());
     }
+    let value = lowerer
+        .builder
+        .ins()
+        .atomic_load(ty, MemFlagsData::new(), address);
+    place::write_scalar_place(lowerer, destination, value)?;
+    lowerer.goto(target)
+}
 
-    fn select_value(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
-        let condition = self.scalar_argument(call, 0)?;
-        let first = self.argument_value(call, 1)?;
-        let second = self.argument_value(call, 2)?;
-        match (first, second) {
-            (Val::None, Val::None) => Ok(Val::None),
-            (Val::Scalar(a), Val::Scalar(b)) => {
-                Ok(Val::Scalar(self.builder.ins().select(condition, a, b)))
-            }
-            (Val::Pair(a, b), Val::Pair(c, d)) => Ok(Val::Pair(
-                self.builder.ins().select(condition, a, c),
-                self.builder.ins().select(condition, b, d),
-            )),
-            (Val::Wide(first), Val::Wide(second)) => self.select_wide(condition, first, second),
-            (Val::Memory(a), Val::Memory(b)) => {
-                Ok(Val::Memory(self.builder.ins().select(condition, a, b)))
-            }
-            _ => Err(capability_for_generate_construct("arithmetic")),
-        }
+fn atomic_fence(
+    lowerer: &mut Lowerer<'_>,
+    type_args: &[LayoutId],
+    const_args: &[u128],
+    args: &[Operand],
+    destination: &Place,
+    target: Option<BlockId>,
+) -> Lowered<()> {
+    let target = target.ok_or_else(atomic)?;
+    if !type_args.is_empty() || !exact_seqcst_fence(const_args) || !args.is_empty() {
+        return Err(atomic());
     }
+    if lowerer.layout_of(lowerer.place_layout(destination)?)?.size != 0 {
+        return Err(atomic());
+    }
+    lowerer.builder.ins().fence();
+    lowerer.goto(target)
+}
 
-    fn select_wide(
-        &mut self,
-        condition: Value,
-        first: Wide<Value>,
-        second: Wide<Value>,
-    ) -> Lowered<Val> {
-        let mut second = second.as_slice().iter();
-        first
-            .try_map(|_, register| {
-                let other = *second.next().ok_or_else(unsupported)?;
-                Ok(self.builder.ins().select(condition, register, other))
-            })
-            .map(Val::Wide)
-    }
+fn exact_binary_rmw_shape(
+    const_args: &[u128],
+    args: &[Operand],
+    accepted_orderings: &[u128],
+) -> bool {
+    matches!(const_args, [ordering] if accepted_orderings.contains(ordering)) && args.len() == 2
+}
 
-    fn integer_extreme(&mut self, call: &Intrinsic<'_>, ordering: Ordering) -> Lowered<Val> {
-        let a = self.scalar_argument(call, 0)?;
-        let b = self.scalar_argument(call, 1)?;
-        let code = if self.is_signed(&call.args[0])? {
-            IntCC::SignedLessThan
-        } else {
-            IntCC::UnsignedLessThan
-        };
-        let less = self.builder.ins().icmp(code, a, b);
-        let (first, second) = match ordering {
-            Ordering::Maximum => (b, a),
-            Ordering::Minimum => (a, b),
-        };
-        Ok(Val::Scalar(self.builder.ins().select(less, first, second)))
+fn integer_rmw_accepted_orderings(operation: AtomicRmwOp) -> &'static [u128] {
+    if operation == AtomicRmwOp::Add {
+        &[
+            ATOMIC_ORDERING_RELAXED,
+            ATOMIC_ORDERING_ACQUIRE,
+            ATOMIC_ORDERING_RELEASE,
+            ATOMIC_ORDERING_ACQ_REL,
+            ATOMIC_ORDERING_SEQ_CST,
+        ]
+    } else {
+        &[ATOMIC_ORDERING_SEQ_CST]
     }
+}
 
-    fn vtable_entry(&mut self, call: &Intrinsic<'_>, offset: u64) -> Lowered<Val> {
-        let vtable = self.scalar_argument(call, 0)?;
-        let at = self.add_offset(vtable, offset);
-        Ok(Val::Scalar(self.load_as(types::I64, at)))
+fn integer_rmw_type_layouts(
+    lowerer: &Lowerer<'_>,
+    type_args: &[LayoutId],
+    operation: AtomicRmwOp,
+) -> Lowered<(Type, LayoutId, LayoutId, u64)> {
+    let [result_layout, amount_layout] = type_args else {
+        return Err(atomic());
+    };
+    if !lowerer
+        .body
+        .layouts
+        .compatible(*result_layout, *amount_layout)
+    {
+        return pointer_rmw_type_layouts(lowerer, *result_layout, *amount_layout, operation);
     }
+    let layout = lowerer.layout_of(*result_layout)?;
+    let Repr::Scalar(
+        scalar @ Scalar::Int {
+            bits: 8..=64,
+            signed,
+        },
+    ) = layout.repr
+    else {
+        return Err(atomic());
+    };
+    let Some(width) = scalar_width(scalar) else {
+        return Err(atomic());
+    };
+    if layout.size != width || layout.align != width {
+        return Err(atomic());
+    }
+    if matches!(operation, AtomicRmwOp::Umin | AtomicRmwOp::Umax) && signed {
+        return Err(atomic());
+    }
+    if matches!(operation, AtomicRmwOp::Smin | AtomicRmwOp::Smax) && !signed {
+        return Err(atomic());
+    }
+    scalar_value_type(scalar).map(|ty| (ty, *result_layout, *amount_layout, width))
+}
+
+fn integer_rmw_shapes_compatible(
+    lowerer: &Lowerer<'_>,
+    type_layout: LayoutId,
+    amount_layout: LayoutId,
+    width: u64,
+    args: &[Operand],
+    destination: &Place,
+) -> Lowered<bool> {
+    if !atomic_address_compatible(lowerer, &args[0], type_layout, width, true)? {
+        return Ok(false);
+    }
+    let value = lowerer.operand_layout(&args[1])?;
+    let destination = lowerer.place_layout(destination)?;
+    Ok(lowerer.body.layouts.compatible(amount_layout, value)
+        && lowerer.body.layouts.compatible(type_layout, destination))
+}
+
+fn atomic_integer_rmw(
+    lowerer: &mut Lowerer<'_>,
+    type_args: &[LayoutId],
+    const_args: &[u128],
+    args: &[Operand],
+    destination: &Place,
+    target: Option<BlockId>,
+    operation: AtomicRmwOp,
+) -> Lowered<()> {
+    let target = target.ok_or_else(atomic)?;
+    if !exact_binary_rmw_shape(const_args, args, integer_rmw_accepted_orderings(operation)) {
+        return Err(atomic());
+    }
+    let (ty, type_layout, amount_layout, width) =
+        integer_rmw_type_layouts(lowerer, type_args, operation)?;
+    if !integer_rmw_shapes_compatible(
+        lowerer,
+        type_layout,
+        amount_layout,
+        width,
+        args,
+        destination,
+    )? {
+        return Err(atomic());
+    }
+    let address = lowerer.typed_operand(&args[0], types::I64)?;
+    let value = lowerer.typed_operand(&args[1], ty)?;
+    let old = lowerer
+        .builder
+        .ins()
+        .atomic_rmw(ty, MemFlagsData::new(), operation, address, value);
+    place::write_scalar_place(lowerer, destination, old)?;
+    lowerer.goto(target)
+}
+
+fn atomic_store(
+    lowerer: &mut Lowerer<'_>,
+    type_args: &[LayoutId],
+    const_args: &[u128],
+    args: &[Operand],
+    target: Option<BlockId>,
+) -> Lowered<()> {
+    let target = target.ok_or_else(atomic)?;
+    let accepted = &[
+        ATOMIC_ORDERING_RELAXED,
+        ATOMIC_ORDERING_RELEASE,
+        ATOMIC_ORDERING_SEQ_CST,
+    ];
+    let (ty, type_layout, address) =
+        atomic_address_value(lowerer, type_args, const_args, accepted, args, 2, true)?;
+    if !lowerer
+        .body
+        .layouts
+        .compatible(type_layout, lowerer.operand_layout(&args[1])?)
+    {
+        return Err(atomic());
+    }
+    let value = lowerer.typed_operand(&args[1], ty)?;
+    lowerer
+        .builder
+        .ins()
+        .atomic_store(MemFlagsData::new(), value, address);
+    lowerer.goto(target)
 }

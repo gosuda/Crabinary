@@ -1,10 +1,12 @@
-//! Integer bit intrinsics.
+//! Integer bit operations and saturation.
 
+use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{InstBuilder, Value, types};
+use instance::mir::Operand;
 
-use super::intrinsic::{Handler, Intrinsic};
-use super::memory::Val;
-use super::{Lowered, Lowerer, construct, ensure, register_type};
+use super::builtins::{Handler, arithmetic};
+use super::value::Signedness;
+use super::{Lowered, Lowerer};
 
 #[derive(Clone, Copy)]
 enum Count {
@@ -14,167 +16,180 @@ enum Count {
 }
 
 pub(super) const HANDLERS: &[(&str, Handler)] = &[
-    ("rotate_left", |lowerer, call| lowerer.rotate_left(call)),
-    ("rotate_right", |lowerer, call| lowerer.rotate_right(call)),
-    ("unchecked_funnel_shl", |lowerer, call| {
-        lowerer.funnel_shift_left(call)
+    ("rotate_left", rotate_left),
+    ("rotate_right", rotate_right),
+    ("unchecked_funnel_shl", funnel_left),
+    ("unchecked_funnel_shr", funnel_right),
+    ("ctpop", |lowerer, args| {
+        count(lowerer, args, Count::Population)
     }),
-    ("unchecked_funnel_shr", |lowerer, call| {
-        lowerer.funnel_shift_right(call)
+    ("ctlz", leading),
+    ("ctlz_nonzero", leading),
+    ("cttz", trailing),
+    ("cttz_nonzero", trailing),
+    ("bswap", byte_swap),
+    ("bitreverse", |lowerer, args| {
+        let value = unary(lowerer, args)?;
+        Ok(lowerer.builder.ins().bitrev(value))
     }),
-    ("ctpop", |lowerer, call| {
-        lowerer.count(call, Count::Population)
-    }),
-    ("ctlz", |lowerer, call| lowerer.count(call, Count::Leading)),
-    ("ctlz_nonzero", |lowerer, call| {
-        lowerer.count(call, Count::Leading)
-    }),
-    ("cttz", |lowerer, call| lowerer.count(call, Count::Trailing)),
-    ("cttz_nonzero", |lowerer, call| {
-        lowerer.count(call, Count::Trailing)
-    }),
-    ("bswap", |lowerer, call| lowerer.byte_swap(call)),
-    ("bitreverse", |lowerer, call| {
-        let value = lowerer.scalar_argument(call, 0)?;
-        Ok(Val::Scalar(lowerer.builder.ins().bitrev(value)))
-    }),
-    ("saturating_add", |lowerer, call| {
-        lowerer.saturating_add(call)
-    }),
-    ("saturating_sub", |lowerer, call| {
-        lowerer.saturating_sub(call)
-    }),
+    ("saturating_add", saturating_add),
+    ("saturating_sub", saturating_sub),
+    ("integer_min", integer_min),
+    ("integer_max", integer_max),
 ];
 
-impl Lowerer<'_> {
-    fn rotate_operands(&mut self, call: &Intrinsic<'_>) -> Lowered<(Value, Value)> {
-        let value = self.scalar_argument(call, 0)?;
-        let amount = self.scalar_argument(call, 1)?;
-        ensure(self.type_of(value).is_int() && self.type_of(amount).is_int())?;
-        Ok((value, amount))
+fn integer(lowerer: &mut Lowerer<'_>, operand: &Operand) -> Lowered<Value> {
+    let value = lowerer.operand(operand)?;
+    if !lowerer.type_of(value).is_int() {
+        return Err(arithmetic());
     }
+    Ok(value)
+}
 
-    fn rotate_left(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
-        let (value, amount) = self.rotate_operands(call)?;
-        Ok(Val::Scalar(self.builder.ins().rotl(value, amount)))
-    }
+fn unary(lowerer: &mut Lowerer<'_>, args: &[Operand]) -> Lowered<Value> {
+    let [value] = args else {
+        return Err(arithmetic());
+    };
+    integer(lowerer, value)
+}
 
-    fn rotate_right(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
-        let (value, amount) = self.rotate_operands(call)?;
-        Ok(Val::Scalar(self.builder.ins().rotr(value, amount)))
-    }
+fn rotate_operands(lowerer: &mut Lowerer<'_>, args: &[Operand]) -> Lowered<(Value, Value)> {
+    let [value, amount] = args else {
+        return Err(arithmetic());
+    };
+    Ok((integer(lowerer, value)?, integer(lowerer, amount)?))
+}
 
-    /// The operands `(high, low, shift, width - 1 - shift)` of a funnel shift, `shift < width`.
-    fn funnel_operands(&mut self, call: &Intrinsic<'_>) -> Lowered<[Value; 4]> {
-        let high = self.scalar_argument(call, 0)?;
-        let low = self.scalar_argument(call, 1)?;
-        let shift = self.scalar_argument(call, 2)?;
-        let ty = self.type_of(high);
-        ensure(ty == self.type_of(low))?;
-        let amount = self.type_of(shift);
-        let width = self.int_const(amount, u128::from(ty.bits() - 1))?;
-        let rest = self.builder.ins().isub(width, shift);
-        Ok([high, low, shift, rest])
-    }
+fn rotate_left(lowerer: &mut Lowerer<'_>, args: &[Operand]) -> Lowered<Value> {
+    let (value, amount) = rotate_operands(lowerer, args)?;
+    Ok(lowerer.builder.ins().rotl(value, amount))
+}
 
-    /// The high half of `high:low` shifted left.
-    fn funnel_shift_left(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
-        let [high, low, shift, rest] = self.funnel_operands(call)?;
-        let upper = self.builder.ins().ishl(high, shift);
-        let carried = self.builder.ins().ushr_imm_u(low, 1);
-        let carried = self.builder.ins().ushr(carried, rest);
-        Ok(Val::Scalar(self.builder.ins().bor(upper, carried)))
-    }
+fn rotate_right(lowerer: &mut Lowerer<'_>, args: &[Operand]) -> Lowered<Value> {
+    let (value, amount) = rotate_operands(lowerer, args)?;
+    Ok(lowerer.builder.ins().rotr(value, amount))
+}
 
-    /// The low half of `high:low` shifted right.
-    fn funnel_shift_right(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
-        let [high, low, shift, rest] = self.funnel_operands(call)?;
-        let lower = self.builder.ins().ushr(low, shift);
-        let carried = self.builder.ins().ishl_imm_u(high, 1);
-        let carried = self.builder.ins().ishl(carried, rest);
-        Ok(Val::Scalar(self.builder.ins().bor(lower, carried)))
-    }
+/// Split the carry shift into `1` and `width - 1 - shift` so that a zero
+/// shift does not wrap a full-width shift back to zero.
+fn funnel_operands(lowerer: &mut Lowerer<'_>, args: &[Operand]) -> Lowered<[Value; 4]> {
+    let [high, low, shift] = args else {
+        return Err(arithmetic());
+    };
+    let high = integer(lowerer, high)?;
+    let ty = lowerer.type_of(high);
+    let low = lowerer.typed_operand(low, ty)?;
+    let shift = integer(lowerer, shift)?;
+    let width = lowerer.int_constant(u128::from(ty.bits() - 1), lowerer.type_of(shift))?;
+    let rest = lowerer.builder.ins().isub(width, shift);
+    Ok([high, low, shift, rest])
+}
 
-    /// A bit count, resized to the `u32` result.
-    fn count(&mut self, call: &Intrinsic<'_>, kind: Count) -> Lowered<Val> {
-        let value = self.scalar_argument(call, 0)?;
-        ensure(self.type_of(value).bits() <= 64)?;
-        let result = match kind {
-            Count::Population => self.builder.ins().popcnt(value),
-            Count::Leading => self.builder.ins().clz(value),
-            Count::Trailing => self.builder.ins().ctz(value),
-        };
-        let ty = register_type(self.layout(call.dest)?)?;
-        self.resize_int(result, ty, false).map(Val::Scalar)
-    }
+fn funnel_left(lowerer: &mut Lowerer<'_>, args: &[Operand]) -> Lowered<Value> {
+    let [high, low, shift, rest] = funnel_operands(lowerer, args)?;
+    let upper = lowerer.builder.ins().ishl(high, shift);
+    let carry = lowerer.builder.ins().ushr_imm_u(low, 1);
+    let carry = lowerer.builder.ins().ushr(carry, rest);
+    Ok(lowerer.builder.ins().bor(upper, carry))
+}
 
-    fn byte_swap(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
-        let value = self.scalar_argument(call, 0)?;
-        if self.type_of(value) == types::I8 {
-            return Ok(Val::Scalar(value));
-        }
-        Ok(Val::Scalar(self.builder.ins().bswap(value)))
-    }
+fn funnel_right(lowerer: &mut Lowerer<'_>, args: &[Operand]) -> Lowered<Value> {
+    let [high, low, shift, rest] = funnel_operands(lowerer, args)?;
+    let lower = lowerer.builder.ins().ushr(low, shift);
+    let carry = lowerer.builder.ins().ishl_imm_u(high, 1);
+    let carry = lowerer.builder.ins().ishl(carry, rest);
+    Ok(lowerer.builder.ins().bor(lower, carry))
+}
 
-    fn saturating_operands(&mut self, call: &Intrinsic<'_>) -> Lowered<(bool, Value, Value)> {
-        let [left, right] = call.args else {
-            return Err(construct("arithmetic"));
-        };
-        let signed = self.is_signed(left)?;
-        let lhs = self.value(left)?;
-        let rhs = self.value(right)?;
-        let ty = self.type_of(lhs);
-        ensure(ty.is_int() && ty == self.type_of(rhs))?;
-        Ok((signed, lhs, rhs))
-    }
+fn leading(lowerer: &mut Lowerer<'_>, args: &[Operand]) -> Lowered<Value> {
+    count(lowerer, args, Count::Leading)
+}
 
-    /// Unsigned results clamp to 0 or all ones; signed ones clamp toward the
-    /// sign of the left operand.
-    fn saturating_add(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
-        let (signed, lhs, rhs) = self.saturating_operands(call)?;
-        let (result, flag) = if signed {
-            self.builder.ins().sadd_overflow(lhs, rhs)
-        } else {
-            self.builder.ins().uadd_overflow(lhs, rhs)
-        };
-        let limit = if signed {
-            self.signed_limit(lhs)?
-        } else {
-            let ty = self.type_of(lhs);
-            self.int_const(ty, u128::MAX >> (128 - ty.bits()))?
-        };
-        Ok(self.clamp(flag, limit, result))
-    }
+fn trailing(lowerer: &mut Lowerer<'_>, args: &[Operand]) -> Lowered<Value> {
+    count(lowerer, args, Count::Trailing)
+}
 
-    fn saturating_sub(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
-        let (signed, lhs, rhs) = self.saturating_operands(call)?;
-        let (result, flag) = if signed {
-            self.builder.ins().ssub_overflow(lhs, rhs)
-        } else {
-            self.builder.ins().usub_overflow(lhs, rhs)
-        };
-        let limit = if signed {
-            self.signed_limit(lhs)?
-        } else {
-            let ty = self.type_of(lhs);
-            self.int_const(ty, 0)?
-        };
-        Ok(self.clamp(flag, limit, result))
+fn count(lowerer: &mut Lowerer<'_>, args: &[Operand], kind: Count) -> Lowered<Value> {
+    let value = unary(lowerer, args)?;
+    if lowerer.type_of(value).bits() > 64 {
+        return Err(arithmetic());
     }
+    let result = match kind {
+        Count::Population => lowerer.builder.ins().popcnt(value),
+        Count::Leading => lowerer.builder.ins().clz(value),
+        Count::Trailing => lowerer.builder.ins().ctz(value),
+    };
+    lowerer.resize_int(result, types::I32, Signedness::Unsigned)
+}
 
-    fn clamp(&mut self, flag: Value, limit: Value, result: Value) -> Val {
-        Val::Scalar(self.builder.ins().select(flag, limit, result))
+fn byte_swap(lowerer: &mut Lowerer<'_>, args: &[Operand]) -> Lowered<Value> {
+    let value = unary(lowerer, args)?;
+    if lowerer.type_of(value) == types::I8 {
+        return Ok(value);
     }
+    Ok(lowerer.builder.ins().bswap(value))
+}
 
-    fn signed_limit(&mut self, lhs: Value) -> Lowered<Value> {
-        let ty = self.type_of(lhs);
-        let ones = u128::MAX >> (128 - ty.bits());
-        let minimum = self.int_const(ty, 1 << (ty.bits() - 1))?;
-        let maximum = self.int_const(ty, ones >> 1)?;
-        let sign = u64::from(ty.bits() - 1);
-        let sign = self.iconst(types::I32, sign);
-        let shifted = self.builder.ins().ushr(lhs, sign);
-        let shifted = self.resize_int(shifted, types::I8, false)?;
-        Ok(self.builder.ins().select(shifted, minimum, maximum))
-    }
+fn pair(lowerer: &mut Lowerer<'_>, args: &[Operand]) -> Lowered<(Signedness, Value, Value)> {
+    let [left, right] = args else {
+        return Err(arithmetic());
+    };
+    let sign = lowerer.operand_signedness(left)?;
+    let lhs = integer(lowerer, left)?;
+    let rhs = lowerer.typed_operand(right, lowerer.type_of(lhs))?;
+    Ok((sign, lhs, rhs))
+}
+
+fn integer_min(lowerer: &mut Lowerer<'_>, args: &[Operand]) -> Lowered<Value> {
+    let (sign, lhs, rhs) = pair(lowerer, args)?;
+    let cc = sign.pick(IntCC::SignedLessThan, IntCC::UnsignedLessThan);
+    let less = lowerer.builder.ins().icmp(cc, lhs, rhs);
+    Ok(lowerer.builder.ins().select(less, lhs, rhs))
+}
+
+fn integer_max(lowerer: &mut Lowerer<'_>, args: &[Operand]) -> Lowered<Value> {
+    let (sign, lhs, rhs) = pair(lowerer, args)?;
+    let cc = sign.pick(IntCC::SignedGreaterThan, IntCC::UnsignedGreaterThan);
+    let greater = lowerer.builder.ins().icmp(cc, lhs, rhs);
+    Ok(lowerer.builder.ins().select(greater, lhs, rhs))
+}
+
+fn saturating_add(lowerer: &mut Lowerer<'_>, args: &[Operand]) -> Lowered<Value> {
+    let (sign, lhs, rhs) = pair(lowerer, args)?;
+    let ((sum, overflow), limit) = match sign {
+        Signedness::Signed => (
+            lowerer.builder.ins().sadd_overflow(lhs, rhs),
+            signed_limit(lowerer, lhs)?,
+        ),
+        Signedness::Unsigned => (
+            lowerer.builder.ins().uadd_overflow(lhs, rhs),
+            lowerer.int_constant(u128::MAX, lowerer.type_of(lhs))?,
+        ),
+    };
+    Ok(lowerer.builder.ins().select(overflow, limit, sum))
+}
+
+fn saturating_sub(lowerer: &mut Lowerer<'_>, args: &[Operand]) -> Lowered<Value> {
+    let (sign, lhs, rhs) = pair(lowerer, args)?;
+    let ((difference, overflow), limit) = match sign {
+        Signedness::Signed => (
+            lowerer.builder.ins().ssub_overflow(lhs, rhs),
+            signed_limit(lowerer, lhs)?,
+        ),
+        Signedness::Unsigned => (
+            lowerer.builder.ins().usub_overflow(lhs, rhs),
+            lowerer.int_constant(0, lowerer.type_of(lhs))?,
+        ),
+    };
+    Ok(lowerer.builder.ins().select(overflow, limit, difference))
+}
+
+fn signed_limit(lowerer: &mut Lowerer<'_>, lhs: Value) -> Lowered<Value> {
+    let ty = lowerer.type_of(lhs);
+    let sign_bit = 1_u128 << (ty.bits() - 1);
+    let minimum = lowerer.int_constant(sign_bit, ty)?;
+    let maximum = lowerer.int_constant(sign_bit - 1, ty)?;
+    let zero = lowerer.int_constant(0, ty)?;
+    let negative = lowerer.builder.ins().icmp(IntCC::SignedLessThan, lhs, zero);
+    Ok(lowerer.builder.ins().select(negative, minimum, maximum))
 }

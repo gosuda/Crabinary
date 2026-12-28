@@ -33,7 +33,7 @@ fn source(scratch: &Scratch) -> PathBuf {
 }
 
 fn rustc() -> PathBuf {
-    crate::pin::toolchain().unwrap().join("bin/rustc")
+    platform::artifact::toolchain_executable(&crate::pin::toolchain().unwrap(), "rustc")
 }
 
 fn pair(scratch: &Scratch) -> (PathBuf, PathBuf) {

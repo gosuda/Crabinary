@@ -9,7 +9,7 @@ use cranelift_frontend::FunctionBuilder;
 use super::super::super::LaneSign;
 use super::super::super::shift::ShiftKind;
 use super::bytes::{half_of, vector_of};
-use super::{Case, Lowered, Lowerer, check, lowered, registers};
+use super::{Case, Lowered, Lowerer, check, lowered, registers, scalar};
 
 /// Runs `gen_narrow` over both halves of an `i16x8` whose counts include 0, the
 /// widest amount, and amounts at and above the lane width.
@@ -104,9 +104,7 @@ fn shifted(
     [value, counts]: [Value; 2],
 ) -> Lowered<Value> {
     let operands = [registers(value)?, registers(counts)?];
-    lowerer
-        .shift_each_lane(kind, sign, operands)?
-        .scalar(crate::lower::construct("arithmetic"))
+    scalar(lowerer.shift_each_lane(kind, sign, operands)?)
 }
 
 /// Half `arguments[4]` of the `i16x8` made of `arguments[..2]`, each lane

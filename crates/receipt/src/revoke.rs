@@ -1,13 +1,12 @@
 //! The revocation ledger: authority, not cache (D20, S0 task 17).
 
 use std::collections::BTreeSet;
-use std::fs::{DirBuilder, File, OpenOptions};
-use std::io::Write as _;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::fs::{File, OpenOptions};
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
 use crate::canonical;
-use crate::capability::Capability;
+use crate::capability::{Capability, Uses};
 use crate::digest::Digest;
 use crate::grant::{Binding, Grant, Row};
 
@@ -53,64 +52,49 @@ pub struct Lookup {
 /// The second element is canonical binding bytes (D51 order, Binding has no Ord).
 pub type Revoked = BTreeSet<(Capability, Vec<u8>)>;
 
-fn authority_dir() -> Option<PathBuf> {
-    if let Some(state) = std::env::var_os("XDG_STATE_HOME").filter(|value| !value.is_empty()) {
-        return Some(PathBuf::from(state).join("crabinary/authority"));
-    }
-    let home = std::env::var_os("HOME").filter(|value| !value.is_empty())?;
-    Some(PathBuf::from(home).join(".local/state/crabinary/authority"))
+/// The host filesystem operations that the revocation authority requires.
+///
+/// `receipt` owns the ledger format, lock ordering and fail-closed policy. The
+/// host implementation owns user-private directory and file creation plus
+/// directory synchronization.
+pub trait AuthorityHost {
+    /// Creates `path` as an owned private directory or verifies an existing one.
+    ///
+    /// # Errors
+    ///
+    /// The directory cannot be created or its ownership cannot be established.
+    fn ensure_owned_private_directory(&self, path: &Path) -> io::Result<()>;
+
+    /// Opens `path` for update, creating it as a private file when absent.
+    ///
+    /// # Errors
+    ///
+    /// The file cannot be opened or created.
+    fn open_private_update_file(&self, path: &Path) -> io::Result<File>;
+
+    /// Creates `path` as a new private append-only file.
+    ///
+    /// # Errors
+    ///
+    /// The file exists or cannot be created.
+    fn create_private_append_file(&self, path: &Path) -> io::Result<File>;
+
+    /// Syncs the directory `path` to durable storage.
+    ///
+    /// # Errors
+    ///
+    /// The directory cannot be opened or synced.
+    fn sync_directory(&self, path: &Path) -> io::Result<()>;
 }
 
-fn owned_by(uid: u32, euid: u32) -> bool {
-    uid == euid
+fn ensure_dir(host: &dyn AuthorityHost, authority: &Path) -> Result<(), RevokeError> {
+    host.ensure_owned_private_directory(authority)
+        .map_err(|_| failure(authority, "create"))
 }
 
-fn effective_uid() -> Option<u32> {
-    std::fs::read_to_string("/proc/self/status")
-        .ok()
-        .and_then(|status| {
-            status.lines().find_map(|line| {
-                line.strip_prefix("Uid:")?
-                    .split_whitespace()
-                    .nth(1)?
-                    .parse()
-                    .ok()
-            })
-        })
-        .or_else(|| {
-            std::fs::metadata("/proc/self")
-                .ok()
-                .map(|metadata| metadata.uid())
-        })
-}
-
-/// Creates the directory if it is absent, safely against a concurrent creator,
-/// and refuses one that another user owns.
-fn ensure_dir(authority: &Path) -> Result<(), RevokeError> {
-    DirBuilder::new()
-        .recursive(true)
-        .mode(0o700)
-        .create(authority)
-        .map_err(|_| failure(authority, "create"))?;
-    let uid = std::fs::metadata(authority)
-        .map(|metadata| metadata.uid())
-        .map_err(|_| failure(authority, "create"))?;
-    let euid = effective_uid().ok_or_else(|| failure(authority, "create"))?;
-    if !owned_by(uid, euid) {
-        return Err(failure(authority, "create"));
-    }
-    Ok(())
-}
-
-fn open_lock(authority: &Path) -> Result<File, RevokeError> {
+fn open_lock(host: &dyn AuthorityHost, authority: &Path) -> Result<File, RevokeError> {
     let lock = authority.join("lock");
-    OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .mode(0o600)
-        .open(&lock)
+    host.open_private_update_file(&lock)
         .map_err(|_| failure(&lock, "create"))
 }
 
@@ -125,49 +109,51 @@ fn row_line(capability: &Capability, binding: &Binding) -> Result<Vec<u8>, Revok
     })
 }
 
-fn sync_dir(authority: &Path) -> Result<(), RevokeError> {
-    let dir = File::open(authority).map_err(|_| failure(authority, "sync-directory"))?;
-    dir.sync_all()
+fn sync_dir(host: &dyn AuthorityHost, authority: &Path) -> Result<(), RevokeError> {
+    host.sync_directory(authority)
         .map_err(|_| failure(authority, "sync-directory"))
 }
 
-/// Appends one revocation for the exact grant identity and syncs it (D20).
+/// Appends one revocation for the exact grant identity under `authority` and syncs it (D20).
+/// `None` is an unresolved authority.
 ///
 /// # Errors
 ///
-/// Returns the failed authority path and operation.
-pub fn revoke(capability: &Capability, binding: &Binding) -> Result<(), RevokeError> {
-    let authority = authority_dir().ok_or_else(|| failure(Path::new(""), "create"))?;
-    revoke_at(&authority, capability, binding)
+/// Returns the failed authority path and operation. An unresolved authority is
+/// a `create` failure with an empty path.
+pub fn revoke_in(
+    authority: Option<&Path>,
+    capability: &Capability,
+    binding: &Binding,
+    host: &dyn AuthorityHost,
+) -> Result<(), RevokeError> {
+    let authority = authority.ok_or_else(|| failure(Path::new(""), "create"))?;
+    revoke_at(authority, capability, binding, host)
 }
 
 fn revoke_at(
     authority: &Path,
     capability: &Capability,
     binding: &Binding,
+    host: &dyn AuthorityHost,
 ) -> Result<(), RevokeError> {
-    ensure_dir(authority)?;
-    let lock = open_lock(authority)?;
+    ensure_dir(host, authority)?;
+    let lock = open_lock(host, authority)?;
     lock.lock()
         .map_err(|_| failure(&authority.join("lock"), "create"))?;
     let ledger = authority.join("revocations");
-    let mut file = append_file(&ledger)?;
+    let mut file = append_file(host, &ledger)?;
     let line = row_line(capability, binding)?;
     file.write_all(&line)
         .and_then(|()| file.flush())
         .map_err(|_| failure(&ledger, "append"))?;
     file.sync_all().map_err(|_| failure(&ledger, "sync-file"))?;
     drop(file);
-    sync_dir(authority)
+    sync_dir(host, authority)
 }
 
-fn append_file(ledger: &Path) -> Result<File, RevokeError> {
-    match OpenOptions::new()
-        .append(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(ledger)
-    {
+fn append_file(host: &dyn AuthorityHost, ledger: &Path) -> Result<File, RevokeError> {
+    match host.create_private_append_file(ledger) {
         Ok(file) => Ok(file),
         Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => OpenOptions::new()
             .append(true)
@@ -227,79 +213,94 @@ pub fn effective_grants<'a>(grants: &'a [Grant], revoked: &Revoked) -> Vec<&'a G
         .collect()
 }
 
-fn read_locked_ledger(authority: &Path) -> Option<(Revoked, Digest)> {
-    ensure_dir(authority).ok()?;
-    let lock = open_lock(authority).ok()?;
-    lock.lock_shared().ok()?;
+fn lookup_at(authority: &Path, grants: &[Grant], host: &dyn AuthorityHost) -> Lookup {
+    if ensure_dir(host, authority).is_err() {
+        return unreadable();
+    }
+    let Ok(lock) = open_lock(host, authority) else {
+        return unreadable();
+    };
+    if lock.lock_shared().is_err() {
+        return unreadable();
+    }
+    read_ledger(authority, grants)
+}
+
+fn read_ledger(authority: &Path, grants: &[Grant]) -> Lookup {
     let ledger = authority.join("revocations");
     let bytes = match std::fs::read(&ledger) {
         Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(_) => return None,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Lookup {
+                effective: grants.to_vec(),
+                revocations_digest: Digest::of(b""),
+            };
+        }
+        Err(_) => return unreadable(),
     };
-    let revoked = parse_ledger(&bytes).ok()?;
-    let revocations_digest = Digest::of(&bytes);
-    Some((revoked, revocations_digest))
-}
-
-fn lookup_at(authority: &Path, grants: &[Grant]) -> Lookup {
-    let Some((revoked, revocations_digest)) = read_locked_ledger(authority) else {
-        return unreadable();
-    };
-    Lookup {
-        effective: effective_grants(grants, &revoked)
-            .into_iter()
-            .cloned()
-            .collect(),
-        revocations_digest,
+    let digest = Digest::of(&bytes);
+    match parse_ledger(&bytes) {
+        Ok(revoked) => Lookup {
+            effective: effective_grants(grants, &revoked)
+                .into_iter()
+                .cloned()
+                .collect(),
+            revocations_digest: digest,
+        },
+        Err(()) => unreadable(),
     }
 }
 
 /// Reads the ledger under the shared lock and returns the effective grants.
 ///
-/// Fail-closed: an unresolved authority, an unreadable or unparseable ledger
-/// or a failed lock gives no grant (D20).
+/// `None` gives the unresolved digest and no grants. Fail-closed: an
+/// unreadable or unparseable ledger or a failed lock gives no grant (D20).
 #[must_use]
-pub fn lookup(grants: &[Grant]) -> Lookup {
-    let authority = authority_dir();
-    lookup_with(authority.as_deref(), grants)
-}
-
-/// Looks up the effective grants under an optional authority directory.
-///
-/// `None` gives the unresolved digest and no grants.
-#[must_use]
-pub(crate) fn lookup_with(authority: Option<&Path>, grants: &[Grant]) -> Lookup {
+pub fn lookup_in(authority: Option<&Path>, grants: &[Grant], host: &dyn AuthorityHost) -> Lookup {
     let Some(authority) = authority else {
         return Lookup {
             effective: Vec::new(),
             revocations_digest: Digest::of(b"unresolved"),
         };
     };
-    lookup_at(authority, grants)
+    lookup_at(authority, grants, host)
 }
 
-/// Reads the revocation ledger under the shared lock.
+/// Checks whether any grant identity in `used` is revoked or invalidated under the shared lock (D20, D51).
 ///
-/// Returns an empty set when the ledger is absent, and `None` when the
-/// authority is unresolved, the ledger is unreadable or unparseable, or
-/// the shared lock cannot be taken (fail-closed, D20).
+/// An empty `used` set requires no grant authority and returns `false`. When `used` is nonempty,
+/// an unresolved authority, failed shared lock, or unreadable ledger fails closed and returns `true`.
 #[must_use]
-pub fn revoked() -> Option<Revoked> {
-    let authority = authority_dir();
-    revoked_with(authority.as_deref())
+pub fn any_used_revoked(authority: Option<&Path>, used: &Uses, host: &dyn AuthorityHost) -> bool {
+    if used.as_slice().is_empty() {
+        return false;
+    }
+    let Some(authority) = authority else {
+        return true;
+    };
+    let Some(revoked) = revoked_in(authority, host) else {
+        return true;
+    };
+    used.as_slice().iter().any(|(capability, binding)| {
+        let Ok(bytes) = canonical::to_vec(binding) else {
+            return true;
+        };
+        revoked.contains(&(capability.clone(), bytes))
+    })
 }
 
-/// Looks up the revoked grant identities under an optional authority directory.
-///
-/// `None` gives `None`.
-pub(crate) fn revoked_with(authority: Option<&Path>) -> Option<Revoked> {
-    let authority = authority?;
-    revoked_at(authority)
-}
-
-fn revoked_at(authority: &Path) -> Option<Revoked> {
-    read_locked_ledger(authority).map(|(revoked, _)| revoked)
+/// Reads the revoked identities under the shared lock, or returns `None` on failure.
+#[must_use]
+pub fn revoked_in(authority: &Path, host: &dyn AuthorityHost) -> Option<Revoked> {
+    ensure_dir(host, authority).ok()?;
+    let lock = open_lock(host, authority).ok()?;
+    lock.lock_shared().ok()?;
+    let ledger = authority.join("revocations");
+    match std::fs::read(&ledger) {
+        Ok(bytes) => parse_ledger(&bytes).ok(),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(Revoked::new()),
+        Err(_) => None,
+    }
 }
 
 #[cfg(test)]

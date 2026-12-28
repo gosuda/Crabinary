@@ -4,11 +4,10 @@ use cranelift_codegen::ir::{InstBuilder, Type, Value};
 use instance::layout::{Repr, Scalar};
 use instance::mir::Operand;
 
-use super::super::intrinsic::Intrinsic;
-use super::super::memory::Val;
+use super::{Intrinsic, Val};
 use super::{
-    LaneSign, Lowered, Lowerer, Registers, ensure, first_register, lane_integer_type, read_lane,
-    register_type, unsupported, write_lane,
+    LaneSign, Lowered, Lowerer, Registers, ensure, first_register, read_lane, register_type,
+    unsupported, write_lane,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -68,13 +67,13 @@ impl Lowerer<'_> {
         let shape = self.dest_shape(call)?;
         let value = self.registers(call, 0, shape)?;
         let ty = self.shift_type(call, shape.is_some(), value)?;
-        let lane_ty = lane_integer_type(ty.lane_type().bits())?;
+        let lane_ty = ty.lane_type();
         let sign = self.value_sign(call)?;
         let Ok(count) = self.uniform_shift_count(call, self.lane_count(value)) else {
             let counts = self.registers(call, 1, shape)?;
             return self.shift_each_lane(kind, sign, [value, counts]);
         };
-        let amount = self.iconst(lane_ty, count);
+        let amount = self.builder.ins().iconst(lane_ty, count.cast_signed());
         self.per_register([value], |lowerer, [value]| {
             Ok(lowerer.shifted(kind, sign, value, amount))
         })
@@ -108,7 +107,7 @@ impl Lowerer<'_> {
             return Ok(self.shifted_modulo_width(kind, sign, value, count));
         }
         let lanes = u8::try_from(ty.lane_count()).map_err(|_| unsupported())?;
-        let zero = self.iconst(ty.lane_type(), 0);
+        let zero = self.builder.ins().iconst(ty.lane_type(), 0);
         let empty = self.splat_register(ty, zero)?;
         (0..lanes).try_fold(empty, |result, lane| {
             let value = read_lane(&mut self.builder, value, lane)?;
@@ -136,7 +135,7 @@ impl Lowerer<'_> {
         let ty = self.type_of(first_register(value));
         ensure(ty.is_vector() && ty.bits() <= 128 && ty.lane_type().is_int())?;
         if !wide {
-            ensure(register_type(self.layout(call.dest)?)? == ty)?;
+            ensure(register_type(self.layout_of(call.dest)?)? == ty)?;
         }
         Ok(ty)
     }
@@ -144,7 +143,7 @@ impl Lowerer<'_> {
     fn value_sign(&self, call: &Intrinsic<'_>) -> Lowered<LaneSign> {
         let operand = call.args.first().ok_or_else(unsupported)?;
         let id = self.operand_layout(operand)?;
-        match &self.layout(id)?.repr {
+        match &self.layout_of(id)?.repr {
             Repr::Vector {
                 element: Scalar::Int { signed, .. },
                 ..
@@ -171,7 +170,7 @@ impl Lowerer<'_> {
             return Err(unsupported());
         };
         let constant = self.body.constant(*id).ok_or_else(unsupported)?;
-        let layout = self.layout(constant.layout)?;
+        let layout = self.layout_of(constant.layout)?;
         let Repr::Vector { element, count } = layout.repr else {
             return Err(unsupported());
         };

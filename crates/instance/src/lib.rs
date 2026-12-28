@@ -11,6 +11,8 @@ mod wire;
 pub mod abi;
 /// The instance body: symbol, tables and code.
 pub mod body;
+/// Binary callback packets shared by the role and adapter.
+pub mod callback;
 /// Evaluated constants, allocations and relocations.
 pub mod constant;
 /// Generation options and the instance key.

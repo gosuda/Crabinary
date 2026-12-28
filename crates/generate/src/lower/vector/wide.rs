@@ -3,16 +3,11 @@
 use cranelift_codegen::ir::{Endianness, InstBuilder, MemFlagsData, Type, Value, types};
 use cranelift_frontend::FunctionBuilder;
 
-use super::super::intrinsic::Intrinsic;
-use super::super::memory::{Val, Wide};
-use super::super::types::wide_registers;
-use super::{Lowered, Lowerer, ensure, lane_integer_type, unsupported};
+use super::storage::{read_wide, wide_shape};
+use super::{Intrinsic, Lowered, Lowerer, Registers, Val, ensure, lane_integer_type, unsupported};
 
 /// The most registers one vector occupies.
 pub(super) const MAX_REGISTERS: usize = 4;
-
-/// The registers of one vector, lower lanes first.
-pub(super) type Registers = Wide<Value>;
 
 /// The register type and count of a wide vector.
 #[derive(Clone, Copy)]
@@ -33,7 +28,9 @@ pub(super) fn vector_value(registers: &[Value]) -> Lowered<Val> {
     if let [register] = registers {
         return Ok(Val::Scalar(*register));
     }
-    Wide::new(registers).map(Val::Wide).ok_or_else(unsupported)
+    Registers::new(registers)
+        .map(Val::Wide)
+        .ok_or_else(unsupported)
 }
 
 /// The register of the lowest lanes. Every vector holds at least one register.
@@ -139,7 +136,7 @@ pub(super) fn permute_bytes(
 
 impl Lowerer<'_> {
     pub(super) fn dest_shape(&self, call: &Intrinsic<'_>) -> Lowered<Option<Shape>> {
-        Ok(wide_registers(self.layout(call.dest)?).map(shape))
+        wide_shape(self.layout_of(call.dest)?)
     }
 
     pub(super) fn argument_shape(
@@ -149,7 +146,7 @@ impl Lowerer<'_> {
     ) -> Lowered<Option<Shape>> {
         let operand = call.args.get(index).ok_or_else(unsupported)?;
         let id = self.operand_layout(operand)?;
-        Ok(wide_registers(self.layout(id)?).map(shape))
+        wide_shape(self.layout_of(id)?)
     }
 
     /// The shape of the first argument of an operation whose destination has the
@@ -175,17 +172,10 @@ impl Lowerer<'_> {
     ) -> Lowered<Registers> {
         let Some(shape) = shape else {
             let register = self.vector_argument(call, index)?;
-            return Wide::new(&[register]).ok_or_else(unsupported);
+            return Registers::new(&[register]).ok_or_else(unsupported);
         };
-        let registers = self
-            .argument_value(call, index)?
-            .wide(crate::lower::intrinsic::operand_capability(call.name))?;
-        let values = registers.as_slice();
-        ensure(
-            values.len() == shape.count
-                && values.iter().all(|value| self.type_of(*value) == shape.ty),
-        )?;
-        Ok(registers)
+        let operand = call.args.get(index).ok_or_else(unsupported)?;
+        read_wide(self, operand, shape)
     }
 
     /// Applies `op` to the registers of every argument, position by position.
@@ -286,13 +276,6 @@ impl Lowerer<'_> {
             index,
             position,
         })
-    }
-}
-
-fn shape((types, count): ([Type; MAX_REGISTERS], u8)) -> Shape {
-    Shape {
-        ty: types[0],
-        count: usize::from(count),
     }
 }
 

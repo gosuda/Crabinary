@@ -11,6 +11,7 @@ workspace = true
 
 [dependencies]
 receipt = { path = "../receipt" }
+platform = { path = "../platform" }
 serde = { version = "1.0.230", features = ["derive"] }
 sonic-rs = "0.5.12"
 toml = { version = "1.2.3", default-features = false, features = ["std", "parse", "serde"] }

@@ -65,6 +65,32 @@ impl Digest {
         Digest(Sha256::digest(bytes).into())
     }
 
+    /// Returns the raw 32-byte SHA-256 value.
+    #[must_use]
+    pub const fn as_bytes(&self) -> &[u8; 32] {
+        &self.0
+    }
+
+    /// Hashes the remaining bytes of a reader with bounded scratch space.
+    ///
+    /// # Errors
+    ///
+    /// Retries interrupted reads and returns any other read error.
+    pub fn from_reader(mut reader: impl std::io::Read) -> std::io::Result<Digest> {
+        let mut hasher = Sha256::new();
+        let mut buffer = [0_u8; 16 * 1024];
+        loop {
+            let count = match reader.read(&mut buffer) {
+                Ok(0) => break,
+                Ok(count) => count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => return Err(error),
+            };
+            hasher.update(&buffer[..count]);
+        }
+        Ok(Digest(hasher.finalize().into()))
+    }
+
     /// Returns the digest as 64 lowercase hexadecimal characters.
     #[must_use]
     pub fn to_hex(&self) -> String {
@@ -151,6 +177,66 @@ mod tests {
             let bytes: Vec<u8> = (0..len).map(|i| HEX[i % 16]).collect();
             assert_matches_oracle(&bytes);
         }
+    }
+
+    struct Fragmented<'a> {
+        bytes: &'a [u8],
+        interrupt: bool,
+        fail_at_end: bool,
+    }
+
+    impl std::io::Read for Fragmented<'_> {
+        fn read(&mut self, buffer: &mut [u8]) -> std::io::Result<usize> {
+            let interrupt = std::mem::take(&mut self.interrupt);
+            let fail = self.bytes.is_empty() && self.fail_at_end;
+            let limit = buffer.len().min(113);
+            match (interrupt, fail) {
+                (true, _) => Err(std::io::ErrorKind::Interrupted.into()),
+                (false, true) => Err(std::io::ErrorKind::UnexpectedEof.into()),
+                (false, false) => std::io::Read::read(&mut self.bytes, &mut buffer[..limit]),
+            }
+        }
+    }
+
+    #[test]
+    fn streams_through_interruptions_and_short_reads() {
+        check_fragments();
+    }
+
+    fn check_fragments() {
+        let input = HEX.repeat(2049);
+        for len in [0, 1, 16_383, 16_384, 16_385, input.len()] {
+            let bytes = &input[..len];
+            let reader = Fragmented {
+                bytes,
+                interrupt: true,
+                fail_at_end: false,
+            };
+            let expected = expected_hex(bytes);
+            assert_eq!(
+                Digest::from_reader(reader).expect("read").to_hex(),
+                expected
+            );
+            assert_eq!(
+                Digest::from_reader(bytes).expect("slice").to_hex(),
+                expected
+            );
+        }
+    }
+
+    #[test]
+    fn rejects_a_partial_digest_after_read_failure() {
+        check_read_failure();
+    }
+
+    fn check_read_failure() {
+        let reader = Fragmented {
+            bytes: b"prefix",
+            interrupt: false,
+            fail_at_end: true,
+        };
+        let error = Digest::from_reader(reader).expect_err("read failed after prefix");
+        assert_eq!(error.kind(), std::io::ErrorKind::UnexpectedEof);
     }
 
     #[test]

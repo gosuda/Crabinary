@@ -14,7 +14,7 @@ prints one line per shipped grant row. See the command reference in
 [docs/reference.md](reference.md) for its output form.
 
 `crab test` builds the project and runs its tests. Pinned Cargo
-1.100.1 is the reference for the outcomes and the exit status.
+1.101.0 is the reference for the outcomes and the exit status.
 
 ## Time target
 

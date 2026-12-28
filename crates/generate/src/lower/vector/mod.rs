@@ -9,21 +9,21 @@ use instance::constant::{ConstScalar, ConstValue};
 use instance::layout::{Repr, Scalar};
 use instance::mir::Operand;
 
-use super::intrinsic::{Handler, Intrinsic};
-use super::memory::Val;
-use super::{Lowered, Lowerer, ensure, register_type, unsupported};
+use super::{Lowered, Lowerer, unsupported};
+pub(crate) use storage::register_type;
+use storage::{Handler, Intrinsic, Registers, Val, ensure};
+pub(super) use storage::{call, check_layout, constant, copy_operand};
 
 mod reduction;
 mod shift;
 mod shuffle;
+mod storage;
 mod wide;
 mod x86;
 
 use wide::{
-    Lane, MAX_REGISTERS, Registers, first_register, read_lane, reinterpret, replaced, vector_value,
-    write_lane,
+    Lane, MAX_REGISTERS, first_register, read_lane, reinterpret, replaced, vector_value, write_lane,
 };
-pub(super) use x86::HANDLERS as X86_HANDLERS;
 
 #[derive(Clone, Copy)]
 enum Lanewise {
@@ -53,7 +53,7 @@ enum LaneSign {
     Unsigned,
 }
 
-pub(super) const HANDLERS: &[(&str, Handler)] = &[
+const HANDLERS: &[(&str, Handler)] = &[
     ("simd_add", |lowerer, call| {
         lowerer.lanewise(call, Lanewise::Add)
     }),
@@ -141,7 +141,7 @@ pub(super) const HANDLERS: &[(&str, Handler)] = &[
 
 impl Lowerer<'_> {
     fn vector_argument(&mut self, call: &Intrinsic<'_>, index: usize) -> Lowered<Value> {
-        let value = self.scalar_argument(call, index)?;
+        let value = self.operand(call.args.get(index).ok_or_else(unsupported)?)?;
         ensure(self.type_of(value).is_vector())?;
         Ok(value)
     }
@@ -168,7 +168,7 @@ impl Lowerer<'_> {
     fn lane_sign(&self, call: &Intrinsic<'_>) -> Lowered<LaneSign> {
         let operand = call.args.first().ok_or_else(unsupported)?;
         let id = self.operand_layout(operand)?;
-        match &self.layout(id)?.repr {
+        match &self.layout_of(id)?.repr {
             Repr::Vector {
                 element: Scalar::Int { signed, .. },
                 ..
@@ -188,7 +188,7 @@ impl Lowerer<'_> {
         let source = self.source_shape(call, dest)?;
         let ty = match dest {
             Some(shape) => shape.ty,
-            None => register_type(self.layout(call.dest)?)?,
+            None => self.layout_type(call.dest)?,
         };
         let left = self.registers(call, 0, source)?;
         let right = self.registers(call, 1, source)?;
@@ -356,7 +356,7 @@ impl Lowerer<'_> {
         let vector = self.registers(call, 0, shape)?;
         let index = call.args.get(1).ok_or_else(unsupported)?;
         let lane = self.lane(index, vector)?;
-        ensure(register_type(self.layout(call.dest)?)? == self.type_of(lane.register).lane_type())?;
+        ensure(self.layout_type(call.dest)? == self.type_of(lane.register).lane_type())?;
         read_lane(&mut self.builder, lane.register, lane.index).map(Val::Scalar)
     }
 
@@ -365,17 +365,17 @@ impl Lowerer<'_> {
         let vector = self.registers(call, 0, shape)?;
         let index = call.args.get(1).ok_or_else(unsupported)?;
         let lane = self.lane(index, vector)?;
-        let value = self.scalar_argument(call, 2)?;
+        let value = self.operand(call.args.get(2).ok_or_else(unsupported)?)?;
         ensure(self.type_of(value) == self.type_of(lane.register).lane_type())?;
         let updated = write_lane(&mut self.builder, lane.register, value, lane.index)?;
         replaced(vector, lane, updated)
     }
 
     fn splat(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
-        let value = self.scalar_argument(call, 0)?;
+        let value = self.operand(call.args.first().ok_or_else(unsupported)?)?;
         let (ty, count) = match self.dest_shape(call)? {
             Some(shape) => (shape.ty, shape.count),
-            None => (register_type(self.layout(call.dest)?)?, 1),
+            None => (self.layout_type(call.dest)?, 1),
         };
         ensure(ty.is_vector() && ty.lane_type() == self.type_of(value))?;
         let splat = self.splat_register(ty, value)?;

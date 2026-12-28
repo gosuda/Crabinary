@@ -55,7 +55,10 @@ pub(super) fn write_scratch_table(
 fn replace(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let n = NEXT.fetch_add(1, Ordering::SeqCst);
-    let staged = path.with_file_name(format!(".grants-{}-{n}.tmp", std::process::id()));
+    let staged = path.with_file_name(format!(
+        ".grants-{}-{n}.tmp",
+        platform::process::current_process_id()
+    ));
     let mut file = File::create_new(&staged).map_err(|error| Failure::at(&staged, error))?;
     let written = file.write_all(bytes);
     drop(file);

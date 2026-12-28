@@ -4,7 +4,7 @@ use crate::scan_floor::names::seeds;
 
 const RECEIPT: &str = "crates/receipt/src/lib.rs";
 
-const SEEDS: [(&str, &str, &str); 17] = [
+const SEEDS: [(&str, &str, &str); 28] = [
     ("unsafe", RECEIPT, "fn f() { unsafe { g() } }\n"),
     ("ignore", RECEIPT, "#[ignore]\nfn f() {}\n"),
     ("proptest-config", RECEIPT, seeds::CASE_LITERAL),
@@ -54,9 +54,64 @@ const SEEDS: [(&str, &str, &str); 17] = [
         RECEIPT,
         "#[test]\nfn f() { let a = 1; check(a); }\n",
     ),
+    (
+        "temporary-root",
+        RECEIPT,
+        "fn f() { std::env::temp_dir(); }\n",
+    ),
+    (
+        "current-executable",
+        RECEIPT,
+        "fn f() { std::env::current_exe(); }\n",
+    ),
+    (
+        "working-directory",
+        RECEIPT,
+        "fn f() { std::env::current_dir(); }\n",
+    ),
+    (
+        "store-directory",
+        RECEIPT,
+        "fn f() { std::env::var_os(\"CRABINARY_STORE\"); }\n",
+    ),
+    (
+        "store-directory",
+        RECEIPT,
+        "fn f() { std::env::var(\"XDG_CACHE_HOME\"); }\n",
+    ),
+    (
+        "authority-directory",
+        RECEIPT,
+        "fn f() { std::env::var_os(\"XDG_STATE_HOME\"); }\n",
+    ),
+    (
+        "authority-directory",
+        RECEIPT,
+        "fn f() { std::env::var(\"XDG_STATE_HOME\"); }\n",
+    ),
+    (
+        "process-identity",
+        RECEIPT,
+        "fn f() { std::process::id(); }\n",
+    ),
+    (
+        "unix-fs",
+        RECEIPT,
+        "use std::os::unix::fs::OpenOptionsExt;\n",
+    ),
+    (
+        "os-string",
+        "crates/receipt/src/request.rs",
+        "use std::os::unix::ffi::OsStrExt;\n",
+    ),
+    (
+        "os-string",
+        "crates/store/src/restart.rs",
+        "use std::os::unix::ffi::OsStringExt;\n",
+    ),
 ];
 
-const PERMITTED: [(&str, &str); 7] = [
+const PERMITTED: [(&str, &str); 22] = [
     (
         RECEIPT,
         "#[cfg(test)]\nmod tests { fn f() { Grant::parse(t, p, e); CandidateView::new(a); } }\n",
@@ -75,6 +130,66 @@ const PERMITTED: [(&str, &str); 7] = [
     (
         "crates/gate/corpus/fixtures/asm.rs",
         "fn f() { unsafe { asm!(\"\") } }\n",
+    ),
+    (
+        "crates/platform/src/fs.rs",
+        "fn f() { std::env::temp_dir(); }\n",
+    ),
+    (
+        "crates/platform/src/fs/temporary.rs",
+        "fn f() { std::env::temp_dir(); }\n",
+    ),
+    (
+        RECEIPT,
+        "#[cfg(test)]\nmod tests { fn f() { use std::env::temp_dir; temp_dir(); } }\n",
+    ),
+    (
+        "crates/platform/src/process.rs",
+        "fn f() { std::env::current_exe(); }\n",
+    ),
+    (
+        RECEIPT,
+        "#[cfg(test)]\nmod tests { fn f() { use std::env::current_exe; current_exe(); } }\n",
+    ),
+    (
+        "crates/platform/src/process/working_directory.rs",
+        "fn f() { std::env::current_dir(); }\n",
+    ),
+    (
+        RECEIPT,
+        "#[cfg(test)]\nmod tests { fn f() { use std::env::current_dir; current_dir(); } }\n",
+    ),
+    (
+        RECEIPT,
+        "fn f(command: &mut Command) { command.current_dir(\"fixture\"); }\n",
+    ),
+    (
+        "crates/platform/src/fs/store_directory.rs",
+        "fn f() { std::env::var_os(\"CRABINARY_STORE\"); std::env::var_os(\"XDG_CACHE_HOME\"); }\n",
+    ),
+    (
+        RECEIPT,
+        "fn f(command: &mut Command) { command.env(\"XDG_CACHE_HOME\", \"fixture\"); }\n",
+    ),
+    (
+        "crates/platform/src/fs/authority_directory.rs",
+        "fn f() { std::env::var_os(\"XDG_STATE_HOME\"); }\n",
+    ),
+    (
+        "crates/platform/src/process/identity.rs",
+        "fn f() { std::process::id(); }\n",
+    ),
+    (
+        "crates/platform/src/fs/private.rs",
+        "use std::os::unix::fs::OpenOptionsExt;\n",
+    ),
+    (
+        "crates/receipt/src/request.rs",
+        "fn f(value: &std::ffi::OsStr) { value.as_encoded_bytes(); }\n",
+    ),
+    (
+        "crates/platform/src/fs/path_encoding.rs",
+        "use std::os::unix::ffi::OsStringExt;\n",
     ),
 ];
 
@@ -201,7 +316,7 @@ pub(super) fn symlinked_source() {
     repo.write("elsewhere.rs", "fn f() { todo!() }\n");
     repo.write(RECEIPT, "fn f() {}\n");
     let link = repo.path().join("crates/receipt/src/linked.rs");
-    let linked = std::os::unix::fs::symlink(repo.path().join("elsewhere.rs"), link);
+    let linked = platform::fs::symlink(&repo.path().join("elsewhere.rs"), &link);
     assert!(linked.is_ok(), "{linked:?}");
     repo.tool_error("crates/receipt/src/linked.rs");
 }

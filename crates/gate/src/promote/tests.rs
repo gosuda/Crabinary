@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 
 use receipt::capability::Capability;
 use receipt::digest::Digest;
-use receipt::grant::{Binding, ExpectedBindings, Grant};
+use receipt::grant::{BOOTSTRAP_TARGET, Binding, ExpectedBindings, Grant};
 use receipt::keys::Pin;
 use receipt::revoke::Revoked;
 
@@ -125,6 +125,7 @@ fn rebuilt(scratch: &Scratch, table: &[u8]) -> Vec<Grant> {
     let expected = epochs.into_iter().map(|(capability, epoch)| {
         let binding = Binding::new(
             pin(),
+            BOOTSTRAP_TARGET.to_owned(),
             corpus.manifest,
             corpus.population,
             "0.1.0".to_owned(),
@@ -132,7 +133,7 @@ fn rebuilt(scratch: &Scratch, table: &[u8]) -> Vec<Grant> {
         );
         (capability, binding)
     });
-    Grant::parse(table, &pin(), &ExpectedBindings::new(expected.collect())).unwrap()
+    Grant::parse(table, &pin(), &ExpectedBindings::new(expected)).unwrap()
 }
 
 fn files(scratch: &Scratch) -> [Vec<u8>; 2] {
@@ -283,4 +284,56 @@ fn check_verification_needs_a_committed_row() {
     .unwrap_err();
     assert_eq!(failure.code, 2, "{}", failure.message);
     assert_eq!(files(&scratch), before);
+}
+
+#[test]
+fn promotion_and_verification_never_substitute_another_targets_row() {
+    check_promotion_and_verification_never_substitute_another_targets_row();
+}
+
+fn check_promotion_and_verification_never_substitute_another_targets_row() {
+    let scratch = tree();
+    let revoked = Revoked::new();
+    gate_run(run(&scratch, &revoked)).unwrap();
+    let initial = String::from_utf8(scratch.read(TABLE)).unwrap();
+    let initial_epochs = scratch.read(EPOCHS);
+    let revoked_bootstrap = Revoked::from([identity(initial.as_bytes())]);
+    let other = initial.replace(BOOTSTRAP_TARGET, "aarch64-unknown-linux-gnu");
+    assert_ne!(initial, other);
+    scratch.write(TABLE, &other);
+    let verification = Run {
+        verify: true,
+        ..run(&scratch, &revoked)
+    };
+    let failure = gate_run(verification).unwrap_err();
+    assert_eq!(failure.code, 2);
+    assert_eq!(scratch.read(TABLE), other.as_bytes());
+    gate_run(run(&scratch, &revoked)).unwrap();
+    let promoted = files(&scratch);
+    let rows = std::str::from_utf8(&promoted[0]).unwrap();
+    assert!(rows.contains(other.strip_circumfix(r#"{"rows":["#, "]}").unwrap()));
+    assert_eq!(rebuilt(&scratch, &promoted[0]).len(), 1);
+    assert_eq!(promoted[1], initial_epochs);
+    let request = reconcile::Request {
+        root: scratch.path(),
+        pin: pin(),
+        withdraw: Vec::new(),
+        verify_authority: true,
+        adapter: None,
+    };
+    assert_eq!(
+        reconcile::reconcile(&request).unwrap(),
+        Vec::<String>::new()
+    );
+    gate_run(verification).unwrap();
+    assert_eq!(files(&scratch), promoted);
+    let failure = gate_run(run(&scratch, &revoked_bootstrap)).unwrap_err();
+    assert_eq!(failure.code, 1);
+    assert_eq!(files(&scratch), promoted);
+    scratch.write(TABLE, &other);
+    scratch.write(EPOCHS, "{}");
+    let orphaned = files(&scratch);
+    let failure = gate_run(run(&scratch, &revoked)).unwrap_err();
+    assert_eq!(failure.code, 1);
+    assert_eq!(files(&scratch), orphaned);
 }

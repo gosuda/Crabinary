@@ -94,7 +94,7 @@ fn git(args: &[&str]) -> Option<String> {
         }
     }
     command
-        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_GLOBAL", platform::fs::null_device())
         .env("GIT_CONFIG_NOSYSTEM", "1");
     let output = command.args(args).output().ok()?;
     if output.status.success() {

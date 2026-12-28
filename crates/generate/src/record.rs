@@ -1,6 +1,12 @@
 //! The code record of one instance: relocatable machine code with its
 //! sections, symbols and relocations (D1).
 
+mod merge;
+
+use std::vec::Vec;
+
+use object::{Architecture, BinaryFormat, macho};
+
 /// The kind of one section of a code record.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SectionKind {
@@ -46,7 +52,7 @@ pub enum SymbolKind {
     Data,
     /// An address inside a section.
     Label,
-    /// A thread-local data object.
+    /// A thread-local object.
     Tls,
 }
 
@@ -63,7 +69,7 @@ pub enum SymbolLinkage {
     Export,
     /// Defined in the record, visible outside it and not interposable.
     Protected,
-    /// Defined weakly in the record.
+    /// Defined weakly in the record or referenced weakly from outside it.
     Weak,
 }
 
@@ -87,10 +93,18 @@ pub struct SymbolRecord {
 /// The kind of one relocation.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RelocKind {
+    /// A 26-bit PC-relative `AArch64` call.
+    Aarch64Call,
+    /// The page of an `AArch64` global-offset-table entry.
+    Aarch64AdrGotPage21,
+    /// The low bits of an `AArch64` global-offset-table entry.
+    Aarch64Ld64GotLo12Nc,
     /// A 32-bit absolute address.
     Abs4,
     /// A 64-bit absolute address.
     Abs8,
+    /// A 32-bit section-relative offset.
+    SecRel4,
     /// A 32-bit PC-relative address.
     PcRel4,
     /// A 32-bit PC-relative call.
@@ -118,41 +132,108 @@ pub struct RelocationRecord {
     pub addend: i64,
 }
 
-/// A failure to serialize a code record.
-#[derive(Debug)]
-pub enum RecordError {
-    /// The section index is out of range.
-    SectionIndex(usize),
-    /// The symbol index is out of range.
-    SymbolIndex(usize),
-    /// The object writer rejected a relocation.
-    Relocation(object::write::Error),
-    /// The object writer rejected the record.
-    Write(object::write::Error),
+/// The Mach-O load command that carries the deployment version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MachOVersionCommand {
+    Build,
+    MinMacOS,
+    MinIOS,
 }
 
-impl std::fmt::Display for RecordError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            RecordError::SectionIndex(index) => {
-                write!(f, "cannot serialize the code record: section index {index}")
-            }
-            RecordError::SymbolIndex(index) => {
-                write!(f, "cannot serialize the code record: symbol index {index}")
-            }
-            RecordError::Relocation(cause) | RecordError::Write(cause) => {
-                write!(f, "cannot serialize the code record: {cause}")
-            }
+/// The Apple platform, deployment version and version command of a Mach-O object.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct MachOTarget {
+    platform: macho::Platform,
+    minos: macho::Version,
+    command: MachOVersionCommand,
+}
+
+impl MachOTarget {
+    pub(crate) fn new(
+        platform: macho::Platform,
+        minos: macho::Version,
+        command: MachOVersionCommand,
+    ) -> MachOTarget {
+        MachOTarget {
+            platform,
+            minos,
+            command,
         }
+    }
+
+    pub(crate) fn platform(self) -> macho::Platform {
+        self.platform
+    }
+
+    pub(crate) fn minos(self) -> macho::Version {
+        self.minos
+    }
+
+    pub(crate) fn command(self) -> MachOVersionCommand {
+        self.command
     }
 }
 
-impl std::error::Error for RecordError {}
+/// The object shape selected by the compilation target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ObjectFormat {
+    binary_format: BinaryFormat,
+    architecture: Architecture,
+    macho_target: Option<MachOTarget>,
+}
+
+impl ObjectFormat {
+    pub(crate) const ELF_X86_64: ObjectFormat = ObjectFormat {
+        binary_format: BinaryFormat::Elf,
+        architecture: Architecture::X86_64,
+        macho_target: None,
+    };
+    pub(crate) const ELF_AARCH64: ObjectFormat = ObjectFormat {
+        binary_format: BinaryFormat::Elf,
+        architecture: Architecture::Aarch64,
+        macho_target: None,
+    };
+    pub(crate) const COFF_X86_64: ObjectFormat = ObjectFormat {
+        binary_format: BinaryFormat::Coff,
+        architecture: Architecture::X86_64,
+        macho_target: None,
+    };
+    pub(crate) const COFF_AARCH64: ObjectFormat = ObjectFormat {
+        binary_format: BinaryFormat::Coff,
+        architecture: Architecture::Aarch64,
+        macho_target: None,
+    };
+
+    pub(crate) fn macho(architecture: Architecture, target: MachOTarget) -> ObjectFormat {
+        ObjectFormat {
+            binary_format: BinaryFormat::MachO,
+            architecture,
+            macho_target: Some(target),
+        }
+    }
+
+    pub(crate) fn binary_format(self) -> BinaryFormat {
+        self.binary_format
+    }
+
+    pub(crate) fn architecture(self) -> Architecture {
+        self.architecture
+    }
+
+    pub(crate) fn macho_target(self) -> Option<MachOTarget> {
+        self.macho_target
+    }
+
+    pub(crate) fn is_macho(self) -> bool {
+        self.binary_format == BinaryFormat::MachO
+    }
+}
 
 /// The relocatable machine code of one instance with its unwind rows, line
 /// rows and relocations.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CodeRecord {
+    format: ObjectFormat,
     sections: Vec<SectionRecord>,
     symbols: Vec<SymbolRecord>,
     relocations: Vec<RelocationRecord>,
@@ -160,11 +241,13 @@ pub struct CodeRecord {
 
 impl CodeRecord {
     pub(crate) fn new(
+        format: ObjectFormat,
         sections: Vec<SectionRecord>,
         symbols: Vec<SymbolRecord>,
         relocations: Vec<RelocationRecord>,
     ) -> CodeRecord {
         CodeRecord {
+            format,
             sections,
             symbols,
             relocations,
@@ -187,5 +270,15 @@ impl CodeRecord {
     #[must_use]
     pub fn relocations(&self) -> &[RelocationRecord] {
         &self.relocations
+    }
+
+    pub(crate) fn object_format(&self) -> ObjectFormat {
+        self.format
+    }
+
+    /// Merges a non-empty slice of records sharing one object format into one record.
+    #[must_use]
+    pub fn merge(records: &[CodeRecord]) -> Option<CodeRecord> {
+        merge::merge_records(records)
     }
 }

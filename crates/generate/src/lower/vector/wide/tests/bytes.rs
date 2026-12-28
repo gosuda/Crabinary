@@ -7,7 +7,7 @@ use cranelift_codegen::isa::TargetFrontendConfig;
 use cranelift_frontend::FunctionBuilder;
 
 use super::super::permute_bytes;
-use super::{Case, Lowered, Lowerer, Registers, Wide, check, lowered, unsupported};
+use super::{Case, Lowered, Lowerer, Registers, Val, check, lowered, unsupported};
 
 const PERMUTE_HOST: &str = r#"
 unsafe extern "C" {
@@ -202,7 +202,7 @@ fn shuffled(lowerer: &mut Lowerer<'_>, arguments: &[Value]) -> Lowered<Value> {
 /// The two `i8x16` registers made of `words[..4]`, lower lanes first.
 fn lanes_of(lowerer: &mut Lowerer<'_>, words: &[Value]) -> Lowered<Registers> {
     let lanes = [0, 2].map(|at| vector_of(lowerer, &words[at..], types::I8X16));
-    Wide::new(&lanes).ok_or_else(unsupported)
+    Registers::new(&lanes).ok_or_else(unsupported)
 }
 
 /// The 64 bits of the 256-bit `value` that the low two bits of `quarter` name.
@@ -220,9 +220,9 @@ fn quarter_of(lowerer: &mut Lowerer<'_>, value: Registers, quarter: Value) -> Lo
 /// `LANE_CONTROL`.
 fn constant_lanes(lowerer: &mut Lowerer<'_>, arguments: &[Value]) -> Lowered<Value> {
     let data = lanes_of(lowerer, arguments)?;
-    let bytes = lowerer
-        .permute_lanes(data, &LANE_CONTROL)?
-        .wide(crate::lower::construct("arithmetic"))?;
+    let Val::Wide(bytes) = lowerer.permute_lanes(data, &LANE_CONTROL)? else {
+        return Err(unsupported());
+    };
     quarter_of(lowerer, bytes, arguments[8])
 }
 
@@ -231,9 +231,9 @@ fn constant_lanes(lowerer: &mut Lowerer<'_>, arguments: &[Value]) -> Lowered<Val
 fn dynamic_lanes(lowerer: &mut Lowerer<'_>, arguments: &[Value]) -> Lowered<Value> {
     let data = lanes_of(lowerer, arguments)?;
     let control = lanes_of(lowerer, &arguments[4..])?;
-    let bytes = lowerer
-        .shuffle_lanes_dynamic(data, control)?
-        .wide(crate::lower::construct("arithmetic"))?;
+    let Val::Wide(bytes) = lowerer.shuffle_lanes_dynamic(data, control)? else {
+        return Err(unsupported());
+    };
     quarter_of(lowerer, bytes, arguments[8])
 }
 

@@ -1,13 +1,13 @@
 //! Generated code, linked into a host built by the pinned compiler, behaves
 //! like the same Rust program, and its frames unwind (S1 tasks 14 and 15).
 
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use super::fixture::Fixture;
 use super::programs;
-use instance::key::{OptLevel, Options};
 use receipt::capability::capability_for_generate_construct;
 
 const HOST: &str = r#"
@@ -132,8 +132,9 @@ fn build_and_run(directory: &Path, fixtures: Vec<Fixture>, host: &str) -> io::Re
     compile.args(["--edition", "2024", "-C", "panic=unwind", "-o"]);
     compile.arg(&binary).arg(&source);
     for object in &objects {
-        compile.arg("-C");
-        compile.arg(format!("link-arg={}", object.display()));
+        let mut argument = OsString::from("link-arg=");
+        argument.push(object);
+        compile.arg("-C").arg(argument);
     }
     run(&mut compile)?;
     let stdout = run(&mut Command::new(&binary))?;
@@ -142,7 +143,7 @@ fn build_and_run(directory: &Path, fixtures: Vec<Fixture>, host: &str) -> io::Re
 }
 
 /// Links the objects of `fixtures` into `host`, which must print `ok`.
-pub(super) fn link_and_run(name: &str, fixtures: Vec<Fixture>, host: &str) -> io::Result<()> {
+pub(crate) fn link_and_run(name: &str, fixtures: Vec<Fixture>, host: &str) -> io::Result<()> {
     let directory = std::env::temp_dir().join(format!("generate-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&directory)?;
     let result = build_and_run(&directory, fixtures, host);
@@ -169,12 +170,7 @@ fn generated_code_runs_and_unwinds_like_rust() -> io::Result<()> {
 fn check_llvm_call_is_a_miss() -> io::Result<()> {
     let (raw, pin) = programs::calls_llvm_intrinsic().raw();
     let (verified, abis) = instance::verify::verify(raw, &pin).map_err(io::Error::other)?;
-    let options = Options {
-        debug_lines: false,
-        enable_verifier: true,
-        opt_level: OptLevel::Speed,
-        regalloc_checker: false,
-    };
+    let options = super::checked_options();
     match crate::generate(verified, abis, options) {
         Err(capability) if capability == capability_for_generate_construct("unknown") => Ok(()),
         _ => Err(io::Error::other("llvm intrinsic call lowered")),

@@ -1,7 +1,7 @@
 //! The test executable environment of the pinned Cargo layout.
 
 use std::collections::BTreeSet;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use crate::failure::Failure;
@@ -49,6 +49,7 @@ pub(crate) fn search_paths(
     dependency_outputs: &BTreeSet<PathBuf>,
     sysroot_target_libdir: &Path,
     inherited: Option<&OsStr>,
+    fallback_dirs: impl IntoIterator<Item = PathBuf>,
 ) -> Vec<PathBuf> {
     let native: BTreeSet<PathBuf> = native.into_iter().collect();
     let mut paths: Vec<PathBuf> = native
@@ -62,21 +63,17 @@ pub(crate) fn search_paths(
     paths.push(artifact_root.to_path_buf());
     paths.extend(dependency_outputs.iter().cloned());
     paths.push(sysroot_target_libdir.to_path_buf());
-    let inherited: Vec<PathBuf> = inherited
-        .map(std::env::split_paths)
-        .into_iter()
-        .flatten()
-        .collect();
+    let inherited: Vec<PathBuf> = inherited.map_or_default(platform::artifact::search_path_entries);
+    let inherited_empty = inherited.is_empty();
     if inherited.starts_with(&paths) {
         inherited
     } else {
         paths.extend(inherited);
+        if inherited_empty {
+            paths.extend(fallback_dirs);
+        }
         paths
     }
-}
-
-pub(crate) fn join_paths(paths: &[PathBuf]) -> Result<OsString, Failure> {
-    std::env::join_paths(paths).map_err(|error| Failure::tool(format!("library path: {error}")))
 }
 
 /// Output directories of Rust `dylib` units, reconstructing the unit output
@@ -84,7 +81,7 @@ pub(crate) fn join_paths(paths: &[PathBuf]) -> Result<OsString, Failure> {
 pub(crate) fn dependency_outputs(
     artifact_root: &Path,
     dylib_files: &BTreeSet<PathBuf>,
-) -> BTreeSet<PathBuf> {
+) -> Result<BTreeSet<PathBuf>, Failure> {
     let mut outputs = BTreeSet::new();
     for file in dylib_files {
         let Some(parent) = file.parent() else {
@@ -94,35 +91,55 @@ pub(crate) fn dependency_outputs(
             outputs.insert(parent.to_path_buf());
             continue;
         }
-        outputs.extend(unit_output_of_uplifted(artifact_root, file));
-    }
-    outputs
-}
-
-fn unit_output_of_uplifted(artifact_root: &Path, file: &Path) -> Option<PathBuf> {
-    use std::os::unix::fs::MetadataExt;
-
-    let name = file.file_name()?;
-    let metadata = std::fs::metadata(file).ok()?;
-    let wanted = (metadata.dev(), metadata.ino());
-    let build = artifact_root.join("build");
-    std::fs::read_dir(build)
-        .ok()?
-        .flatten()
-        .find_map(|package| unit_output_in_package(&package.path(), name, wanted))
-}
-
-fn unit_output_in_package(package: &Path, name: &OsStr, wanted: (u64, u64)) -> Option<PathBuf> {
-    use std::os::unix::fs::MetadataExt;
-
-    for unit in std::fs::read_dir(package).ok()?.flatten() {
-        let out = unit.path().join("out");
-        let metadata = std::fs::metadata(out.join(name)).ok();
-        if metadata.is_some_and(|metadata| (metadata.dev(), metadata.ino()) == wanted) {
-            return Some(out);
+        if let Some(out) = unit_output_of_uplifted(artifact_root, file)? {
+            outputs.insert(out);
         }
     }
-    None
+    Ok(outputs)
+}
+
+fn unit_output_of_uplifted(artifact_root: &Path, file: &Path) -> Result<Option<PathBuf>, Failure> {
+    let Some(name) = file.file_name() else {
+        return Ok(None);
+    };
+    let Ok(metadata) = std::fs::metadata(file) else {
+        return Ok(None);
+    };
+    let wanted =
+        platform::artifact::file_identity(&metadata).map_err(|error| Failure::at(file, error))?;
+    let build = artifact_root.join("build");
+    let Ok(packages) = std::fs::read_dir(build) else {
+        return Ok(None);
+    };
+    for package in packages.flatten() {
+        if let Some(out) = unit_output_in_package(&package.path(), name, wanted)? {
+            return Ok(Some(out));
+        }
+    }
+    Ok(None)
+}
+
+fn unit_output_in_package(
+    package: &Path,
+    name: &OsStr,
+    wanted: platform::artifact::FileIdentity,
+) -> Result<Option<PathBuf>, Failure> {
+    let Ok(units) = std::fs::read_dir(package) else {
+        return Ok(None);
+    };
+    for unit in units.flatten() {
+        let out = unit.path().join("out");
+        let candidate = out.join(name);
+        let Ok(metadata) = std::fs::metadata(&candidate) else {
+            continue;
+        };
+        let identity = platform::artifact::file_identity(&metadata)
+            .map_err(|error| Failure::at(&candidate, error))?;
+        if identity == wanted {
+            return Ok(Some(out));
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
@@ -150,7 +167,8 @@ mod tests {
                 &root,
                 &dependencies,
                 &generated[3],
-                Some(OsStr::new("/inherited"))
+                Some(OsStr::new("/inherited")),
+                []
             ),
             [generated.clone(), vec!["/inherited".into()]].concat()
         );
@@ -161,9 +179,46 @@ mod tests {
                 &root,
                 &dependencies,
                 &generated[3],
-                Some(&inherited_text)
+                Some(&inherited_text),
+                []
             ),
             inherited
+        );
+    }
+
+    #[test]
+    fn fallback_dirs_apply_only_to_an_empty_inherited_library_path() {
+        check_fallback_dirs_apply_only_to_an_empty_inherited_library_path();
+    }
+
+    fn check_fallback_dirs_apply_only_to_an_empty_inherited_library_path() {
+        let root = PathBuf::from("/target/debug");
+        let native = PathBuf::from("/target/debug/build/pkg/hash/out");
+        let sysroot = PathBuf::from("/pin/lib/rustlib/x86_64-unknown-linux-gnu/lib");
+        let generated = vec![native.clone(), root.clone(), sysroot.clone()];
+        let fallback = PathBuf::from("/fallback");
+
+        assert_eq!(
+            search_paths(
+                [native.clone()],
+                &root,
+                &BTreeSet::new(),
+                &sysroot,
+                None,
+                [fallback.clone()]
+            ),
+            [generated.clone(), vec![fallback.clone()]].concat()
+        );
+        assert_eq!(
+            search_paths(
+                [native],
+                &root,
+                &BTreeSet::new(),
+                &sysroot,
+                Some(OsStr::new("/inherited")),
+                [fallback]
+            ),
+            [generated, vec!["/inherited".into()]].concat()
         );
     }
 
@@ -184,6 +239,9 @@ mod tests {
         std::fs::hard_link(&unit, &uplifted).unwrap();
 
         let files = BTreeSet::from([uplifted]);
-        assert_eq!(dependency_outputs(&root, &files), BTreeSet::from([out]));
+        assert_eq!(
+            dependency_outputs(&root, &files).unwrap(),
+            BTreeSet::from([out])
+        );
     }
 }

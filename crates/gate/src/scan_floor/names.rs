@@ -16,10 +16,21 @@ const TABLE_FILE: &str = "grants.json";
 const MAIN: &str = "crates/crabinary/src/main.rs";
 const BUILD: &str = "crates/crabinary/build.rs";
 const ROLE: &str = "crates/crabinary/src/role.rs";
+const PLATFORM_FS: &str = "crates/platform/src/fs.rs";
+const PLATFORM_FS_MODULE: &str = "crates/platform/src/fs/";
+const PLATFORM_SOURCE: &str = "crates/platform/src/";
+const PLATFORM_PROCESS: &str = "crates/platform/src/process.rs";
+const PLATFORM_PROCESS_MODULE: &str = "crates/platform/src/process/";
 
 pub(super) fn check(file: &File<'_>, listed: &Listed, findings: &mut Vec<Finding>) {
     lowered_cases(file, findings);
     table_literals(file, findings);
+    host_primitives(file, findings);
+    store_directory_lookups(file, findings);
+    authority_directory_lookups(file, findings);
+    process_identity_lookups(file, findings);
+    unix_fs_trait_uses(file, findings);
+    os_string_uses(file, findings);
     calls(file, findings);
     words(file, findings);
     attributes(file, listed, findings);
@@ -84,6 +95,174 @@ fn ends_with(tokens: &[Token<'_>], tail: &[&str]) -> bool {
 
 fn starts_with(tokens: &[Token<'_>], head: &[&str]) -> bool {
     tokens.len() >= head.len() && tokens.iter().zip(head).all(|(t, text)| t.is(text))
+}
+
+const HOST_PRIMITIVES: [(&str, &str, &str, &str, &str); 3] = [
+    (
+        "temp_dir",
+        "temporary-root",
+        PLATFORM_FS,
+        PLATFORM_FS_MODULE,
+        "temp_dir outside platform::fs",
+    ),
+    (
+        "current_exe",
+        "current-executable",
+        PLATFORM_PROCESS,
+        PLATFORM_PROCESS_MODULE,
+        "current_exe outside platform::process",
+    ),
+    (
+        "current_dir",
+        "working-directory",
+        PLATFORM_PROCESS,
+        PLATFORM_PROCESS_MODULE,
+        "current_dir outside platform::process",
+    ),
+];
+
+const STORE_DIRECTORY_VARIABLES: [&str; 2] = ["\"CRABINARY_STORE\"", "\"XDG_CACHE_HOME\""];
+const AUTHORITY_DIRECTORY_VARIABLES: [&str; 1] = ["\"XDG_STATE_HOME\""];
+
+/// Lookup of the store override and Linux cache variable is confined to platform.
+fn store_directory_lookups(file: &File<'_>, findings: &mut Vec<Finding>) {
+    variable_lookups(
+        file,
+        &STORE_DIRECTORY_VARIABLES,
+        "store-directory",
+        "store-directory lookup outside platform::fs",
+        findings,
+    );
+}
+
+/// Lookup of the Linux state variable is confined to platform.
+fn authority_directory_lookups(file: &File<'_>, findings: &mut Vec<Finding>) {
+    variable_lookups(
+        file,
+        &AUTHORITY_DIRECTORY_VARIABLES,
+        "authority-directory",
+        "authority-directory lookup outside platform::fs",
+        findings,
+    );
+}
+
+/// Lookup of the current process identifier is confined to platform.
+fn process_identity_lookups(file: &File<'_>, findings: &mut Vec<Finding>) {
+    let owned = file.path == PLATFORM_PROCESS || file.path.starts_with(PLATFORM_PROCESS_MODULE);
+    if owned {
+        return;
+    }
+    for (at, token) in file.code.iter().enumerate() {
+        if file.is_test(token) || !process_identity_at(file, at) {
+            continue;
+        }
+        findings.push(Finding::new(
+            "process-identity",
+            file.path,
+            token.line,
+            "process identity lookup outside platform::process",
+        ));
+    }
+}
+
+fn process_identity_at(file: &File<'_>, at: usize) -> bool {
+    at >= 6
+        && starts_with(
+            &file.code[at - 6..=at],
+            &["std", ":", ":", "process", ":", ":", "id"],
+        )
+}
+
+const UNIX_FS_TRAITS: [&str; 4] = [
+    "DirBuilderExt",
+    "MetadataExt",
+    "OpenOptionsExt",
+    "PermissionsExt",
+];
+
+/// Unix filesystem extension traits are confined to platform.
+fn unix_fs_trait_uses(file: &File<'_>, findings: &mut Vec<Finding>) {
+    let owned = file.path.starts_with(PLATFORM_SOURCE);
+    if owned {
+        return;
+    }
+    for token in &file.code {
+        if file.is_test(token) || !UNIX_FS_TRAITS.contains(&token.text) {
+            continue;
+        }
+        findings.push(Finding::new(
+            "unix-fs",
+            file.path,
+            token.line,
+            "Unix filesystem extension outside platform",
+        ));
+    }
+}
+
+const OS_STRING_TRAITS: [&str; 2] = ["OsStrExt", "OsStringExt"];
+
+/// OS-specific string extension traits are confined to platform.
+fn os_string_uses(file: &File<'_>, findings: &mut Vec<Finding>) {
+    if file.path.starts_with(PLATFORM_SOURCE) {
+        return;
+    }
+    for token in &file.code {
+        if file.is_test(token) || !OS_STRING_TRAITS.contains(&token.text) {
+            continue;
+        }
+        findings.push(Finding::new(
+            "os-string",
+            file.path,
+            token.line,
+            "OS-specific string extension outside platform",
+        ));
+    }
+}
+
+fn variable_lookups(
+    file: &File<'_>,
+    variables: &[&str],
+    rule: &'static str,
+    message: &'static str,
+    findings: &mut Vec<Finding>,
+) {
+    let owned = file.path == PLATFORM_FS || file.path.starts_with(PLATFORM_FS_MODULE);
+    if owned {
+        return;
+    }
+    for (at, token) in file.literal.iter().enumerate() {
+        if file.is_test(token) || !(token.is("var") || token.is("var_os")) {
+            continue;
+        }
+        let variable = file.literal.get(at + 2);
+        let lookup = file.literal.get(at + 1).is_some_and(|token| token.is("("))
+            && variable
+                .is_some_and(|token| token.kind == Kind::Str && variables.contains(&token.text));
+        if lookup {
+            findings.push(Finding::new(rule, file.path, token.line, message));
+        }
+    }
+}
+
+/// Host path and process-identity primitives are confined to their platform owners.
+fn host_primitives(file: &File<'_>, findings: &mut Vec<Finding>) {
+    for (at, token) in file.code.iter().enumerate() {
+        let current_dir_method = token.is("current_dir") && at > 0 && file.code[at - 1].is(".");
+        if file.is_test(token) || current_dir_method {
+            continue;
+        }
+        confined_host_primitive(file, token, findings);
+    }
+}
+
+fn confined_host_primitive(file: &File<'_>, token: &Token<'_>, findings: &mut Vec<Finding>) {
+    for (name, rule, owner_file, owner_module, message) in HOST_PRIMITIVES {
+        let owned = file.path == owner_file || file.path.starts_with(owner_module);
+        if !token.is(name) || owned {
+            continue;
+        }
+        findings.push(Finding::new(rule, file.path, token.line, message));
+    }
 }
 
 /// The constructors and the decoder that only named places may use.

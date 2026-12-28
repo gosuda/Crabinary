@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 
 use receipt::canonical;
 use receipt::capability::Capability;
+use receipt::digest::Digest;
 use receipt::grant::{Binding, GrantTable};
 use receipt::keys::Pin;
 use serde::{Deserialize, Serialize};
@@ -44,12 +45,54 @@ struct Row {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Table {
+pub(crate) struct Table {
     rows: Vec<Row>,
 }
 
+impl Table {
+    pub(crate) fn bindings(&self, capability: &Capability) -> impl Iterator<Item = &Binding> {
+        self.rows
+            .iter()
+            .filter(move |row| row.capability == *capability)
+            .map(|row| &row.binding)
+    }
+
+    pub(crate) fn binding(&self, capability: &Capability, target: &str) -> Option<&Binding> {
+        self.bindings(capability)
+            .find(|binding| binding.target() == target)
+    }
+
+    pub(crate) fn insert(&mut self, capability: Capability, binding: Binding) {
+        self.rows
+            .retain(|row| row.capability != capability || row.binding.target() != binding.target());
+        self.rows.push(Row {
+            binding,
+            capability,
+        });
+    }
+
+    pub(crate) fn write(self, path: &Path) -> Result<Vec<u8>, Failure> {
+        let rows = self
+            .rows
+            .into_iter()
+            .map(|row| (row.capability, row.binding));
+        let bytes = GrantTable::new(rows)
+            .to_vec()
+            .map_err(|error| Failure::at(path, error))?;
+        replace(path, &bytes)?;
+        Ok(bytes)
+    }
+}
+
+struct Evidence {
+    corpus: Digest,
+    population: Digest,
+    version: String,
+    epoch: u64,
+}
+
 struct Expected {
-    bindings: BTreeMap<Capability, Binding>,
+    evidence: BTreeMap<Capability, Evidence>,
     known: BTreeSet<Capability>,
 }
 
@@ -88,36 +131,52 @@ fn expected(request: &Request<'_>, epochs: &Path) -> Result<Expected, Failure> {
         .values()
         .flat_map(|case| case.capabilities.iter().cloned())
         .collect();
-    let mut bindings = BTreeMap::new();
+    let mut evidence = BTreeMap::new();
     for population in populations(request.root)? {
         let capability = population.capability;
         known.insert(capability.clone());
         let version = versions.get(capability.owner().name());
-        let binding = version
-            .zip(epochs.get(&capability))
-            .map(|(version, epoch)| {
-                Binding::new(
-                    request.pin,
-                    manifest.digest,
-                    population.digest,
-                    version.clone(),
-                    *epoch,
-                )
-            });
-        bindings.extend(binding.map(|binding| (capability, binding)));
+        if let Some((version, epoch)) = version.zip(epochs.get(&capability)) {
+            let evidence_row = Evidence {
+                corpus: manifest.digest,
+                population: population.digest,
+                version: version.clone(),
+                epoch: *epoch,
+            };
+            evidence.insert(capability, evidence_row);
+        }
     }
-    Ok(Expected { bindings, known })
+    Ok(Expected { evidence, known })
 }
 
-/// The rows of the table at `path`, by capability.
-pub(crate) fn load_table(path: &Path) -> Result<BTreeMap<Capability, Binding>, Failure> {
+fn valid_binding(request: &Request<'_>, expected: &Expected, row: &Row) -> bool {
+    let Some(evidence) = expected.evidence.get(&row.capability) else {
+        return false;
+    };
+    let binding = Binding::new(
+        request.pin,
+        row.binding.target().to_owned(),
+        evidence.corpus,
+        evidence.population,
+        evidence.version.clone(),
+        evidence.epoch,
+    );
+    binding == row.binding
+}
+
+/// The same strict (capability, compilation target) order as the shipped reader.
+pub(crate) fn load_table(path: &Path) -> Result<Table, Failure> {
     let table: Table =
         canonical::from_slice(&read(path)?).map_err(|error| Failure::at(path, error))?;
-    Ok(table
-        .rows
-        .into_iter()
-        .map(|row| (row.capability, row.binding))
-        .collect())
+    if !table.rows.is_sorted_by(|left, right| {
+        (&left.capability, left.binding.target()) < (&right.capability, right.binding.target())
+    }) {
+        return Err(Failure::at(
+            path,
+            "grant rows are not in strict capability and target order",
+        ));
+    }
+    Ok(table)
 }
 
 fn selected(withdraw: &[Capability], expected: &Expected) -> Result<BTreeSet<Capability>, Failure> {
@@ -145,27 +204,15 @@ pub(crate) fn replace(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
 fn remove(request: &Request<'_>, authority: &Authority) -> Result<Vec<String>, Failure> {
     let expected = expected(request, &authority.epochs)?;
     let withdrawn = selected(&request.withdraw, &expected)?;
-    let (kept, removed): (BTreeMap<_, _>, BTreeMap<_, _>) = load_table(&authority.table)?
-        .into_iter()
-        .partition(|(capability, binding)| {
-            !withdrawn.contains(capability) && expected.bindings.get(capability) == Some(binding)
-        });
+    let table = load_table(&authority.table)?;
+    let (kept, removed): (Vec<Row>, Vec<Row>) = table.rows.into_iter().partition(|row| {
+        !withdrawn.contains(&row.capability) && valid_binding(request, &expected, row)
+    });
     if removed.is_empty() {
         return Ok(Vec::new());
     }
-    let bytes = GrantTable::new(kept)
-        .to_vec()
-        .map_err(|error| Failure::at(&authority.table, error))?;
-    replace(&authority.table, &bytes)?;
-    removed
-        .into_iter()
-        .map(|(capability, binding)| {
-            receipt_line(&Row {
-                binding,
-                capability,
-            })
-        })
-        .collect()
+    Table { rows: kept }.write(&authority.table)?;
+    removed.iter().map(receipt_line).collect()
 }
 
 fn receipt_line(row: &Row) -> Result<String, Failure> {

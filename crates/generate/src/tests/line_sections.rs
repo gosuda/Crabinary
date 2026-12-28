@@ -4,7 +4,7 @@ use std::io;
 use std::process::Command;
 
 use instance::abi::AbiRecords;
-use instance::key::{OptLevel, Options};
+use instance::key::Options;
 use instance::record::InstanceBody;
 
 use super::fixture::Fixture;
@@ -14,9 +14,7 @@ use crate::CodeRecord;
 fn options() -> Options {
     Options {
         debug_lines: true,
-        enable_verifier: true,
-        opt_level: OptLevel::Speed,
-        regalloc_checker: false,
+        ..super::checked_options()
     }
 }
 
@@ -36,9 +34,7 @@ fn section_names(record: &CodeRecord) -> Vec<&str> {
 }
 
 fn info_dump(record: &CodeRecord, suffix: &str) -> io::Result<String> {
-    let bytes = record
-        .emit()
-        .map_err(|error| io::Error::other(error.to_string()))?;
+    let bytes = record.emit().map_err(io::Error::other)?;
     let path = std::env::temp_dir().join(format!(
         "generate-line-sections-{suffix}-{}.o",
         std::process::id()

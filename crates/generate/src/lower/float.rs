@@ -1,186 +1,178 @@
-//! Float intrinsics.
+//! Floating-point intrinsics, with target C runtime calls for library math.
 
-use cranelift_codegen::ir::{AbiParam, InstBuilder, Value, types};
-use cranelift_frontend::FunctionBuilder;
+use cranelift_codegen::ir::{InstBuilder, Type, Value, types};
+use instance::mir::Operand;
 
-use super::intrinsic::{Handler, Intrinsic};
-use super::memory::Val;
-use super::{Lowered, Lowerer, ensure, unsupported};
-
-type Unary = fn(&mut FunctionBuilder<'_>, Value) -> Value;
-
-fn square_root(builder: &mut FunctionBuilder<'_>, value: Value) -> Value {
-    builder.ins().sqrt(value)
-}
-
-fn floor(builder: &mut FunctionBuilder<'_>, value: Value) -> Value {
-    builder.ins().floor(value)
-}
-
-fn ceiling(builder: &mut FunctionBuilder<'_>, value: Value) -> Value {
-    builder.ins().ceil(value)
-}
-
-fn truncate(builder: &mut FunctionBuilder<'_>, value: Value) -> Value {
-    builder.ins().trunc(value)
-}
-
-fn nearest(builder: &mut FunctionBuilder<'_>, value: Value) -> Value {
-    builder.ins().nearest(value)
-}
-
-fn absolute(builder: &mut FunctionBuilder<'_>, value: Value) -> Value {
-    builder.ins().fabs(value)
-}
+use super::builtins::{Handler, arithmetic, runtime};
+use super::{Lowered, Lowerer};
 
 pub(super) const HANDLERS: &[(&str, Handler)] = &[
-    ("sqrtf32", |lowerer, call| {
-        lowerer.float_unary(call, square_root)
+    ("sqrtf32", square_root),
+    ("sqrtf64", square_root),
+    ("floorf32", floor),
+    ("floorf64", floor),
+    ("ceilf32", ceiling),
+    ("ceilf64", ceiling),
+    ("truncf32", truncate),
+    ("truncf64", truncate),
+    ("round_ties_even_f32", nearest),
+    ("round_ties_even_f64", nearest),
+    ("fabs", absolute),
+    ("copysignf32", copy_sign),
+    ("copysignf64", copy_sign),
+    ("fmaf32", fused),
+    ("fmaf64", fused),
+    ("minimum_number_nsz_f32", min_number),
+    ("minimum_number_nsz_f64", min_number),
+    ("maximum_number_nsz_f32", max_number),
+    ("maximum_number_nsz_f64", max_number),
+    ("sin", |lowerer, args| {
+        libm_unary(lowerer, args, ["sinf", "sin"])
     }),
-    ("sqrtf64", |lowerer, call| {
-        lowerer.float_unary(call, square_root)
+    ("cos", |lowerer, args| {
+        libm_unary(lowerer, args, ["cosf", "cos"])
     }),
-    ("floorf32", |lowerer, call| lowerer.float_unary(call, floor)),
-    ("floorf64", |lowerer, call| lowerer.float_unary(call, floor)),
-    ("ceilf32", |lowerer, call| {
-        lowerer.float_unary(call, ceiling)
+    ("exp", |lowerer, args| {
+        libm_unary(lowerer, args, ["expf", "exp"])
     }),
-    ("ceilf64", |lowerer, call| {
-        lowerer.float_unary(call, ceiling)
+    ("exp2", |lowerer, args| {
+        libm_unary(lowerer, args, ["exp2f", "exp2"])
     }),
-    ("truncf32", |lowerer, call| {
-        lowerer.float_unary(call, truncate)
+    ("log", |lowerer, args| {
+        libm_unary(lowerer, args, ["logf", "log"])
     }),
-    ("truncf64", |lowerer, call| {
-        lowerer.float_unary(call, truncate)
+    ("log10", |lowerer, args| {
+        libm_unary(lowerer, args, ["log10f", "log10"])
     }),
-    ("round_ties_even_f32", |lowerer, call| {
-        lowerer.float_unary(call, nearest)
+    ("log2", |lowerer, args| {
+        libm_unary(lowerer, args, ["log2f", "log2"])
     }),
-    ("round_ties_even_f64", |lowerer, call| {
-        lowerer.float_unary(call, nearest)
-    }),
-    ("fabs", |lowerer, call| lowerer.float_unary(call, absolute)),
-    ("copysignf32", |lowerer, call| lowerer.copy_sign(call)),
-    ("copysignf64", |lowerer, call| lowerer.copy_sign(call)),
-    ("fmaf32", |lowerer, call| lowerer.fused(call)),
-    ("fmaf64", |lowerer, call| lowerer.fused(call)),
-    ("minimum_number_nsz_f32", |lowerer, call| {
-        lowerer.libm(call, "fminf")
-    }),
-    ("minimum_number_nsz_f64", |lowerer, call| {
-        lowerer.libm(call, "fmin")
-    }),
-    ("maximum_number_nsz_f32", |lowerer, call| {
-        lowerer.libm(call, "fmaxf")
-    }),
-    ("maximum_number_nsz_f64", |lowerer, call| {
-        lowerer.libm(call, "fmax")
-    }),
-    ("sin", |lowerer, call| {
-        lowerer.libm_unary(call, ["sinf", "sin"])
-    }),
-    ("cos", |lowerer, call| {
-        lowerer.libm_unary(call, ["cosf", "cos"])
-    }),
-    ("exp", |lowerer, call| {
-        lowerer.libm_unary(call, ["expf", "exp"])
-    }),
-    ("exp2", |lowerer, call| {
-        lowerer.libm_unary(call, ["exp2f", "exp2"])
-    }),
-    ("log", |lowerer, call| {
-        lowerer.libm_unary(call, ["logf", "log"])
-    }),
-    ("log10", |lowerer, call| {
-        lowerer.libm_unary(call, ["log10f", "log10"])
-    }),
-    ("log2", |lowerer, call| {
-        lowerer.libm_unary(call, ["log2f", "log2"])
-    }),
-    ("roundf32", |lowerer, call| {
-        lowerer.libm_unary(call, ["roundf", "round"])
-    }),
-    ("roundf64", |lowerer, call| {
-        lowerer.libm_unary(call, ["roundf", "round"])
-    }),
-    ("powf32", |lowerer, call| lowerer.libm(call, "powf")),
-    ("powf64", |lowerer, call| lowerer.libm(call, "pow")),
-    ("minimumf32", |lowerer, call| lowerer.minimum(call)),
-    ("minimumf64", |lowerer, call| lowerer.minimum(call)),
-    ("maximumf32", |lowerer, call| lowerer.maximum(call)),
-    ("maximumf64", |lowerer, call| lowerer.maximum(call)),
+    ("roundf32", round),
+    ("roundf64", round),
+    ("powf32", power),
+    ("powf64", power),
+    ("minimumf32", minimum),
+    ("minimumf64", minimum),
+    ("maximumf32", maximum),
+    ("maximumf64", maximum),
 ];
 
-impl Lowerer<'_> {
-    fn float_argument(&mut self, call: &Intrinsic<'_>, index: usize) -> Lowered<Value> {
-        let value = self.scalar_argument(call, index)?;
-        ensure(self.type_of(value).is_float())?;
-        Ok(value)
+fn float(lowerer: &mut Lowerer<'_>, operand: &Operand) -> Lowered<Value> {
+    let value = lowerer.operand(operand)?;
+    if !matches!(lowerer.type_of(value), types::F32 | types::F64) {
+        return Err(arithmetic());
     }
+    Ok(value)
+}
 
-    fn float_unary(&mut self, call: &Intrinsic<'_>, op: Unary) -> Lowered<Val> {
-        let value = self.float_argument(call, 0)?;
-        Ok(Val::Scalar(op(&mut self.builder, value)))
-    }
+fn unary(lowerer: &mut Lowerer<'_>, args: &[Operand]) -> Lowered<Value> {
+    let [arg] = args else {
+        return Err(arithmetic());
+    };
+    float(lowerer, arg)
+}
 
-    fn copy_sign(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
-        let value = self.float_argument(call, 0)?;
-        let sign = self.float_argument(call, 1)?;
-        ensure(self.type_of(value) == self.type_of(sign))?;
-        Ok(Val::Scalar(self.builder.ins().fcopysign(value, sign)))
-    }
+fn pair(lowerer: &mut Lowerer<'_>, args: &[Operand]) -> Lowered<[Value; 2]> {
+    let [left, right] = args else {
+        return Err(arithmetic());
+    };
+    let lhs = float(lowerer, left)?;
+    let rhs = lowerer.typed_operand(right, lowerer.type_of(lhs))?;
+    Ok([lhs, rhs])
+}
 
-    fn fused(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
-        let first = self.float_argument(call, 0)?;
-        let second = self.float_argument(call, 1)?;
-        let third = self.float_argument(call, 2)?;
-        Ok(Val::Scalar(self.builder.ins().fma(first, second, third)))
-    }
+fn square_root(lowerer: &mut Lowerer<'_>, args: &[Operand]) -> Lowered<Value> {
+    let value = unary(lowerer, args)?;
+    Ok(lowerer.builder.ins().sqrt(value))
+}
 
-    fn libm(&mut self, call: &Intrinsic<'_>, routine: &'static str) -> Lowered<Val> {
-        let first = self.float_argument(call, 0)?;
-        let second = self.float_argument(call, 1)?;
-        let param = AbiParam::new(self.type_of(first));
-        let results = self.call_runtime(routine, &[param, param], &[param], &[first, second])?;
-        results
-            .first()
-            .copied()
-            .map(Val::Scalar)
-            .ok_or_else(unsupported)
-    }
+fn floor(lowerer: &mut Lowerer<'_>, args: &[Operand]) -> Lowered<Value> {
+    let value = unary(lowerer, args)?;
+    Ok(lowerer.builder.ins().floor(value))
+}
 
-    fn libm_unary(
-        &mut self,
-        call: &Intrinsic<'_>,
-        [single, double]: [&'static str; 2],
-    ) -> Lowered<Val> {
-        let value = self.float_argument(call, 0)?;
-        let ty = self.type_of(value);
-        let name = if ty == types::F32 { single } else { double };
-        let param = AbiParam::new(ty);
-        let results = self.call_runtime(name, &[param], &[param], &[value])?;
-        results
-            .first()
-            .copied()
-            .map(Val::Scalar)
-            .ok_or_else(unsupported)
-    }
+fn ceiling(lowerer: &mut Lowerer<'_>, args: &[Operand]) -> Lowered<Value> {
+    let value = unary(lowerer, args)?;
+    Ok(lowerer.builder.ins().ceil(value))
+}
 
-    fn float_pair(&mut self, call: &Intrinsic<'_>) -> Lowered<(Value, Value)> {
-        let first = self.float_argument(call, 0)?;
-        let second = self.float_argument(call, 1)?;
-        ensure(self.type_of(first) == self.type_of(second))?;
-        Ok((first, second))
-    }
+fn truncate(lowerer: &mut Lowerer<'_>, args: &[Operand]) -> Lowered<Value> {
+    let value = unary(lowerer, args)?;
+    Ok(lowerer.builder.ins().trunc(value))
+}
 
-    fn minimum(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
-        let (first, second) = self.float_pair(call)?;
-        Ok(Val::Scalar(self.builder.ins().fmin(first, second)))
-    }
+fn nearest(lowerer: &mut Lowerer<'_>, args: &[Operand]) -> Lowered<Value> {
+    let value = unary(lowerer, args)?;
+    Ok(lowerer.builder.ins().nearest(value))
+}
 
-    fn maximum(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
-        let (first, second) = self.float_pair(call)?;
-        Ok(Val::Scalar(self.builder.ins().fmax(first, second)))
-    }
+fn absolute(lowerer: &mut Lowerer<'_>, args: &[Operand]) -> Lowered<Value> {
+    let value = unary(lowerer, args)?;
+    Ok(lowerer.builder.ins().fabs(value))
+}
+
+fn copy_sign(lowerer: &mut Lowerer<'_>, args: &[Operand]) -> Lowered<Value> {
+    let [value, sign] = pair(lowerer, args)?;
+    Ok(lowerer.builder.ins().fcopysign(value, sign))
+}
+
+fn fused(lowerer: &mut Lowerer<'_>, args: &[Operand]) -> Lowered<Value> {
+    let [a, b, c] = args else {
+        return Err(arithmetic());
+    };
+    let a = float(lowerer, a)?;
+    let ty = lowerer.type_of(a);
+    let b = lowerer.typed_operand(b, ty)?;
+    let c = lowerer.typed_operand(c, ty)?;
+    Ok(lowerer.builder.ins().fma(a, b, c))
+}
+
+fn minimum(lowerer: &mut Lowerer<'_>, args: &[Operand]) -> Lowered<Value> {
+    let [a, b] = pair(lowerer, args)?;
+    Ok(lowerer.builder.ins().fmin(a, b))
+}
+
+fn maximum(lowerer: &mut Lowerer<'_>, args: &[Operand]) -> Lowered<Value> {
+    let [a, b] = pair(lowerer, args)?;
+    Ok(lowerer.builder.ins().fmax(a, b))
+}
+
+fn libm_name(ty: Type, names: [&'static str; 2]) -> &'static str {
+    names[usize::from(ty == types::F64)]
+}
+
+fn libm_unary(
+    lowerer: &mut Lowerer<'_>,
+    args: &[Operand],
+    names: [&'static str; 2],
+) -> Lowered<Value> {
+    let value = unary(lowerer, args)?;
+    let ty = lowerer.type_of(value);
+    runtime(lowerer, libm_name(ty, names), [value], ty)
+}
+
+fn libm_binary(
+    lowerer: &mut Lowerer<'_>,
+    args: &[Operand],
+    names: [&'static str; 2],
+) -> Lowered<Value> {
+    let values = pair(lowerer, args)?;
+    let ty = lowerer.type_of(values[0]);
+    runtime(lowerer, libm_name(ty, names), values, ty)
+}
+
+fn round(lowerer: &mut Lowerer<'_>, args: &[Operand]) -> Lowered<Value> {
+    libm_unary(lowerer, args, ["roundf", "round"])
+}
+
+fn power(lowerer: &mut Lowerer<'_>, args: &[Operand]) -> Lowered<Value> {
+    libm_binary(lowerer, args, ["powf", "pow"])
+}
+
+fn min_number(lowerer: &mut Lowerer<'_>, args: &[Operand]) -> Lowered<Value> {
+    libm_binary(lowerer, args, ["fminf", "fmin"])
+}
+
+fn max_number(lowerer: &mut Lowerer<'_>, args: &[Operand]) -> Lowered<Value> {
+    libm_binary(lowerer, args, ["fmaxf", "fmax"])
 }

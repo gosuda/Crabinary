@@ -5,19 +5,21 @@ use std::io;
 use std::path::Path;
 use std::process::Command;
 
+use cranelift_codegen::Context;
+use cranelift_codegen::control::ControlPlane;
 use cranelift_codegen::ir::{AbiParam, InstBuilder, Value, types};
 use cranelift_codegen::isa::{self, TargetFrontendConfig};
 use cranelift_codegen::settings::{self, Configurable};
 use cranelift_frontend::{FunctionBuilder, FunctionBuilderContext};
-use cranelift_module::{Linkage, Module, default_libcall_names};
-use cranelift_object::{ObjectBuilder, ObjectModule};
 use instance::abi::AbiId;
 use instance::body::{self, Body, BodyKind, Code, TargetDescriptor, Visibility};
 use instance::layout::LayoutTable;
 
 use super::super::Lanewise;
-use super::{Lowered, Lowerer, Registers, Wide, read_lane, reinterpret, unsupported, write_lane};
-use crate::abi::{CallSignature, Passing};
+use super::{Lowered, Lowerer, Registers, Val, read_lane, reinterpret, unsupported, write_lane};
+use crate::abi::Passing;
+use crate::lower::{function::FunctionExtras, unit};
+use crate::record::ObjectFormat;
 
 mod bytes;
 mod shifts;
@@ -136,6 +138,7 @@ fn empty_body() -> (Body, Code) {
         constants: Vec::new(),
         allocations: Vec::new(),
         symbols: Vec::new(),
+        comp_dir: String::new(),
         files: Vec::new(),
         target: TargetDescriptor {
             triple: "x86_64-unknown-linux-gnu".to_owned(),
@@ -148,14 +151,21 @@ fn empty_body() -> (Body, Code) {
 }
 
 fn registers(value: Value) -> Lowered<Registers> {
-    Wide::new(&[value]).ok_or_else(unsupported)
+    Registers::new(&[value]).ok_or_else(unsupported)
+}
+
+fn scalar(value: Val) -> Lowered<Value> {
+    let Val::Scalar(value) = value else {
+        return Err(unsupported());
+    };
+    Ok(value)
 }
 
 fn combined(lowerer: &mut Lowerer<'_>, op: Lanewise, inputs: [Registers; 2]) -> Lowered<Registers> {
     let value = lowerer.per_register(inputs, |lowerer, [x, y]| {
         lowerer.lanewise_register(op, x, y)
     })?;
-    registers(value.scalar(crate::lower::construct("arithmetic"))?)
+    registers(scalar(value)?)
 }
 
 /// `bitselect(mask, x & y, x | y)` over `i8x8`, as the handlers lower it.
@@ -168,7 +178,7 @@ fn selected(lowerer: &mut Lowerer<'_>, arguments: &[Value]) -> Lowered<Value> {
     let value = lowerer.per_register(arguments, |lowerer, [mask, a, b]| {
         lowerer.select_register(mask, a, b)
     })?;
-    value.scalar(crate::lower::construct("arithmetic"))
+    scalar(value)
 }
 
 /// The low byte of the argument in every lane of an `i8x8`.
@@ -186,27 +196,22 @@ fn lowered(
 ) -> Lowered<()> {
     let arguments = entry(&mut builder);
     let (body, code) = empty_body();
-    let signature = CallSignature {
-        signature: builder.func.signature.clone(),
-        args: Vec::new(),
-        ret: Passing::Ignore,
-        can_unwind: false,
-        vector_registers: 0,
-    };
-    let exception = builder.declare_var(types::I64);
+    let target_triple = body.target.triple.parse().map_err(|_| unsupported())?;
     let mut lowerer = Lowerer {
         builder,
         body: &body,
         abis: instance::abi::AbiRecords(Vec::new()),
         code: &code,
-        config,
-        signature: &signature,
         locals: Vec::new(),
         blocks: Vec::new(),
-        exception,
-        runtime: Vec::new(),
+        ret: Passing::Ignore,
+        default_call_conv: config.default_call_conv,
+        target_triple,
+        windows_x86_64_compiler_rt: false,
+        supports_unwind: true,
+        exc_ptr_slot: None,
+        debug_locs: None,
         thunks: Vec::new(),
-        srclocs: &[],
     };
     let value = lower(&mut lowerer, &arguments)?;
     let result = lowerer.retype(value, types::I64);
@@ -223,22 +228,21 @@ fn splat_byte(builder: FunctionBuilder<'_>, config: TargetFrontendConfig) -> Low
     lowered(builder, config, splatted)
 }
 
-fn object_module() -> io::Result<ObjectModule> {
+fn target() -> io::Result<std::sync::Arc<dyn isa::TargetIsa>> {
     let mut flags = settings::builder();
     for name in ["is_pic", "enable_verifier"] {
         flags.set(name, "true").map_err(io::Error::other)?;
     }
-    let isa = isa::lookup_by_name("x86_64-unknown-linux-gnu")
+    isa::lookup_by_name("x86_64-unknown-linux-gnu")
         .map_err(io::Error::other)?
         .finish(settings::Flags::new(flags))
-        .map_err(io::Error::other)?;
-    let builder = ObjectBuilder::new(isa, "lanes", default_libcall_names());
-    Ok(ObjectModule::new(builder.map_err(io::Error::other)?))
+        .map_err(io::Error::other)
 }
 
 fn object(case: &Case) -> io::Result<Vec<u8>> {
-    let mut module = object_module()?;
-    let mut context = module.make_context();
+    let isa = target()?;
+    let mut context = Context::new();
+    context.func.signature.call_conv = isa.default_call_conv();
     let signature = &mut context.func.signature;
     signature
         .params
@@ -246,15 +250,29 @@ fn object(case: &Case) -> io::Result<Vec<u8>> {
     signature.returns.push(AbiParam::new(types::I64));
     let mut frontend = FunctionBuilderContext::new();
     let builder = FunctionBuilder::new(&mut context.func, &mut frontend);
-    (case.build)(builder, module.isa().frontend_config())
+    (case.build)(builder, isa.frontend_config())
         .map_err(|capability| io::Error::other(format!("{capability:?}")))?;
-    let id = module
-        .declare_function(SYMBOL, Linkage::Export, &context.func.signature)
-        .map_err(io::Error::other)?;
-    module
-        .define_function(id, &mut context)
-        .map_err(io::Error::other)?;
-    module.finish().emit().map_err(io::Error::other)
+    context
+        .compile(&*isa, &mut ControlPlane::default())
+        .map_err(|error| io::Error::other(format!("{error:?}")))?;
+    let compiled = context
+        .compiled_code()
+        .ok_or_else(|| io::Error::other("missing compiled vector function"))?;
+    let extras = FunctionExtras {
+        debug: None,
+        thunks: Vec::new(),
+    };
+    let (body, _) = empty_body();
+    unit::function_record(
+        &body,
+        &context.func,
+        compiled,
+        ObjectFormat::ELF_X86_64,
+        (&extras, None, None),
+    )
+    .map_err(|capability| io::Error::other(format!("{capability:?}")))?
+    .emit()
+    .map_err(io::Error::other)
 }
 
 fn succeed(command: &mut Command) -> io::Result<()> {

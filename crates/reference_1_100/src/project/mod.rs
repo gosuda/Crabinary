@@ -1,327 +1,336 @@
-//! Projection of monomorphic reference items to B5 instance bodies (S1 task 10).
+//! B5 projection of monomorphic functions, shims and statics (S1 task 10, D4).
+//!
+//! Converts monomorphic items of the pinned compiler into [`RawInstance`]
+//! values without leaking any `rustc_*` type across the boundary.
 
-pub mod abi;
-pub mod constant;
-mod error;
-pub mod layout;
-pub mod mir;
-mod params;
+mod abi;
+mod allocator;
+mod call;
+mod coercion;
+mod constant;
+mod drop_assert;
+mod function;
+mod layout;
+mod mir;
+mod rvalue;
+mod shim;
+mod tables;
+mod terminator;
+#[cfg(test)]
+mod tests;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::BTreeSet;
+use std::fmt;
 
-use rustc_attr_ir::LangItem;
+use instance::body::{Linkage, TargetDescriptor, Visibility};
+use instance::record::RawInstance;
+use receipt::capability::{Capability, capability_for_generate_construct};
+use receipt::keys::Pin;
+use rustc_attr_ir::Linkage as HirLinkage;
 use rustc_hir::def_id::DefId;
-use rustc_middle::middle::codegen_fn_attrs::TargetFeatureKind;
-use rustc_middle::mono::{MonoItem, MonoItemData, Visibility as RefVisibility};
-use rustc_middle::ty::{self, TyCtxt, TypingEnv};
+use rustc_middle::middle::codegen_fn_attrs::CodegenFnAttrFlags;
+use rustc_middle::mono::{MonoItem, MonoItemData, Visibility as MonoVisibility};
+use rustc_middle::ty::TyCtxt;
+use rustc_session::Session;
+use rustc_span::Symbol as SpanSymbol;
 use rustc_target::spec::RelocModel;
 
-use instance::abi::AbiRecord;
-use instance::body::{
-    Body, BodyKind, Code, Linkage, StaticData, Symbol, TargetDescriptor, Visibility,
-};
-use instance::constant::{Allocation, Constant};
-use instance::layout::{Layout, LayoutTable};
-use instance::record::RawInstance;
-use receipt::capability::{
-    Capability, capability_for_generate_construct, generate_arch_capability,
-};
-use receipt::keys::Pin;
+pub use self::allocator::synthesize_allocator_shims;
+pub use self::shim::synthesize_entry_shim;
+use self::tables::ItemMeta;
 
-pub use error::ProjectError;
+/// Why one monomorphic item could not be projected to a B5 [`RawInstance`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ProjectionError {
+    capability: Capability,
+    detail: String,
+}
 
-/// The per-instance tables being filled during projection.
+impl ProjectionError {
+    /// Builds an error attributed to a named `generate.*` construct.
+    #[must_use]
+    pub fn construct(construct: &str, detail: impl Into<String>) -> ProjectionError {
+        ProjectionError {
+            capability: capability_for_generate_construct(construct),
+            detail: detail.into(),
+        }
+    }
+
+    /// Builds an error attributed to `generate.unknown`.
+    #[must_use]
+    pub fn unknown(detail: impl Into<String>) -> ProjectionError {
+        Self::construct("unknown", detail)
+    }
+
+    /// The `generate.*` capability that owns the unsupported construct.
+    #[must_use]
+    pub fn capability(&self) -> &Capability {
+        &self.capability
+    }
+
+    /// Human-readable description of the construct that blocked projection.
+    #[must_use]
+    pub fn detail(&self) -> &str {
+        &self.detail
+    }
+}
+
+impl fmt::Display for ProjectionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}: {}",
+            String::from(self.capability.clone()),
+            self.detail
+        )
+    }
+}
+
+impl std::error::Error for ProjectionError {}
+
+/// Extracts the B5 [`TargetDescriptor`] from the active compiler session.
+#[must_use]
+pub fn target_descriptor(sess: &Session) -> TargetDescriptor {
+    let triple = rustc_codegen_ssa::back::versioned_llvm_target(sess).into_owned();
+    let cpu = sess
+        .opts
+        .cg
+        .target_cpu
+        .clone()
+        .unwrap_or_else(|| sess.target.cpu.to_string());
+    let features: BTreeSet<String> = sess
+        .internal_target_features
+        .iter()
+        .map(|feature| feature.as_str().to_owned())
+        .collect();
+    let pic = !matches!(
+        sess.relocation_model(),
+        RelocModel::Static | RelocModel::DynamicNoPic
+    );
+    TargetDescriptor {
+        triple,
+        cpu,
+        features: features.into_iter().collect(),
+        pic,
+    }
+}
+
+/// Collects and projects every monomorphic item of the current crate unit.
+///
+/// # Errors
+///
+/// Returns [`ProjectionError`] on the first construct without a B5 form.
+pub fn project_unit(tcx: TyCtxt<'_>, pin: &Pin) -> Result<Vec<RawInstance>, ProjectionError> {
+    let unit = project_unit_for_detection(tcx, pin);
+    match unit.refusal {
+        Some(error) => Err(error),
+        None => Ok(unit.instances),
+    }
+}
+
 #[derive(Default)]
-pub(super) struct Tables {
-    pub layouts: Vec<Layout>,
-    pub constants: Vec<Constant>,
-    pub allocations: Vec<Allocation>,
-    pub symbols: Vec<Symbol>,
-    pub abis: Vec<AbiRecord>,
-    pub files: Vec<String>,
-}
-
-/// The projection state for one compiler session.
-pub(super) struct Projection<'tcx> {
-    pub tcx: TyCtxt<'tcx>,
-    pub pin: Pin,
-    pub layout_cache: HashMap<rustc_middle::ty::Ty<'tcx>, instance::layout::LayoutId>,
-    required: BTreeSet<Capability>,
-}
-
-fn linkage_of(linkage: rustc_attr_ir::Linkage) -> Result<Linkage, ProjectError> {
-    match linkage {
-        rustc_attr_ir::Linkage::External => Ok(Linkage::External),
-        rustc_attr_ir::Linkage::Internal => Ok(Linkage::Internal),
-        rustc_attr_ir::Linkage::LinkOnceODR => Ok(Linkage::LinkOnceOdr),
-        rustc_attr_ir::Linkage::WeakODR => Ok(Linkage::WeakOdr),
-        rustc_attr_ir::Linkage::LinkOnceAny => Ok(Linkage::LinkOnceAny),
-        rustc_attr_ir::Linkage::WeakAny | rustc_attr_ir::Linkage::ExternalWeak => {
-            Ok(Linkage::WeakAny)
-        }
-        rustc_attr_ir::Linkage::AvailableExternally | rustc_attr_ir::Linkage::Common => {
-            Err(ProjectError::Unsupported("linkage"))
-        }
-    }
-}
-
-fn visibility_of(visibility: RefVisibility) -> Visibility {
-    match visibility {
-        RefVisibility::Default => Visibility::Default,
-        RefVisibility::Hidden => Visibility::Hidden,
-        RefVisibility::Protected => Visibility::Protected,
-    }
-}
-
-fn core_arch_item(tcx: TyCtxt<'_>, mut item: DefId) -> bool {
-    if tcx
-        .lang_items()
-        .get(LangItem::Sized)
-        .is_none_or(|id| id.krate != item.krate)
-    {
-        return false;
-    }
-    while let Some(parent) = tcx.opt_parent(item) {
-        if tcx
-            .opt_item_name(parent)
-            .is_some_and(|name| name.as_str() == "core_arch")
-        {
-            return tcx
-                .opt_item_name(item)
-                .is_some_and(|name| matches!(name.as_str(), "x86" | "x86_64"));
-        }
-        item = parent;
-    }
-    false
-}
-
-impl<'tcx> Projection<'tcx> {
-    fn new(tcx: TyCtxt<'tcx>, pin: Pin) -> Projection<'tcx> {
-        Projection {
-            tcx,
-            pin,
-            layout_cache: HashMap::new(),
-            required: BTreeSet::new(),
-        }
-    }
-
-    fn target(&self) -> TargetDescriptor {
-        let sess = &self.tcx.sess;
-        let mut features: Vec<String> = self
-            .tcx
-            .sess
-            .internal_target_features
-            .iter()
-            .map(ToString::to_string)
-            .collect();
-        features.sort();
-        features.dedup();
-        let cpu = sess
-            .opts
-            .cg
-            .target_cpu
-            .clone()
-            .unwrap_or_else(|| sess.target.cpu.to_string());
-        TargetDescriptor {
-            triple: sess.target.llvm_target.to_string(),
-            cpu,
-            features,
-            pic: matches!(sess.relocation_model(), RelocModel::Pic | RelocModel::Pie),
-        }
-    }
-
-    fn project_item(
-        &mut self,
-        tables: &mut Tables,
-        item: MonoItem<'tcx>,
-        data: MonoItemData,
-    ) -> Result<RawInstance, ProjectError> {
-        match item {
-            MonoItem::Fn(instance) => self.project_fn(tables, instance, data),
-            MonoItem::Static(did) => self.project_static(tables, did, data),
-            MonoItem::GlobalAsm(_) => Err(ProjectError::Unsupported("global-asm")),
-        }
-    }
-
-    fn base_body(
-        &self,
-        tables: &mut Tables,
-        data: MonoItemData,
-        body: BodyKind,
-        symbol: String,
-    ) -> Result<Body, ProjectError> {
-        Ok(Body {
-            kind: body,
-            symbol,
-            linkage: linkage_of(data.linkage)?,
-            visibility: visibility_of(data.visibility),
-            section: None,
-            layouts: instance::layout::LayoutTable(std::mem::take(&mut tables.layouts)),
-            constants: std::mem::take(&mut tables.constants),
-            allocations: std::mem::take(&mut tables.allocations),
-            symbols: std::mem::take(&mut tables.symbols),
-            files: std::mem::take(&mut tables.files),
-            target: self.target(),
-        })
-    }
-
-    fn record_requirements(
-        &mut self,
-        instance: ty::Instance<'tcx>,
-        mir: &rustc_middle::mir::Body<'tcx>,
-    ) {
-        let inlined = mir
-            .source_scopes
-            .iter()
-            .filter_map(|scope| scope.inlined.map(|(callee, _)| callee));
-        let mut coroutine = mir.coroutine.is_some();
-        for function in std::iter::once(instance).chain(inlined) {
-            coroutine = coroutine || self.tcx.is_coroutine(function.def_id());
-            self.record_arch_features(function);
-        }
-        if coroutine {
-            self.required
-                .insert(capability_for_generate_construct("coroutine"));
-        }
-    }
-
-    fn record_arch_features(&mut self, instance: ty::Instance<'tcx>) {
-        let attrs = self.tcx.codegen_instance_attrs(instance.def);
-        if attrs.target_features.is_empty() || !core_arch_item(self.tcx, instance.def_id()) {
-            return;
-        }
-        self.required.extend(
-            attrs
-                .target_features
-                .iter()
-                .filter(|feature| feature.kind != TargetFeatureKind::Implied)
-                .map(|feature| generate_arch_capability(feature.name.as_str())),
-        );
-    }
-
-    fn project_fn(
-        &mut self,
-        tables: &mut Tables,
-        instance: ty::Instance<'tcx>,
-        data: MonoItemData,
-    ) -> Result<RawInstance, ProjectError> {
-        if matches!(
-            instance.def,
-            ty::InstanceKind::Intrinsic(_)
-                | ty::InstanceKind::LlvmIntrinsic(..)
-                | ty::InstanceKind::Virtual(..)
-        ) {
-            return Err(ProjectError::Unsupported("intrinsic or virtual function"));
-        }
-        let typing_env = TypingEnv::fully_monomorphized();
-        let abi = self
-            .tcx
-            .fn_abi_of_instance(typing_env.as_query_input((instance, ty::List::empty())))
-            .map_err(|error| ProjectError::Reference(format!("function ABI: {error:?}")))?;
-        let abi_id = self.abi_id(&mut tables.layouts, &mut tables.abis, abi)?;
-        let mir = self.tcx.instance_mir(instance.def);
-        self.record_requirements(instance, mir);
-        let mut body = instance.instantiate_mir_and_normalize_erasing_regions(
-            self.tcx,
-            typing_env,
-            ty::EarlyBinder::bind(self.tcx, mir.clone()),
-        );
-        let tracked = instance.def.requires_caller_location(self.tcx);
-        let caller = params::abi_params(self.tcx, &mut body, tracked)
-            .map(|local| instance::mir::LocalId(local.as_u32()));
-        let (locals, arg_count, blocks) = self.convert_code(tables, instance, &body, caller)?;
-        let code = Code {
-            abi: abi_id,
-            locals,
-            arg_count,
-            blocks,
-        };
-        let kind = if matches!(instance.def, ty::InstanceKind::Item(_)) {
-            BodyKind::Function(code)
-        } else {
-            BodyKind::Shim(code)
-        };
-        let symbol = self.tcx.symbol_name(instance).name.to_owned();
-        let body = self.base_body(tables, data, kind, symbol)?;
-        Ok(RawInstance {
-            pin: self.pin,
-            abis: instance::abi::AbiRecords(std::mem::take(&mut tables.abis)),
-            body,
-        })
-    }
-
-    fn project_static(
-        &mut self,
-        tables: &mut Tables,
-        did: DefId,
-        data: MonoItemData,
-    ) -> Result<RawInstance, ProjectError> {
-        let instance = ty::Instance::mono(self.tcx, did);
-        let ty = instance.ty(self.tcx, TypingEnv::fully_monomorphized());
-        let _layout = self.layout_id(&mut tables.layouts, ty)?;
-        let alloc = self.static_allocation(tables, did)?;
-        let thread_local = self.tcx.is_thread_local_static(did);
-        let symbol = self.tcx.symbol_name(instance).name.to_owned();
-        let static_data = StaticData {
-            alloc,
-            thread_local,
-        };
-        let body = self.base_body(tables, data, BodyKind::Static(static_data), symbol)?;
-        Ok(RawInstance {
-            pin: self.pin,
-            abis: instance::abi::AbiRecords(std::mem::take(&mut tables.abis)),
-            body,
-        })
-    }
-}
-
-pub(super) struct ProjectedUnit {
-    pub instances: Vec<RawInstance>,
-    pub required: BTreeSet<Capability>,
-    pub refusal: Option<Capability>,
+pub(crate) struct ProjectedUnit {
+    pub(crate) instances: Vec<RawInstance>,
+    pub(crate) required: BTreeSet<Capability>,
+    pub(crate) refusal: Option<ProjectionError>,
 }
 
 impl ProjectedUnit {
-    /// Keep every requirement for reference replay and the first refusal for product lowering.
-    pub(super) fn refuse(&mut self, capability: Capability) {
-        self.refusal.get_or_insert_with(|| capability.clone());
-        self.required.insert(capability);
+    fn refuse(&mut self, error: ProjectionError) {
+        self.required.insert(error.capability().clone());
+        self.refusal.get_or_insert(error);
     }
 
-    fn reject_item(&mut self, capability: Capability, tables: Tables) {
-        self.refuse(capability);
-        crate::detect::abi_capabilities(
-            &LayoutTable(tables.layouts),
-            &tables.abis,
-            &mut self.required,
-        );
+    fn collect(
+        &mut self,
+        projected: Result<(RawInstance, Vec<DefId>), ProjectionError>,
+        seen: &mut BTreeSet<String>,
+        imported_statics: &mut Vec<DefId>,
+    ) {
+        let (instance, imports) = match projected {
+            Ok(item) => item,
+            Err(error) => return self.refuse(error),
+        };
+        merge_imported_statics(imported_statics, imports);
+        if seen.insert(instance.body.symbol.clone()) {
+            self.instances.push(instance);
+        }
     }
 }
 
-/// Projects independent items even when another item has no B5 representation.
-pub(super) fn project_crate(tcx: TyCtxt<'_>, pin: Pin) -> ProjectedUnit {
-    let mut projection = Projection::new(tcx, pin);
-    let partitions = tcx.collect_and_partition_mono_items(());
-    let mut items = BTreeMap::new();
-    for unit in partitions.codegen_units {
-        for (item, data) in unit.items() {
-            let name = item.symbol_name(tcx).name.to_owned();
-            items.entry(name).or_insert((*item, *data));
+/// Collects requirements even when an independent item cannot be lowered.
+pub(crate) fn project_unit_for_detection(tcx: TyCtxt<'_>, pin: &Pin) -> ProjectedUnit {
+    let mut unit = ProjectedUnit::default();
+    let mut seen = BTreeSet::new();
+    let mut imported_statics = Vec::new();
+    for cgu in tcx.collect_and_partition_mono_items(()).codegen_units {
+        for (item, data) in cgu.items_in_deterministic_order(tcx) {
+            let result = project_item(tcx, (item, data), pin, &mut unit.required);
+            unit.collect(result, &mut seen, &mut imported_statics);
         }
     }
-    let mut unit = ProjectedUnit {
-        instances: Vec::with_capacity(items.len()),
-        required: BTreeSet::new(),
-        refusal: None,
-    };
-    for (item, data) in items.into_values() {
-        projection.layout_cache.clear();
-        let mut tables = Tables::default();
-        match projection.project_item(&mut tables, item, data) {
-            Ok(instance) => unit.instances.push(instance),
-            Err(error) => unit.reject_item(error.capability(), tables),
-        }
+    if let Err(error) = append_import_static_slots(tcx, pin, &mut unit.instances, &imported_statics)
+    {
+        unit.refuse(error);
     }
-    unit.required.append(&mut projection.required);
     unit
+}
+
+fn merge_imported_statics(imported_statics: &mut Vec<DefId>, item_imports: Vec<DefId>) {
+    for def_id in item_imports {
+        if !imported_statics.contains(&def_id) {
+            imported_statics.push(def_id);
+        }
+    }
+}
+
+fn append_import_static_slots(
+    tcx: TyCtxt<'_>,
+    pin: &Pin,
+    instances: &mut Vec<RawInstance>,
+    imported_statics: &[DefId],
+) -> Result<(), ProjectionError> {
+    for def_id in imported_statics {
+        let slot = constant::project_import_static_slot(tcx, *def_id, pin)?;
+        if instances
+            .iter()
+            .any(|instance| instance.body.symbol == slot.body.symbol)
+        {
+            return Err(ProjectionError::unknown(
+                "imported static slot symbol collides with a mono item",
+            ));
+        }
+        instances.push(slot);
+    }
+    Ok(())
+}
+
+/// Projects every monomorphic item of one codegen unit in deterministic order.
+///
+/// # Errors
+///
+/// Returns [`ProjectionError`] on the first construct without a B5 form.
+pub fn project_cgu(
+    tcx: TyCtxt<'_>,
+    cgu_name: SpanSymbol,
+    pin: &Pin,
+) -> Result<Vec<RawInstance>, ProjectionError> {
+    let cgu = tcx.codegen_unit(cgu_name);
+    let items = cgu.items_in_deterministic_order(tcx);
+    let mut instances = Vec::with_capacity(items.len());
+    let mut imported_statics = Vec::new();
+    for (item, data) in items {
+        let (projected, item_imports) = project_mono_item(tcx, item, data, pin)?;
+        merge_imported_statics(&mut imported_statics, item_imports);
+        instances.push(projected);
+    }
+    append_import_static_slots(tcx, pin, &mut instances, &imported_statics)?;
+    Ok(instances)
+}
+
+/// Projects one monomorphic function, shim or static item into a [`RawInstance`]
+/// and records the foreign statics whose import slots it references.
+///
+/// # Errors
+///
+/// Returns [`ProjectionError`] when the item uses assembly or an unsupported representation.
+pub fn project_mono_item<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    item: MonoItem<'tcx>,
+    data: MonoItemData,
+    pin: &Pin,
+) -> Result<(RawInstance, Vec<DefId>), ProjectionError> {
+    project_item(tcx, (item, data), pin, &mut BTreeSet::new())
+}
+
+fn project_item<'tcx>(
+    tcx: TyCtxt<'tcx>,
+    (item, data): (MonoItem<'tcx>, MonoItemData),
+    pin: &Pin,
+    required: &mut BTreeSet<Capability>,
+) -> Result<(RawInstance, Vec<DefId>), ProjectionError> {
+    match item {
+        MonoItem::Fn(instance) => {
+            if matches!(
+                instance.def,
+                rustc_middle::ty::InstanceKind::Intrinsic(_)
+                    | rustc_middle::ty::InstanceKind::LlvmIntrinsic(_)
+                    | rustc_middle::ty::InstanceKind::Virtual(..)
+            ) {
+                return Err(ProjectionError::unknown("intrinsic or virtual mono item"));
+            }
+            let attrs = tcx.codegen_instance_attrs(instance.def);
+            if attrs.flags.contains(CodegenFnAttrFlags::NAKED) {
+                return Err(ProjectionError::construct(
+                    "naked-asm",
+                    "naked function requires assembly lowering",
+                ));
+            }
+            let (linkage, visibility) = item_linkage_and_visibility(attrs.linkage, data)?;
+            let meta = ItemMeta {
+                symbol: tcx.symbol_name(instance).name.to_owned(),
+                linkage,
+                visibility,
+                section: attrs.link_section.map(|sym| sym.as_str().to_owned()),
+            };
+            function::project_instance(tcx, instance, (meta, pin), required)
+        }
+        MonoItem::Static(def_id) => {
+            let meta = static_meta(tcx, def_id, data)?;
+            constant::project_static(tcx, def_id, meta, pin)
+        }
+        MonoItem::GlobalAsm(_) => Err(ProjectionError::construct(
+            "global-asm",
+            "module-level global_asm item cannot project to B5",
+        )),
+    }
+}
+
+fn static_meta(
+    tcx: TyCtxt<'_>,
+    def_id: DefId,
+    data: MonoItemData,
+) -> Result<ItemMeta, ProjectionError> {
+    let instance = rustc_middle::ty::Instance::mono(tcx, def_id);
+    let attrs = tcx.codegen_fn_attrs(def_id);
+    let (linkage, visibility) = item_linkage_and_visibility(attrs.linkage, data)?;
+    Ok(ItemMeta {
+        symbol: tcx.symbol_name(instance).name.to_owned(),
+        linkage,
+        visibility,
+        section: attrs.link_section.map(|sym| sym.as_str().to_owned()),
+    })
+}
+
+fn item_linkage_and_visibility(
+    explicit: Option<HirLinkage>,
+    data: MonoItemData,
+) -> Result<(Linkage, Visibility), ProjectionError> {
+    match explicit {
+        Some(hir) => Ok((map_linkage(hir)?, map_visibility(data.visibility))),
+        None if data.linkage == HirLinkage::Internal => Ok((Linkage::External, Visibility::Hidden)),
+        None => Ok((map_linkage(data.linkage)?, map_visibility(data.visibility))),
+    }
+}
+
+pub(super) fn map_linkage(linkage: HirLinkage) -> Result<Linkage, ProjectionError> {
+    match linkage {
+        HirLinkage::External => Ok(Linkage::External),
+        HirLinkage::Internal => Ok(Linkage::Internal),
+        HirLinkage::LinkOnceODR => Ok(Linkage::LinkOnceOdr),
+        HirLinkage::WeakODR => Ok(Linkage::WeakOdr),
+        HirLinkage::LinkOnceAny => Ok(Linkage::LinkOnceAny),
+        HirLinkage::WeakAny | HirLinkage::ExternalWeak => Ok(Linkage::WeakAny),
+        other @ HirLinkage::AvailableExternally => Err(ProjectionError::unknown(format!(
+            "unsupported linkage {other:?}"
+        ))),
+    }
+}
+
+pub(super) fn map_visibility(visibility: MonoVisibility) -> Visibility {
+    match visibility {
+        MonoVisibility::Default => Visibility::Default,
+        MonoVisibility::Hidden => Visibility::Hidden,
+        MonoVisibility::Protected => Visibility::Protected,
+    }
 }

@@ -1,9 +1,15 @@
 use receipt::digest::Digest;
+use receipt::grant::{BOOTSTRAP_TARGET, Binding, GrantTable};
 use receipt::keys::Pin;
 
-use super::{Lane, Mode, Outcome, OutcomeKind, Pair, Request, judge, prepare, reduce_groups};
+use super::{
+    Lane, Mode, Outcome, OutcomeKind, Pair, Request, committed_binding, judge, prepare,
+    reduce_groups,
+};
 use crate::failure::Failure;
 use crate::fixture::{Scratch, case, population};
+use crate::generate::execution::{Candidate, permitted_for_case};
+use crate::generate::generated;
 
 const OUTCOME: &str =
     r#"{"exit_status":0,"kind":"ok","lane":"ProductCode","panic":null,"stdout":""}"#;
@@ -122,7 +128,7 @@ fn check_a_manifest_aliased_at_the_shipped_location_is_refused() {
     fixture(&scratch, "", "syntax.fixture", 1);
     let shipped = scratch.path().join("crates/gate");
     std::fs::create_dir_all(&shipped).unwrap();
-    std::os::unix::fs::symlink(scratch.path(), shipped.join("corpus")).unwrap();
+    platform::fs::symlink(scratch.path(), &shipped.join("corpus")).unwrap();
     let request = Request {
         manifest: shipped.join("corpus/manifest.json"),
         ..request(&scratch, "", "syntax.fixture")
@@ -235,4 +241,65 @@ fn check_a_promoted_fixture_replaces_its_table_without_truncating_a_hard_link() 
     assert_eq!(std::fs::read(&alias).unwrap(), b"sentinel grants\n");
     let promoted = std::fs::read_to_string(&grants).unwrap();
     assert!(promoted.contains(capability), "{promoted}");
+}
+
+fn committed_row(target: &str) -> (receipt::capability::Capability, Binding) {
+    let binding = Binding::new(
+        Pin::new(Digest::of(b"pin")),
+        target.to_owned(),
+        Digest::of(b"corpus"),
+        Digest::of(b"population"),
+        "0.1.0".to_owned(),
+        1,
+    );
+    ("generate.core".parse().unwrap(), binding)
+}
+
+#[test]
+fn verification_selects_the_bootstrap_row_of_a_multi_target_table() {
+    check_verification_selects_the_bootstrap_row_of_a_multi_target_table();
+}
+
+fn check_verification_selects_the_bootstrap_row_of_a_multi_target_table() {
+    let scratch = Scratch::new();
+    let rows = vec![
+        committed_row("aarch64-unknown-linux-gnu"),
+        committed_row(BOOTSTRAP_TARGET),
+    ];
+    let table = GrantTable::new(rows).to_vec().unwrap();
+    let table = String::from_utf8(table).unwrap();
+    assert!(
+        table.find("aarch64-unknown-linux-gnu").unwrap() < table.find(BOOTSTRAP_TARGET).unwrap()
+    );
+    scratch.write("crates/crabinary/grants.json", &table);
+    scratch.write("crates/gate/corpus/epochs.json", "{}");
+    let binding =
+        committed_binding(&request(&scratch, "", "generate.core"), BOOTSTRAP_TARGET).unwrap();
+    assert_eq!(binding.target(), BOOTSTRAP_TARGET);
+}
+
+#[test]
+fn qualifying_and_withheld_permitted_sets_follow_declared_case_capabilities() {
+    check_qualifying_and_withheld_permitted_sets_follow_declared_case_capabilities();
+}
+
+fn check_qualifying_and_withheld_permitted_sets_follow_declared_case_capabilities() {
+    let gen_case = generated::case(0).unwrap();
+    let core: receipt::capability::Capability = "generate.core".parse().unwrap();
+    let unwind: receipt::capability::Capability = "generate.unwind".parse().unwrap();
+    let qualifying = permitted_for_case(&gen_case, &core, false);
+    assert!(qualifying.contains(&core));
+    assert!(qualifying.contains(&unwind));
+    let candidate = Candidate {
+        tested: &core,
+        permitted: &qualifying,
+        corpus: std::path::Path::new("crates/gate/corpus"),
+    };
+    let line = candidate.line_for(Lane::ProductCode).unwrap();
+    let text = String::from_utf8(line).unwrap();
+    assert!(text.contains("\"generate.core\""));
+    assert!(text.contains("\"generate.unwind\""));
+    let withheld = permitted_for_case(&gen_case, &core, true);
+    assert!(!withheld.contains(&core));
+    assert!(withheld.contains(&unwind));
 }

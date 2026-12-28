@@ -1,7 +1,7 @@
+use platform::fs::symlink;
 use std::ffi::OsString;
 use std::fs;
 use std::io;
-use std::os::unix::fs::symlink;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -175,7 +175,8 @@ fn check_late_conflict() -> io::Result<()> {
 }
 
 fn compile(root: &Path, args: &[OsString]) -> io::Result<Output> {
-    let compiler = super::super::pin_rustc().ok_or_else(|| io::Error::other("pin missing"))?;
+    let compiler =
+        platform::artifact::toolchain_executable(&platform::host::pin_directory(), "rustc");
     let output = Command::new(compiler)
         .current_dir(root)
         .args(args)

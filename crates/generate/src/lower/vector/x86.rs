@@ -5,13 +5,13 @@ use cranelift_codegen::ir::{InstBuilder, Value, types};
 use instance::layout::{Repr, Scalar};
 use instance::mir::Operand;
 
-use super::super::intrinsic::{Handler, Intrinsic};
-use super::super::memory::Val;
+use super::super::temporary_memory_address;
 use super::shuffle::shuffle_mask;
-use super::wide::{Registers, Shape, permute_bytes, read_lane, write_lane};
+use super::wide::{Shape, permute_bytes, read_lane, write_lane};
+use super::{Handler, Intrinsic, Registers, Val};
 use super::{Lowered, Lowerer, ensure, register_type, unsupported};
 
-pub(crate) const HANDLERS: &[(&str, Handler)] = &[
+pub(super) const HANDLERS: &[(&str, Handler)] = &[
     ("llvm.x86.sse2.pause", |_, _| Ok(Val::None)),
     ("llvm.x86.avx.vzeroupper", |_, _| Ok(Val::None)),
     ("llvm.x86.ssse3.pshuf.b.128", |lowerer, call| {
@@ -29,7 +29,7 @@ impl Lowerer<'_> {
     fn pshufb(&mut self, call: &Intrinsic<'_>) -> Lowered<Val> {
         let data = self.byte_argument(call, 0)?;
         let shuffled = self.shuffle_bytes(call, data)?;
-        let dest = register_type(self.layout(call.dest)?)?;
+        let dest = register_type(self.layout_of(call.dest)?)?;
         ensure(dest.bits() == 128)?;
         Ok(Val::Scalar(self.retype(shuffled, dest)))
     }
@@ -109,18 +109,17 @@ impl Lowerer<'_> {
     /// without SSSE3, Cranelift lowers `swizzle` to a libcall that no object
     /// here provides.
     pub(super) fn shuffle_bytes_dynamic(&mut self, data: Value, control: Value) -> Lowered<Value> {
-        let table = self.slot(16, 16)?;
-        self.store_at(table, data);
-        let selectors = self.slot(16, 16)?;
-        self.store_at(selectors, control);
+        let table = temporary_memory_address(self, 16, 16)?;
+        self.store_mem(data, table, 0);
+        let selectors = temporary_memory_address(self, 16, 16)?;
+        self.store_mem(control, selectors, 0);
         let zero = self.zero_bytes();
         (0u8..16).try_fold(zero, |shuffled, to| {
-            let at = self.add_offset(selectors, u64::from(to));
-            let selector = self.load_as(types::I8, at);
+            let selector = self.load_mem(types::I8, selectors, i32::from(to));
             let index = self.builder.ins().band_imm_u(selector, 0x0f);
             let index = self.builder.ins().uextend(types::I64, index);
             let at = self.builder.ins().iadd(table, index);
-            let byte = self.load_as(types::I8, at);
+            let byte = self.load_mem(types::I8, at, 0);
             let cleared = self.builder.ins().sshr_imm_u(selector, 7);
             let byte = self.builder.ins().band_not(byte, cleared);
             write_lane(&mut self.builder, shuffled, byte, to)
@@ -128,7 +127,7 @@ impl Lowerer<'_> {
     }
 
     fn zero_bytes(&mut self) -> Value {
-        let zero = self.iconst(types::I8, 0);
+        let zero = self.builder.ins().iconst(types::I8, 0);
         self.builder.ins().splat(types::I8X16, zero)
     }
 
@@ -137,7 +136,7 @@ impl Lowerer<'_> {
             return Err(unsupported());
         };
         let constant = self.body.constant(*id).ok_or_else(unsupported)?;
-        let layout = self.layout(constant.layout)?;
+        let layout = self.layout_of(constant.layout)?;
         let Repr::Vector { element, count } = layout.repr else {
             return Err(unsupported());
         };
@@ -158,7 +157,7 @@ impl Lowerer<'_> {
             *word = self.retype(*word, types::I16X8);
         }
         let packed = self.pack_unsigned(words)?;
-        let dest = register_type(self.layout(call.dest)?)?;
+        let dest = register_type(self.layout_of(call.dest)?)?;
         ensure(dest.bits() == 128)?;
         Ok(Val::Scalar(self.retype(packed, dest)))
     }
@@ -167,8 +166,8 @@ impl Lowerer<'_> {
     /// saturated to `0..=255`.
     pub(super) fn pack_unsigned(&mut self, words: [Value; 2]) -> Lowered<Value> {
         let zero = self.zero_bytes();
-        let lowest = self.iconst(types::I16, 0);
-        let highest = self.iconst(types::I16, 255);
+        let lowest = self.builder.ins().iconst(types::I16, 0);
+        let highest = self.builder.ins().iconst(types::I16, 255);
         (0u8..16).try_fold(zero, |packed, to| {
             let word = words[usize::from(to / 8)];
             let lane = read_lane(&mut self.builder, word, to % 8)?;

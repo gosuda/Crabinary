@@ -1,387 +1,345 @@
-//! Layout projection from pinned `rustc_abi` layouts to B5 layouts.
-
-use rustc_abi::{
-    BackendRepr, FieldsShape, Primitive, Scalar as AbiScalar, TagEncoding as AbiTagEncoding,
-    VariantIdx, Variants as AbiVariants,
-};
-use rustc_middle::ty::layout::{LayoutCx, TyAndLayout};
-use rustc_middle::ty::{self, Ty, TyCtxt, TypingEnv};
+//! Layout projection from `rustc_abi::TyAndLayout` to [`instance::layout::Layout`].
 
 use instance::layout::{
     Field, Fields, Layout, LayoutId, Repr, Scalar, TagEncoding, Tail, Variant, Variants,
 };
+use rustc_abi::{
+    BackendRepr, FieldsShape, Float, Primitive, Scalar as AbiScalar, TagEncoding as AbiTagEncoding,
+    Variants as AbiVariants,
+};
+use rustc_middle::ty::layout::{LayoutOf, TyAndLayout};
+use rustc_middle::ty::{self, Ty};
 
-use super::Projection;
-use super::error::ProjectError;
+use super::ProjectionError;
+use super::tables::BodyTables;
 
-type Scope<'a, 'tcx> = (
-    &'a TyAndLayout<'tcx>,
-    &'a LayoutCx<'tcx>,
-    &'a mut Vec<Ty<'tcx>>,
-);
-
-fn scalar_of(abi: AbiScalar) -> Scalar {
-    if abi.is_bool() {
-        return Scalar::Bool;
+/// Interns the B5 [`Layout`] of a monomorphic type, erasing all lifetimes first.
+pub(super) fn intern_layout<'tcx>(
+    tables: &mut BodyTables<'tcx>,
+    raw_ty: Ty<'tcx>,
+) -> Result<LayoutId, ProjectionError> {
+    let ty = tables.tcx.erase_and_anonymize_regions(raw_ty);
+    if let Some(existing) = tables.layout_ids.get(&(ty, None)) {
+        return Ok(*existing);
     }
-    match abi.primitive() {
-        Primitive::Int(integer, signed) => Scalar::Int {
-            bits: integer.size().bits().try_into().unwrap_or(128),
-            signed,
-        },
-        Primitive::Float(float) => Scalar::Float {
-            bits: float.size().bits().try_into().unwrap_or(128),
-        },
-        Primitive::Pointer(_) => Scalar::Pointer,
+    let ty_layout = layout_of(tables, ty)?;
+    let id = reserve_slot(tables, (ty, None))?;
+    let pointee = project_pointee(tables, &ty_layout)?;
+    let repr = project_repr(tables, &ty_layout)?;
+    let fields = project_fields(tables, &ty_layout)?;
+    let variants = project_variants(tables, ty, &ty_layout)?;
+    tables.layouts[id.0 as usize] = Layout {
+        size: ty_layout.size.bytes(),
+        align: ty_layout.align.bytes(),
+        repr,
+        fields,
+        variants,
+        pointee,
+    };
+    Ok(id)
+}
+
+/// Returns the B5 [`LayoutId`] of one variant of a type (itself for single-variant types).
+pub(super) fn variant_layout_id<'tcx>(
+    tables: &mut BodyTables<'tcx>,
+    raw_ty: Ty<'tcx>,
+    variant: rustc_abi::VariantIdx,
+) -> Result<LayoutId, ProjectionError> {
+    let ty = tables.tcx.erase_and_anonymize_regions(raw_ty);
+    let base_id = intern_layout(tables, ty)?;
+    let ty_layout = layout_of(tables, ty)?;
+    if matches!(ty_layout.variants, AbiVariants::Single { index } if index == variant) {
+        return Ok(base_id);
+    }
+    intern_one_variant(tables, ty, &ty_layout, variant)
+}
+
+pub(super) fn layout_of<'tcx>(
+    tables: &BodyTables<'tcx>,
+    ty: Ty<'tcx>,
+) -> Result<TyAndLayout<'tcx>, ProjectionError> {
+    tables
+        .layout_cx
+        .spanned_layout_of(ty, rustc_span::DUMMY_SP)
+        .map_err(|err| ProjectionError::unknown(format!("layout query failed for {ty}: {err}")))
+}
+
+fn reserve_slot<'tcx>(
+    tables: &mut BodyTables<'tcx>,
+    key: (Ty<'tcx>, Option<u32>),
+) -> Result<LayoutId, ProjectionError> {
+    let index = u32::try_from(tables.layouts.len())
+        .map_err(|_| ProjectionError::unknown("layout table overflow"))?;
+    let id = LayoutId(index);
+    tables.layouts.push(placeholder_layout());
+    tables.layout_ids.insert(key, id);
+    Ok(id)
+}
+
+fn placeholder_layout() -> Layout {
+    Layout {
+        size: 0,
+        align: 1,
+        repr: Repr::Memory(Tail::Sized),
+        fields: Fields::Primitive,
+        variants: Variants::Empty,
+        pointee: None,
     }
 }
 
-fn tail_of(ty: Ty<'_>) -> Tail {
-    match ty.kind() {
-        ty::Slice(..) | ty::Str => Tail::Slice,
-        ty::Dynamic(..) => Tail::TraitObject,
-        _ => Tail::Sized,
-    }
-}
-
-pub(super) fn pointee_ty<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>) -> Option<Ty<'tcx>> {
+pub(super) fn pointer_pointee(ty: Ty<'_>) -> Option<Ty<'_>> {
     match *ty.kind() {
         ty::Ref(_, inner, _) | ty::RawPtr(inner, _) => Some(inner),
-        ty::Adt(def, args) if def.is_box() => Some(args.type_at(0)),
-        ty::Adt(def, _) if !def.is_enum() => {
-            let cx = LayoutCx::new(tcx, TypingEnv::fully_monomorphized());
-            let tl = tcx
-                .layout_of(TypingEnv::fully_monomorphized().as_query_input(ty))
-                .ok()?;
-            let mut fields = (0..def.non_enum_variant().fields.len())
-                .map(|index| tl.field(&cx, index))
-                .filter(|field| field.size.bytes() != 0);
-            let first = fields.next()?;
-            if fields.next().is_some() {
-                return None;
-            }
-            pointee_ty(tcx, first.ty)
-        }
-        ty::Pat(inner, _) => pointee_ty(tcx, inner),
+        ty::Pat(base, _) => pointer_pointee(base),
         _ => None,
     }
 }
 
-fn repr_of(backend: BackendRepr, ty: Ty<'_>) -> Result<Repr, ProjectError> {
-    match backend {
-        BackendRepr::Scalar(value) => Ok(Repr::Scalar(scalar_of(value))),
-        BackendRepr::ScalarPair { a, b, .. } => Ok(Repr::ScalarPair(scalar_of(a), scalar_of(b))),
-        BackendRepr::SimdVector { element, count } => Ok(Repr::Vector {
-            element: scalar_of(element),
-            count: count.as_u64(),
-        }),
-        BackendRepr::Memory { .. } => Ok(Repr::Memory(tail_of(ty))),
-        BackendRepr::SimdScalableVector { .. } => Err(ProjectError::Unsupported("scalable vector")),
+fn project_pointee<'tcx>(
+    tables: &mut BodyTables<'tcx>,
+    ty_layout: &TyAndLayout<'tcx>,
+) -> Result<Option<LayoutId>, ProjectionError> {
+    if let Some(inner) = pointer_pointee(ty_layout.ty).or_else(|| ty_layout.ty.boxed_ty()) {
+        return intern_layout(tables, inner).map(Some);
+    }
+    let ty::Adt(def, _) = *ty_layout.ty.kind() else {
+        return Ok(None);
+    };
+    if def.is_enum() {
+        return Ok(None);
+    }
+    let Some((_, field)) = ty_layout.non_zst_field_ignore_alignment(&tables.layout_cx) else {
+        return Ok(None);
+    };
+    let layout = intern_layout(tables, field.ty)?;
+    let index = usize::try_from(layout.0)
+        .map_err(|_| ProjectionError::unknown("pointee layout index overflow"))?;
+    Ok(tables.layouts[index].pointee)
+}
+
+fn project_repr<'tcx>(
+    tables: &BodyTables<'tcx>,
+    ty_layout: &TyAndLayout<'tcx>,
+) -> Result<Repr, ProjectionError> {
+    match ty_layout.backend_repr {
+        BackendRepr::Memory { sized } => {
+            project_tail(tables, ty_layout.ty, sized).map(Repr::Memory)
+        }
+        BackendRepr::Scalar(scalar) => project_scalar(scalar).map(Repr::Scalar),
+        BackendRepr::ScalarPair { a, b, .. } => project_scalar_pair(a, b),
+        BackendRepr::SimdVector { element, count } => project_simd_vector(element, count.as_u64()),
+        BackendRepr::SimdScalableVector { .. } => Err(ProjectionError::unknown(
+            "scalable SIMD vector has no B5 representation",
+        )),
     }
 }
 
-fn niche_ends(range: std::range::RangeInclusive<VariantIdx>) -> Result<(u32, u32), ProjectError> {
-    use std::ops::{Bound, RangeBounds};
-
-    let first = match range.start_bound() {
-        Bound::Included(value) | Bound::Excluded(value) => Ok(value.as_u32()),
-        Bound::Unbounded => Err(ProjectError::Unsupported("unbounded niche range")),
-    }?;
-    let last = match range.end_bound() {
-        Bound::Included(value) | Bound::Excluded(value) => Ok(value.as_u32()),
-        Bound::Unbounded => Err(ProjectError::Unsupported("unbounded niche range")),
-    }?;
-    Ok((first, last))
+fn project_scalar_pair(a: AbiScalar, b: AbiScalar) -> Result<Repr, ProjectionError> {
+    Ok(Repr::ScalarPair(project_scalar(a)?, project_scalar(b)?))
 }
 
-fn tag_encoding(encoding: &AbiTagEncoding<VariantIdx>) -> Result<TagEncoding, ProjectError> {
-    match encoding {
-        AbiTagEncoding::Direct => Ok(TagEncoding::Direct),
-        AbiTagEncoding::Niche {
-            untagged_variant,
-            niche_variants,
-            niche_start,
+fn project_simd_vector(element: AbiScalar, count: u64) -> Result<Repr, ProjectionError> {
+    Ok(Repr::Vector {
+        element: project_scalar(element)?,
+        count,
+    })
+}
+
+fn project_tail<'tcx>(
+    tables: &BodyTables<'tcx>,
+    ty: Ty<'tcx>,
+    sized: bool,
+) -> Result<Tail, ProjectionError> {
+    if sized {
+        return Ok(Tail::Sized);
+    }
+    let tail = tables.tcx.struct_tail_for_codegen(ty, tables.typing_env);
+    match tail.kind() {
+        ty::Slice(_) | ty::Str => Ok(Tail::Slice),
+        ty::Dynamic(..) => Ok(Tail::TraitObject),
+        other => Err(ProjectionError::unknown(format!(
+            "unsupported unsized tail {other:?}"
+        ))),
+    }
+}
+
+pub(super) fn project_scalar(scalar: AbiScalar) -> Result<Scalar, ProjectionError> {
+    if scalar.is_bool() {
+        return Ok(Scalar::Bool);
+    }
+    match scalar.primitive() {
+        Primitive::Int(integer, signed) => {
+            let bits = u16::try_from(integer.size().bits())
+                .map_err(|_| ProjectionError::unknown("integer scalar width overflow"))?;
+            Ok(Scalar::Int { bits, signed })
+        }
+        Primitive::Float(float) => project_float_scalar(float),
+        Primitive::Pointer(_) => Ok(Scalar::Pointer),
+    }
+}
+
+fn project_float_scalar(float: Float) -> Result<Scalar, ProjectionError> {
+    let bits = match float {
+        Float::F16 => 16,
+        Float::F32 => 32,
+        Float::F64 => 64,
+        Float::F128 => 128,
+        Float::F16B => {
+            return Err(ProjectionError::unknown(
+                "bfloat16 has no B5 scalar representation",
+            ));
+        }
+        Float::PpcF128 => {
+            return Err(ProjectionError::unknown(
+                "powerpc f128 float has no B5 scalar representation",
+            ));
+        }
+    };
+    Ok(Scalar::Float { bits })
+}
+
+fn project_fields<'tcx>(
+    tables: &mut BodyTables<'tcx>,
+    ty_layout: &TyAndLayout<'tcx>,
+) -> Result<Fields, ProjectionError> {
+    if matches!(ty_layout.ty.kind(), ty::Dynamic(..)) {
+        return Ok(Fields::Primitive);
+    }
+    match &ty_layout.fields {
+        FieldsShape::Primitive => Ok(Fields::Primitive),
+        FieldsShape::Union(count) => project_union_fields(tables, ty_layout, count.get()),
+        FieldsShape::Array { stride, count } => {
+            let elem_ty = ty_layout.field(&tables.layout_cx, 0).ty;
+            let element = intern_layout(tables, elem_ty)?;
+            Ok(Fields::Array {
+                element,
+                stride: stride.bytes(),
+                count: *count,
+            })
+        }
+        FieldsShape::Arbitrary { offsets, .. } => {
+            project_offset_fields(tables, ty_layout, offsets.len())
+        }
+    }
+}
+
+fn project_union_fields<'tcx>(
+    tables: &mut BodyTables<'tcx>,
+    ty_layout: &TyAndLayout<'tcx>,
+    count: usize,
+) -> Result<Fields, ProjectionError> {
+    let mut members = Vec::with_capacity(count);
+    for index in 0..count {
+        let field_ty = ty_layout.field(&tables.layout_cx, index).ty;
+        members.push(intern_layout(tables, field_ty)?);
+    }
+    Ok(Fields::Union(members))
+}
+
+fn project_offset_fields<'tcx>(
+    tables: &mut BodyTables<'tcx>,
+    ty_layout: &TyAndLayout<'tcx>,
+    count: usize,
+) -> Result<Fields, ProjectionError> {
+    let mut members = Vec::with_capacity(count);
+    for index in 0..count {
+        let field_ty = ty_layout.field(&tables.layout_cx, index).ty;
+        let layout = intern_layout(tables, field_ty)?;
+        let offset = ty_layout.fields.offset(index).bytes();
+        members.push(Field { offset, layout });
+    }
+    Ok(Fields::Offsets(members))
+}
+
+fn project_variants<'tcx>(
+    tables: &mut BodyTables<'tcx>,
+    ty: Ty<'tcx>,
+    ty_layout: &TyAndLayout<'tcx>,
+) -> Result<Variants, ProjectionError> {
+    match &ty_layout.variants {
+        AbiVariants::Empty => Ok(Variants::Empty),
+        AbiVariants::Single { index } => Ok(Variants::Single {
+            index: index.as_u32(),
+            discriminant: discriminant_value(tables, ty, *index),
+        }),
+        AbiVariants::Multiple {
+            tag,
+            tag_encoding,
+            tag_field,
+            variants,
         } => {
-            let (first, last) = niche_ends(*niche_variants)?;
-            Ok(TagEncoding::Niche {
-                untagged: untagged_variant.as_u32(),
-                first,
-                last,
-                niche_start: *niche_start,
+            let tag_scalar = project_scalar(*tag)?;
+            let tag_offset = ty_layout.fields.offset(tag_field.as_usize()).bytes();
+            let encoding = project_tag_encoding(tag_encoding);
+            let mut list = Vec::with_capacity(variants.len());
+            for variant_idx in variants.indices() {
+                let layout = intern_one_variant(tables, ty, ty_layout, variant_idx)?;
+                let discriminant = discriminant_value(tables, ty, variant_idx);
+                list.push(Variant {
+                    layout,
+                    discriminant,
+                });
+            }
+            Ok(Variants::Multiple {
+                tag: tag_scalar,
+                tag_offset,
+                encoding,
+                variants: list,
             })
         }
     }
 }
 
-impl<'tcx> Projection<'tcx> {
-    /// The B5 layout of one monomorphic type, added to `layouts`.
-    pub(super) fn layout_id(
-        &mut self,
-        layouts: &mut Vec<Layout>,
-        ty: Ty<'tcx>,
-    ) -> Result<LayoutId, ProjectError> {
-        self.layout_id_inner(layouts, ty, &mut Vec::new())
+fn intern_one_variant<'tcx>(
+    tables: &mut BodyTables<'tcx>,
+    ty: Ty<'tcx>,
+    enum_layout: &TyAndLayout<'tcx>,
+    variant_idx: rustc_abi::VariantIdx,
+) -> Result<LayoutId, ProjectionError> {
+    let key = (ty, Some(variant_idx.as_u32()));
+    if let Some(existing) = tables.layout_ids.get(&key) {
+        return Ok(*existing);
     }
-
-    /// The layout of one variant of `ty`: the type itself when it is the only variant; an uninhabited variant of a single-variant type keeps its own fields.
-    pub(super) fn variant_layout_id(
-        &mut self,
-        layouts: &mut Vec<Layout>,
-        ty: Ty<'tcx>,
-        variant: VariantIdx,
-    ) -> Result<LayoutId, ProjectError> {
-        let cx = LayoutCx::new(self.tcx, TypingEnv::fully_monomorphized());
-        let tl = self
-            .tcx
-            .layout_of(TypingEnv::fully_monomorphized().as_query_input(ty))
-            .map_err(|error| ProjectError::Reference(format!("layout of {ty}: {error:?}")))?;
-        if matches!(tl.variants, AbiVariants::Single { index } if index == variant) {
-            return self.layout_id(layouts, ty);
-        }
-        let layout = tl.for_variant(&cx, variant);
-        self.build_layout_variant(layouts, &layout, &cx, &mut vec![ty])
-    }
-
-    fn layout_id_inner(
-        &mut self,
-        layouts: &mut Vec<Layout>,
-        ty: Ty<'tcx>,
-        active: &mut Vec<Ty<'tcx>>,
-    ) -> Result<LayoutId, ProjectError> {
-        if let Some(&cached) = self.layout_cache.get(&ty) {
-            return Ok(cached);
-        }
-        let cx = LayoutCx::new(self.tcx, TypingEnv::fully_monomorphized());
-        let tl = self
-            .tcx
-            .layout_of(TypingEnv::fully_monomorphized().as_query_input(ty))
-            .map_err(|error| ProjectError::Reference(format!("layout of {ty}: {error:?}")))?;
-        let reserved_index = layouts.len();
-        let reserved = LayoutId(reserved_index.try_into().unwrap_or(u32::MAX));
-        layouts.push(Layout {
-            size: u64::MAX,
-            align: u64::MAX,
-            repr: Repr::Memory(Tail::Sized),
-            fields: Fields::Primitive,
-            variants: Variants::Empty,
-            pointee: None,
-        });
-        let _ = self.layout_cache.insert(ty, reserved);
-        active.push(ty);
-        let built = self.build_layout(layouts, &tl, &cx, active);
-        active.pop();
-        let built = built?;
-        layouts[reserved_index] = built;
-        Ok(reserved)
-    }
-
-    fn store_layout(layouts: &mut Vec<Layout>, layout: Layout) -> LayoutId {
-        if let Some(index) = layouts.iter().position(|existing| *existing == layout) {
-            return LayoutId(index.try_into().unwrap_or(u32::MAX));
-        }
-        layouts.push(layout);
-        LayoutId((layouts.len() - 1).try_into().unwrap_or(u32::MAX))
-    }
-
-    fn build_layout(
-        &mut self,
-        layouts: &mut Vec<Layout>,
-        tl: &TyAndLayout<'tcx>,
-        cx: &LayoutCx<'tcx>,
-        active: &mut Vec<Ty<'tcx>>,
-    ) -> Result<Layout, ProjectError> {
-        let fields = if matches!(*tl.ty.kind(), ty::Dynamic(..)) {
-            Fields::Primitive
-        } else {
-            self.fields_shape(layouts, tl, cx, active)?
-        };
-        let variants = self.variants_shape(layouts, tl, cx, active)?;
-        let repr = repr_of(tl.backend_repr, tl.ty)?;
-        let pointee = self.pointee_layout(layouts, tl.ty, active)?;
-        Ok(Layout {
-            size: tl.size.bytes(),
-            align: tl.align.abi.bytes(),
-            repr,
-            fields,
-            variants,
-            pointee,
-        })
-    }
-
-    fn pointee_layout(
-        &mut self,
-        layouts: &mut Vec<Layout>,
-        ty: Ty<'tcx>,
-        active: &mut Vec<Ty<'tcx>>,
-    ) -> Result<Option<LayoutId>, ProjectError> {
-        match pointee_ty(self.tcx, ty) {
-            Some(inner) => Ok(Some(self.layout_id_inner(layouts, inner, active)?)),
-            None => Ok(None),
-        }
-    }
-
-    fn field_layout(
-        &mut self,
-        layouts: &mut Vec<Layout>,
-        scope: Scope<'_, 'tcx>,
-        index: usize,
-    ) -> Result<LayoutId, ProjectError> {
-        let (tl, cx, active) = scope;
-        let field_tl = tl.field(cx, index);
-        self.layout_id_inner(layouts, field_tl.ty, active)
-    }
-
-    fn offset_field(
-        &mut self,
-        layouts: &mut Vec<Layout>,
-        scope: Scope<'_, 'tcx>,
-        (index, offset): (usize, &rustc_abi::Size),
-    ) -> Result<Field, ProjectError> {
-        Ok(Field {
-            offset: offset.bytes(),
-            layout: self.field_layout(layouts, scope, index)?,
-        })
-    }
-
-    fn offset_fields(
-        &mut self,
-        layouts: &mut Vec<Layout>,
-        scope: Scope<'_, 'tcx>,
-        offsets: &[rustc_abi::Size],
-    ) -> Result<Vec<Field>, ProjectError> {
-        let (tl, cx, active) = scope;
-        let mut fields = Vec::with_capacity(offsets.len());
-        for (index, offset) in offsets.iter().enumerate() {
-            let field = self.offset_field(layouts, (tl, cx, &mut *active), (index, offset))?;
-            fields.push(field);
-        }
-        Ok(fields)
-    }
-
-    fn variant_entry(
-        &mut self,
-        layouts: &mut Vec<Layout>,
-        scope: Scope<'_, 'tcx>,
-        index: VariantIdx,
-    ) -> Result<Variant, ProjectError> {
-        let (tl, cx, active) = scope;
-        let variant_layout = tl.for_variant(cx, index);
-        let layout = self.build_layout_variant(layouts, &variant_layout, cx, active)?;
-        let discriminant = tl
-            .ty
-            .discriminant_for_variant(self.tcx, index)
-            .map_or(index.as_u32().into(), |discr| discr.val);
-        Ok(Variant {
-            layout,
+    let id = reserve_slot(tables, key)?;
+    let sub = enum_layout.for_variant(&tables.layout_cx, variant_idx);
+    let repr = project_repr(tables, &sub)?;
+    let fields = project_fields(tables, &sub)?;
+    let discriminant = discriminant_value(tables, ty, variant_idx);
+    tables.layouts[id.0 as usize] = Layout {
+        size: sub.size.bytes(),
+        align: sub.align.bytes(),
+        repr,
+        fields,
+        variants: Variants::Single {
+            index: variant_idx.as_u32(),
             discriminant,
-        })
-    }
+        },
+        pointee: None,
+    };
+    Ok(id)
+}
 
-    fn fields_shape(
-        &mut self,
-        layouts: &mut Vec<Layout>,
-        tl: &TyAndLayout<'tcx>,
-        cx: &LayoutCx<'tcx>,
-        active: &mut Vec<Ty<'tcx>>,
-    ) -> Result<Fields, ProjectError> {
-        match &tl.fields {
-            FieldsShape::Primitive => Ok(Fields::Primitive),
-            FieldsShape::Union(count) => {
-                let fields = (0..count.get())
-                    .map(|index| self.field_layout(layouts, (tl, cx, &mut *active), index))
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(Fields::Union(fields))
-            }
-            FieldsShape::Array { stride, count } => {
-                let element = self.array_element(layouts, tl.ty, active)?;
-                Ok(Fields::Array {
-                    element,
-                    stride: stride.bytes(),
-                    count: *count,
-                })
-            }
-            FieldsShape::Arbitrary { offsets, .. } => Ok(Fields::Offsets(self.offset_fields(
-                layouts,
-                (tl, cx, active),
-                offsets.raw.as_slice(),
-            )?)),
-        }
-    }
+fn discriminant_value<'tcx>(
+    tables: &BodyTables<'tcx>,
+    ty: Ty<'tcx>,
+    variant: rustc_abi::VariantIdx,
+) -> u128 {
+    ty.discriminant_for_variant(tables.tcx, variant)
+        .map_or(u128::from(variant.as_u32()), |discr| discr.val)
+}
 
-    fn array_element(
-        &mut self,
-        layouts: &mut Vec<Layout>,
-        ty: Ty<'tcx>,
-        active: &mut Vec<Ty<'tcx>>,
-    ) -> Result<LayoutId, ProjectError> {
-        match *ty.kind() {
-            ty::Array(element, _) | ty::Slice(element) => {
-                self.layout_id_inner(layouts, element, active)
-            }
-            ty::Str => self.layout_id_inner(layouts, self.tcx.types.u8, active),
-            _ => Err(ProjectError::Unsupported("array layout without element")),
-        }
-    }
-
-    fn variants_shape(
-        &mut self,
-        layouts: &mut Vec<Layout>,
-        tl: &TyAndLayout<'tcx>,
-        cx: &LayoutCx<'tcx>,
-        active: &mut Vec<Ty<'tcx>>,
-    ) -> Result<Variants, ProjectError> {
-        match &tl.variants {
-            AbiVariants::Empty => Ok(Variants::Empty),
-            AbiVariants::Single { index } => {
-                let discriminant = tl
-                    .ty
-                    .discriminant_for_variant(self.tcx, *index)
-                    .map_or(0, |discr| discr.val);
-                Ok(Variants::Single {
-                    index: index.as_u32(),
-                    discriminant,
-                })
-            }
-            AbiVariants::Multiple {
-                tag,
-                tag_encoding: encoding,
-                tag_field,
-                variants,
-            } => {
-                let tag_offset = tl.fields.offset(tag_field.index()).bytes();
-                let variants = variants
-                    .iter_enumerated()
-                    .map(|(index, _)| self.variant_entry(layouts, (tl, cx, &mut *active), index))
-                    .collect::<Result<Vec<_>, _>>()?;
-                Ok(Variants::Multiple {
-                    tag: scalar_of(*tag),
-                    tag_offset,
-                    encoding: tag_encoding(encoding)?,
-                    variants,
-                })
-            }
-        }
-    }
-
-    fn build_layout_variant(
-        &mut self,
-        layouts: &mut Vec<Layout>,
-        tl: &TyAndLayout<'tcx>,
-        cx: &LayoutCx<'tcx>,
-        active: &mut Vec<Ty<'tcx>>,
-    ) -> Result<LayoutId, ProjectError> {
-        let fields = self.fields_shape(layouts, tl, cx, active)?;
-        let layout = Layout {
-            size: tl.size.bytes(),
-            align: tl.align.abi.bytes(),
-            repr: repr_of(tl.backend_repr, tl.ty)?,
-            fields,
-            variants: Variants::Single {
-                index: 0,
-                discriminant: 0,
-            },
-            pointee: None,
-        };
-        Ok(Self::store_layout(layouts, layout))
+fn project_tag_encoding(encoding: &AbiTagEncoding<rustc_abi::VariantIdx>) -> TagEncoding {
+    match encoding {
+        AbiTagEncoding::Direct => TagEncoding::Direct,
+        AbiTagEncoding::Niche {
+            untagged_variant,
+            niche_variants,
+            niche_start,
+        } => TagEncoding::Niche {
+            untagged: untagged_variant.as_u32(),
+            first: niche_variants.start.as_u32(),
+            last: niche_variants.last.as_u32(),
+            niche_start: *niche_start,
+        },
     }
 }

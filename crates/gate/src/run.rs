@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use receipt::canonical;
 use receipt::capability::{Capability, Owner};
-use receipt::grant::Binding;
+use receipt::grant::{BOOTSTRAP_TARGET, Binding};
 use receipt::keys::Pin;
 use serde::{Deserialize, Serialize};
 
@@ -213,9 +213,7 @@ fn live_pairs(
     let tools = execution::Tools::detect()?;
     let mut groups: BTreeMap<Vec<Capability>, Vec<&Case>> = BTreeMap::new();
     for case in selected {
-        let mut permitted = case.capabilities.clone();
-        permitted.sort_unstable();
-        permitted.dedup();
+        let permitted = execution::permitted_for_case(case, &request.capability, false);
         groups.entry(permitted).or_default().push(*case);
     }
     reduce_groups(
@@ -296,10 +294,11 @@ pub(crate) fn prepare(request: &Request<'_>) -> Result<Prepared, Failure> {
 
 /// The binding of the row in the private copy of the committed table (D40).
 /// Only a capability with such a row is qualified in verification.
-fn committed_binding(request: &Request<'_>) -> Result<Binding, Failure> {
+fn committed_binding(request: &Request<'_>, target: &str) -> Result<Binding, Failure> {
     let path = reconcile::private_table(request.root)?;
     reconcile::load_table(&path)?
-        .remove(&request.capability)
+        .binding(&request.capability, target)
+        .cloned()
         .ok_or_else(|| {
             let name = String::from(request.capability.clone());
             Failure::tool(format!("{name} has no committed row to verify"))
@@ -341,7 +340,7 @@ fn no_difference(prepared: &Prepared) -> Result<(), Failure> {
 }
 
 fn verify_authority(request: &Request<'_>, prepared: &Prepared, pin: Pin) -> Result<(), Failure> {
-    let committed = committed_binding(request)?;
+    let committed = committed_binding(request, BOOTSTRAP_TARGET)?;
     if *fixture_pass(request, prepared, pin)?.binding() != committed {
         return Err(Failure::finding(
             "the committed grant row differs from the gate pass",

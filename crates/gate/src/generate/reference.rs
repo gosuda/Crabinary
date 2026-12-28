@@ -10,7 +10,7 @@ use receipt::digest::Digest;
 use serde::Serialize;
 
 use crate::failure::{Failure, read};
-use crate::generate::execution::{Build, Tools, observe, seed};
+use crate::generate::execution::{Build, observe, seed};
 use crate::generate::generated;
 use crate::generate::process::bounded;
 use crate::generate::spool::Spool;
@@ -109,7 +109,7 @@ fn exclude(document: &mut Document, journal: &BTreeMap<String, Outcome>) {
 
 /// Writes `bytes` to `path` through a temporary sibling and one rename.
 fn save(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
-    let temporary = path.with_extension(format!("tmp-{}", std::process::id()));
+    let temporary = path.with_extension(format!("tmp-{}", platform::process::current_process_id()));
     let written = std::fs::create_dir_all(path.parent().unwrap_or(Path::new("/")))
         .and_then(|()| std::fs::write(&temporary, bytes))
         .and_then(|()| std::fs::rename(&temporary, path));
@@ -195,12 +195,12 @@ fn merge_generated_cases(document: &mut Document, directory: &Path) -> Result<()
 /// Observes the generated cases of `document`, writes their journal and
 /// returns its canonical bytes so the caller can record the journal digest.
 fn record(
-    tools: &Tools,
+    build: &Build,
     spool: &Spool,
     document: &mut Document,
     directory: &Path,
 ) -> Result<Vec<u8>, Failure> {
-    let journal = journal(&tools.build(Lane::ReferenceCode, None), spool, document)?;
+    let journal = journal(build, spool, document)?;
     exclude(document, &journal);
     let path = directory.join(JOURNAL);
     let bytes = canonical::to_vec(&journal).map_err(|error| Failure::at(&path, error))?;
@@ -214,10 +214,15 @@ fn record(
 pub(crate) fn reference(manifest: &Path) -> Result<(), Failure> {
     let (path, directory, mut document) = load_document(manifest)?;
     let root = root(&directory);
-    let tools = Tools::in_root(&root)?;
     let spool = Spool::new(&root, pin::current()?.digest());
+    let build = Build {
+        compiler: platform::artifact::toolchain_executable(&pin::toolchain()?, "rustc"),
+        lane: Lane::ReferenceCode,
+        candidate: None,
+        root,
+    };
     merge_generated_cases(&mut document, &directory)?;
-    let bytes = record(&tools, &spool, &mut document, &directory)?;
+    let bytes = record(&build, &spool, &mut document, &directory)?;
     document
         .journals
         .insert("generated".to_owned(), Digest::of(&bytes));

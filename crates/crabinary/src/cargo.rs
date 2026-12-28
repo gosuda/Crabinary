@@ -1,187 +1,359 @@
-//! Running the five S1 Cargo commands through the compiler role (D51).
+//! Running the five S1 Cargo commands through the compiler role.
 
-mod context;
-mod message;
-mod outcome;
-mod receipts;
-mod stream;
+use std::ffi::{OsStr, OsString};
 
-use std::ffi::OsString;
-use std::process::Child;
-use std::time::Instant;
-
+use receipt::grant::Grant;
 use receipt::keys::Pin;
 
-use context::Context;
-use message::{PrepareError, Prepared};
-use stream::StreamResult;
+pub mod coordinate;
+pub mod messages;
+mod no_store;
+mod request;
+mod runner;
+mod rustdoc_proxy;
+mod verify;
 
-enum Attempt {
-    Done(u8),
-    Retry,
+pub(crate) use runner::{CAPTURE_INVOCATION, capture_runner};
+pub(crate) use rustdoc_proxy::rustdoc_proxy;
+
+/// Cargo's exact `CARGO_BUILD_TARGET` environment value.
+///
+/// Cargo's typed configuration lookup is case-sensitive even on Windows.
+#[must_use]
+pub fn cargo_build_target() -> Option<OsString> {
+    cargo_build_target_in(std::env::vars_os())
 }
 
-fn prepare_error(error: PrepareError) -> u8 {
-    match error {
-        PrepareError::Conflict => {
-            eprintln!("error: cannot specify two kinds of `message-format` arguments");
-            101
-        }
-        PrepareError::InvalidFormat => {
-            eprintln!("error: invalid value for `--message-format`");
-            101
-        }
-    }
+fn cargo_build_target_in(
+    mut entries: impl Iterator<Item = (OsString, OsString)>,
+) -> Option<OsString> {
+    entries
+        .find(|(key, _)| key == "CARGO_BUILD_TARGET")
+        .map(|(_, value)| value)
 }
 
-fn resolve_context(
+/// The compilation targets requested by Cargo's command line, environment,
+/// or configuration. Explicit command-line targets win over every other source.
+///
+/// # Errors
+///
+/// Returns an error when Cargo configuration cannot be read or merged.
+pub fn requested_compilation_targets(
     args: &[OsString],
-    policy: Option<&str>,
-    pin: Pin,
-    wrappers: Vec<String>,
-    prepared: Prepared,
-) -> Result<Context, u8> {
-    let Some(policy) = context::resolve_policy(policy) else {
-        eprintln!("crab: EffectFailed: effect failed: check the effect receipt");
-        return Err(101);
-    };
-    context::build_context(args, prepared, policy, pin, wrappers).map_err(|_| {
-        eprintln!("crab: EffectFailed: effect failed: check the effect receipt");
-        101
-    })
+    environment_target: Option<&OsStr>,
+) -> std::io::Result<Vec<String>> {
+    let cwd = platform::process::working_directory()?;
+    let cargo_home = platform::artifact::cargo_home()?;
+    requested_compilation_targets_in(args, environment_target, &cwd, &cargo_home)
 }
 
-fn wait_child(child: &mut Child) -> Option<std::process::ExitStatus> {
-    child.wait().ok()
-}
-
-fn live_authority_holds(
-    context: &Context,
-    artifacts: &[message::Artifact],
-) -> Result<bool, receipts::ReceiptError> {
-    let unit_keys = receipts::verify(
-        artifacts,
-        &context.unit_receipts,
-        &context.profile,
-        &context.policy,
-    )?;
-    Ok(receipts::used_grants_effective(
-        context.pin,
-        &context.unit_receipts,
-        &unit_keys,
-    ))
-}
-
-fn finish_running(
-    context: &Context,
-    child: &mut Child,
-    stream: &StreamResult,
-    start: Instant,
-    last_attempt: bool,
-) -> Attempt {
-    if stream.invalid {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Attempt::Done(outcome::invalid_stream(context, outcome::elapsed_us(start)));
+fn requested_compilation_targets_in(
+    args: &[OsString],
+    environment_target: Option<&OsStr>,
+    cwd: &std::path::Path,
+    cargo_home: &std::path::Path,
+) -> std::io::Result<Vec<String>> {
+    let targets = explicit_compilation_targets(args);
+    if !targets.is_empty() {
+        return Ok(normalize_targets(targets));
     }
-    let Some(status) = wait_child(child) else {
-        return Attempt::Done(outcome::effect_failure(context, outcome::elapsed_us(start)));
-    };
-    let elapsed = outcome::elapsed_us(start);
-    let code = stream::status_code(status);
-    if code == 0 && stream.finished != Some(true) {
-        return Attempt::Done(outcome::invalid_stream(context, elapsed));
-    }
-    if code == 0 {
-        match live_authority_holds(context, &stream.artifacts) {
-            Ok(true) => {}
-            Ok(false) if !last_attempt => return Attempt::Retry,
-            Ok(false) => {
-                return Attempt::Done(outcome::effect_failure(context, elapsed));
+    crate::cargo_1_101::configured_targets(args, environment_target, cwd, cargo_home)
+        .map(normalize_targets)
+}
+
+fn normalize_targets(targets: Vec<String>) -> Vec<String> {
+    targets
+        .into_iter()
+        .map(|target| {
+            if target == "host-tuple" {
+                platform::host::HOST_TRIPLE.to_owned()
+            } else {
+                target
             }
-            Err(error) => {
-                return Attempt::Done(outcome::typed_failure(
-                    context,
-                    elapsed,
-                    &error.diagnostic(),
-                ));
+        })
+        .collect()
+}
+
+/// The explicitly requested compilation targets before `--`, in command-line order.
+#[must_use]
+fn explicit_compilation_targets(args: &[OsString]) -> Vec<String> {
+    let mut targets = Vec::new();
+    let scan_len = crate::cargo_1_101::cargo_option_scan_len(args);
+    let mut index = 0;
+    while index < scan_len {
+        let word = args[index].to_str();
+        if word == Some("--") {
+            break;
+        }
+        if word == Some("--target") {
+            targets.extend(
+                args.get(index + 1)
+                    .and_then(|value| value.to_str())
+                    .map(str::to_owned),
+            );
+            index += 2;
+            continue;
+        }
+        if let Some(value) = word.and_then(|word| word.strip_prefix("--target=")) {
+            targets.push(value.to_owned());
+        }
+        index += 1;
+    }
+    targets
+}
+
+/// Whether `target` is one compilation-target row of the D61 matrix.
+#[must_use]
+pub fn matrix_row(target: &str) -> bool {
+    matches!(
+        target,
+        "i686-pc-windows-msvc"
+            | "x86_64-pc-windows-msvc"
+            | "aarch64-pc-windows-msvc"
+            | "x86_64-apple-darwin"
+            | "aarch64-apple-darwin"
+            | "i686-unknown-linux-gnu"
+            | "x86_64-unknown-linux-gnu"
+            | "armv7-unknown-linux-gnueabihf"
+            | "aarch64-unknown-linux-gnu"
+            | "i686-linux-android"
+            | "x86_64-linux-android"
+            | "armv7-linux-androideabi"
+            | "aarch64-linux-android"
+            | "x86_64-apple-ios"
+            | "aarch64-apple-ios"
+            | "aarch64-apple-ios-sim"
+            | "wasm32-unknown-unknown"
+            | "wasm32-unknown-emscripten"
+            | "wasm32-wasip1"
+            | "wasm32-wasip1-threads"
+            | "wasm32-wasip2"
+            | "wasm32-wasip3"
+    )
+}
+
+/// Runs the requested Cargo command under the S1 coordinator (D21, D46, D51).
+///
+/// # Errors
+///
+/// Returns an I/O error if working directory or executable discovery fails.
+pub fn run(
+    pin: Pin,
+    grants: &[Grant],
+    targets: &[String],
+    args: &[OsString],
+) -> std::io::Result<u8> {
+    coordinate::execute(pin, grants, targets, args)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+
+    pub(super) fn fixture_root() -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        loop {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let root =
+                std::env::temp_dir().join(format!("crabinary-cargo-{}-{id}", std::process::id()));
+            match std::fs::create_dir(&root) {
+                Ok(()) => return root,
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => (),
+                Err(error) => panic!("cannot create Cargo fixture: {error}"),
             }
         }
     }
-    if let Err(path) = outcome::write_command_receipt(context, elapsed) {
-        return Attempt::Done(outcome::store_write_failure(context, elapsed, &path));
-    }
-    Attempt::Done(code)
-}
 
-fn run_attempt(
-    args: &[OsString],
-    policy: Option<&str>,
-    pin: Pin,
-    wrappers: Vec<String>,
-    prepared: Prepared,
-    last_attempt: bool,
-) -> Attempt {
-    let context = match resolve_context(args, policy, pin, wrappers, prepared) {
-        Ok(context) => context,
-        Err(code) => return Attempt::Done(code),
-    };
-    if let Err(path) = context::write_policy(&context.target_dir, &context.policy) {
-        return Attempt::Done(outcome::store_write_failure(&context, 0, &path));
+    fn words(words: &[&str]) -> Vec<OsString> {
+        words.iter().map(OsString::from).collect()
     }
-    context::report_wrappers(&context.wrappers);
-    let start = Instant::now();
-    let Ok(mut child) = context::spawn_cargo(&context) else {
-        return Attempt::Done(outcome::effect_failure(
-            &context,
-            outcome::elapsed_us(start),
-        ));
-    };
-    let stream_result = if context.prepared.forward_protocol {
-        stream::stream_child_forwarding(&mut child)
-    } else {
-        stream::stream_child_silent(&mut child)
-    };
-    let Ok(stream) = stream_result else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Attempt::Done(outcome::effect_failure(
-            &context,
-            outcome::elapsed_us(start),
-        ));
-    };
-    finish_running(&context, &mut child, &stream, start, last_attempt)
-}
 
-fn selected_policy(attempt: usize, policy: Option<&str>, pin: Pin) -> Option<String> {
-    if attempt == 0
-        && let Some(policy) = policy
-    {
-        return Some(policy.to_owned());
+    fn isolated_targets(args: &[&str], environment: Option<&std::ffi::OsStr>) -> Vec<String> {
+        isolated_targets_with_config(args, environment, None)
     }
-    crate::policy_snapshot(pin)
-}
 
-/// Runs the requested Cargo command with `crab` as `RUSTC`.
-pub fn run(args: &[OsString], policy: Option<&str>, pin: Pin) -> u8 {
-    let wrappers = context::ignored_wrappers();
-    let prepared = match message::prepare(args) {
-        Ok(prepared) => prepared,
-        Err(error) => return prepare_error(error),
-    };
-    for attempt in 0..2 {
-        let selected = selected_policy(attempt, policy, pin);
-        let result = run_attempt(
-            args,
-            selected.as_deref(),
-            pin,
-            wrappers.clone(),
-            prepared.clone(),
-            attempt == 1,
+    fn isolated_targets_with_config(
+        args: &[&str],
+        environment: Option<&std::ffi::OsStr>,
+        config: Option<&str>,
+    ) -> Vec<String> {
+        let root = fixture_root();
+
+        let cwd = root.join("cwd");
+        let home = root.join("home");
+        std::fs::create_dir_all(&cwd).unwrap();
+        std::fs::create_dir_all(&home).unwrap();
+        if let Some(config) = config {
+            let directory = cwd.join(".cargo");
+            std::fs::create_dir_all(&directory).unwrap();
+            std::fs::write(directory.join("config.toml"), config).unwrap();
+        }
+        let result =
+            super::requested_compilation_targets_in(&words(args), environment, &cwd, &home)
+                .unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        result
+    }
+
+    #[test]
+    fn command_line_targets_keep_their_order_before_double_dash() {
+        check_command_line_targets_keep_their_order_before_double_dash();
+    }
+
+    fn check_command_line_targets_keep_their_order_before_double_dash() {
+        assert_eq!(isolated_targets(&["build"], None), Vec::<String>::new());
+        assert_eq!(
+            isolated_targets(&["build", "--target", "aarch64-unknown-linux-gnu"], None),
+            ["aarch64-unknown-linux-gnu".to_owned()]
         );
-        if let Attempt::Done(code) = result {
-            return code;
+        assert_eq!(
+            isolated_targets(
+                &[
+                    "build",
+                    "--target=x86_64-unknown-linux-gnu",
+                    "--target",
+                    "aarch64-unknown-linux-gnu",
+                ],
+                None,
+            ),
+            [
+                "x86_64-unknown-linux-gnu".to_owned(),
+                "aarch64-unknown-linux-gnu".to_owned(),
+            ]
+        );
+        assert_eq!(
+            isolated_targets(
+                &["run", "--", "--target", "aarch64-unknown-linux-gnu"],
+                None
+            ),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            isolated_targets(&["build", "--target", "host-tuple"], None),
+            [platform::host::HOST_TRIPLE.to_owned()]
+        );
+        assert_eq!(
+            isolated_targets(
+                &["run", "input.txt", "--target", "aarch64-unknown-linux-gnu"],
+                None,
+            ),
+            Vec::<String>::new()
+        );
+    }
+
+    #[test]
+    fn project_configuration_reaches_requested_compilation_targets() {
+        check_project_configuration_reaches_requested_compilation_targets();
+    }
+
+    fn check_project_configuration_reaches_requested_compilation_targets() {
+        assert_eq!(
+            isolated_targets_with_config(
+                &["build"],
+                None,
+                Some("[build]\ntarget = \"aarch64-unknown-linux-gnu\"\n"),
+            ),
+            ["aarch64-unknown-linux-gnu".to_owned()]
+        );
+    }
+
+    #[test]
+    fn the_environment_target_applies_only_without_a_command_line_target() {
+        check_the_environment_target_applies_only_without_a_command_line_target();
+    }
+
+    fn check_the_environment_target_applies_only_without_a_command_line_target() {
+        let environment = Some(std::ffi::OsStr::new("aarch64-unknown-linux-gnu"));
+        assert_eq!(
+            isolated_targets(&["build"], environment),
+            ["aarch64-unknown-linux-gnu".to_owned()]
+        );
+        assert_eq!(
+            isolated_targets(
+                &["build", "--target", "x86_64-unknown-linux-gnu"],
+                environment
+            ),
+            ["x86_64-unknown-linux-gnu".to_owned()]
+        );
+        assert_eq!(
+            isolated_targets(
+                &["run", "--", "--target", "x86_64-unknown-linux-gnu"],
+                environment,
+            ),
+            ["aarch64-unknown-linux-gnu".to_owned()]
+        );
+    }
+
+    #[test]
+    fn cargo_build_target_lookup_is_exact_even_for_near_case_matches() {
+        check_cargo_build_target_lookup_is_exact_even_for_near_case_matches();
+    }
+
+    fn check_cargo_build_target_lookup_is_exact_even_for_near_case_matches() {
+        let entries = [
+            (
+                OsString::from("cargo_build_target"),
+                OsString::from("riscv64gc-unknown-linux-gnu"),
+            ),
+            (
+                OsString::from("CARGO_BUILD_TARGET"),
+                OsString::from("aarch64-unknown-linux-gnu"),
+            ),
+        ];
+        assert_eq!(
+            super::cargo_build_target_in(entries.iter().cloned()),
+            Some(OsString::from("aarch64-unknown-linux-gnu"))
+        );
+        assert_eq!(
+            super::cargo_build_target_in(entries[..1].iter().cloned()),
+            None
+        );
+    }
+
+    #[test]
+    fn target_matrix_admits_the_d61_rows_and_refuses_near_neighbors() {
+        check_target_matrix_admits_the_d61_rows_and_refuses_near_neighbors();
+    }
+
+    fn check_target_matrix_admits_the_d61_rows_and_refuses_near_neighbors() {
+        for row in [
+            "i686-pc-windows-msvc",
+            "x86_64-pc-windows-msvc",
+            "aarch64-pc-windows-msvc",
+            "x86_64-apple-darwin",
+            "aarch64-apple-darwin",
+            "i686-unknown-linux-gnu",
+            "x86_64-unknown-linux-gnu",
+            "armv7-unknown-linux-gnueabihf",
+            "aarch64-unknown-linux-gnu",
+            "i686-linux-android",
+            "x86_64-linux-android",
+            "armv7-linux-androideabi",
+            "aarch64-linux-android",
+            "x86_64-apple-ios",
+            "aarch64-apple-ios",
+            "aarch64-apple-ios-sim",
+            "wasm32-unknown-unknown",
+            "wasm32-unknown-emscripten",
+            "wasm32-wasip1",
+            "wasm32-wasip1-threads",
+            "wasm32-wasip2",
+            "wasm32-wasip3",
+        ] {
+            assert!(super::matrix_row(row), "{row}");
+        }
+        for foreign in [
+            "riscv64gc-unknown-linux-gnu",
+            "x86_64-unknown-linux-musl",
+            "aarch64-pc-windows-gnullvm",
+            "wasm64-unknown-unknown",
+            "i686-apple-darwin",
+            "armv7s-apple-ios",
+            "aarch64-apple-ios-macabi",
+        ] {
+            assert!(!super::matrix_row(foreign), "{foreign}");
         }
     }
-    101
 }

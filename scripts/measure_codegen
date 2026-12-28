@@ -1,0 +1,249 @@
+#!/usr/bin/env bash
+# Compare clean, store-free product builds on one Linux host.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+repo=$PWD
+base=$(git rev-parse --verify --end-of-options "$1^{commit}")
+git diff --exit-code "$base" -- rust-toolchain.toml Cargo.toml .cargo vendor \
+    crates/reference_1_100 crates/instance crates/receipt crates/platform
+normalize_lock() {
+    sed '/^name = "generate"$/ { n; /^version = /d; }'
+}
+git show "$base:Cargo.lock" | normalize_lock | cmp - <(normalize_lock <Cargo.lock)
+export CARGO_NET_OFFLINE=true CARGO_INCREMENTAL=0
+unset RUSTFLAGS RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_TARGET
+temp=$(mktemp -d)
+trap 'rm -rf "$temp"' EXIT
+mkdir "$temp"/{base,head,tree,oracle,run,stripped}
+git archive "$base" .cargo Cargo.toml Cargo.lock crates rust-toolchain.toml | tar -x -C "$temp/tree"
+ln -s "$repo/vendor" "$temp/tree/vendor"
+cc -std=gnu11 -O2 -Wall -Wextra -Werror scripts/codegen/time_child.c -o "$temp/timed"
+./scripts/build_adapter --release
+export CRABINARY_ADAPTER_PATH="$repo/target/release-adapter/reference_1_100.so"
+export CARGO_TARGET_DIR="$temp/target"
+build_compiler() {
+    (cd "$1" && cargo build --release -p crabinary --locked --offline)
+    cp "$CARGO_TARGET_DIR/release/crab" "$temp/$2/crab"
+}
+build_compiler "$temp/tree" base
+build_compiler "$repo" head
+echo "codegen-revisions $base $(git rev-parse HEAD)"
+rustc -vV
+grep -m1 "model name" /proc/cpuinfo
+sha256sum "$temp"/{base,head}/crab "$CRABINARY_ADAPTER_PATH"
+rustc_bin="$(rustc --print sysroot)/bin/rustc"
+cd "$temp/run"
+printf '%s\n' '{"capabilities":["generate.abi-i128","generate.atomics","generate.core","generate.unwind"],"capability":"generate.core","front":"ReferenceFront","lane":"ProductCode"}' >candidate.json
+
+compile_unit() {
+    local arm=$1 output=$2 stats=$3
+    shift 3
+    rm -f "$output" report.json "$stats"
+    CRABINARY_ROLE=compiler CRABINARY_CANDIDATE_FD=0 CRABINARY_REPORT_FD=3 \
+    CRABINARY_ADAPTER_COPY="$CRABINARY_ADAPTER_PATH" CRABINARY_FORCE_LANE=ProductCode \
+        "$temp/timed" "$stats" "$temp/$arm/crab" "$@" \
+        <candidate.json 3>report.json || {
+            local status=$?
+            rm -f "$output"
+            return "$status"
+        }
+    jq -se 'length == 1 and .[0].done.generation == "ProductCode" and
+            .[0].done.front == "ReferenceFront" and (.[0].done.outputs | length > 0)' \
+        report.json >/dev/null || return 2
+    test -s "$output"
+}
+
+compile_library() {
+    local arm=$1
+    compile_unit "$arm" "$lib" compile.stats "${args[@]}" || return $?
+    if [[ $tested != "$lib" ]]; then
+        compile_unit "$arm" "$tested" consumer.stats "${consumer[@]}" || return $?
+    fi
+}
+
+link_driver() {
+    "$rustc_bin" --edition 2024 -Copt-level=3 -Cpanic=abort -Clto=off -Ccodegen-units=1 \
+        --cfg "$name" --extern "$entry=$temp/$1/$tested" -L "dependency=$temp/$1" \
+        "$repo/scripts/codegen/drivers.rs" \
+        --emit="obj=$temp/$1/driver.o,link=$temp/$1/run"
+}
+
+probe() {
+    local arm=$1
+    if compile_library "$arm"; then
+        cp "$lib" "$temp/$arm/$lib" || return 2
+        if [[ $tested != "$lib" ]]; then
+            cp "$tested" "$temp/$arm/$tested" || return 2
+        fi
+        return 0
+    else
+        local status=$?
+        echo "codegen-refusal $name $arm $status"
+        head -c 500 report.json
+        echo
+        if ((status == 101)) && jq -er '
+            if .miss.capability then .miss.capability
+            elif .error.name == "VerifyFailed" then .error.name
+            else empty end' report.json >"$temp/$arm/miss"; then
+            if [[ $tested != "$lib" && -s $lib ]]; then
+                cp "$lib" "$temp/$arm/$lib" || return 2
+            fi
+            return 101
+        fi
+        return 2
+    fi
+}
+
+sample() {
+    local arm=$1 pair=$2
+    compile_library "$arm"
+    cmp "$lib" "$temp/base/$lib"
+    cmp "$tested" "$temp/base/$tested"
+    local elapsed peak other rss
+    read -r elapsed peak <compile.stats
+    if [[ $tested != "$lib" ]]; then
+        read -r other rss <consumer.stats
+        echo "codegen-units $name $pair $arm $elapsed $peak $other $rss"
+        elapsed=$((elapsed + other))
+        peak=$((peak > rss ? peak : rss))
+    fi
+    "$temp/timed" run.stats "$temp/$arm/run" >actual
+    cmp expected actual
+    echo "codegen-pair $name $pair $arm $elapsed $peak $(cat run.stats)"
+}
+
+time_dependency() {
+    local pair arm
+    # Only the dependency is timed. Check its behavior via a rustc-built caller.
+    for arm in base head; do
+        cp "$temp/$arm/$lib" "$lib"
+        "$rustc_bin" "${consumer[@]}"
+        mv "$tested" "$temp/$arm/$tested"
+        link_driver "$arm"
+        "$temp/$arm/run" >actual
+        cmp expected actual
+    done
+    echo "codegen-library-validated $name $(cat expected) $(sha256sum "$lib" | cut -d' ' -f1)"
+    for ((pair=1;pair<=30;pair++)); do
+        local order="base head"
+        if ((pair%2 == 0)); then order="head base"; fi
+        for arm in $order; do
+            compile_unit "$arm" "$lib" compile.stats "${args[@]}"
+            cmp "$lib" "$temp/base/$lib"
+            echo "codegen-library-only $name $pair $arm $(cat compile.stats)"
+        done
+    done
+}
+
+measure() {
+    name=$1
+    lib=lib$name.rlib
+    echo "codegen-input $name"
+    args=(--crate-name "$name" --crate-type rlib --edition "$2" -Cpanic=abort
+          -Copt-level=3 -Cembed-bitcode=no -o "$lib" "$3")
+    "$rustc_bin" "${args[@]}"
+    entry=$name
+    tested=$lib
+    if [[ ${4:-} == consumer ]]; then
+        tested=libcalls.rlib
+        entry=calls
+        consumer=(--crate-name calls --crate-type rlib --edition 2024 -Cpanic=abort
+                  -Copt-level=3 -Cembed-bitcode=no --cfg "$name" --extern "$name=$lib"
+                  -o "$tested" "$repo/scripts/codegen/consumers.rs")
+        "$rustc_bin" "${consumer[@]}"
+        mv "$tested" "$temp/oracle/$tested"
+    fi
+    mv "$lib" "$temp/oracle/$lib"
+    link_driver oracle
+    "$temp/oracle/run" >expected
+    grep -Eq '^[1-9][0-9]*$' expected
+    local left=0 right=0
+    probe base || left=$?
+    probe head || right=$?
+    if ((left == 101 && right == 101)); then
+        cmp "$temp/base/miss" "$temp/head/miss"
+        echo "codegen-unsupported $name $(cat "$temp/base/miss")"
+        if [[ -s "$temp/base/$lib" || -s "$temp/head/$lib" ]]; then
+            cmp "$temp/base/$lib" "$temp/head/$lib"
+            time_dependency
+        fi
+        return
+    fi
+    ((left == 0 && right == 0)) || exit 1
+    cmp "$temp/base/$lib" "$temp/head/$lib"
+    cmp "$temp/base/$tested" "$temp/head/$tested"
+    local objects
+    echo "codegen-library $name $(ar t "$lib" | grep -c '\.o$') $(sha256sum "$lib" | cut -d' ' -f1)"
+    ar t "$tested" | grep '\.o$' >members
+    objects=$(wc -l <members)
+    for arm in base head; do
+        link_driver "$arm"
+        "$temp/$arm/run" >actual
+        cmp expected actual
+    done
+    cmp "$temp/base/run" "$temp/head/run"
+    nm -g --defined-only "$tested" 2>/dev/null | awk '$2 ~ /^[TtWw]$/ {print $3}' | sort -u >exports
+    nm -u "$temp/head/driver.o" | awk '$1=="U" {print $2}' | sort -u >calls
+    comm -12 exports calls >direct
+    echo "codegen-symbols $name $(wc -l <exports) $(wc -l <direct)"
+    cp "$lib" "$temp/stripped/$lib"
+    if [[ $tested != "$lib" ]]; then
+        cp "$tested" "$temp/stripped/$tested"
+    fi
+    xargs -r ar d "$temp/stripped/$tested" <members
+    if link_driver stripped 2>link.log; then
+        echo "codegen-no-product-call $name"
+        return
+    fi
+    grep -Eq 'undefined (symbol|reference)' link.log || { cat link.log; exit 1; }
+    if [[ ! -s direct ]]; then
+        echo "codegen-no-direct-call $name"
+        return
+    fi
+    echo "codegen-negative-control $name missing-objects-fail-link"
+    sha256sum "$temp"/{base,head}/run
+    echo "codegen-validated $name $objects $(cat expected) $(sha256sum "$tested" | cut -d' ' -f1)"
+    for ((pair=1;pair<=30;pair++)); do
+        if ((pair%2)); then
+            sample base "$pair"
+            sample head "$pair"
+        else
+            sample head "$pair"
+            sample base "$pair"
+        fi
+    done
+    touch "$temp/$name.validated"
+}
+
+failed=0
+run_case() {
+    set +e
+    (set -e; measure "$@")
+    local status=$?
+    set -e
+    if ((status != 0)); then
+        echo "codegen-error $1 $status" >&2
+        failed=1
+    fi
+}
+
+corpus=$repo/crates/gate/corpus
+for archive in strsim-0.10.0 utf8parse-0.2.0 unicode-width-0.1.10; do
+    tar -xzf "$corpus/crates/$archive.crate" -C "$temp"
+done
+run_case strsim 2015 "$temp/strsim-0.10.0/src/lib.rs"
+run_case shlex 2018 "$corpus/vendor/shlex/src/lib.rs"
+run_case oorandom 2018 "$corpus/vendor/oorandom/src/lib.rs"
+run_case unicode_ident 2021 "$repo/vendor/unicode-ident/src/lib.rs" consumer
+run_case unicode_width 2015 "$temp/unicode-width-0.1.10/src/lib.rs" consumer
+run_case utf8parse 2018 "$temp/utf8parse-0.2.0/src/lib.rs" consumer
+run_case itoa 2021 "$repo/vendor/itoa/src/lib.rs" consumer
+run_case fastrand 2018 "$repo/vendor/fastrand/src/lib.rs" consumer
+run_case libm_kernels 2024 "$repo/scripts/codegen/libm_kernels.rs"
+run_case fnv_calls 2024 "$repo/scripts/codegen/fnv_calls.rs"
+passed=$(find "$temp" -maxdepth 1 -name '*.validated' | wc -l)
+echo "codegen-measured $passed"
+for required in unicode_ident unicode_width utf8parse libm_kernels fnv_calls; do
+    test -f "$temp/$required.validated" || { echo "codegen-missing $required"; exit 1; }
+done
+((failed == 0))

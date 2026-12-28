@@ -1,262 +1,203 @@
-//! Compiler role loading and execution.
+//! Compiler role loading, pre-analysis lane selection and execution (D24, D51).
+
+mod abi;
+mod adapter_io;
+mod env;
+mod report;
+mod staging;
+mod state;
+mod unit_receipt;
+mod wire_json;
 
 pub mod loader;
 
-mod callbacks;
-mod finish;
-mod install;
-mod lane;
-mod receipts;
-mod report;
-mod staging;
+use std::ffi::{OsStr, OsString, c_int};
+use std::path::{Path, PathBuf};
+use std::time::Instant;
 
-use std::ffi::{OsString, c_int};
-use std::io::Write as _;
-use std::os::unix::process::CommandExt as _;
-use std::path::PathBuf;
-use std::process::Command;
-
-use receipt::digest::Digest;
-use receipt::keys::Pin;
-use receipt::lane::{GenerationLane, LaneReason};
-
-use callbacks::RoleState;
-use finish::{Attempt, Launch};
+use env::{invocation_args, needs_reexec, query_status, reexec, version_status};
 use loader::Adapter;
-use loader::CallbackTable;
-use staging::Staging;
+use receipt::candidate::{CandidateView, decode_candidate};
+use receipt::capability::{Capability, generate_named_capability};
+use receipt::digest::Digest;
+use receipt::keys::{Pin, UnitKey};
+use receipt::lane::{GenerationLane, LaneReason};
+use report::{ReportContext, finish, report_effect_failed, report_load_failure};
+use state::{AuthorityView, HOST_PATH_CODEC, RoleState};
+use store::{RecordKey, RecordKind, Store, s1_unit_key};
+use unit_receipt::ReferenceOrigin;
 
-fn pin_value() -> Option<Pin> {
-    Digest::from_hex(crate::PIN_DIGEST).ok().map(Pin::new)
+const EMPTY_REASON: &str = "crab: EffectFailed: empty forced lane reason: rebuild the workspace";
+const INVALID_FORCE_LANE: &str =
+    "crab: EffectFailed: invalid CRABINARY_FORCE_LANE: set ProductCode or ReferenceCode";
+const UNFORCED_CANDIDATE_FD: &str =
+    "crab: EffectFailed: unforced CRABINARY_CANDIDATE_FD: unset CRABINARY_CANDIDATE_FD";
+const INVALID_UNIT_KEY: &str =
+    "crab: EffectFailed: invalid CRABINARY_UNIT_KEY: supply 64 lowercase hex digits";
+
+type Launch = (u8, bool, Option<Vec<CandidateView>>);
+
+#[derive(Debug, PartialEq, Eq)]
+enum LaunchPlan {
+    Unforced(u8),
+    ForcedReference,
+    ForcedCandidate(u8, GenerationLane),
 }
 
-fn pin_rustc() -> Option<PathBuf> {
-    let rustup_home = std::env::var_os("RUSTUP_HOME")
-        .filter(|value| !value.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|value| !value.is_empty())
-                .map(|value| PathBuf::from(value).join(".rustup"))
-        })?;
-    Some(
-        rustup_home
-            .join("toolchains")
-            .join("1.100.1-x86_64-unknown-linux-gnu")
-            .join("bin")
-            .join("rustc"),
-    )
+fn forced_reference_lane() -> Result<GenerationLane, &'static str> {
+    let reason = LaneReason::new("forced").ok_or(EMPTY_REASON)?;
+    Ok(GenerationLane::ReferenceCode {
+        reason,
+        capability: None,
+    })
 }
 
-fn version_text() -> Option<String> {
-    let output = std::process::Command::new(pin_rustc()?)
-        .arg("-vV")
-        .output()
-        .ok()?;
-    if !output.status.success() {
-        return None;
-    }
-    String::from_utf8(output.stdout).ok()
-}
-
-fn request_policy() -> Option<String> {
-    match std::env::var("CRABINARY_REQUEST_POLICY") {
-        Ok(value) if !value.is_empty() => Some(value),
-        _ => crate::policy::compute(&[]).ok(),
-    }
-}
-
-fn print_version() -> Option<u8> {
-    let text = version_text()?;
-    let policy = request_policy()?;
-    let mut stdout = std::io::stdout().lock();
-    stdout.write_all(text.as_bytes()).ok()?;
-    if !text.ends_with('\n') {
-        stdout.write_all(b"\n").ok()?;
-    }
-    writeln!(stdout, "crabinary-policy: {policy}").ok()?;
-    stdout.flush().ok()?;
-    Some(0)
-}
-
-fn version_status(args: &[OsString]) -> Option<u8> {
-    if args.len() == 1 && args[0].as_os_str() == std::ffi::OsStr::new("-vV") {
-        return print_version();
-    }
-    None
-}
-
-fn needs_reexec() -> bool {
-    let has_tls_tunable = std::env::var_os("GLIBC_TUNABLES").is_some_and(|value| {
-        value
-            .to_string_lossy()
-            .contains("glibc.rtld.optional_static_tls")
-    });
-    let has_reexec =
-        std::env::var_os("CRABINARY_TLS_REEXEC").as_deref() == Some(std::ffi::OsStr::new("1"));
-    !has_tls_tunable && !has_reexec
-}
-
-fn reexec(args: &[OsString]) -> u8 {
-    let Ok(exe) = std::env::current_exe() else {
-        return 101;
-    };
-    let error = Command::new(&exe)
-        .args(args)
-        .env("GLIBC_TUNABLES", "glibc.rtld.optional_static_tls=65536")
-        .env("CRABINARY_TLS_REEXEC", "1")
-        .exec();
-    eprintln!("crab: EffectFailed: compiler role re-exec failed: {error}: check the executable");
-    101
-}
-
-fn exit_code(status: &std::io::Result<std::process::ExitStatus>) -> u8 {
-    match status {
-        Ok(status) => match status.code() {
-            Some(code) => u8::try_from(code).unwrap_or(101),
-            None => 101,
-        },
-        Err(_) => 101,
-    }
-}
-
-/// Answers a version query outside the role with the pinned compiler's own bytes and status.
-///
-/// # Errors
-///
-/// The pinned compiler cannot be located or started.
-pub fn pinned_version(args: &[OsString]) -> std::io::Result<u8> {
-    let rustc =
-        pin_rustc().ok_or_else(|| std::io::Error::other("neither RUSTUP_HOME nor HOME is set"))?;
-    let status = Command::new(rustc).args(args).status()?;
-    Ok(exit_code(&Ok(status)))
-}
-
-fn decode_views(forced_lane: u8) -> Result<Vec<receipt::candidate::CandidateView>, u8> {
-    let lane = if forced_lane == 0 {
-        GenerationLane::ProductCode
-    } else {
-        GenerationLane::ReferenceCode {
-            reason: LaneReason::new("forced").ok_or(101)?,
-            capability: None,
+fn classify_forced_lane(lane: &OsStr, candidate: bool) -> Result<LaunchPlan, &'static str> {
+    match lane.to_str() {
+        Some("ProductCode") => Ok(LaunchPlan::ForcedCandidate(0, GenerationLane::ProductCode)),
+        Some("ReferenceCode") if candidate => {
+            Ok(LaunchPlan::ForcedCandidate(1, forced_reference_lane()?))
         }
-    };
-    receipt::candidate::decode_candidate(&lane).map_err(|_| 101)
-}
-
-fn install_state(decision: &lane::LaneDecision) {
-    callbacks::install(RoleState {
-        allowed: decision.allowed.clone(),
-        miss: None,
-        error: None,
-        sources: Vec::new(),
-        grants: decision.grants.clone(),
-        used: Vec::new(),
-        crash: None,
-        pending: None,
-        error_name: None,
-        reply: Vec::new(),
-    });
-}
-
-fn report_descriptor() -> c_int {
-    std::env::var("CRABINARY_REPORT_FD")
-        .ok()
-        .and_then(|value| value.parse::<c_int>().ok())
-        .unwrap_or(-1)
-}
-
-/// Forced attempts can write dependency files before capability detection finishes.
-fn stage(args: &[OsString], launch: &Launch) -> std::io::Result<Staging> {
-    let mut staging = if launch.forced || (launch.lane == 0 && launch.report_fd < 0) {
-        Staging::new(args)?
-    } else {
-        Staging::none(args)
-    };
-    if launch.forced {
-        staging.retain_objects();
+        Some("ReferenceCode") => Ok(LaunchPlan::ForcedReference),
+        _ => Err(INVALID_FORCE_LANE),
     }
-    Ok(staging)
 }
 
-fn attempt_role(args: &[OsString], launch: &Launch) -> u8 {
-    const FAILED: &str = "crab: EffectFailed: effect failed: check the effect receipt";
-    let adapter = match Adapter::load(launch.store_root.as_deref()) {
-        Ok(adapter) => adapter,
-        Err(error) => return finish::load_failed(launch, &error),
-    };
-    let Ok(staging) = stage(args, launch) else {
-        return finish::effect_failed(launch, FAILED);
-    };
-    let start = std::time::Instant::now();
-    let (code, capture) = invoke_role(&adapter, &staging.args, launch);
-    let attempt = Attempt {
-        status: u8::try_from(code).unwrap_or(101),
-        elapsed_us: u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX),
-        staging,
-        capture,
-    };
-    finish::finish(args, launch, attempt)
+fn classify_launch(
+    force_lane: Option<&OsStr>,
+    candidate_fd: Option<&OsStr>,
+    restart: Option<&OsStr>,
+) -> Result<LaunchPlan, &'static str> {
+    if let Some(lane) = force_lane {
+        return classify_forced_lane(lane, candidate_fd.is_some());
+    }
+    if candidate_fd.is_some() {
+        return Err(UNFORCED_CANDIDATE_FD);
+    }
+    let lane = u8::from(restart.is_some_and(|value| !value.is_empty()));
+    Ok(LaunchPlan::Unforced(lane))
 }
 
-fn run_role(args: &[OsString]) -> u8 {
-    const FAILED: &str = "crab: EffectFailed: effect failed: check the effect receipt";
-    let Some(pin) = pin_value() else {
-        eprintln!("{FAILED}");
-        return 101;
-    };
-    let Some(unit_key) = lane::key_for(args, pin) else {
-        eprintln!("{FAILED}");
-        return 101;
-    };
-    let mut launch = Launch {
-        report_fd: report_descriptor(),
-        unit_key,
-        store_root: lane::store_root(),
-        lane: 1,
-        restart: None,
-        forced: false,
-        child: std::env::var_os("CRABINARY_RESTART").is_some_and(|value| !value.is_empty()),
-    };
-    let Ok(decision) = lane::decide(args, pin, unit_key) else {
-        return finish::effect_failed(&launch, FAILED);
-    };
-    install_state(&decision);
-    launch.lane = decision.lane;
-    launch.forced = decision.forced;
-    launch.restart = decision.restart;
-    launch.child = launch.child && !launch.forced;
-    attempt_role(args, &launch)
+fn decode_forced(
+    lane: u8,
+    forced: &GenerationLane,
+    unit_key: Option<UnitKey>,
+    report_fd: c_int,
+) -> Result<Launch, u8> {
+    match decode_candidate(forced) {
+        Ok(views) => Ok((lane, true, Some(views))),
+        Err(error) => {
+            let msg =
+                format!("crab: EffectFailed: {error}: supply a valid candidate record on stdin");
+            Err(report_effect_failed(&msg, unit_key, report_fd))
+        }
+    }
 }
 
-fn invoke_role(
-    adapter: &Adapter,
-    args: &[OsString],
-    launch: &Launch,
-) -> (c_int, Option<loader::CapturedStderr>) {
-    let table = CallbackTable {
-        state: std::ptr::null_mut(),
-        verify: callbacks::verify_callback,
-        generate: callbacks::generate_callback,
-        read_instance: callbacks::read_instance_callback,
-        publish_instance: callbacks::publish_instance_callback,
-        report_miss: callbacks::report_miss_callback,
-    };
-    let mut full_args = Vec::with_capacity(args.len() + 1);
-    full_args.push(
-        std::env::current_exe()
-            .ok()
-            .and_then(|path| path.file_name().map(std::ffi::OsStr::to_os_string))
-            .unwrap_or_default(),
-    );
-    full_args.extend(args.iter().cloned());
-    let capture = if launch.lane == 0 {
-        loader::CapturedStderr::begin()
+fn prepare_launch(unit_key: Option<UnitKey>, report_fd: c_int) -> Result<Launch, u8> {
+    let force_lane = std::env::var_os("CRABINARY_FORCE_LANE");
+    let candidate_fd = std::env::var_os("CRABINARY_CANDIDATE_FD");
+    let restart = std::env::var_os("CRABINARY_RESTART");
+    let plan = classify_launch(
+        force_lane.as_deref(),
+        candidate_fd.as_deref(),
+        restart.as_deref(),
+    )
+    .map_err(|diagnostic| report_effect_failed(diagnostic, unit_key, report_fd))?;
+    match plan {
+        LaunchPlan::Unforced(lane) => Ok((lane, false, None)),
+        LaunchPlan::ForcedReference => Ok((1, true, None)),
+        LaunchPlan::ForcedCandidate(lane, forced) => {
+            decode_forced(lane, &forced, unit_key, report_fd)
+        }
+    }
+}
+
+fn load_adapter(unit_key: UnitKey, report_fd: c_int) -> Result<Adapter, u8> {
+    let loaded = if let Some(copy) = std::env::var_os("CRABINARY_ADAPTER_COPY") {
+        Adapter::load_copy(Path::new(&copy))
     } else {
-        None
+        Adapter::load(platform::fs::store_directory().as_deref())
     };
-    let code = adapter.invoke(&full_args, launch.lane, &table, launch.report_fd);
-    (code, capture)
+    loaded.map_err(|error| report_load_failure(&error, unit_key, report_fd))
+}
+
+fn resolve_unit_key(args: &[OsString], pin: Pin, report_fd: c_int) -> Result<UnitKey, u8> {
+    if let Some(raw) = std::env::var_os("CRABINARY_UNIT_KEY") {
+        let Some(hex) = raw.to_str().filter(|text| !text.is_empty()) else {
+            return Err(report_effect_failed(INVALID_UNIT_KEY, None, report_fd));
+        };
+        return Digest::from_hex(hex)
+            .map(UnitKey::new)
+            .map_err(|_| report_effect_failed(INVALID_UNIT_KEY, None, report_fd));
+    }
+    let cwd = platform::process::working_directory().unwrap_or_else(|_| PathBuf::from("."));
+    let arg_bytes: Vec<Vec<u8>> = args
+        .iter()
+        .map(|arg| arg.as_os_str().as_encoded_bytes().to_vec())
+        .collect();
+    Ok(s1_unit_key(
+        &arg_bytes,
+        &cwd,
+        Digest::of(crate::GRANTS),
+        pin.digest(),
+    ))
+}
+
+fn load_pin_and_unit_key(args: &[OsString], report_fd: c_int) -> Result<(Pin, UnitKey), u8> {
+    let Ok(pin_digest) = Digest::from_hex(crate::PIN_DIGEST) else {
+        return Err(report_effect_failed(
+            "crab: EffectFailed: invalid embedded pin digest: rebuild the workspace",
+            None,
+            report_fd,
+        ));
+    };
+    let pin = Pin::new(pin_digest);
+    let unit_key = resolve_unit_key(args, pin, report_fd)?;
+    if crate::GENERATOR_VERSION.is_empty() {
+        return Err(report_effect_failed(
+            "crab: EffectFailed: empty generator stage version: rebuild the workspace",
+            Some(unit_key),
+            report_fd,
+        ));
+    }
+    Ok((pin, unit_key))
+}
+
+fn restart_capability() -> Capability {
+    std::env::var("CRABINARY_RESTART")
+        .ok()
+        .and_then(|val| val.parse().ok())
+        .unwrap_or_else(|| generate_named_capability("unknown"))
+}
+
+fn select_unforced_lane(
+    initial_lane: u8,
+    args: &[OsString],
+    unit_key: UnitKey,
+    store_root: Option<&Path>,
+    authority_failed_closed: bool,
+) -> (u8, ReferenceOrigin) {
+    if initial_lane != 0 {
+        return (1, ReferenceOrigin::Restart(restart_capability()));
+    }
+    if authority_failed_closed {
+        return (1, ReferenceOrigin::AuthorityUnavailable);
+    }
+    if let Some(kind) = crate::compiler_1_101::preclassified_emit_kind(args) {
+        return (1, ReferenceOrigin::Preclassified(kind));
+    }
+    if let Some(root) = store_root {
+        let store = Store::new(root.to_path_buf(), &HOST_PATH_CODEC);
+        let key = RecordKey::new(RecordKind::Restart, unit_key.digest());
+        if let Some(first) = store.lookup_restart(key, store::digest_of).first() {
+            return (
+                1,
+                ReferenceOrigin::PersistedMiss(first.capability().clone()),
+            );
+        }
+    }
+    (0, ReferenceOrigin::None)
 }
 
 /// Runs the compiler role for `args` and returns its exit status.
@@ -264,12 +205,179 @@ pub fn run(args: &[OsString]) -> u8 {
     if let Some(status) = version_status(args) {
         return status;
     }
+    if let Some(status) = query_status(args) {
+        return status;
+    }
     if needs_reexec() {
         return reexec(args);
     }
-    if crate::GENERATOR_VERSION.is_empty() {
-        eprintln!("crab: EffectFailed: empty generator stage version: rebuild the workspace");
+    let report_fd = std::env::var("CRABINARY_REPORT_FD")
+        .ok()
+        .and_then(|value| value.parse::<c_int>().ok())
+        .unwrap_or(-1);
+    let Ok((pin, unit_key)) = load_pin_and_unit_key(args, report_fd) else {
         return 101;
+    };
+    let Ok(launch) = prepare_launch(Some(unit_key), report_fd) else {
+        return 101;
+    };
+    let Ok(adapter) = load_adapter(unit_key, report_fd) else {
+        return 101;
+    };
+    let started = Instant::now();
+    let forced = launch.1;
+    let no_store = std::env::var_os("CRABINARY_ADAPTER_COPY").is_some();
+    let store_root = (!forced && !no_store)
+        .then(platform::fs::store_directory)
+        .flatten();
+    let (authority, lane, origin) =
+        resolve_authority_and_lane(args, pin, unit_key, launch, store_root.as_deref());
+    let mut state = RoleState::new(pin, unit_key, authority, store_root.clone());
+    let staged = match (forced, lane, report_fd) {
+        (true, _, _) => staging::Staging::forced(args).map(Some),
+        (false, 0, ..0) if crate::compiler_1_101::needs_codegen(args) => {
+            staging::Staging::new(args).map(Some)
+        }
+        _ => Ok(None),
+    };
+    let Ok(staging) = staged else {
+        return report_effect_failed(
+            "crab: EffectFailed: effect failed: check the effect receipt",
+            Some(unit_key),
+            report_fd,
+        );
+    };
+    let compiler_args = staging
+        .as_ref()
+        .map_or(args, |attempt| attempt.args.as_slice());
+    let result = adapter.invoke_role(&invocation_args(compiler_args), lane, &mut state, report_fd);
+    let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let ctx = ReportContext {
+        args,
+        pin,
+        lane,
+        origin,
+        forced,
+        report_fd,
+        store_root,
+        elapsed_us,
+    };
+    finish(&ctx, &mut state, result, staging)
+}
+
+fn resolve_authority_and_lane(
+    args: &[OsString],
+    pin: Pin,
+    unit_key: UnitKey,
+    launch: Launch,
+    store_root: Option<&Path>,
+) -> (AuthorityView, u8, ReferenceOrigin) {
+    let (initial_lane, forced, candidate_views) = launch;
+    let (authority, failed_closed) = if let Some(views) = candidate_views {
+        (AuthorityView::Candidate(views), false)
+    } else {
+        let target = crate::compiler_1_101::target_triple(args);
+        let (grants, closed) = crate::live_grants_lookup_for_target(pin, &target);
+        (AuthorityView::Grants(grants), closed)
+    };
+    if forced {
+        return (authority, initial_lane, ReferenceOrigin::None);
     }
-    run_role(args)
+    let (lane, origin) =
+        select_unforced_lane(initial_lane, args, unit_key, store_root, failed_closed);
+    (authority, lane, origin)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::{OsStr, OsString};
+
+    use receipt::lane::GenerationLane;
+
+    use super::{
+        INVALID_FORCE_LANE, LaunchPlan, UNFORCED_CANDIDATE_FD, classify_launch,
+        forced_reference_lane,
+    };
+    use crate::compiler_1_101::preclassified_emit_kind;
+
+    #[test]
+    fn unforced_launches_select_product_or_restart_reference_lane() {
+        check_unforced_launches_select_product_or_restart_reference_lane();
+    }
+
+    fn check_unforced_launches_select_product_or_restart_reference_lane() {
+        let empty = OsStr::new("");
+        let missed = OsStr::new("generate.core");
+        assert_eq!(
+            classify_launch(None, None, None),
+            Ok(LaunchPlan::Unforced(0))
+        );
+        assert_eq!(
+            classify_launch(None, None, Some(empty)),
+            Ok(LaunchPlan::Unforced(0))
+        );
+        assert_eq!(
+            classify_launch(None, None, Some(missed)),
+            Ok(LaunchPlan::Unforced(1))
+        );
+    }
+
+    #[test]
+    fn unforced_launches_reject_a_candidate_descriptor() {
+        check_unforced_launches_reject_a_candidate_descriptor();
+    }
+
+    fn check_unforced_launches_reject_a_candidate_descriptor() {
+        assert_eq!(
+            classify_launch(None, Some(OsStr::new("0")), None),
+            Err(UNFORCED_CANDIDATE_FD)
+        );
+    }
+
+    #[test]
+    fn forced_launches_classify_known_lanes_and_descriptors() {
+        check_forced_launches_classify_known_lanes_and_descriptors();
+    }
+
+    fn check_forced_launches_classify_known_lanes_and_descriptors() {
+        let fd = OsStr::new("0");
+        let product = OsStr::new("ProductCode");
+        let reference = OsStr::new("ReferenceCode");
+        let product_plan = LaunchPlan::ForcedCandidate(0, GenerationLane::ProductCode);
+        let reference_plan = LaunchPlan::ForcedCandidate(1, forced_reference_lane().unwrap());
+        assert_eq!(classify_launch(Some(product), None, None), Ok(product_plan));
+        assert_eq!(
+            classify_launch(Some(reference), None, None),
+            Ok(LaunchPlan::ForcedReference)
+        );
+        assert_eq!(
+            classify_launch(Some(reference), Some(fd), None),
+            Ok(reference_plan)
+        );
+        assert_eq!(
+            classify_launch(Some(OsStr::new("")), None, None),
+            Err(INVALID_FORCE_LANE)
+        );
+        assert_eq!(
+            classify_launch(Some(OsStr::new("bad")), None, None),
+            Err(INVALID_FORCE_LANE)
+        );
+    }
+
+    #[test]
+    fn reference_only_emit_kinds_are_preclassified() {
+        check_reference_only_emit_kinds_are_preclassified();
+    }
+
+    fn check_reference_only_emit_kinds_are_preclassified() {
+        assert!(preclassified_emit_kind(&[OsString::from("--emit=link,dep-info")]).is_none());
+        assert_eq!(
+            preclassified_emit_kind(&[OsString::from("--emit=llvm-ir")]),
+            Some("llvm-ir")
+        );
+        assert_eq!(
+            preclassified_emit_kind(&[OsString::from("--emit"), OsString::from("metadata,obj")]),
+            Some("obj")
+        );
+    }
 }

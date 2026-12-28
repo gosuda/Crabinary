@@ -5,13 +5,13 @@ use std::path::Path;
 
 use receipt::canonical;
 use receipt::capability::Capability;
-use receipt::grant::{Binding, GrantTable};
+use receipt::grant::{BOOTSTRAP_TARGET, Binding};
 use receipt::keys::Pin;
 use receipt::revoke::{self, Revoked};
 
 use crate::compare::{Corpus, GatePass, adapter_digest, pass, write_packaging};
 use crate::failure::{Failure, read};
-use crate::reconcile::{self, Authority, VERSIONS, load_table, replace};
+use crate::reconcile::{self, Authority, Table, VERSIONS, load_table, replace};
 use crate::run::{Prepared, Request};
 
 #[cfg(test)]
@@ -41,19 +41,14 @@ fn version(root: &Path, capability: &Capability) -> Result<String, Failure> {
 }
 
 impl Promotion<'_> {
-    /// The epoch and binding that a pass must earn (D38): those of the present
-    /// row while it is live, else the first epoch, else the stored epoch plus
-    /// one.
-    fn select(
-        &self,
-        rows: &BTreeMap<Capability, Binding>,
-        stored: Option<u64>,
-    ) -> Result<(u64, Binding), Failure> {
+    /// A new target shares an unchanged capability epoch. A rebind must not invalidate live sibling evidence (D38).
+    fn select(&self, rows: &Table, stored: Option<u64>) -> Result<(u64, Binding), Failure> {
         let version = version(self.root, self.capability)?;
-        let at = |epoch| {
+        let at = |epoch, target: &str| {
             let corpus = self.corpus;
             let binding = Binding::new(
                 self.pin,
+                target.to_owned(),
                 corpus.manifest,
                 corpus.population,
                 version.clone(),
@@ -62,38 +57,56 @@ impl Promotion<'_> {
             (epoch, binding)
         };
         let Some(stored) = stored else {
-            return Ok(at(1));
+            return Ok(at(1, BOOTSTRAP_TARGET));
         };
-        let current = at(stored);
+        let current = at(stored, BOOTSTRAP_TARGET);
         let bytes =
             canonical::to_vec(&current.1).map_err(|error| Failure::tool(error.to_string()))?;
-        let live = rows.get(self.capability) == Some(&current.1)
-            && !self.revoked.contains(&(self.capability.clone(), bytes));
-        if live {
+        let installed = rows.binding(self.capability, BOOTSTRAP_TARGET);
+        let revoked = self.revoked.contains(&(self.capability.clone(), bytes));
+        let shared = rows.bindings(self.capability).any(|binding| {
+            binding.target() != BOOTSTRAP_TARGET && *binding == at(stored, binding.target()).1
+        });
+        let current_evidence = installed.map_or(shared, |binding| binding == &current.1);
+        if current_evidence && !revoked {
             return Ok(current);
         }
         let next = stored
             .checked_add(1)
             .ok_or_else(|| Failure::tool("the binding epoch overflows"))?;
-        Ok(at(next))
+        Ok(at(next, BOOTSTRAP_TARGET))
+    }
+
+    fn write_epoch(
+        &self,
+        rows: &Table,
+        mut stored: BTreeMap<Capability, u64>,
+        epoch: u64,
+    ) -> Result<(), Failure> {
+        if stored.insert(self.capability.clone(), epoch) == Some(epoch) {
+            return Ok(());
+        }
+        if rows
+            .bindings(self.capability)
+            .any(|binding| binding.target() != BOOTSTRAP_TARGET)
+        {
+            return Err(Failure::finding(
+                "reconcile other compilation targets before changing the shared epoch",
+            ));
+        }
+        let path = &self.authority.epochs;
+        let bytes = canonical::to_vec(&stored).map_err(|error| Failure::at(path, error))?;
+        replace(path, &bytes)
     }
 
     /// Writes the row of a pass and the packaging line, unless the table already
     /// holds that row.
-    fn write_row(
-        &self,
-        mut rows: BTreeMap<Capability, Binding>,
-        binding: Binding,
-    ) -> Result<(), Failure> {
-        if rows.get(self.capability) == Some(&binding) {
+    fn write_row(&self, mut rows: Table, binding: Binding) -> Result<(), Failure> {
+        if rows.binding(self.capability, BOOTSTRAP_TARGET) == Some(&binding) {
             return Ok(());
         }
         rows.insert(self.capability.clone(), binding);
-        let table = &self.authority.table;
-        let bytes = GrantTable::new(rows)
-            .to_vec()
-            .map_err(|error| Failure::at(table, error))?;
-        replace(table, &bytes)?;
+        let bytes = rows.write(&self.authority.table)?;
         match self.adapter {
             Some(adapter) => write_packaging(self.root, adapter, &bytes),
             None => Ok(()),
@@ -109,15 +122,12 @@ pub(crate) fn promote(
 ) -> Result<(), Failure> {
     let Authority { table, epochs } = &promotion.authority;
     let rows = load_table(table)?;
-    let mut stored: BTreeMap<Capability, u64> =
+    let stored: BTreeMap<Capability, u64> =
         canonical::from_slice(&read(epochs)?).map_err(|error| Failure::at(epochs, error))?;
     let capability = promotion.capability;
     let (epoch, selected) = promotion.select(&rows, stored.get(capability).copied())?;
     let binding = qualify(selected)?.binding().clone();
-    if stored.insert(capability.clone(), epoch) != Some(epoch) {
-        let bytes = canonical::to_vec(&stored).map_err(|error| Failure::at(epochs, error))?;
-        replace(epochs, &bytes)?;
-    }
+    promotion.write_epoch(&rows, stored, epoch)?;
     promotion.write_row(rows, binding)
 }
 
@@ -140,7 +150,10 @@ pub(crate) fn verify(
 }
 
 fn require_row(table: &Path, capability: &Capability) -> Result<(), Failure> {
-    if load_table(table)?.contains_key(capability) {
+    if load_table(table)?
+        .binding(capability, BOOTSTRAP_TARGET)
+        .is_some()
+    {
         return Ok(());
     }
     let name = String::from(capability.clone());
@@ -162,7 +175,9 @@ fn require_equal(proposed: &Authority, committed: &Authority) -> Result<(), Fail
 
 /// The revoked identities; an unreadable ledger is a tool error (D20).
 fn revocations() -> Result<Revoked, Failure> {
-    revoke::revoked().ok_or_else(|| Failure::tool("the revocation ledger cannot be read"))
+    platform::fs::authority_directory()
+        .and_then(|authority| revoke::revoked_in(&authority, &platform::fs::Authority))
+        .ok_or_else(|| Failure::tool("the revocation ledger cannot be read"))
 }
 
 /// `gate run` over the shipped corpus, promoting or verifying.

@@ -135,6 +135,9 @@ pub fn intrinsic_capability(name: &str) -> Capability {
             generate_arch_capability,
         );
     }
+    if name == "catch_unwind" {
+        return capability_for_generate_construct("unwind");
+    }
     if name.starts_with("atomic") {
         return capability_for_generate_construct("atomic");
     }
@@ -212,7 +215,12 @@ fn block_capabilities(block: &Block, required: &mut BTreeSet<Capability>) {
 
 /// The capabilities one body requires: `core` for its code, plus the named
 /// capability of each construct the body table maps elsewhere.
-fn body_capabilities(body: &Body, required: &mut BTreeSet<Capability>) {
+pub(crate) fn instance_capabilities(
+    body: &Body,
+    records: &AbiRecords,
+    required: &mut BTreeSet<Capability>,
+) {
+    abi_capabilities(&body.layouts, &records.0, required);
     add_static_capability(body, required);
     let Some(code) = body.code() else {
         return;
@@ -248,25 +256,7 @@ pub(crate) fn abi_capabilities(
     }
 }
 
-/// Every capability the session and instance bodies require, sorted.
-/// A unit that needs no code generation requires none (D22).
-#[must_use]
-pub fn required_capabilities(
-    options: &SessionOptions,
-    pairs: &[(InstanceBody, AbiRecords)],
-) -> Vec<Capability> {
-    unit_capabilities(options, pairs, BTreeSet::new())
-}
-
-/// Include requirements that are no longer visible in the projected B5 operations.
-pub(crate) fn unit_capabilities(
-    options: &SessionOptions,
-    pairs: &[(InstanceBody, AbiRecords)],
-    mut required: BTreeSet<Capability>,
-) -> Vec<Capability> {
-    if !options.needs_codegen {
-        return Vec::new();
-    }
+pub(crate) fn session_capabilities(options: &SessionOptions, required: &mut BTreeSet<Capability>) {
     if options.panic_unwind {
         required.insert(capability_for_generate_construct("unwind"));
     }
@@ -279,32 +269,42 @@ pub(crate) fn unit_capabilities(
     if options.debug_vars {
         required.insert(generate_debug_vars_capability(opt_level_of(&options.args)));
     }
-    for (body, records) in pairs {
-        body_capabilities(body.body(), &mut required);
-        abi_capabilities(&body.body().layouts, &records.0, &mut required);
+}
+
+/// Every capability the session and instance bodies require, sorted.
+/// A unit that needs no code generation requires none (D22).
+#[must_use]
+pub fn required_capabilities(
+    options: &SessionOptions,
+    bodies: &[InstanceBody],
+    abis: &[AbiRecords],
+) -> Vec<Capability> {
+    let mut required = BTreeSet::new();
+    if !options.needs_codegen {
+        return Vec::new();
+    }
+    session_capabilities(options, &mut required);
+    for (body, records) in bodies.iter().zip(abis) {
+        instance_capabilities(body.body(), records, &mut required);
     }
     required.into_iter().collect()
 }
 
-/// The required capabilities, or a miss for the first one without a grant.
-///
-/// # Errors
-/// Returns a [`CapabilityMiss`] for the first required capability that has
-/// no grant.
-pub fn check_grants(
+/// The first required capability that is not in `live`, or `None` when every
+/// required capability has a grant.
+#[must_use]
+pub fn first_missing(
     unit_key: UnitKey,
     options: &SessionOptions,
-    pairs: &[(InstanceBody, AbiRecords)],
-    sources: Vec<(PathBuf, Digest)>,
-    granted: &BTreeSet<Capability>,
-) -> Result<Vec<Capability>, CapabilityMiss> {
-    let required = required_capabilities(options, pairs);
-    for capability in &required {
-        if !granted.contains(capability) {
-            return Err(CapabilityMiss::new(unit_key, capability.clone(), sources));
-        }
-    }
-    Ok(required)
+    bodies: &[InstanceBody],
+    abis: &[AbiRecords],
+    live: &BTreeSet<Capability>,
+    sources: &[(PathBuf, Digest)],
+) -> Option<CapabilityMiss> {
+    required_capabilities(options, bodies, abis)
+        .into_iter()
+        .find(|capability| !live.contains(capability))
+        .map(|capability| CapabilityMiss::new(unit_key, capability, sources.to_vec()))
 }
 
 #[cfg(test)]
@@ -335,7 +335,7 @@ mod tests {
         let required = |args: &str| {
             let args = args.split_ascii_whitespace().map(String::from).collect();
             let options = super::SessionOptions::from_args(args);
-            super::required_capabilities(&options, &[])
+            super::required_capabilities(&options, &[], &[])
         };
         assert_eq!(
             required("-Cinstrument-coverage -C instrument-coverage=false"),

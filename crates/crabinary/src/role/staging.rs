@@ -1,17 +1,19 @@
 //! Private output directories of a `ProductCode` attempt, and the staged
 //! output list of a `done` line (S1 task 13, D51).
 
+mod artifacts;
 mod dep_info;
 mod publish;
+
+pub(super) use artifacts::discard_artifacts;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
-use std::os::unix::ffi::OsStrExt as _;
-use std::os::unix::fs::DirBuilderExt as _;
 use std::path::{Path, PathBuf};
 
+#[cfg(test)]
 use receipt::digest::Digest;
 
 /// The role arguments with each output redirected below a private directory.
@@ -36,20 +38,12 @@ fn joined(prefix: &str, value: &OsStr) -> OsString {
 }
 
 impl Staging {
-    /// Leaves `args` unchanged and owns no directory.
-    pub(super) fn none(args: &[OsString]) -> Staging {
-        Staging {
-            args: args.to_vec(),
-            tag: String::new(),
-            directories: BTreeMap::new(),
-            capture: None,
-        }
-    }
-
     /// Keeps the gate's object evidence in the selected output directories.
-    pub(super) fn retain_objects(&mut self) {
-        let end = options(&self.args).len();
-        self.args.insert(end, OsString::from("-Csave-temps=yes"));
+    pub(super) fn forced(args: &[OsString]) -> io::Result<Staging> {
+        let mut staging = Self::new(args)?;
+        let end = options(&staging.args).len();
+        staging.args.insert(end, OsString::from("-Csave-temps=yes"));
+        Ok(staging)
     }
 
     /// Creates the private directories and rewrites the output arguments.
@@ -57,7 +51,10 @@ impl Staging {
         let flags = options(args);
         let mut staging = Staging {
             args: Vec::with_capacity(args.len()),
-            tag: format!(".crabinary-private-{}", std::process::id()),
+            tag: format!(
+                ".crabinary-private-{}",
+                platform::process::current_process_id()
+            ),
             directories: BTreeMap::new(),
             capture: dep_info::capture(flags)?,
         };
@@ -174,12 +171,13 @@ impl Staging {
         let parent = parent.canonicalize()?;
         let key = parent.join(&self.tag);
         if let std::collections::btree_map::Entry::Vacant(entry) = self.directories.entry(key) {
-            fs::DirBuilder::new().mode(0o700).create(entry.key())?;
+            platform::fs::ContainedDirectory::create_new_private_child(&parent, &self.tag)?;
             entry.insert(parent);
         }
         let spelling = name
-            .and_then(|name| path.as_os_str().as_bytes().strip_suffix(name.as_bytes()))
-            .map_or(real, |bytes| Path::new(OsStr::from_bytes(bytes)));
+            .and_then(OsStr::to_str)
+            .and_then(|name| path.to_str()?.strip_suffix(name))
+            .map_or(real, Path::new);
         let mut redirected = spelling.join(&self.tag);
         if let Some(name) = name {
             redirected.push(name);
@@ -232,28 +230,6 @@ fn extra_filename(args: &[OsString]) -> &str {
     receipt::capability::lto::codegen_value(args, "extra-filename").unwrap_or_default()
 }
 
-fn directory_outputs(args: &[OsString], found: &mut BTreeSet<PathBuf>) -> Result<(), PathBuf> {
-    let (Some(directory), Some(name)) = (
-        flag_text(args, "--out-dir"),
-        flag_text(args, "--crate-name"),
-    ) else {
-        return Ok(());
-    };
-    let stem = format!("{name}{}", extra_filename(args));
-    let library = format!("lib{stem}");
-    let entries = fs::read_dir(directory).map_err(|_| PathBuf::from(directory))?;
-    for entry in entries {
-        let entry = entry.map_err(|_| PathBuf::from(directory))?;
-        let file = entry.file_name();
-        let file = file.to_string_lossy();
-        let owned = file.starts_with(&stem) || file.starts_with(&library);
-        if owned && !file.ends_with(".rcgu.o") && entry.path().is_file() {
-            found.insert(entry.path());
-        }
-    }
-    Ok(())
-}
-
 fn emissions(args: &[OsString]) -> BTreeMap<&str, Option<&str>> {
     let mut outputs = BTreeMap::new();
     let mut rest = args.iter().filter_map(|arg| arg.to_str());
@@ -283,22 +259,6 @@ fn named_outputs(args: &[OsString], found: &mut BTreeSet<PathBuf>) {
             found.insert(PathBuf::from(path));
         }
     }
-}
-
-/// Each output of the unit with its digest, in path-byte order.
-pub(super) fn outputs(args: &[OsString]) -> Result<Vec<(PathBuf, Digest)>, PathBuf> {
-    let args = options(args);
-    let cwd = std::env::current_dir().map_err(|_| PathBuf::from("."))?;
-    let mut found = BTreeSet::new();
-    directory_outputs(args, &mut found)?;
-    named_outputs(args, &mut found);
-    let mut outputs = Vec::with_capacity(found.len());
-    for path in found {
-        let bytes = fs::read(&path).map_err(|_| path.clone())?;
-        outputs.push((cwd.join(path), Digest::of(&bytes)));
-    }
-    outputs.sort_by(|left, right| left.0.as_os_str().cmp(right.0.as_os_str()));
-    Ok(outputs)
 }
 
 #[cfg(test)]
