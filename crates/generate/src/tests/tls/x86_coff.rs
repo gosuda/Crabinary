@@ -101,13 +101,15 @@ fn check_x86_coff_tls_pointer_constant_adds_after_tls_address() {
     let record = tls_function_record(X86_64_WINDOWS, SymbolKind::ThreadLocal, true)
         .expect("x86-64 COFF TLS pointer constant generation succeeds");
     let text = &record.sections()[0].bytes;
+    let sequence = text
+        .windows(COFF_TLS_SEQUENCE.len())
+        .position(|window| window == COFF_TLS_SEQUENCE)
+        .expect("the constant TLS address is the tls-index oracle");
+    let tail = &text[sequence + COFF_TLS_SEQUENCE.len()..];
+    let imm8_add = [0x48, 0x83, 0xc0, 0x03];
+    let imm32_add = [0x48, 0x81, 0xc0, 0x03, 0, 0, 0];
     assert!(
-        text.windows(COFF_TLS_SEQUENCE.len())
-            .any(|window| window == COFF_TLS_SEQUENCE),
-        "the constant TLS address is not the tls-index oracle: {text:02x?}"
-    );
-    assert!(
-        x86_has_add_three(text),
+        tail.starts_with(&imm8_add) || tail.starts_with(&imm32_add),
         "the TLS constant addend is not added after the TLS address: {text:02x?}"
     );
 }
