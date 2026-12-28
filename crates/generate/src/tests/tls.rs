@@ -3,6 +3,7 @@ mod aarch64_macho;
 mod cross_target;
 mod initializer;
 mod macho_evidence;
+mod merge;
 mod rows;
 mod x86_coff;
 mod x86_macho;
