@@ -139,7 +139,13 @@ fn add_sections(
     for section in records {
         validate_section_format(format, section.kind)?;
         let (segment, name) = object_section_name(format, section)?;
-        let id = object.add_section(segment, name, object_section_kind(section.kind));
+        let kind =
+            if format.binary_format() == BinaryFormat::Coff && section.kind == SectionKind::Tls {
+                ObjectSectionKind::Data
+            } else {
+                object_section_kind(section.kind)
+            };
+        let id = object.add_section(segment, name, kind);
         if format.binary_format() == BinaryFormat::Elf {
             *object.section_flags_mut(id) = object_section_flags(format, section.kind);
         }
