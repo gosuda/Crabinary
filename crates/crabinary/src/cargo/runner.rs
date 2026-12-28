@@ -43,7 +43,7 @@ pub(crate) fn capture_runner(args: &[OsString]) -> io::Result<u8> {
     }
     let Some(control) = open_trusted_control_dir(&args[0]) else {
         return Ok(101);
-    }
+    };
     if !wait_for_release(&control) {
         return Ok(101);
     }
