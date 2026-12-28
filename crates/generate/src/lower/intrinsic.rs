@@ -3,7 +3,9 @@
 use cranelift_codegen::ir::{AtomicRmwOp, InstBuilder, MemFlagsData, Type, types};
 use instance::layout::{LayoutId, Repr, Scalar};
 use instance::mir::{BlockId, Operand, Place};
-use instance::terminator::{ATOMIC_ORDERING_SEQ_CST, Callee, UnwindAction};
+use instance::terminator::{
+    ATOMIC_ORDERING_ACQUIRE, ATOMIC_ORDERING_RELAXED, ATOMIC_ORDERING_SEQ_CST, Callee, UnwindAction,
+};
 use receipt::capability::{Capability, capability_for_generate_construct};
 
 use super::terminator::CallSite;
@@ -105,8 +107,11 @@ fn integer_rmw_operation(name: &str) -> Option<AtomicRmwOp> {
         .find_map(|(intrinsic, operation)| (*intrinsic == name).then_some(*operation))
 }
 
-fn exact_seqcst_memory(const_args: &[u128]) -> bool {
-    const_args == [ATOMIC_ORDERING_SEQ_CST, 0]
+fn exact_memory_ordering(const_args: &[u128], accepted_orderings: &[u128]) -> bool {
+    let [ordering, 0] = const_args else {
+        return false;
+    };
+    accepted_orderings.contains(ordering)
 }
 
 fn exact_seqcst_fence(const_args: &[u128]) -> bool {
@@ -156,11 +161,12 @@ fn atomic_address_value(
     lowerer: &mut Lowerer<'_>,
     type_args: &[LayoutId],
     const_args: &[u128],
+    accepted_orderings: &[u128],
     args: &[Operand],
     value_count: usize,
     requires_mutable: bool,
 ) -> Lowered<(Type, LayoutId, cranelift_codegen::ir::Value)> {
-    if !exact_seqcst_memory(const_args) || args.len() != value_count {
+    if !exact_memory_ordering(const_args, accepted_orderings) || args.len() != value_count {
         return Err(atomic());
     }
     let (ty, type_layout, width) = atomic_type(lowerer, type_args)?;
@@ -180,8 +186,19 @@ fn atomic_load(
     target: Option<BlockId>,
 ) -> Lowered<()> {
     let target = target.ok_or_else(atomic)?;
-    let (ty, type_layout, address) =
-        atomic_address_value(lowerer, type_args, const_args, args, 1, false)?;
+    let (ty, type_layout, address) = atomic_address_value(
+        lowerer,
+        type_args,
+        const_args,
+        &[
+            ATOMIC_ORDERING_RELAXED,
+            ATOMIC_ORDERING_ACQUIRE,
+            ATOMIC_ORDERING_SEQ_CST,
+        ],
+        args,
+        1,
+        false,
+    )?;
     if !lowerer
         .body
         .layouts
@@ -365,8 +382,15 @@ fn atomic_store(
     target: Option<BlockId>,
 ) -> Lowered<()> {
     let target = target.ok_or_else(atomic)?;
-    let (ty, type_layout, address) =
-        atomic_address_value(lowerer, type_args, const_args, args, 2, true)?;
+    let (ty, type_layout, address) = atomic_address_value(
+        lowerer,
+        type_args,
+        const_args,
+        &[ATOMIC_ORDERING_SEQ_CST],
+        args,
+        2,
+        true,
+    )?;
     if !lowerer
         .body
         .layouts
