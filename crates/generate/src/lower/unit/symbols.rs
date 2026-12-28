@@ -1,15 +1,20 @@
 use instance::body::{Body, Linkage, Symbol, SymbolKind as BodySymbolKind, Visibility};
 
 use super::{Lowered, unsupported};
-use crate::record::{SectionRecord, SymbolKind, SymbolLinkage, SymbolRecord};
+use crate::record::{
+    ObjectFormat, SectionRecord, SymbolKind, SymbolLinkage, SymbolRecord,
+};
 
-/// The record linkage of the defined symbol.
-fn linkage_of(body: &Body) -> SymbolLinkage {
+/// The record linkage of the defined symbol. Protected visibility has an object
+/// representation only for ELF; other object formats use default external linkage.
+fn linkage_of(body: &Body, format: ObjectFormat) -> SymbolLinkage {
     match body.linkage {
         Linkage::External => match body.visibility {
-            Visibility::Default => SymbolLinkage::Export,
             Visibility::Hidden => SymbolLinkage::Hidden,
-            Visibility::Protected => SymbolLinkage::Protected,
+            Visibility::Protected if format.binary_format() == object::BinaryFormat::Elf => {
+                SymbolLinkage::Protected
+            }
+            Visibility::Default | Visibility::Protected => SymbolLinkage::Export,
         },
         Linkage::Internal => SymbolLinkage::Local,
         Linkage::LinkOnceOdr | Linkage::WeakOdr | Linkage::LinkOnceAny | Linkage::WeakAny => {
@@ -74,11 +79,12 @@ pub(super) fn defined_symbol(
     body: &Body,
     kind: SymbolKind,
     section: &SectionRecord,
+    format: ObjectFormat,
 ) -> Lowered<SymbolRecord> {
     Ok(SymbolRecord {
         name: body.symbol.clone(),
         kind,
-        linkage: linkage_of(body),
+        linkage: linkage_of(body, format),
         section: Some(0),
         offset: 0,
         size: u64::try_from(section.bytes.len()).map_err(|_| unsupported())?,

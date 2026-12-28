@@ -61,6 +61,7 @@ pub(super) fn static_record(
         body,
         static_symbol_kind(data.thread_local),
         &sections[0],
+        format,
     )?];
     let mut allocation_symbols = vec![(data.alloc, 0)];
     let relocations = allocations::static_relocations(
@@ -120,6 +121,7 @@ pub(super) fn function_record(
         body,
         SymbolKind::Function,
         &sections[0],
+        format,
     )?];
     let mut relocations = Vec::new();
     let mut references = References {
