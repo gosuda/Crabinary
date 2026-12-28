@@ -344,7 +344,7 @@ fn colliding_allocation_record(
 
 fn check_pointer_constant_capability_boundaries() {
     let thread_local = pointer_record(
-        AARCH64_LINUX,
+        AARCH64_MACOS,
         RelocTarget::Symbol(SymbolId(0)),
         0,
         SymbolKind::ThreadLocal,
