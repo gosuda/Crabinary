@@ -1,5 +1,7 @@
 //! Caller-private `HMAC-SHA256` receipt and output-index authentication plus trusted temporary roots.
 
+mod store_cache;
+
 use std::collections::hash_map::RandomState;
 use std::fs;
 #[cfg(unix)]
@@ -16,6 +18,10 @@ use platform::fs::{
 };
 use receipt::digest::Digest;
 use receipt::mac::{KEY_LEN, record_mac, verify_record_mac};
+
+pub(crate) use store_cache::{
+    PrivateInstanceCache, lookup_store_restart, record_store_miss, user_cache_subdir_name,
+};
 
 pub(crate) const UNIT_RECEIPT_DOMAIN: &str = "crabinary.unit-receipt.v1";
 pub(crate) const OUTPUT_INDEX_DOMAIN: &str = "crabinary.output-index.v1";
@@ -94,7 +100,14 @@ pub(crate) fn derive_receipt_key_id(key: &[u8; KEY_LEN]) -> String {
     record_mac(key, RECEIPT_KEY_ID_DOMAIN, "v1", b"").to_hex()
 }
 
-fn prepare_persistent_store_key(store_dir: &Path) -> io::Result<ReceiptAuthKey> {
+pub(super) fn read_existing_store_key(store_dir: &Path) -> Option<[u8; KEY_LEN]> {
+    let subdir_name = format!("receipt-auth-{}", effective_user_tag());
+    let key_dir = ContainedDirectory::open_existing_private(&store_dir.join(subdir_name)).ok()?;
+    let bytes = key_dir.read_private_file(KEY_FILE_NAME).ok()?;
+    <[u8; KEY_LEN]>::try_from(bytes.as_slice()).ok()
+}
+
+pub(super) fn prepare_persistent_store_key(store_dir: &Path) -> io::Result<ReceiptAuthKey> {
     let store = ContainedDirectory::open_root(store_dir)?;
     let subdir_name = format!("receipt-auth-{}", effective_user_tag());
     let key_dir = store.ensure_child(&subdir_name)?;

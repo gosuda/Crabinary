@@ -165,9 +165,17 @@ pub(super) fn ensure_owner_writable_dir_windows(path: &Path) -> io::Result<()> {
 }
 
 #[cfg(windows)]
+pub(in crate::fs) fn current_windows_sid_tag() -> Option<String> {
+    current_windows_user_sid()
+        .ok()
+        .map(|sid| format!("sid-{sid}"))
+}
+
+#[cfg(windows)]
 pub(super) fn apply_child_dir_mode_windows(path: &Path, mode: ChildMode) -> io::Result<()> {
     match mode {
         ChildMode::Private0700 => run_powershell_acl(PS_ENSURE_PRIVATE_DIR, path, None),
+        ChildMode::VerifyPrivate0700 => run_powershell_acl(PS_VERIFY_PRIVATE, path, None),
         ChildMode::OwnerWritable => run_powershell_acl(PS_VERIFY_OWNER_WRITABLE, path, None),
         ChildMode::Preserve => Ok(()),
     }

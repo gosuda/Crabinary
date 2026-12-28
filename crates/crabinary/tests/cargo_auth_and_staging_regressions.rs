@@ -4,6 +4,9 @@
 
 #![cfg(unix)]
 
+#[path = "support/shared_store_cache_security.rs"]
+mod shared_store_cache_security;
+
 use std::fs;
 use std::io;
 use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
@@ -323,4 +326,9 @@ fn recycled_inode_index_falls_back_to_copied_output() -> io::Result<()> {
 #[test]
 fn staged_helper_executes_and_untrusted_origin_so_rejected() -> io::Result<()> {
     check_staged_helper_and_untrusted_so_rejected()
+}
+
+#[test]
+fn shared_store_isolates_and_authenticates_instance_cache() -> io::Result<()> {
+    shared_store_cache_security::check_shared_store_isolates_and_authenticates_instance_cache()
 }

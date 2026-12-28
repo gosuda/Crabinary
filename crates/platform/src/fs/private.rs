@@ -24,6 +24,10 @@ pub fn effective_user_tag() -> String {
 #[cfg(not(unix))]
 #[must_use]
 pub fn effective_user_tag() -> String {
+    #[cfg(windows)]
+    if let Some(tag) = super::nofollow::current_windows_sid_tag() {
+        return tag;
+    }
     let mut hash = 0xCBF2_9CE4_8422_2325_u64;
     for key in ["USERDOMAIN", "USERNAME"] {
         if let Some(val) = std::env::var_os(key) {
