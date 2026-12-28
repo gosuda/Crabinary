@@ -4,8 +4,8 @@ use cranelift_codegen::ir::{AtomicRmwOp, InstBuilder, MemFlagsData, Type, types}
 use instance::layout::{LayoutId, Repr, Scalar};
 use instance::mir::{BlockId, Operand, Place};
 use instance::terminator::{
-    ATOMIC_ORDERING_ACQUIRE, ATOMIC_ORDERING_RELAXED, ATOMIC_ORDERING_RELEASE,
-    ATOMIC_ORDERING_SEQ_CST, Callee, UnwindAction,
+    ATOMIC_ORDERING_ACQ_REL, ATOMIC_ORDERING_ACQUIRE, ATOMIC_ORDERING_RELAXED,
+    ATOMIC_ORDERING_RELEASE, ATOMIC_ORDERING_SEQ_CST, Callee, UnwindAction,
 };
 use receipt::capability::{Capability, capability_for_generate_construct};
 
@@ -228,8 +228,26 @@ fn atomic_fence(
     lowerer.goto(target)
 }
 
-fn exact_binary_rmw_shape(const_args: &[u128], args: &[Operand]) -> bool {
-    exact_seqcst_fence(const_args) && args.len() == 2
+fn exact_binary_rmw_shape(
+    const_args: &[u128],
+    args: &[Operand],
+    accepted_orderings: &[u128],
+) -> bool {
+    matches!(const_args, [ordering] if accepted_orderings.contains(ordering)) && args.len() == 2
+}
+
+fn integer_rmw_accepted_orderings(operation: AtomicRmwOp) -> &'static [u128] {
+    if operation == AtomicRmwOp::Add {
+        &[
+            ATOMIC_ORDERING_RELAXED,
+            ATOMIC_ORDERING_ACQUIRE,
+            ATOMIC_ORDERING_RELEASE,
+            ATOMIC_ORDERING_ACQ_REL,
+            ATOMIC_ORDERING_SEQ_CST,
+        ]
+    } else {
+        &[ATOMIC_ORDERING_SEQ_CST]
+    }
 }
 
 fn integer_rmw_type_layouts(
@@ -299,7 +317,7 @@ fn atomic_integer_rmw(
     operation: AtomicRmwOp,
 ) -> Lowered<()> {
     let target = target.ok_or_else(atomic)?;
-    if !exact_binary_rmw_shape(const_args, args) {
+    if !exact_binary_rmw_shape(const_args, args, integer_rmw_accepted_orderings(operation)) {
         return Err(atomic());
     }
     let (ty, type_layout, amount_layout, width) =

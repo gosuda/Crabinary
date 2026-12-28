@@ -62,7 +62,7 @@ pub(super) fn integer_rmw_raw(
     }
 }
 
-fn integer_rmw_record(
+pub(super) fn integer_rmw_record(
     intrinsic: &str,
     triple: &str,
     result_layout: LayoutId,
