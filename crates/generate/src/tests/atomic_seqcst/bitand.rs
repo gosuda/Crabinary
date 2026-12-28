@@ -74,8 +74,7 @@ fn exact_bitand_orderings_match_seqcst_object_oracle() {
     super::integer::check_exact_rmw_orderings_match_seqcst_object_oracle("atomic_and");
 }
 
-#[test]
-fn non_exact_bitand_orderings_and_types_are_typed_refusals() {
+fn check_non_exact_bitand_orderings_and_types_are_typed_refusals() {
     super::integer::check_invalid_ordering_bits_and_i128_are_typed_refusals("atomic_and");
     assert_eq!(
         super::integer::exact_integer_rmw("atomic_and", X86_64_LINUX, PTR)
@@ -83,6 +82,11 @@ fn non_exact_bitand_orderings_and_types_are_typed_refusals() {
             .name(),
         "atomics"
     );
+}
+
+#[test]
+fn non_exact_bitand_orderings_and_types_are_typed_refusals() {
+    check_non_exact_bitand_orderings_and_types_are_typed_refusals();
 }
 
 #[test]
