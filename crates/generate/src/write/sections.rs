@@ -68,7 +68,7 @@ fn object_section_name(
     if section.kind == SectionKind::Debug {
         return debug::macho_debug_section_name(&section.name);
     }
-    if let Some(names) = macho_data_section_name(section.kind) {
+    if let Some(names) = macho_data_section_name(section) {
         return Ok((names.0.to_vec(), names.1.to_vec()));
     }
     let names = match section.kind {
@@ -80,11 +80,14 @@ fn object_section_name(
     Ok((names.0.to_vec(), names.1.to_vec()))
 }
 
-fn macho_data_section_name(kind: SectionKind) -> Option<(&'static [u8], &'static [u8])> {
-    let names = match kind {
+fn macho_data_section_name(section: &SectionRecord) -> Option<(&'static [u8], &'static [u8])> {
+    let names = match section.kind {
         SectionKind::Data => (&b"__DATA"[..], &b"__data"[..]),
         SectionKind::Tls => (&b"__DATA"[..], &b"__thread_data"[..]),
         SectionKind::UninitializedTls => (&b"__DATA"[..], &b"__thread_bss"[..]),
+        SectionKind::UninitializedData if section.name == ".common" => {
+            (&b"__DATA"[..], &b"__common"[..])
+        }
         SectionKind::UninitializedData => (&b"__DATA"[..], &b"__bss"[..]),
         _ => return None,
     };
