@@ -16,7 +16,8 @@ use serde::Deserialize;
 use crate::policy::REMOVED_VARIABLES;
 
 pub(crate) use cli_flags::{
-    ExecutionKind, execution_kind, explicit_flag_path, has_help_or_version, selected_profile,
+    ExecutionKind, cargo_option_step, execution_kind, explicit_flag_path, has_help_or_version,
+    selected_profile,
 };
 #[cfg(test)]
 pub(crate) use config::configured_runner_for_target;
@@ -24,7 +25,7 @@ pub(crate) use config::{
     CaptureRunnerRequest, ResolvedRunner, SynthesizedCaptureArgs, configured_rustdoc,
     configured_target_dir, configured_targets, synthesize_capture_runner_args,
 };
-pub(crate) use invocation::{normalize_cargo_invocation, split_command_args};
+pub(crate) use invocation::{CargoInvocationError, normalize_cargo_invocation, split_command_args};
 pub(crate) use layout::{
     classify_profile_executable_layout, is_compiler_intermediate_artifact,
     is_profile_build_cache_dir, remap_profile_library_subpath,
@@ -61,13 +62,13 @@ pub(crate) enum DecodedCargoLine {
     BuildFinished(bool),
     /// Another Cargo JSON message (`compiler-message`, `build-script-executed`, ...).
     OtherJson,
-    /// Non-JSON text output.
-    PlainText,
+    /// Invalid Cargo protocol or missing required artifact data.
+    Invalid,
 }
 
 #[derive(Deserialize)]
 struct WireReasonProbe {
-    reason: Option<String>,
+    reason: String,
     success: Option<bool>,
 }
 
@@ -82,6 +83,7 @@ struct WireArtifactMessage {
 
 #[derive(Deserialize)]
 struct WireTarget {
+    kind: Vec<String>,
     name: String,
 }
 
@@ -112,52 +114,64 @@ impl WireDebugInfo {
 struct WireMetadataPaths {
     workspace_root: String,
     target_directory: String,
+    build_directory: String,
 }
 
-/// Synthesizes pinned Cargo 1.101.0's `--message-format` flag and reports whether the caller asked for JSON stdout.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MessageFormat {
+    Human,
+    Short,
+    Json,
+}
+
+/// Maps one pinned Cargo message-format token to its output family.
 #[must_use]
-pub(crate) fn effective_message_format(user_format: Option<&str>) -> (String, bool) {
-    match user_format {
-        None | Some("human") => (
-            String::from("--message-format=json-render-diagnostics"),
-            false,
-        ),
-        Some("short") => (
-            String::from("--message-format=json-diagnostic-short,json-render-diagnostics"),
-            false,
-        ),
-        Some(other) if other.split(',').any(|part| part.starts_with("json")) => {
-            (format!("--message-format={other}"), true)
-        }
-        Some(other) => (
-            format!("--message-format=json-render-diagnostics,{other}"),
-            false,
-        ),
+pub(crate) fn effective_message_format(token: &str) -> Option<MessageFormat> {
+    match token {
+        "human" => Some(MessageFormat::Human),
+        "short" => Some(MessageFormat::Short),
+        "json"
+        | "json-diagnostic-short"
+        | "json-diagnostic-rendered-ansi"
+        | "json-render-diagnostics" => Some(MessageFormat::Json),
+        _ => None,
     }
+}
+
+/// Clears inherited private role state and disables compiler wrappers for both metadata and builds.
+pub(crate) fn prepare_cargo_environment(cmd: &mut Command) {
+    for name in REMOVED_VARIABLES {
+        cmd.env_remove(name);
+    }
+    cmd.env("RUSTC_WRAPPER", "")
+        .env("RUSTC_WORKSPACE_WRAPPER", "")
+        .env_remove("CARGO_BUILD_RUSTC_WRAPPER")
+        .env_remove("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER");
 }
 
 /// Decodes one line of pinned Cargo 1.101.0 stdout into version-independent coordinator facts.
 #[must_use]
 pub(crate) fn decode_stdout_line(line: &[u8]) -> DecodedCargoLine {
     let trimmed = trim_ascii_whitespace(line);
-    if !trimmed.starts_with(b"{") {
-        return DecodedCargoLine::PlainText;
-    }
     let Ok(probe) = sonic_rs::from_slice::<WireReasonProbe>(trimmed) else {
-        return DecodedCargoLine::PlainText;
+        return DecodedCargoLine::Invalid;
     };
-    let Some(reason) = probe.reason else {
-        return DecodedCargoLine::PlainText;
-    };
-    if reason == "build-finished" {
-        return DecodedCargoLine::BuildFinished(probe.success.unwrap_or(false));
+    match probe.reason.as_str() {
+        "build-finished" => probe
+            .success
+            .map_or(DecodedCargoLine::Invalid, DecodedCargoLine::BuildFinished),
+        "compiler-artifact" => decode_artifact(trimmed),
+        _ => DecodedCargoLine::OtherJson,
     }
-    if reason == "compiler-artifact"
-        && let Ok(wire) = sonic_rs::from_slice::<WireArtifactMessage>(trimmed)
-    {
-        return DecodedCargoLine::Artifact(Box::new(normalize_artifact(wire)));
+}
+
+fn decode_artifact(line: &[u8]) -> DecodedCargoLine {
+    match sonic_rs::from_slice::<WireArtifactMessage>(line) {
+        Ok(wire) if !wire.target.kind.is_empty() => {
+            DecodedCargoLine::Artifact(Box::new(normalize_artifact(wire)))
+        }
+        _ => DecodedCargoLine::Invalid,
     }
-    DecodedCargoLine::OtherJson
 }
 
 fn normalize_artifact(wire: WireArtifactMessage) -> ReportedArtifact {
@@ -214,12 +228,13 @@ fn split_fragment_or_url<'a>(before_fragment: &'a str, fragment: &'a str) -> (&'
     (last_segment, fragment)
 }
 
-/// Queries pinned Cargo 1.101.0 `metadata --format-version 1 --no-deps --offline` for workspace and target directories.
+/// Queries pinned Cargo 1.101.0 `metadata --format-version 1 --no-deps --offline` for workspace, target, and build directories.
 #[must_use]
 pub(crate) fn query_workspace_and_target_dir(
     before_dash: &[OsString],
     cwd: &Path,
-) -> Option<(PathBuf, PathBuf)> {
+    explicit_target: Option<&Path>,
+) -> Option<(PathBuf, PathBuf, PathBuf)> {
     let mut cmd = Command::new(pinned_cargo_executable());
     cmd.current_dir(cwd)
         .args([
@@ -233,9 +248,10 @@ pub(crate) fn query_workspace_and_target_dir(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::null());
-    for name in REMOVED_VARIABLES {
-        cmd.env_remove(name);
+    if let Some(target) = explicit_target {
+        cmd.env("CARGO_TARGET_DIR", target);
     }
+    prepare_cargo_environment(&mut cmd);
     let pinned_compiler =
         platform::artifact::toolchain_executable(&platform::host::pin_directory(), "rustc");
     if pinned_compiler.is_file() {
@@ -249,6 +265,7 @@ pub(crate) fn query_workspace_and_target_dir(
     Some((
         PathBuf::from(parsed.workspace_root),
         PathBuf::from(parsed.target_directory),
+        PathBuf::from(parsed.build_directory),
     ))
 }
 
@@ -321,8 +338,34 @@ mod tests {
         words.iter().map(OsString::from).collect()
     }
 
+    fn check_decodes_build_finished_and_artifact_validation() {
+        assert!(matches!(
+            decode_stdout_line(br#"{"reason":"build-finished","success":true}"#),
+            DecodedCargoLine::BuildFinished(true)
+        ));
+        assert!(matches!(
+            decode_stdout_line(br#"{"reason":"build-finished","success":1}"#),
+            DecodedCargoLine::Invalid
+        ));
+        assert!(matches!(
+            decode_stdout_line(b"not json"),
+            DecodedCargoLine::Invalid
+        ));
+        let line = br#"{"reason":"compiler-artifact","package_id":"path+file:///w#0.1.0","manifest_path":"/w/Cargo.toml","target":{"kind":["lib"],"name":"w"},"profile":{"opt_level":"0","debuginfo":2,"test":false},"filenames":["/w/libw.rlib"],"fresh":false}"#;
+        let DecodedCargoLine::Artifact(artifact) = decode_stdout_line(line) else {
+            panic!("artifact should decode");
+        };
+        assert_eq!(artifact.target_name, "w");
+        assert_eq!(artifact.debuginfo, "2");
+    }
+
+    #[test]
+    fn decodes_build_finished_and_artifact_validation() {
+        check_decodes_build_finished_and_artifact_validation();
+    }
+
     fn check_decode_normalizes_int_and_named_debuginfo_and_targets() {
-        let line = br#"{"reason":"compiler-artifact","package_id":"path+file:///ws/my-pkg#0.2.0","manifest_path":"/ws/my-pkg/Cargo.toml","target":{"name":"my-target"},"profile":{"opt_level":"1","debuginfo":"line-tables-only","test":true},"filenames":["/ws/target/debug/my-target"],"fresh":false}"#;
+        let line = br#"{"reason":"compiler-artifact","package_id":"path+file:///ws/my-pkg#0.2.0","manifest_path":"/ws/my-pkg/Cargo.toml","target":{"kind":["lib"],"name":"my-target"},"profile":{"opt_level":"1","debuginfo":"line-tables-only","test":true},"filenames":["/ws/target/debug/my-target"],"fresh":false}"#;
         let DecodedCargoLine::Artifact(art) = decode_stdout_line(line) else {
             panic!("expected artifact line");
         };

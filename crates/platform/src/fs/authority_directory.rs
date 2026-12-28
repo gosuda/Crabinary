@@ -1,7 +1,30 @@
 //! The host revocation-authority directory rule.
 
 use std::ffi::OsStr;
-use std::path::PathBuf;
+use std::fs::File;
+use std::io;
+use std::path::{Path, PathBuf};
+
+/// Host filesystem operations for the shared revocation ledger (D20).
+pub struct Authority;
+
+impl receipt::revoke::AuthorityHost for Authority {
+    fn ensure_owned_private_directory(&self, path: &Path) -> io::Result<()> {
+        super::ensure_owned_private_directory(path)
+    }
+
+    fn open_private_update_file(&self, path: &Path) -> io::Result<File> {
+        super::open_private_update_file(path)
+    }
+
+    fn create_private_append_file(&self, path: &Path) -> io::Result<File> {
+        super::create_private_append_file(path)
+    }
+
+    fn sync_directory(&self, path: &Path) -> io::Result<()> {
+        super::sync_directory(path)
+    }
+}
 
 /// The revocation-authority directory selected for this process.
 ///

@@ -20,6 +20,8 @@ pub enum SectionKind {
     Data,
     /// Writable data that starts as zero.
     UninitializedData,
+    /// Initialized thread-local data.
+    ThreadData,
     /// The `.eh_frame` section.
     Unwind,
     /// A debug section.
@@ -50,6 +52,8 @@ pub enum SymbolKind {
     Data,
     /// An address inside a section.
     Label,
+    /// A thread-local object.
+    Tls,
 }
 
 /// Where a symbol is defined and who can see it.
@@ -109,6 +113,8 @@ pub enum RelocKind {
     CallPltPcRel4,
     /// A 32-bit PC-relative offset to a global offset table entry.
     GotPcRel4,
+    /// A 32-bit PC-relative offset to a general-dynamic TLS descriptor.
+    TlsGd,
 }
 
 /// One relocation of a code record.

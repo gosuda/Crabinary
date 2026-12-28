@@ -11,7 +11,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
-use platform::process::{Process as HostProcess, ProcessId, StartToken, UnitId};
+use platform::process::{Process as HostProcess, ProcessId, StartToken, UnitId, UserId};
 
 use super::Run;
 use super::parse::{Executable, tool};
@@ -38,33 +38,24 @@ pub(super) fn invoke_timed(exe: &Executable, args: &[String]) -> Result<Run, Fai
 
 fn invoke(exe: &Executable, args: &[String], launch: Launch) -> Result<Run, Failure> {
     let run_dir = fresh_run_dir()?;
-    std::fs::create_dir_all(&run_dir).map_err(|error| Failure::at(&run_dir, error))?;
+    std::fs::create_dir(&run_dir).map_err(|error| Failure::at(&run_dir, error))?;
     let mut command = launch_command(exe, args, launch, &run_dir)?;
     let mut child = command
         .spawn()
         .map_err(|error| Failure::at(Path::new(command.get_program()), error))?;
     let stdout = take_pipe(child.stdout.take());
     let stderr = take_pipe(child.stderr.take());
-    let (status, recorded) = wait_child(&mut child)?;
-    let left = reap_survivors(&run_dir, &recorded)?;
-    let done = Done {
+    let (status, mut recorded) = wait_child(&mut child)?;
+    let own_user = platform::process::current_user().map_err(|_| tool())?;
+    let left = reap_survivors(&run_dir, &mut recorded, own_user.as_ref())?;
+    let result = Run {
         status,
         stdout: join_pipe(stdout),
         stderr: join_pipe(stderr),
+        left,
     };
     let _ = std::fs::remove_dir_all(&run_dir);
-    Ok(Run {
-        status: done.status,
-        stdout: done.stdout,
-        stderr: done.stderr,
-        left,
-    })
-}
-
-struct Done {
-    status: ExitStatus,
-    stdout: Vec<u8>,
-    stderr: Vec<u8>,
+    Ok(result)
 }
 
 fn fresh_run_dir() -> Result<PathBuf, Failure> {
@@ -136,18 +127,6 @@ impl Recorded {
             groups: BTreeSet::from([leader]),
         }
     }
-
-    fn holds(&self, pid: ProcessId, proc: &HostProcess) -> bool {
-        self.pids.get(&pid) == Some(&proc.start)
-    }
-
-    /// False once the unit is empty or its id names another process.
-    fn group_lives(&self, group: UnitId, table: &BTreeMap<ProcessId, HostProcess>) -> bool {
-        let reused = table
-            .get(&group)
-            .is_some_and(|proc| self.pids.contains_key(&group) && !self.holds(group, proc));
-        !reused && table.values().any(|proc| proc.unit == group)
-    }
 }
 
 fn wait_child(child: &mut Child) -> Result<(ExitStatus, Recorded), Failure> {
@@ -157,7 +136,6 @@ fn wait_child(child: &mut Child) -> Result<(ExitStatus, Recorded), Failure> {
     record_scan(leader, &mut recorded)?;
     loop {
         if let Some(status) = child.try_wait().map_err(|_| tool())? {
-            record_scan(leader, &mut recorded)?;
             return Ok((status, recorded));
         }
         if last_scan.elapsed() >= SCAN_INTERVAL {
@@ -169,61 +147,97 @@ fn wait_child(child: &mut Child) -> Result<(ExitStatus, Recorded), Failure> {
 }
 
 fn record_scan(leader: ProcessId, recorded: &mut Recorded) -> Result<(), Failure> {
-    let table = platform::process::table().map_err(|_| tool())?;
-    record(leader, &table, recorded);
+    let table = platform::process::ancestry().map_err(|_| tool())?;
+    record(Some(leader), &table, recorded);
     Ok(())
 }
 
-/// Records each descendant of the leader and each member of a recorded unit.
-/// A unit is recorded when a recorded process or a descendant leads it.
+/// The initial leader seeds the search only until reaped. Later snapshots start
+/// from surviving identities and units whose leader has not been replaced.
 pub(super) fn record(
-    leader: ProcessId,
+    leader: Option<ProcessId>,
     table: &BTreeMap<ProcessId, HostProcess>,
     recorded: &mut Recorded,
 ) {
-    let mut groups = std::mem::take(&mut recorded.groups);
-    groups.retain(|group| recorded.group_lives(*group, table));
-    let led = table.iter().filter(|(pid, proc)| {
-        proc.unit == **pid && (recorded.holds(**pid, proc) || reached(**pid, leader, table))
+    let live: BTreeSet<_> = table.values().map(|proc| proc.unit).collect();
+    recorded.groups.retain(|group| {
+        let reused = recorded
+            .pids
+            .get(group)
+            .is_some_and(|start| table.get(group).is_some_and(|proc| proc.start != *start));
+        live.contains(group) && !reused
     });
-    groups.extend(led.map(|(pid, _)| *pid));
-    let members = table
-        .iter()
-        .filter(|(pid, proc)| groups.contains(&proc.unit) || reached(**pid, leader, table));
-    recorded
-        .pids
-        .extend(members.map(|(pid, proc)| (*pid, proc.start)));
-    recorded.groups = groups;
+    for pid in reached_set(leader, table, recorded) {
+        let proc = &table[&pid];
+        if proc.unit == pid {
+            recorded.groups.insert(pid);
+        }
+        recorded.pids.insert(pid, proc.start);
+    }
 }
 
-fn reached(
-    mut pid: ProcessId,
-    leader: ProcessId,
-    table: &BTreeMap<ProcessId, HostProcess>,
-) -> bool {
-    for _ in 0..256 {
-        if pid == leader {
-            return true;
-        }
-        match table.get(&pid) {
-            Some(proc) if pid != 0 => pid = proc.parent,
-            _ => return false,
-        }
-        if pid == 0 {
-            return false;
+fn process_edges(table: &BTreeMap<ProcessId, HostProcess>) -> BTreeMap<ProcessId, Vec<ProcessId>> {
+    let mut edges: BTreeMap<ProcessId, Vec<ProcessId>> = BTreeMap::new();
+    for (&pid, proc) in table {
+        edges.entry(proc.parent).or_default().push(pid);
+        let group = proc.unit;
+        if group != pid
+            && group != proc.parent
+            && table.get(&group).is_some_and(|p| p.unit == group)
+        {
+            edges.entry(group).or_default().push(pid);
         }
     }
-    false
+    edges
+}
+
+fn reached_set(
+    leader: Option<ProcessId>,
+    table: &BTreeMap<ProcessId, HostProcess>,
+    recorded: &Recorded,
+) -> BTreeSet<ProcessId> {
+    let mut stack: Vec<_> = table
+        .iter()
+        .filter_map(|(&pid, proc)| {
+            let owned = match recorded.pids.get(&pid) {
+                Some(start) => *start == proc.start,
+                None => leader == Some(pid),
+            };
+            (owned || recorded.groups.contains(&proc.unit)).then_some(pid)
+        })
+        .collect();
+    let mut seen = BTreeSet::new();
+    if stack.is_empty() {
+        return seen;
+    }
+    let edges = process_edges(table);
+    while let Some(pid) = stack.pop() {
+        if !seen.insert(pid) {
+            continue;
+        }
+        if let Some(related) = edges.get(&pid) {
+            stack.extend(related.iter().copied());
+        }
+    }
+    seen
 }
 
 /// Waits for the processes of the run to end, then kills each one left.
 /// Returns every process that needed a kill.
-fn reap_survivors(run_dir: &Path, recorded: &Recorded) -> Result<Vec<ProcessId>, Failure> {
+fn reap_survivors(
+    run_dir: &Path,
+    recorded: &mut Recorded,
+    own_user: Option<&UserId>,
+) -> Result<Vec<ProcessId>, Failure> {
     let deadline = Instant::now() + SURVIVOR_DEADLINE;
-    let mut found = find_survivors(run_dir, recorded)?;
+    let mut scan = || {
+        let table = platform::process::table().map_err(|_| tool())?;
+        find_survivors_in(run_dir, recorded, &table, own_user)
+    };
+    let mut found = scan()?;
     while !found.is_empty() && Instant::now() < deadline {
         std::thread::sleep(POLL_INTERVAL * 2);
-        found = find_survivors(run_dir, recorded)?;
+        found = scan()?;
     }
     let mut left = BTreeSet::new();
     for _ in 0..KILL_ROUNDS {
@@ -235,39 +249,25 @@ fn reap_survivors(run_dir: &Path, recorded: &Recorded) -> Result<Vec<ProcessId>,
             left.insert(pid);
         }
         std::thread::sleep(POLL_INTERVAL * 2);
-        found = find_survivors(run_dir, recorded)?;
+        found = scan()?;
     }
     Ok(left.into_iter().collect())
 }
 
-/// Each live survivor with the start token it had when it was discovered.
-fn find_survivors(
+pub(super) fn find_survivors_in(
     run_dir: &Path,
-    recorded: &Recorded,
+    recorded: &mut Recorded,
+    table: &BTreeMap<ProcessId, HostProcess>,
+    own_user: Option<&UserId>,
 ) -> Result<BTreeMap<ProcessId, StartToken>, Failure> {
-    let mut found = recorded_survivors(recorded)?;
-    found.extend(path_survivors(run_dir)?);
-    Ok(found)
-}
-
-fn recorded_survivors(recorded: &Recorded) -> Result<BTreeMap<ProcessId, StartToken>, Failure> {
+    let own = own_user.ok_or_else(tool)?;
+    record(None, table, recorded);
     let mut found = BTreeMap::new();
-    for (pid, start) in &recorded.pids {
-        if platform::process::start_token(*pid).map_err(|_| tool())? == Some(*start) {
-            found.insert(*pid, *start);
-        }
-    }
-    Ok(found)
-}
-
-fn path_survivors(run_dir: &Path) -> Result<BTreeMap<ProcessId, StartToken>, Failure> {
-    let own_user = platform::process::current_user().map_err(|_| tool())?;
-    let mut found = BTreeMap::new();
-    for (pid, proc) in platform::process::table().map_err(|_| tool())? {
-        if own_user.is_some() && proc.user != own_user {
-            continue;
-        }
-        if platform::process::touches_path(pid, run_dir).map_err(|_| tool())? {
+    for (&pid, proc) in table {
+        let known = recorded.pids.get(&pid) == Some(&proc.start);
+        let in_run = proc.user.as_ref() == Some(own)
+            && platform::process::touches_path(pid, run_dir).map_err(|_| tool())?;
+        if known || in_run {
             found.insert(pid, proc.start);
         }
     }

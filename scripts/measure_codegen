@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 repo=$PWD
 base=$(git rev-parse --verify --end-of-options "$1^{commit}")
 git diff --exit-code "$base" -- rust-toolchain.toml Cargo.toml .cargo vendor \
-    crates/reference_1_100 crates/instance crates/receipt crates/platform
+    crates/reference_1_101 crates/instance crates/receipt crates/platform
 normalize_lock() {
     sed '/^name = "generate"$/ { n; /^version = /d; }'
 }
@@ -19,7 +19,7 @@ git archive "$base" .cargo Cargo.toml Cargo.lock crates rust-toolchain.toml | ta
 ln -s "$repo/vendor" "$temp/tree/vendor"
 cc -std=gnu11 -O2 -Wall -Wextra -Werror scripts/codegen/time_child.c -o "$temp/timed"
 ./scripts/build_adapter --release
-export CRABINARY_ADAPTER_PATH="$repo/target/release-adapter/reference_1_100.so"
+export CRABINARY_ADAPTER_PATH="$repo/target/release-adapter/reference_1_101.so"
 export CARGO_TARGET_DIR="$temp/target"
 build_compiler() {
     (cd "$1" && cargo build --release -p crabinary --locked --offline)

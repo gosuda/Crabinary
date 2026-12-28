@@ -17,6 +17,8 @@ use super::abi::{CallbackOutcome, RoleCallbacks};
 use crate::receipt_auth::PrivateInstanceCache;
 
 mod lowering;
+#[cfg(test)]
+mod tests;
 
 /// Host-local path codec delegating to [`platform::fs`].
 #[derive(Debug)]
@@ -49,6 +51,8 @@ pub enum AuthorityView {
 pub enum FailureKind {
     /// A required capability had no grant or lowering.
     Miss(CapabilityMiss),
+    /// Projection refused an operation that the active authority permits.
+    Refused(Capability),
     /// A caught panic inside `generate` (Architecture lane rule 13).
     Crash {
         /// Capability charged to the panicking `generate` call.
@@ -71,7 +75,7 @@ pub struct RoleState {
     instance_cache: Option<PrivateInstanceCache>,
     used_grants: Vec<(Capability, Binding)>,
     store_hits: Vec<Digest>,
-    expected_outputs: Vec<PathBuf>,
+    pub(super) expected_outputs: Vec<PathBuf>,
     aborted_outputs: Vec<PathBuf>,
     standard_library: Option<Vec<String>>,
     observed_sources: Vec<(PathBuf, Digest)>,
@@ -120,12 +124,6 @@ impl RoleState {
     /// Takes the recorded miss or error, if any occurred.
     pub fn take_failure(&mut self) -> Option<FailureKind> {
         self.failure.take()
-    }
-
-    /// Expected final output paths reported by the adapter session.
-    #[must_use]
-    pub fn expected_outputs(&self) -> &[PathBuf] {
-        &self.expected_outputs
     }
 
     /// Attempt-owned output paths written before codegen that must be cleaned up on abort.
@@ -252,9 +250,9 @@ impl RoleCallbacks for RoleState {
     }
 
     fn on_publish_instance(&mut self, request: &[u8]) -> CallbackOutcome {
-        if self.store_root.is_none() {
+        let Some(root) = self.store_root.as_deref() else {
             return CallbackOutcome::Ok(Vec::new());
-        }
+        };
         let Some((digest, bytes)) = PublishInstanceRequest::decode_bytes(request)
             .ok()
             .and_then(|pkt| Some((Digest::from_hex(&pkt.instance_key).ok()?, pkt.object_bytes)))
@@ -262,7 +260,13 @@ impl RoleCallbacks for RoleState {
             self.failure = Some(FailureKind::VerifyFailed);
             return CallbackOutcome::Error;
         };
-        match publish_cached_instance(self, digest, &bytes) {
+        let cache = match &mut self.instance_cache {
+            Some(cache) => Ok(cache),
+            slot @ None => {
+                PrivateInstanceCache::open_for_publish(root).map(|cache| slot.insert(cache))
+            }
+        };
+        match cache.and_then(|cache| cache.publish_instance(digest, &bytes)) {
             Ok(()) => CallbackOutcome::Ok(Vec::new()),
             Err(path) => {
                 self.failure = Some(FailureKind::StoreWriteFailed(path));
@@ -276,7 +280,14 @@ impl RoleCallbacks for RoleState {
             return CallbackOutcome::Error;
         };
         self.aborted_outputs = decode_paths(&packet.created_outputs);
+        if self.failure.is_some() {
+            return CallbackOutcome::Refuse(Vec::new());
+        }
         let capability = parse_capability_or_unknown(&packet.capability);
+        if authority_has_grant(&self.authority, &capability) {
+            self.failure = Some(FailureKind::Refused(capability));
+            return CallbackOutcome::Refuse(Vec::new());
+        }
         let sources = decode_source_digests(&packet.sources);
         self.failure = Some(FailureKind::Miss(CapabilityMiss::new(
             self.unit_key,
@@ -341,7 +352,21 @@ fn decode_source_digests(entries: &[SourceDigest]) -> Vec<(PathBuf, Digest)> {
                 Digest::from_hex(&entry.digest).ok()?,
             ))
         })
+        .filter(|(path, _)| !crate::compiler_1_101::is_secret_path(path))
         .collect()
+}
+
+fn grant_order(capabilities: &[String]) -> impl Iterator<Item = &String> {
+    let split = capabilities
+        .iter()
+        .position(|name| name == "generate.core")
+        .unwrap_or(capabilities.len());
+    let (before, rest) = capabilities.split_at(split);
+    let session = |name: &str| matches!(name, "generate.coverage" | "generate.lto");
+    before
+        .iter()
+        .chain(rest.iter().filter(move |name| session(name)))
+        .chain(rest.iter().filter(move |name| !session(name)))
 }
 
 fn check_caps(
@@ -355,7 +380,7 @@ fn check_caps(
     state.aborted_outputs = decode_paths(output_sets.1);
     state.standard_library = standard_library;
     state.observed_sources = decode_source_digests(sources);
-    for text in capabilities {
+    for text in grant_order(capabilities) {
         let cap = parse_capability_or_unknown(text);
         if let Err(missed) = state.check_grant(&cap) {
             return CallbackOutcome::Refuse(String::from(missed).into_bytes());
@@ -368,25 +393,3 @@ fn parse_capability_or_unknown(text: &str) -> Capability {
     text.parse()
         .unwrap_or_else(|_| generate_named_capability("unknown"))
 }
-
-fn publish_cached_instance(
-    state: &mut RoleState,
-    digest: Digest,
-    bytes: &[u8],
-) -> Result<(), PathBuf> {
-    if state.instance_cache.is_none() {
-        let root = state
-            .store_root
-            .as_deref()
-            .ok_or_else(|| PathBuf::from("."))?;
-        state.instance_cache = Some(PrivateInstanceCache::open_for_publish(root)?);
-    }
-    let cache = state
-        .instance_cache
-        .as_ref()
-        .ok_or_else(|| PathBuf::from("."))?;
-    cache.publish_instance(digest, bytes)
-}
-
-#[cfg(test)]
-mod tests;

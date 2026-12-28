@@ -12,14 +12,14 @@ mod temporary;
 #[cfg(test)]
 mod tests;
 
-pub use authority_directory::authority_directory;
+pub use authority_directory::{Authority, authority_directory};
 pub use nofollow::ContainedDirectory;
 pub use path_encoding::{decode_path, encode_path};
 pub use private::{
     create_private_append_file, directory_allows_execution, effective_user_tag,
     ensure_owned_private_directory, ensure_trusted_artifact, ensure_trusted_temp_parent,
-    is_owned_by_effective_user, is_owner_only_writable, open_private_update_file, sync_directory,
-    verify_owner_only_file,
+    is_owned_by_effective_user, is_owner_only_writable, open_nonblocking_input,
+    open_private_update_file, sync_directory, verify_owner_only_file,
 };
 pub use store_directory::{raw_store_environment, store_directory};
 pub use temporary::{set_child_temporary_root, temporary_root};

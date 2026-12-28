@@ -5,11 +5,12 @@ use std::path::{Path, PathBuf};
 
 use receipt::canonical;
 use receipt::capability::Capability;
+use receipt::digest::Digest;
 use receipt::grant::{Binding, GrantTable};
 use receipt::keys::Pin;
 use serde::{Deserialize, Serialize};
 
-use crate::compare::{packaging_line, write_packaging};
+use crate::compare::write_packaging;
 use crate::failure::{Failure, read};
 use crate::manifest::{Manifest, Population};
 
@@ -18,7 +19,7 @@ mod tests;
 
 const TABLE: &str = "crates/crabinary/grants.json";
 const EPOCHS: &str = "crates/gate/corpus/epochs.json";
-const VERSIONS: &str = "crates/gate/corpus/stage_versions.json";
+pub(crate) const VERSIONS: &str = "crates/gate/corpus/stage_versions.json";
 const MANIFEST: &str = "crates/gate/corpus/manifest.json";
 const POPULATIONS: &str = "crates/gate/corpus/population";
 const PRIVATE: &str = "target/gate/authority";
@@ -30,6 +31,8 @@ pub(crate) struct Request<'a> {
     pub(crate) withdraw: Vec<Capability>,
     /// Works on private copies of the authority files and requires no change.
     pub(crate) verify_authority: bool,
+    /// The adapter digest of the packaging line; `None` writes no packaging.
+    pub(crate) adapter: Option<String>,
 }
 
 /// A table row, also the receipt line of its removal.
@@ -42,13 +45,48 @@ struct Row {
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct Table {
+pub(crate) struct Table {
     rows: Vec<Row>,
 }
 
+impl Table {
+    pub(crate) fn bindings(&self, capability: &Capability) -> impl Iterator<Item = &Binding> {
+        self.rows
+            .iter()
+            .filter(move |row| row.capability == *capability)
+            .map(|row| &row.binding)
+    }
+
+    pub(crate) fn binding(&self, capability: &Capability, target: &str) -> Option<&Binding> {
+        self.bindings(capability)
+            .find(|binding| binding.target() == target)
+    }
+
+    pub(crate) fn insert(&mut self, capability: Capability, binding: Binding) {
+        self.rows
+            .retain(|row| row.capability != capability || row.binding.target() != binding.target());
+        self.rows.push(Row {
+            binding,
+            capability,
+        });
+    }
+
+    pub(crate) fn write(self, path: &Path) -> Result<Vec<u8>, Failure> {
+        let rows = self
+            .rows
+            .into_iter()
+            .map(|row| (row.capability, row.binding));
+        let bytes = GrantTable::new(rows)
+            .to_vec()
+            .map_err(|error| Failure::at(path, error))?;
+        replace(path, &bytes)?;
+        Ok(bytes)
+    }
+}
+
 struct Evidence {
-    corpus: receipt::digest::Digest,
-    population: receipt::digest::Digest,
+    corpus: Digest,
+    population: Digest,
     version: String,
     epoch: u64,
 }
@@ -58,9 +96,10 @@ struct Expected {
     known: BTreeSet<Capability>,
 }
 
-struct Authority {
-    table: PathBuf,
-    epochs: PathBuf,
+/// The two authority files of D40.
+pub(crate) struct Authority {
+    pub(crate) table: PathBuf,
+    pub(crate) epochs: PathBuf,
 }
 
 fn json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Failure> {
@@ -125,6 +164,21 @@ fn valid_binding(request: &Request<'_>, expected: &Expected, row: &Row) -> bool 
     binding == row.binding
 }
 
+/// The same strict (capability, compilation target) order as the shipped reader.
+pub(crate) fn load_table(path: &Path) -> Result<Table, Failure> {
+    let table: Table =
+        canonical::from_slice(&read(path)?).map_err(|error| Failure::at(path, error))?;
+    if !table.rows.is_sorted_by(|left, right| {
+        (&left.capability, left.binding.target()) < (&right.capability, right.binding.target())
+    }) {
+        return Err(Failure::at(
+            path,
+            "grant rows are not in strict capability and target order",
+        ));
+    }
+    Ok(table)
+}
+
 fn selected(withdraw: &[Capability], expected: &Expected) -> Result<BTreeSet<Capability>, Failure> {
     let mut selected = BTreeSet::new();
     for capability in withdraw {
@@ -139,7 +193,7 @@ fn selected(withdraw: &[Capability], expected: &Expected) -> Result<BTreeSet<Cap
     Ok(selected)
 }
 
-fn replace(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
+pub(crate) fn replace(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
     let staged = path.with_extension("json.tmp");
     std::fs::write(&staged, bytes).map_err(|error| Failure::at(&staged, error))?;
     std::fs::rename(&staged, path).map_err(|error| Failure::at(path, error))
@@ -150,22 +204,14 @@ fn replace(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
 fn remove(request: &Request<'_>, authority: &Authority) -> Result<Vec<String>, Failure> {
     let expected = expected(request, &authority.epochs)?;
     let withdrawn = selected(&request.withdraw, &expected)?;
-    let table: Table = canonical::from_slice(&read(&authority.table)?)
-        .map_err(|error| Failure::at(&authority.table, error))?;
+    let table = load_table(&authority.table)?;
     let (kept, removed): (Vec<Row>, Vec<Row>) = table.rows.into_iter().partition(|row| {
         !withdrawn.contains(&row.capability) && valid_binding(request, &expected, row)
     });
     if removed.is_empty() {
         return Ok(Vec::new());
     }
-    let kept: Vec<_> = kept
-        .into_iter()
-        .map(|row| (row.capability, row.binding))
-        .collect();
-    let bytes = GrantTable::new(kept)
-        .to_vec()
-        .map_err(|error| Failure::at(&authority.table, error))?;
-    replace(&authority.table, &bytes)?;
+    Table { rows: kept }.write(&authority.table)?;
     removed.iter().map(receipt_line).collect()
 }
 
@@ -174,7 +220,7 @@ fn receipt_line(row: &Row) -> Result<String, Failure> {
     Ok(format!("removed {}", String::from_utf8_lossy(&bytes)))
 }
 
-fn private_copy(root: &Path, committed: &Authority) -> Result<Authority, Failure> {
+pub(crate) fn private_copy(root: &Path, committed: &Authority) -> Result<Authority, Failure> {
     let directory = root.join(PRIVATE);
     std::fs::create_dir_all(&directory).map_err(|error| Failure::at(&directory, error))?;
     let copy = Authority {
@@ -186,7 +232,7 @@ fn private_copy(root: &Path, committed: &Authority) -> Result<Authority, Failure
     Ok(copy)
 }
 
-fn committed(root: &Path) -> Authority {
+pub(crate) fn committed(root: &Path) -> Authority {
     Authority {
         table: root.join(TABLE),
         epochs: root.join(EPOCHS),
@@ -198,22 +244,13 @@ pub(crate) fn private_table(root: &Path) -> Result<PathBuf, Failure> {
     Ok(private_copy(root, &committed(root))?.table)
 }
 
-fn check_packaging(committed: &Authority) -> Result<(), Failure> {
-    packaging_line(&read(&committed.table)?)?;
-    Ok(())
-}
-
 fn reconcile_committed(
     request: &Request<'_>,
     committed: &Authority,
 ) -> Result<Vec<String>, Failure> {
-    let packaging = std::env::var_os("CRABINARY_ADAPTER_PATH").is_some();
-    if packaging {
-        check_packaging(committed)?;
-    }
     let lines = remove(request, committed)?;
-    if packaging {
-        write_packaging(request.root, &read(&committed.table)?)?;
+    if let Some(adapter) = &request.adapter {
+        write_packaging(request.root, adapter, &read(&committed.table)?)?;
     }
     Ok(lines)
 }

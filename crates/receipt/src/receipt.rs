@@ -90,6 +90,8 @@ pub struct Receipt<O: Origin> {
     front: Option<FrontLane>,
     generation: Option<GenerationLane>,
     grants: Uses,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    ignored_wrappers: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     linker: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -117,6 +119,8 @@ pub struct Receipt<O: Origin> {
     revocations: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     standard_library: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    store_failure: Option<String>,
     store_hits: Vec<Digest>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     target: Option<String>,
@@ -148,6 +152,7 @@ impl<O: Origin> Receipt<O> {
             front,
             generation,
             grants,
+            ignored_wrappers: Vec::new(),
             linker: None,
             lto: None,
             lto_requested: None,
@@ -160,6 +165,7 @@ impl<O: Origin> Receipt<O> {
             write_failed_path: None,
             revocations: None,
             standard_library: None,
+            store_failure: None,
             store_hits,
             target: None,
             timings,
@@ -196,6 +202,32 @@ impl<O: Origin> Receipt<O> {
     pub fn with_revocations(mut self, revocations: String) -> Receipt<O> {
         self.revocations = Some(revocations);
         self
+    }
+
+    /// Attaches ignored wrapper setting names (names only) to a receipt.
+    #[must_use]
+    pub fn with_ignored_wrappers(mut self, wrappers: Vec<String>) -> Receipt<O> {
+        self.ignored_wrappers = wrappers;
+        self
+    }
+
+    /// Recorded ignored wrapper setting names (names only).
+    #[must_use]
+    pub fn ignored_wrappers(&self) -> &[String] {
+        &self.ignored_wrappers
+    }
+
+    /// Attaches a failed store write path to a receipt, not the separate fallback receipt destination.
+    #[must_use]
+    pub fn with_store_failure(mut self, path: String) -> Receipt<O> {
+        self.store_failure = Some(path);
+        self
+    }
+
+    /// Recorded failed store write path, not the separate fallback receipt destination.
+    #[must_use]
+    pub fn store_failure(&self) -> Option<&str> {
+        self.store_failure.as_deref()
     }
 
     /// Attaches the command exit status to a command receipt.

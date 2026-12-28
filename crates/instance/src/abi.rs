@@ -1,7 +1,7 @@
 //! Call ABI records. The producer takes them from the reference compiler; the
 //! generator computes none.
 
-use crate::layout::LayoutId;
+use crate::layout::{Layout, LayoutId, Repr, Scalar};
 use crate::wire::{wire_enum, wire_newtype, wire_struct};
 
 /// The index of a record in [`AbiRecords`].
@@ -20,6 +20,39 @@ impl AbiRecords {
     }
 }
 
+/// The `promoted` entries of the arguments from `fixed_count` on.
+#[must_use]
+pub fn promotions(layouts: &[Layout], args: &[ArgAbi], fixed_count: u32) -> Vec<Option<Scalar>> {
+    let fixed = usize::try_from(fixed_count).unwrap_or(usize::MAX);
+    args.iter()
+        .skip(fixed)
+        .map(|arg| {
+            let index = usize::try_from(arg.layout.0).ok()?;
+            match (&arg.mode, &layouts.get(index)?.repr) {
+                (PassMode::Direct(_), &Repr::Scalar(scalar)) => Some(promote(scalar)),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// C default argument promotions: an integer below `int` widens to `int`,
+/// and `float` widens to `double`.
+fn promote(scalar: Scalar) -> Scalar {
+    match scalar {
+        Scalar::Bool => Scalar::Int {
+            bits: 32,
+            signed: false,
+        },
+        Scalar::Int { bits, signed } => Scalar::Int {
+            bits: bits.max(32),
+            signed,
+        },
+        Scalar::Float { bits } => Scalar::Float { bits: bits.max(64) },
+        Scalar::Pointer => Scalar::Pointer,
+    }
+}
+
 /// How one call signature passes its values.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AbiRecord {
@@ -33,6 +66,11 @@ pub struct AbiRecord {
     pub variadic: bool,
     /// The count of non-variadic arguments; `args.len()` without `variadic`.
     pub fixed_count: u32,
+    /// The C type of each argument past `fixed_count` as the callee reads it: a
+    /// directly passed scalar after the default argument promotions, `None`
+    /// when the pass mode already names the registers. Empty without
+    /// `variadic`.
+    pub promoted: Vec<Option<Scalar>>,
     /// Whether the call may unwind.
     pub can_unwind: bool,
 }
@@ -141,6 +179,7 @@ wire_struct!(AbiRecord {
     ret,
     variadic,
     fixed_count,
+    promoted,
     can_unwind
 });
 wire_struct!(ArgAbi { layout, mode });

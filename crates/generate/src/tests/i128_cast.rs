@@ -85,6 +85,7 @@ fn cast_raw(triple: &str, signed: bool, float_bits: u16) -> RawInstance {
         ret: direct(FLOAT),
         variadic: false,
         fixed_count: 1,
+        promoted: Vec::new(),
         can_unwind: false,
     }]);
     raw
@@ -205,6 +206,7 @@ fn float_to_int_raw(triple: &str, signed: bool, float_bits: u16) -> RawInstance 
         ret: direct(INT),
         variadic: false,
         fixed_count: 1,
+        promoted: Vec::new(),
         can_unwind: false,
     }]);
     raw

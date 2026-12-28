@@ -1,31 +1,12 @@
-//! The platform implementation of the revocation-authority host port.
+//! Grant lookup for the current host authority (D20).
 
-use std::fs::File;
-use std::io;
-use std::path::Path;
+use receipt::digest::Digest;
+use receipt::grant::Grant;
+use receipt::revoke::{Lookup, lookup_in};
 
-use receipt::revoke::AuthorityHost;
-
-/// The revocation-authority host operations of this process.
-pub(crate) static PLATFORM_AUTHORITY_HOST: PlatformAuthorityHost = PlatformAuthorityHost;
-
-/// Connects the receipt authority port to platform filesystem primitives.
-pub(crate) struct PlatformAuthorityHost;
-
-impl AuthorityHost for PlatformAuthorityHost {
-    fn ensure_owned_private_directory(&self, path: &Path) -> io::Result<()> {
-        platform::fs::ensure_owned_private_directory(path)
-    }
-
-    fn open_private_update_file(&self, path: &Path) -> io::Result<File> {
-        platform::fs::open_private_update_file(path)
-    }
-
-    fn create_private_append_file(&self, path: &Path) -> io::Result<File> {
-        platform::fs::create_private_append_file(path)
-    }
-
-    fn sync_directory(&self, path: &Path) -> io::Result<()> {
-        platform::fs::sync_directory(path)
-    }
+pub(crate) fn lookup(grants: &[Grant]) -> (Lookup, bool) {
+    let authority = platform::fs::authority_directory();
+    let view = lookup_in(authority.as_deref(), grants, &platform::fs::Authority);
+    let failed_closed = authority.is_none() || view.revocations_digest == Digest::of(b"unreadable");
+    (view, failed_closed)
 }

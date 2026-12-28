@@ -27,7 +27,7 @@ const UMODTI3: u32 = 11;
 const FMODF: u32 = 12;
 const FMOD: u32 = 13;
 const UNWIND_RESUME: u32 = 14;
-const COMPILER_RT_SYMBOLS: [&str; 15] = [
+const COMPILER_RT_SYMBOLS: &[&str] = &[
     "__floattisf",
     "__floattidf",
     "__floatuntisf",
@@ -43,12 +43,44 @@ const COMPILER_RT_SYMBOLS: [&str; 15] = [
     "fmodf",
     "fmod",
     "_Unwind_Resume",
+    "fminf",
+    "fmin",
+    "fmaxf",
+    "fmax",
+    "sinf",
+    "sin",
+    "cosf",
+    "cos",
+    "expf",
+    "exp",
+    "exp2f",
+    "exp2",
+    "logf",
+    "log",
+    "log10f",
+    "log10",
+    "log2f",
+    "log2",
+    "roundf",
+    "round",
+    "powf",
+    "pow",
+    "memmove",
+    "memset",
+    "memcmp",
 ];
 
 pub(super) fn compiler_rt_symbol(index: u32) -> Option<&'static str> {
     COMPILER_RT_SYMBOLS
         .get(usize::try_from(index).ok()?)
         .copied()
+}
+
+pub(super) fn runtime_index(name: &str) -> Option<u32> {
+    COMPILER_RT_SYMBOLS
+        .iter()
+        .position(|symbol| *symbol == name)
+        .and_then(|index| u32::try_from(index).ok())
 }
 
 fn conversion_bounds(signedness: Signedness, ty: Type) -> Lowered<(u64, u64)> {
@@ -280,7 +312,12 @@ impl Lowerer<'_> {
         (address, types::I64)
     }
 
-    fn compiler_rt_function(&mut self, index: u32, arguments: &[Type], returned: Type) -> FuncRef {
+    pub(super) fn compiler_rt_function(
+        &mut self,
+        index: u32,
+        arguments: &[Type],
+        returned: Type,
+    ) -> FuncRef {
         let mut signature = Signature::new(self.default_call_conv);
         for argument in arguments {
             signature.params.push(AbiParam::new(*argument));

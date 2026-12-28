@@ -127,6 +127,7 @@ fn abi(args: Vec<ArgAbi>, ret: ArgAbi) -> AbiRecord {
         args,
         ret,
         variadic: false,
+        promoted: Vec::new(),
         can_unwind: false,
     }
 }

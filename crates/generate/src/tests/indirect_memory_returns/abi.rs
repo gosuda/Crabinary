@@ -13,6 +13,7 @@ fn check_indirect_memory_return_abi_is_a_struct_return_pointer() {
         ret: indirect(BIG),
         variadic: false,
         fixed_count: 1,
+        promoted: Vec::new(),
         can_unwind: false,
     };
     let lowered = crate::abi::lower(
@@ -46,6 +47,7 @@ fn check_indirect_return_integer_after_spilled_i128_boundary_is_refused() {
         ret: indirect(BIG),
         variadic: false,
         fixed_count: 6,
+        promoted: Vec::new(),
         can_unwind: false,
     };
     let Err(capability) = crate::abi::lower(

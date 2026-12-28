@@ -1,12 +1,12 @@
 //! Binary scalar arithmetic, pointer offsets and comparisons.
 
 use cranelift_codegen::ir::condcodes::{FloatCC, IntCC};
-use cranelift_codegen::ir::{InstBuilder, TrapCode, Value, types};
+use cranelift_codegen::ir::{InstBuilder, TrapCode, Type, Value, types};
 use instance::layout::{Repr, Tail};
 use instance::mir::{BinaryOp, Operand};
 
 use super::value::Signedness;
-use super::{Lowered, Lowerer, place, unsupported};
+use super::{Lowered, Lowerer, memory, place, scalar_value_type, unsupported};
 
 impl Lowerer<'_> {
     pub(super) fn binary(
@@ -15,6 +15,16 @@ impl Lowerer<'_> {
         left: &Operand,
         right: &Operand,
     ) -> Lowered<Value> {
+        if matches!(op, BinaryOp::Eq | BinaryOp::Ne)
+            && let Repr::ScalarPair(a, b) = self.layout_of(self.operand_layout(left)?)?.repr
+        {
+            let types = (scalar_value_type(a)?, scalar_value_type(b)?);
+            return self.pair_compare(op, [left, right], types);
+        }
+        self.scalar_binary(op, left, right)
+    }
+
+    fn scalar_binary(&mut self, op: BinaryOp, left: &Operand, right: &Operand) -> Lowered<Value> {
         if op == BinaryOp::Offset {
             return self.pointer_offset(left, right);
         }
@@ -33,7 +43,43 @@ impl Lowerer<'_> {
         self.int_binary(op, lhs, rhs, signedness)
     }
 
-    fn pointee_stride(&self, ptr_operand: &Operand) -> Lowered<u64> {
+    fn pair_types(&self, operand: &Operand) -> Lowered<(Type, Type)> {
+        let Repr::ScalarPair(a, b) = self.layout_of(self.operand_layout(operand)?)?.repr else {
+            return Err(unsupported());
+        };
+        Ok((scalar_value_type(a)?, scalar_value_type(b)?))
+    }
+
+    fn pair_compare(
+        &mut self,
+        op: BinaryOp,
+        [left, right]: [&Operand; 2],
+        types: (Type, Type),
+    ) -> Lowered<Value> {
+        if !types.0.is_int() || !types.1.is_int() {
+            return Err(unsupported());
+        }
+        if types != self.pair_types(right)? {
+            return Err(unsupported());
+        }
+        let left_pair = memory::read_pair_operand(self, left, types)?;
+        let right_pair = memory::read_pair_operand(self, right, types)?;
+        let first = self
+            .builder
+            .ins()
+            .icmp(IntCC::Equal, left_pair.0, right_pair.0);
+        let second = self
+            .builder
+            .ins()
+            .icmp(IntCC::Equal, left_pair.1, right_pair.1);
+        let equal = self.builder.ins().band(first, second);
+        if op == BinaryOp::Ne {
+            return Ok(self.builder.ins().bxor_imm_u(equal, 1));
+        }
+        Ok(equal)
+    }
+
+    pub(super) fn pointee_stride(&self, ptr_operand: &Operand) -> Lowered<u64> {
         let left_id = self.operand_layout(ptr_operand)?;
         let pointee_id = self.layout_of(left_id)?.pointee.ok_or_else(unsupported)?;
         let pointee = self.layout_of(pointee_id)?;

@@ -117,12 +117,15 @@ fn rvalue() -> impl Strategy<Value = Rvalue> {
             fields,
         },
     );
+    let wide_pointer =
+        (operand(), operand()).prop_map(|(data, metadata)| Rvalue::WidePointer { data, metadata });
     prop_oneof![
         value_rvalue(),
         place().prop_map(Rvalue::AddressOf),
         id(SymbolId).prop_map(Rvalue::ThreadLocalAddress),
         place().prop_map(Rvalue::Discriminant),
         aggregate,
+        wide_pointer,
     ]
 }
 

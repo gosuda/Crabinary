@@ -165,7 +165,8 @@ pub(super) fn read_local_scalar(
             let addr = lowerer.aligned_slot_addr(slot, align)?;
             lowerer.load_mem(expected, addr, 0)
         }
-        LocalStorage::ZeroSized | LocalStorage::External(_) => return Err(unsupported()),
+        LocalStorage::External(addr) => lowerer.load_mem(expected, addr, 0),
+        LocalStorage::ZeroSized => return Err(unsupported()),
     };
     if lowerer.type_of(value) != expected {
         return Err(unsupported());
@@ -185,7 +186,7 @@ fn deref_local(
         return Ok(AddrState::at(addr, target_id));
     }
     if is_wide_pointer(ptr_layout)? {
-        return deref_wide_local(lowerer, local, target_id);
+        return deref_wide_local(lowerer, local, ptr_id, target_id);
     }
     Err(unsupported())
 }
@@ -193,15 +194,10 @@ fn deref_local(
 fn deref_wide_local(
     lowerer: &mut Lowerer<'_>,
     local: LocalId,
+    ptr_id: LayoutId,
     target_id: LayoutId,
 ) -> Lowered<AddrState> {
-    let slot_addr = match local_storage(lowerer, local)? {
-        LocalStorage::Slot(slot) => lowerer.stack_slot_addr(slot),
-        LocalStorage::AlignedSlot { slot, align } => lowerer.aligned_slot_addr(slot, align)?,
-        LocalStorage::ZeroSized | LocalStorage::Var(_) | LocalStorage::External(_) => {
-            return Err(unsupported());
-        }
-    };
+    let slot_addr = local_addr_state(lowerer, local, ptr_id)?.addr;
     let addr = lowerer.load_mem(types::I64, slot_addr, 0);
     let meta = lowerer.load_mem(types::I64, slot_addr, 8);
     Ok(AddrState::with_meta(addr, Some(meta), target_id))
@@ -213,6 +209,17 @@ fn fold_projections(
     steps: &[Projection],
 ) -> Lowered<AddrState> {
     for step in steps {
+        if matches!(
+            step.kind,
+            ProjectionKind::Index(_) | ProjectionKind::ConstantIndex { .. }
+        ) && matches!(
+            lowerer.layout_of(step.layout)?.repr,
+            Repr::Memory(Tail::Slice | Tail::TraitObject)
+        ) {
+            return Err(receipt::capability::capability_for_generate_construct(
+                "memory-access",
+            ));
+        }
         state = project_step(lowerer, state, *step)?;
     }
     Ok(state)
@@ -268,6 +275,9 @@ fn field_offset(fields: &Fields, index: u32) -> Lowered<u64> {
             Ok(member.offset)
         }
         Fields::Union(members) if idx < members.len() => Ok(0),
+        Fields::Array { stride, count, .. } if u64::from(index) < *count => {
+            stride.checked_mul(u64::from(index)).ok_or_else(unsupported)
+        }
         Fields::Primitive | Fields::Union(_) | Fields::Array { .. } => Err(unsupported()),
     }
 }

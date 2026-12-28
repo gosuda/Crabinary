@@ -101,19 +101,15 @@ fn lower_merged(
     options: GenOptions,
     generator: &mut Generator,
 ) -> Result<Result<Vec<u8>, Capability>, ()> {
-    let mut records = Vec::with_capacity(items.len());
+    let mut unit = generate::Unit::new(options);
     for verified_bytes in items {
         let (body, abis) = decode_verified(&verified_bytes, &pin).map_err(|_| ())?;
         drop(verified_bytes);
-        match generator.generate(&body, abis, options) {
-            Ok(record) => records.push(record),
-            Err(missed) => return Ok(Err(missed)),
+        if let Err(missed) = unit.push(generator, &body, abis) {
+            return Ok(Err(missed));
         }
     }
-    let Some(merged) = CodeRecord::merge(&records) else {
-        return Ok(Err(generate_named_capability("unknown")));
-    };
-    Ok(emit_record(&merged))
+    Ok(unit.finish().and_then(|record| emit_record(&record)))
 }
 
 fn emit_record(record: &CodeRecord) -> Result<Vec<u8>, Capability> {

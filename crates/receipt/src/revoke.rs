@@ -278,7 +278,7 @@ pub fn any_used_revoked(authority: Option<&Path>, used: &Uses, host: &dyn Author
     let Some(authority) = authority else {
         return true;
     };
-    let Some(revoked) = locked_revoked_set(authority, host) else {
+    let Some(revoked) = revoked_in(authority, host) else {
         return true;
     };
     used.as_slice().iter().any(|(capability, binding)| {
@@ -289,7 +289,9 @@ pub fn any_used_revoked(authority: Option<&Path>, used: &Uses, host: &dyn Author
     })
 }
 
-fn locked_revoked_set(authority: &Path, host: &dyn AuthorityHost) -> Option<Revoked> {
+/// Reads the revoked identities under the shared lock, or returns `None` on failure.
+#[must_use]
+pub fn revoked_in(authority: &Path, host: &dyn AuthorityHost) -> Option<Revoked> {
     ensure_dir(host, authority).ok()?;
     let lock = open_lock(host, authority).ok()?;
     lock.lock_shared().ok()?;

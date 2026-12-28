@@ -9,6 +9,8 @@ mod deadline;
 mod descriptor;
 mod exit;
 mod identity;
+#[cfg(target_os = "linux")]
+mod procfs;
 mod tls;
 mod working_directory;
 
@@ -105,27 +107,30 @@ pub fn transparent_wrapper() -> io::Result<PathBuf> {
 ///
 /// Returns the host error that prevented the scan.
 pub fn table() -> io::Result<BTreeMap<ProcessId, Process>> {
-    process_table()
+    process_table(Scan::WithUsers)
+}
+
+/// Scans process identities and isolation units without looking up users.
+/// The `user` field is always `None` in this snapshot.
+///
+/// # Errors
+///
+/// Returns the host error that prevented the scan.
+pub fn ancestry() -> io::Result<BTreeMap<ProcessId, Process>> {
+    process_table(Scan::Identities)
+}
+
+#[derive(Clone, Copy)]
+enum Scan {
+    Identities,
+    WithUsers,
 }
 
 #[cfg(target_os = "linux")]
-fn process_table() -> io::Result<BTreeMap<ProcessId, Process>> {
-    let entries = std::fs::read_dir("/proc")?;
-    let mut table = BTreeMap::new();
-    for entry in entries {
-        let entry = entry?;
-        let Some(pid) = entry.file_name().to_string_lossy().parse::<u32>().ok() else {
-            continue;
-        };
-        if let Some(process) = read_process(pid, &entry.path()) {
-            table.insert(pid, process);
-        }
-    }
-    Ok(table)
-}
+use procfs::process_table;
 
 #[cfg(not(target_os = "linux"))]
-fn process_table() -> io::Result<BTreeMap<ProcessId, Process>> {
+fn process_table(_: Scan) -> io::Result<BTreeMap<ProcessId, Process>> {
     Err(unsupported())
 }
 
@@ -136,7 +141,10 @@ fn process_table() -> io::Result<BTreeMap<ProcessId, Process>> {
 ///
 /// Returns `Unsupported` on a host with no process-inspection implementation.
 pub fn start_token(process: ProcessId) -> io::Result<Option<StartToken>> {
-    Ok(read_process(process, &process_dir(process)).map(|found| found.start))
+    Ok(
+        procfs::read_stat(&process_dir(process), &mut Vec::with_capacity(4096))
+            .map(|found| found.start),
+    )
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -157,7 +165,10 @@ pub fn start_token(process: ProcessId) -> io::Result<Option<StartToken>> {
 ///
 /// Returns `Unsupported` on a host with no user-identity implementation.
 pub fn current_user() -> io::Result<Option<UserId>> {
-    Ok(read_user(Path::new("/proc/self")))
+    Ok(procfs::read_user(
+        Path::new("/proc/self"),
+        &mut Vec::with_capacity(4096),
+    ))
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -235,34 +246,6 @@ pub fn terminate_if_current(process: ProcessId, start: StartToken) -> io::Result
 #[cfg(target_os = "linux")]
 fn process_dir(process: ProcessId) -> PathBuf {
     PathBuf::from(format!("/proc/{process}"))
-}
-
-#[cfg(target_os = "linux")]
-fn read_process(process: ProcessId, dir: &Path) -> Option<Process> {
-    let _ = process;
-    let stat = std::fs::read_to_string(dir.join("stat")).ok()?;
-    let close = stat.rfind(')')?;
-    let fields: Vec<&str> = stat[close + 2..].split_whitespace().collect();
-    if fields.len() < 20 || matches!(fields[0], "Z" | "X" | "x") {
-        return None;
-    }
-    Some(Process {
-        parent: fields[1].parse().ok()?,
-        unit: fields[2].parse().ok()?,
-        start: fields[19].parse().ok()?,
-        user: read_user(dir),
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn read_user(dir: &Path) -> Option<UserId> {
-    let status = std::fs::read_to_string(dir.join("status")).ok()?;
-    status.lines().find_map(|line| {
-        line.strip_prefix("Uid:")
-            .and_then(|rest| rest.split_whitespace().next())
-            .and_then(|uid| uid.parse().ok())
-            .map(UserId)
-    })
 }
 
 #[cfg(target_os = "linux")]

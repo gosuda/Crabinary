@@ -58,21 +58,26 @@ impl<'a> Types<'a> {
         let base_layout = self.layout(base)?;
         self.layout(step.layout)?;
         self.index_local(step.kind)?;
-        let fits = match step.kind {
+        if self.step_fits((base, base_layout), step) {
+            Ok(step.layout)
+        } else {
+            Err(VerifyError::Projection(base))
+        }
+    }
+
+    /// Whether the layout of one projection step follows from its base.
+    fn step_fits(&self, (base, base_layout): (LayoutId, &Layout), step: Projection) -> bool {
+        match step.kind {
             ProjectionKind::Deref => self.is(base_layout.pointee, step.layout),
             ProjectionKind::Field(index) => self.is(field(&base_layout.fields, index), step.layout),
             ProjectionKind::Downcast(variant) => {
-                self.is(variant_layout(base, base_layout, variant), step.layout)
+                dead_variant(base_layout, variant)
+                    || self.is(variant_layout(base, base_layout, variant), step.layout)
             }
             ProjectionKind::Index(_) | ProjectionKind::ConstantIndex { .. } => {
                 self.is(element(&base_layout.fields), step.layout)
             }
             ProjectionKind::Subslice { .. } => element(&base_layout.fields).is_some(),
-        };
-        if fits {
-            Ok(step.layout)
-        } else {
-            Err(VerifyError::Projection(base))
         }
     }
 
@@ -101,17 +106,25 @@ impl<'a> Types<'a> {
                 .symbol(*symbol)
                 .and_then(|()| self.layout(dest))
                 .and_then(|layout| require(layout.pointee.is_some(), dest)),
-            Rvalue::Cast {
-                operand, layout, ..
-            } => self.cast(dest, operand, *layout),
-            Rvalue::Binary { op, left, right } => self.binary(dest, *op, left, right),
-            Rvalue::Unary { op, operand } => self.unary(dest, *op, operand),
             Rvalue::Discriminant(place) => self.discriminant(dest, place),
+            Rvalue::WidePointer { data, metadata } => self.wide_pointer(dest, data, metadata),
             Rvalue::Aggregate {
                 variant,
                 union_field,
                 fields,
             } => self.aggregate(dest, *variant, *union_field, fields),
+            _ => self.checked_rvalue(dest, value),
+        }
+    }
+
+    fn checked_rvalue(&self, dest: LayoutId, value: &Rvalue) -> Result<(), VerifyError> {
+        match value {
+            Rvalue::Cast {
+                operand, layout, ..
+            } => self.cast(dest, operand, *layout),
+            Rvalue::Binary { op, left, right } => self.binary(dest, *op, left, right),
+            Rvalue::Unary { op, operand } => self.unary(dest, *op, operand),
+            _ => Err(VerifyError::Projection(dest)),
         }
     }
 
@@ -167,10 +180,11 @@ impl<'a> Types<'a> {
     }
 
     fn scalar_bits(&self, dest: LayoutId, width: u16) -> Result<(), VerifyError> {
-        let fits = matches!(
-            self.layout(dest)?.repr,
-            Repr::Scalar(Scalar::Int { bits, .. }) if bits == width
-        );
+        let fits = match self.layout(dest)?.repr {
+            Repr::Scalar(Scalar::Int { bits, .. }) => bits == width,
+            Repr::Scalar(Scalar::Bool) => width == 8,
+            _ => false,
+        };
         require(fits, dest)
     }
 
@@ -205,11 +219,23 @@ impl<'a> Types<'a> {
         operands: &[Operand],
     ) -> Result<(), VerifyError> {
         let target = self.layout(dest)?;
-        if target.pointee.is_some() {
-            return self.wide_pointer(dest, operands);
+        if dead_variant(target, variant) {
+            return Ok(());
         }
-        let id = variant_layout(dest, target, variant).ok_or(VerifyError::Variant(dest))?;
-        let fields = &self.layout(id)?.fields;
+        let Some(id) = variant_layout(dest, target, variant) else {
+            return Err(VerifyError::Variant(dest));
+        };
+        let layout = self.layout(id)?;
+        self.variant_operands(dest, (&layout.fields, union_field), operands)
+    }
+
+    /// One operand per field of the variant layout.
+    fn variant_operands(
+        &self,
+        dest: LayoutId,
+        (fields, union_field): (&Fields, Option<u32>),
+        operands: &[Operand],
+    ) -> Result<(), VerifyError> {
         match (fields, union_field) {
             (Fields::Union(_), Some(index)) => {
                 self.members(dest, &[field(fields, index)], operands)
@@ -226,13 +252,17 @@ impl<'a> Types<'a> {
         }
     }
 
-    fn wide_pointer(&self, dest: LayoutId, operands: &[Operand]) -> Result<(), VerifyError> {
-        let [data, metadata] = operands else {
-            return Err(VerifyError::Variant(dest));
-        };
+    fn wide_pointer(
+        &self,
+        dest: LayoutId,
+        data: &Operand,
+        metadata: &Operand,
+    ) -> Result<(), VerifyError> {
+        require(self.layout(dest)?.pointee.is_some(), dest)?;
         self.operand(metadata)?;
         let data = self.operand(data)?;
-        require(self.layout(data)?.pointee.is_some(), dest)
+        require(self.layout(data)?.pointee.is_some(), dest)?;
+        Ok(())
     }
 
     fn members(
@@ -335,6 +365,12 @@ fn field(fields: &Fields, index: u32) -> Option<LayoutId> {
         Fields::Offsets(members) => members.get(index).map(|field| field.layout),
         Fields::Primitive | Fields::Array { .. } => None,
     }
+}
+
+/// Whether the layout proves the variant uninhabited: another variant is the only one. Code that downcasts to it is unreachable.
+fn dead_variant(layout: &Layout, variant: u32) -> bool {
+    matches!(layout.variants, Variants::Empty)
+        || matches!(layout.variants, Variants::Single { index, .. } if index != variant)
 }
 
 /// The layout of one variant: itself for a single-variant type.

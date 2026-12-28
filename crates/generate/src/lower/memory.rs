@@ -13,14 +13,7 @@ use super::{
     temporary_memory_address, unsupported,
 };
 
-mod constant;
-
-fn is_unsupported_dest(repr: &Repr) -> bool {
-    matches!(
-        repr,
-        Repr::Vector { .. } | Repr::Memory(Tail::Slice | Tail::TraitObject)
-    )
-}
+pub(super) mod constant;
 
 fn is_overflow_op(op: BinaryOp) -> bool {
     matches!(
@@ -37,13 +30,13 @@ pub(super) fn assign_statement(
 ) -> Lowered<()> {
     let dest_id = lowerer.place_layout(dest)?;
     let dest_layout = lowerer.layout_of(dest_id)?;
-    if is_unsupported_dest(&dest_layout.repr) {
+    if matches!(
+        dest_layout.repr,
+        Repr::Memory(Tail::Slice | Tail::TraitObject)
+    ) {
         return Err(unsupported());
     }
     let dest_scalar = scalar_type(dest_layout)?;
-    if matches!(value, Rvalue::ThreadLocalAddress(_)) {
-        return Err(capability_for_generate_construct("thread-local"));
-    }
     if dest_layout.size == 0 {
         return Ok(());
     }
@@ -63,6 +56,9 @@ fn assign_non_empty(
             copy_operand_to_addr(lowerer, dst_addr, operand, dest_id)
         }
         Rvalue::AddressOf(target) => lower_address_of(lowerer, dest, dest_id, target),
+        Rvalue::WidePointer { data, metadata } => {
+            aggregate::lower_pointer(lowerer, dest, dest_id, data, metadata)
+        }
         Rvalue::Aggregate {
             variant,
             union_field,
@@ -97,7 +93,7 @@ fn assign_other_rvalue(
             kind,
             operand,
             layout,
-        } if *kind == CastKind::Transmute => transmute_assign(lowerer, dest, operand, *layout),
+        } => assign_cast(lowerer, dest, *kind, operand, *layout),
         Rvalue::Binary { op, left, right } if is_overflow_op(*op) => {
             let dst_addr = place::expect_memory_place(lowerer, dest)?;
             lowerer.overflow_binary(dst_addr, dest_id, *op, left, right)
@@ -139,7 +135,33 @@ fn store_wide_pointer(
     Ok(())
 }
 
-fn transmute_assign(
+fn assign_cast(
+    lowerer: &mut Lowerer<'_>,
+    dest: &Place,
+    kind: CastKind,
+    operand: &Operand,
+    layout: LayoutId,
+) -> Lowered<()> {
+    if kind == CastKind::Transmute {
+        return transmute_assign(lowerer, dest, operand, layout);
+    }
+    if kind == CastKind::PtrToPtr && is_wide_pointer(lowerer.layout_of(layout)?)? {
+        return cast_wide_pointer(lowerer, dest, operand);
+    }
+    let value = lowerer.cast(kind, operand, layout)?;
+    place::write_scalar_place(lowerer, dest, value)
+}
+
+fn cast_wide_pointer(lowerer: &mut Lowerer<'_>, dest: &Place, operand: &Operand) -> Lowered<()> {
+    let source = lowerer.operand_layout(operand)?;
+    if !is_wide_pointer(lowerer.layout_of(source)?)? {
+        return Err(unsupported());
+    }
+    let pair = read_pair_operand(lowerer, operand, (types::I64, types::I64))?;
+    write_pair_place(lowerer, dest, pair, (types::I64, types::I64))
+}
+
+pub(super) fn transmute_assign(
     lowerer: &mut Lowerer<'_>,
     dest: &Place,
     operand: &Operand,
@@ -208,6 +230,9 @@ pub(super) fn copy_operand_to_addr(
     let size = layout.size;
     if size == 0 {
         return Ok(());
+    }
+    if matches!(layout.repr, Repr::Vector { .. }) {
+        return super::vector::copy_operand(lowerer, dest_addr, layout, operand);
     }
     if let Some(ty) = scalar_type(layout)? {
         let value = lowerer.typed_operand(operand, ty)?;
@@ -283,21 +308,38 @@ fn write_constant_to_addr(
 ) -> Lowered<()> {
     let layout = lowerer.layout_of(layout_id)?;
     let size = layout.size;
-    let repr = layout.repr.clone();
     let constant = lowerer.body.constant(id).ok_or_else(unsupported)?;
-    let value = constant.value.clone();
-    match value {
+    match &constant.value {
+        ConstValue::Indirect { alloc, offset } => {
+            constant::write_indirect_constant(lowerer, dest_addr, *alloc, *offset, size)
+        }
         ConstValue::ZeroSized => Ok(()),
         ConstValue::Pair(first, second) => {
-            write_pair_constant(lowerer, dest_addr, &repr, (&first, &second))
+            write_pair_constant(lowerer, dest_addr, &layout.repr, (first, second))
         }
-        ConstValue::Indirect { alloc, offset } => {
-            constant::write_indirect_constant(lowerer, dest_addr, alloc, offset, size)
+        ConstValue::Scalar(scalar) if matches!(layout.repr, Repr::Memory(Tail::Sized)) => {
+            write_memory_scalar(lowerer, dest_addr, size, scalar)
         }
         ConstValue::Scalar(_) | ConstValue::Unresolved { .. } => {
             Err(capability_for_generate_construct("scalar-constant"))
         }
     }
+}
+
+fn write_memory_scalar(
+    lowerer: &mut Lowerer<'_>,
+    dest_addr: Value,
+    size: u64,
+    scalar: &ConstScalar,
+) -> Lowered<()> {
+    let ty = u16::try_from(size)
+        .ok()
+        .and_then(|size| size.checked_mul(8))
+        .and_then(Type::int)
+        .ok_or_else(unsupported)?;
+    let value = lowerer.const_scalar_value(scalar, ty)?;
+    lowerer.store_mem(value, dest_addr, 0);
+    Ok(())
 }
 
 fn write_pair_constant(

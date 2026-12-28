@@ -1,0 +1,21 @@
+[package]
+name = "app"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+name = "app"
+path = "src/lib.rs"
+
+[[bin]]
+name = "app"
+path = "src/main.rs"
+
+[[bench]]
+name = "b"
+harness = false
+path = "benches/b.rs"
+
+[dependencies]
+dup_a = { package = "dup", path = "../a/dup" }
+dup_b = { package = "dup", path = "../b/dup" }

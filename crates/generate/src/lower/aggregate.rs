@@ -34,8 +34,10 @@ pub(super) fn lower_aggregate(
     operands: &[Operand],
 ) -> Lowered<()> {
     let dest_layout = lowerer.layout_of(dest_id)?;
-    if dest_layout.pointee.is_some() {
-        return lower_wide_pointer_aggregate(lowerer, dest, dest_id, operands);
+    if dest_layout.pointee.is_some()
+        && let [data, metadata] = operands
+    {
+        return lower_pointer(lowerer, dest, dest_id, data, metadata);
     }
     if let PlaceRef::Var(_) = place::resolve_place(lowerer, dest)? {
         return lower_scalar_unit_aggregate(lowerer, dest, dest_id, spec, operands);
@@ -51,31 +53,42 @@ fn write_memory_aggregate(
     operands: &[Operand],
 ) -> Lowered<()> {
     let dest_addr = place::expect_memory_place(lowerer, dest)?;
-    let dest_layout = lowerer.layout_of(dest_id)?.clone();
-    let vid = variant_layout_id(dest_id, &dest_layout, spec.variant)?;
+    let dest_layout = lowerer.layout_of(dest_id)?;
+    let vid = variant_layout_id(dest_id, dest_layout, spec.variant)?;
     write_aggregate_fields(lowerer, dest_addr, vid, spec.union_field, operands)?;
-    discriminant::write_discriminant_at(lowerer, dest_addr, &dest_layout, spec.variant)
+    discriminant::write_discriminant_at(lowerer, dest_addr, dest_layout, spec.variant)
 }
 
-fn lower_wide_pointer_aggregate(
+pub(super) fn lower_pointer(
     lowerer: &mut Lowerer<'_>,
     dest: &Place,
     dest_id: LayoutId,
-    operands: &[Operand],
+    data: &Operand,
+    metadata: &Operand,
 ) -> Lowered<()> {
-    let dest_layout = lowerer.layout_of(dest_id)?;
-    if !is_wide_pointer(dest_layout)? {
+    let data = pointer_data_word(lowerer, data)?;
+    let layout = lowerer.layout_of(dest_id)?;
+    if scalar_type(layout)? == Some(types::I64) {
+        return write_thin_pointer(lowerer, dest, data, metadata);
+    }
+    if !is_wide_pointer(layout)? {
         return Err(unsupported());
     }
-    let [data, metadata] = operands else {
+    let meta = lowerer.typed_operand(metadata, types::I64)?;
+    memory::write_pair_place(lowerer, dest, (data, meta), (types::I64, types::I64))
+}
+
+fn write_thin_pointer(
+    lowerer: &mut Lowerer<'_>,
+    dest: &Place,
+    data: Value,
+    metadata: &Operand,
+) -> Lowered<()> {
+    let id = lowerer.operand_layout(metadata)?;
+    if lowerer.layout_of(id)?.size != 0 {
         return Err(unsupported());
-    };
-    let data_addr = pointer_data_word(lowerer, data)?;
-    let meta_val = lowerer.typed_operand(metadata, types::I64)?;
-    let dst_addr = place::expect_memory_place(lowerer, dest)?;
-    lowerer.store_mem(data_addr, dst_addr, 0);
-    lowerer.store_mem(meta_val, dst_addr, 8);
-    Ok(())
+    }
+    place::write_scalar_place(lowerer, dest, data)
 }
 
 fn pointer_data_word(lowerer: &mut Lowerer<'_>, operand: &Operand) -> Lowered<Value> {
@@ -147,20 +160,20 @@ fn write_aggregate_fields(
     union_field: Option<u32>,
     operands: &[Operand],
 ) -> Lowered<()> {
-    let fields = lowerer.layout_of(variant_id)?.fields.clone();
+    let fields = &lowerer.layout_of(variant_id)?.fields;
     if let Some(index) = union_field {
         let Fields::Union(members) = fields else {
             return Err(unsupported());
         };
-        return write_union_field(lowerer, dest_addr, &members, index, operands);
+        return write_union_field(lowerer, dest_addr, members, index, operands);
     }
     match fields {
-        Fields::Offsets(members) => write_offset_fields(lowerer, dest_addr, &members, operands),
+        Fields::Offsets(members) => write_offset_fields(lowerer, dest_addr, members, operands),
         Fields::Array {
             element,
             stride,
             count: _,
-        } => write_array_fields(lowerer, dest_addr, element, stride, operands),
+        } => write_array_fields(lowerer, dest_addr, *element, *stride, operands),
         Fields::Primitive if operands.is_empty() => Ok(()),
         Fields::Primitive | Fields::Union(_) => Err(unsupported()),
     }

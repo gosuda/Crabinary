@@ -96,7 +96,7 @@ fn consumes_integer_before_forced_cast(passing: Passing, state: &ArgumentRegiste
         return false;
     }
     match passing {
-        Passing::One(ty) => ty != types::I128 && ty.is_int(),
+        Passing::One(ty) | Passing::Promoted { to: ty, .. } => ty != types::I128 && ty.is_int(),
         Passing::Pair(first, second) => first.is_int() || second.is_int(),
         Passing::Cast(plan) => plan.pieces().any(|piece| piece.ty.is_int()),
         Passing::Indirect { .. } => true,
@@ -123,7 +123,7 @@ pub(super) fn wide_integer_boundary(passing: Passing, state: &mut ArgumentRegist
             account_wide_integer(state);
             false
         }
-        Passing::One(ty) => account_scalar_boundary(
+        Passing::One(ty) | Passing::Promoted { to: ty, .. } => account_scalar_boundary(
             ty,
             slots,
             float_slots,

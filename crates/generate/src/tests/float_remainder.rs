@@ -70,6 +70,7 @@ fn remainder_raw(triple: &str, float_bits: u16) -> RawInstance {
         ret: direct(),
         variadic: false,
         fixed_count: 2,
+        promoted: Vec::new(),
         can_unwind: false,
     }]);
     raw

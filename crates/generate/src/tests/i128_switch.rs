@@ -73,6 +73,7 @@ fn switch_raw(triple: &str) -> RawInstance {
         ret: direct(),
         variadic: false,
         fixed_count: 1,
+        promoted: Vec::new(),
         can_unwind: false,
     }]);
     raw

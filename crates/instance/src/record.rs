@@ -12,7 +12,7 @@ use crate::verify::{VerifyError, verify};
 use crate::wire::{Reader, Wire};
 
 /// The header of instance bytes: a magic number and the format version.
-const HEADER: &[u8] = b"CRABB5\x00\x01";
+const HEADER: &[u8] = b"CRABB5\x00\x02";
 
 /// A producer's instance before [`verify`](crate::verify::verify).
 #[derive(Clone, Debug, PartialEq, Eq)]

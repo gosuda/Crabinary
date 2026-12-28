@@ -23,6 +23,16 @@ pub(super) fn reexec(args: &[OsString]) -> u8 {
     let mut command = std::process::Command::new(&exe);
     command.args(args).env("CRABINARY_TLS_REEXEC", "1");
     platform::process::configure_glibc_optional_static_tls(&mut command);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        let error = command.exec();
+        eprintln!(
+            "crab: EffectFailed: compiler role re-exec failed: {error}: check the executable"
+        );
+        101
+    }
+    #[cfg(not(unix))]
     match command.status() {
         Ok(status) => status
             .code()
