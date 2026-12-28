@@ -1,7 +1,10 @@
 use instance::body::BodyKind;
 use instance::layout::{LayoutId, Repr, Scalar};
 
-use projection::{assert_projected_ordering, assert_projected_orderings, intrinsic_shape};
+use projection::{
+    assert_projected_ordering, assert_projected_orderings, assert_projected_orderings_in_body,
+    body_intrinsics,
+};
 
 use super::*;
 
@@ -321,15 +324,7 @@ pub(super) fn check_atomic_seqcst_intrinsic_projection() {
     ";
     let projected =
         compile_and_project(source, &["-Copt-level=3"]).expect("atomic projection succeeds");
-    let found: Vec<_> = projected
-        .iter()
-        .filter_map(|item| match &item.body.kind {
-            BodyKind::Function(code) => Some(code),
-            _ => None,
-        })
-        .flat_map(|code| &code.blocks)
-        .filter_map(intrinsic_shape)
-        .collect();
+    let found: Vec<_> = projected.iter().flat_map(body_intrinsics).collect();
     let seq = ATOMIC_ORDERING_SEQ_CST;
     assert_projected_orderings(
         &found,
@@ -359,16 +354,16 @@ pub(super) fn check_atomic_seqcst_intrinsic_projection() {
         ATOMIC_ORDERING_ACQUIRE,
         ATOMIC_ORDERING_RELAXED,
     ];
-    for name in [
-        "atomic_xchg",
-        "atomic_xadd",
-        "atomic_xsub",
-        "atomic_and",
-        "atomic_or",
-        "atomic_xor",
-        "atomic_nand",
+    for (symbol, name) in [
+        ("swap_atomic", "atomic_xchg"),
+        ("add_atomic", "atomic_xadd"),
+        ("sub_atomic", "atomic_xsub"),
+        ("and_atomic", "atomic_and"),
+        ("or_atomic", "atomic_or"),
+        ("xor_atomic", "atomic_xor"),
+        ("nand_atomic", "atomic_nand"),
     ] {
-        assert_projected_orderings(&found, name, &rmw_orderings, &[]);
+        assert_projected_orderings_in_body(&found, symbol, name, &rmw_orderings);
     }
     for name in ["atomic_umax", "atomic_umin", "atomic_max", "atomic_min"] {
         assert_projected_ordering(&found, name, &[ATOMIC_ORDERING_SEQ_CST]);
