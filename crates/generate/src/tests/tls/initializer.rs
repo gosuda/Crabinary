@@ -135,15 +135,12 @@ fn check_initializer_addend_shape(object: &object::File<'_>, format: BinaryForma
             .try_into()
             .expect("the TLS initializer word exists"),
     );
-    match format {
-        BinaryFormat::Elf => {
-            assert_eq!(addend, 3);
-            assert_eq!(word, 0);
-        }
-        _ => {
-            assert_eq!(addend, 0);
-            assert_eq!(word, 3);
-        }
+    if format == BinaryFormat::Elf {
+        assert_eq!(addend, 3);
+        assert_eq!(word, 0);
+    } else {
+        assert_eq!(addend, 0);
+        assert_eq!(word, 3);
     }
 }
 
