@@ -4,7 +4,8 @@ use cranelift_codegen::ir::{AtomicRmwOp, InstBuilder, MemFlagsData, Type, types}
 use instance::layout::{LayoutId, Repr, Scalar};
 use instance::mir::{BlockId, Operand, Place};
 use instance::terminator::{
-    ATOMIC_ORDERING_ACQUIRE, ATOMIC_ORDERING_RELAXED, ATOMIC_ORDERING_SEQ_CST, Callee, UnwindAction,
+    ATOMIC_ORDERING_ACQUIRE, ATOMIC_ORDERING_RELAXED, ATOMIC_ORDERING_RELEASE,
+    ATOMIC_ORDERING_SEQ_CST, Callee, UnwindAction,
 };
 use receipt::capability::{Capability, capability_for_generate_construct};
 
@@ -375,15 +376,13 @@ fn atomic_store(
     target: Option<BlockId>,
 ) -> Lowered<()> {
     let target = target.ok_or_else(atomic)?;
-    let (ty, type_layout, address) = atomic_address_value(
-        lowerer,
-        type_args,
-        const_args,
-        &[ATOMIC_ORDERING_SEQ_CST],
-        args,
-        2,
-        true,
-    )?;
+    let accepted = &[
+        ATOMIC_ORDERING_RELAXED,
+        ATOMIC_ORDERING_RELEASE,
+        ATOMIC_ORDERING_SEQ_CST,
+    ];
+    let (ty, type_layout, address) =
+        atomic_address_value(lowerer, type_args, const_args, accepted, args, 2, true)?;
     if !lowerer
         .body
         .layouts
