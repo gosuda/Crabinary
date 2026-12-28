@@ -168,12 +168,18 @@ mod tests {
             expected.get_envs().next().map(|(_, value)| value)
         );
         assert_eq!(setting("CRABINARY_TLS_REEXEC"), None);
-        assert_eq!(setting("CRABINARY_ROLE"), Some(Some(OsStr::new("compiler"))));
+        assert_eq!(
+            setting("CRABINARY_ROLE"),
+            Some(Some(OsStr::new("compiler")))
+        );
         assert_eq!(
             setting("CRABINARY_FORCE_LANE"),
             Some(Some(OsStr::new("ProductCode")))
         );
-        assert_eq!(setting("CRABINARY_CANDIDATE_FD"), Some(Some(OsStr::new("0"))));
+        assert_eq!(
+            setting("CRABINARY_CANDIDATE_FD"),
+            Some(Some(OsStr::new("0")))
+        );
     }
 
     #[cfg(target_os = "linux")]
