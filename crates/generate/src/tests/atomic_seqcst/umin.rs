@@ -28,3 +28,8 @@ fn malformed_umin_shapes_are_typed_refusals() {
 fn signed_umin_type_is_a_typed_refusal() {
     super::minmax::check_signed_type_is_a_typed_refusal(MinMax::UnsignedMin);
 }
+
+#[test]
+fn pointer_umin_type_shape_is_a_typed_refusal() {
+    super::minmax::check_pointer_type_shape_is_a_typed_refusal(MinMax::UnsignedMin);
+}
