@@ -277,7 +277,7 @@ fn check_atomic_pointer_rmw_projection() {
 
 pub(super) fn check_atomic_seqcst_intrinsic_projection() {
     let source = r"
-        use std::sync::atomic::{AtomicI64, AtomicU64, Ordering, fence};
+        use std::sync::atomic::{AtomicI64, AtomicU64, Ordering, compiler_fence, fence};
 
         #[unsafe(no_mangle)]
         pub fn load_atomic(value: &AtomicU64) -> u64 {
@@ -291,7 +291,7 @@ pub(super) fn check_atomic_seqcst_intrinsic_projection() {
 
         #[unsafe(no_mangle)]
         pub fn fence_atomic() {
-            fence(Ordering::SeqCst);
+            fence(Ordering::SeqCst); compiler_fence(Ordering::SeqCst);
         }
 
         macro_rules! rmw {
@@ -354,6 +354,7 @@ pub(super) fn check_atomic_seqcst_intrinsic_projection() {
         ATOMIC_ORDERING_RELAXED,
     ];
     assert_projected_orderings(&found, "atomic_fence", &rmw_orderings[..4], &[]);
+    assert_projected_orderings(&found, "atomic_singlethreadfence", &rmw_orderings[..4], &[]);
     for (symbol, name) in [
         ("swap_atomic", "atomic_xchg"),
         ("add_atomic", "atomic_xadd"),
