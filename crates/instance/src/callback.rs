@@ -318,7 +318,7 @@ mod tests {
             assert_eq!(bytes, expected);
             bytes.as_ptr()
         });
-        assert!(buffer.0.is_empty());
+        assert_eq!(buffer.0, [] as [u8; 0]);
         assert_eq!(buffer.0.as_ptr(), stored);
         let probe = VerifyRequest::PreclassifyUnwind;
         probe.with_bytes(&mut buffer, |bytes| {
