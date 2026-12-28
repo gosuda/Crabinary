@@ -134,22 +134,41 @@ fn check_aarch64_seqcst_fence_matches_pinned_oracle() {
     );
 }
 
-fn check_non_exact_fence_orderings_are_typed_refusals() {
+fn check_exact_fence_orderings_match_seqcst_object_oracle() {
+    for triple in [X86_64_LINUX, AARCH64_LINUX] {
+        let seqcst = fence_record(triple, vec![ATOMIC_ORDERING_SEQ_CST])
+            .expect("SeqCst fence generation succeeds");
+        for ordering in [
+            ATOMIC_ORDERING_ACQUIRE,
+            ATOMIC_ORDERING_RELEASE,
+            ATOMIC_ORDERING_ACQ_REL,
+        ] {
+            let weaker = fence_record(triple, vec![ordering])
+                .expect("valid atomic fence ordering generation succeeds");
+            assert_eq!(
+                text(&weaker),
+                text(&seqcst),
+                "{triple} ordering {ordering} does not use the SeqCst fence implementation"
+            );
+        }
+    }
+}
+
+fn check_invalid_fence_ordering_bits_are_typed_refusals() {
     for const_args in [
-        vec![0],
-        vec![1],
-        vec![2],
-        vec![3],
+        vec![ATOMIC_ORDERING_RELAXED],
         vec![4],
         vec![5],
         vec![6],
+        vec![8],
+        vec![u128::MAX],
         vec![],
         vec![ATOMIC_ORDERING_SEQ_CST, 0],
         vec![ATOMIC_ORDERING_SEQ_CST, 0, 0],
     ] {
         assert_eq!(
             fence_record(X86_64_LINUX, const_args)
-                .expect_err("a non-exact atomic fence ordering or shape is refused")
+                .expect_err("an invalid atomic fence ordering or shape is refused")
                 .name(),
             "atomics"
         );
@@ -190,8 +209,13 @@ fn aarch64_seqcst_fence_matches_pinned_oracle() {
 }
 
 #[test]
-fn non_exact_fence_orderings_are_typed_refusals() {
-    check_non_exact_fence_orderings_are_typed_refusals();
+fn exact_fence_orderings_match_seqcst_object_oracle() {
+    check_exact_fence_orderings_match_seqcst_object_oracle();
+}
+
+#[test]
+fn invalid_fence_ordering_bits_are_typed_refusals() {
+    check_invalid_fence_ordering_bits_are_typed_refusals();
 }
 
 #[test]
