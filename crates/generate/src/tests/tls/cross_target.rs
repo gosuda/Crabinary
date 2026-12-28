@@ -70,7 +70,7 @@ fn x86_elf_function_relocations_match(relocations: &[RelocationEvidence]) -> boo
         },
         -4,
     );
-    relocations.len() == 2 && plt == tls.map(|offset| offset + 8)
+    relocations.len() == 2 && tls.zip(plt).is_some_and(|(tls, plt)| plt == tls + 8)
 }
 
 fn aarch64_elf_function_relocations_match(relocations: &[RelocationEvidence]) -> bool {
@@ -111,7 +111,10 @@ fn x86_coff_function_relocations_match(relocations: &[RelocationEvidence]) -> bo
         },
         0,
     );
-    relocations.len() == 2 && variable == index.map(|offset| offset + 20)
+    relocations.len() == 2
+        && index
+            .zip(variable)
+            .is_some_and(|(index, variable)| variable == index + 20)
 }
 
 fn x86_macho_function_relocations_match(relocations: &[RelocationEvidence]) -> bool {
@@ -150,7 +153,10 @@ fn aarch64_macho_function_relocations_match(relocations: &[RelocationEvidence]) 
         },
         0,
     );
-    relocations.len() == 2 && pageoff == page.map(|offset| offset + 4)
+    relocations.len() == 2
+        && page
+            .zip(pageoff)
+            .is_some_and(|(page, pageoff)| pageoff == page + 4)
 }
 
 fn function_relocations_match(
@@ -328,6 +334,29 @@ fn check_tls_static_cross_target_objects_match_format_oracles() {
         assert_eq!(object.architecture(), architecture);
         check_static_object(&object, format, architecture);
     }
+}
+
+fn wrong_relocation(offset: u64) -> RelocationEvidence {
+    (
+        "wrong".to_owned(),
+        RelocationFlags::Elf {
+            r_type: elf::RelocationType(0),
+        },
+        0,
+        offset,
+    )
+}
+
+fn check_function_relocation_pair_lookup_misses_are_rejected() {
+    let wrong_pair = [wrong_relocation(0), wrong_relocation(8)];
+    assert!(!x86_elf_function_relocations_match(&wrong_pair));
+    assert!(!x86_coff_function_relocations_match(&wrong_pair));
+    assert!(!aarch64_macho_function_relocations_match(&wrong_pair));
+}
+
+#[test]
+fn function_relocation_pair_lookup_misses_are_rejected() {
+    check_function_relocation_pair_lookup_misses_are_rejected();
 }
 
 #[test]
