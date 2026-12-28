@@ -3,7 +3,7 @@ use super::super::*;
 pub(super) const U8_PAIR: LayoutId = LayoutId(12);
 pub(super) const U16_PAIR: LayoutId = LayoutId(13);
 pub(super) const U32_PAIR: LayoutId = LayoutId(14);
-pub(super) const U64_PAIR: LayoutId = LayoutId(15);
+pub(in crate::tests::atomic_seqcst) const U64_PAIR: LayoutId = LayoutId(15);
 pub(super) const PTR_PAIR: LayoutId = LayoutId(16);
 pub(super) const PTR_PTR: LayoutId = LayoutId(17);
 
@@ -99,7 +99,7 @@ pub(super) fn cas_call(
     }
 }
 
-pub(super) fn cas_raw(
+pub(in crate::tests::atomic_seqcst) fn cas_raw(
     triple: &str,
     value_layout: LayoutId,
     pair_layout: LayoutId,
@@ -209,7 +209,9 @@ pub(super) fn exact_pointer_cas(
     generate_raw(exact_pointer_raw(triple))
 }
 
-pub(super) fn mutate_cas_call(raw: &mut RawInstance) -> &mut TerminatorKind {
+pub(in crate::tests::atomic_seqcst) fn mutate_cas_call(
+    raw: &mut RawInstance,
+) -> &mut TerminatorKind {
     let instance::body::BodyKind::Function(code) = &mut raw.body.kind else {
         panic!("the cas test body is a function")
     };
