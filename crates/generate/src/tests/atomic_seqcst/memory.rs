@@ -76,15 +76,30 @@ fn check_aarch64_seqcst_load_store_match_pinned_oracle() {
     );
 }
 
+fn check_relaxed_acquire_loads_match_seqcst_object_oracle() {
+    for triple in [X86_64_LINUX, AARCH64_LINUX] {
+        let seqcst = record(false, triple, U64).expect("SeqCst atomic load generation succeeds");
+        for ordering in [ATOMIC_ORDERING_RELAXED, ATOMIC_ORDERING_ACQUIRE] {
+            let relaxed_or_acquire = record_with_consts(false, triple, U64, vec![ordering, 0])
+                .expect("relaxed and acquire atomic load generation succeeds");
+            assert_eq!(
+                text(&relaxed_or_acquire),
+                text(&seqcst),
+                "{triple} ordering {ordering} does not use the proven SeqCst atomic-load refinement"
+            );
+        }
+    }
+}
+
 fn check_non_seqcst_and_i128_are_typed_refusals() {
     for const_args in [
-        vec![0, 0],
-        vec![1, 0],
-        vec![2, 0],
-        vec![3, 0],
+        vec![ATOMIC_ORDERING_RELEASE, 0],
+        vec![ATOMIC_ORDERING_ACQ_REL, 0],
         vec![4, 0],
         vec![5, 0],
         vec![6, 0],
+        vec![ATOMIC_ORDERING_RELAXED, 1],
+        vec![ATOMIC_ORDERING_ACQUIRE, 1],
         vec![ATOMIC_ORDERING_SEQ_CST, 1],
         vec![ATOMIC_ORDERING_SEQ_CST],
         vec![ATOMIC_ORDERING_SEQ_CST, 0, 0],
@@ -139,6 +154,11 @@ fn x86_seqcst_store_matches_pinned_oracle() {
 #[test]
 fn aarch64_seqcst_load_store_match_pinned_oracle() {
     check_aarch64_seqcst_load_store_match_pinned_oracle();
+}
+
+#[test]
+fn relaxed_acquire_loads_match_seqcst_object_oracle() {
+    check_relaxed_acquire_loads_match_seqcst_object_oracle();
 }
 
 #[test]
