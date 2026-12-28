@@ -143,7 +143,14 @@ fn add_sections(
         if format.binary_format() == BinaryFormat::Elf {
             *object.section_flags_mut(id) = object_section_flags(format, section.kind);
         }
-        object.append_section_data(id, &section.bytes, section.align.max(1));
+        // Mach-O subsections need a nonzero byte range when subsections are
+        // selected through symbols.
+        let bytes = if format.binary_format() == BinaryFormat::MachO && section.bytes.is_empty() {
+            &[0][..]
+        } else {
+            section.bytes.as_slice()
+        };
+        object.append_section_data(id, bytes, section.align.max(1));
         sections.push(id);
     }
     Ok(sections)
