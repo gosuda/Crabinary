@@ -41,6 +41,7 @@ fn stack_abi(layout: LayoutId) -> AbiRecord {
         },
         variadic: false,
         fixed_count: 1,
+        promoted: Vec::new(),
         can_unwind: false,
     }
 }
@@ -151,6 +152,7 @@ fn check_fixed_stack_arguments_do_not_consume_integer_registers() {
         },
         variadic: false,
         fixed_count: 6,
+        promoted: Vec::new(),
         can_unwind: false,
     };
     crate::abi::lower(

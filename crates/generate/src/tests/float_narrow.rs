@@ -85,6 +85,7 @@ fn cast_raw(triple: &str, int_bits: u16, signed: bool, float_bits: u16) -> RawIn
         ret: direct(INT),
         variadic: false,
         fixed_count: 1,
+        promoted: Vec::new(),
         can_unwind: false,
     }]);
     raw

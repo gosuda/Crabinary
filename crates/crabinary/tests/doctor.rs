@@ -3,7 +3,7 @@
 
 use std::fs;
 use std::io;
-use std::os::unix::fs::symlink;
+use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -12,6 +12,9 @@ use platform::host::{HOST_TRIPLE, pin_in};
 
 const MANIFEST: &str = "lib/rustlib/multirust-channel-manifest.toml";
 const COMPONENTS: &str = "lib/rustlib/components";
+const SELECTED_RELEASE: &str = "1.101.0 (4fe83d837 2026-12-22)";
+const WRONG_RELEASE: &str = "1.99.0 (000000000 2026-01-01)";
+const WRONG_COMMIT: &str = "0000000000000000000000000000000000000000";
 
 fn real_pin() -> io::Result<PathBuf> {
     let rustup = match std::env::var_os("RUSTUP_HOME") {
@@ -122,6 +125,15 @@ impl Fixture {
         fs::write(path, text.replace(from, to))
     }
 
+    fn rewrite_pkg_rustc_version(&self, replacement: Option<&str>) -> io::Result<()> {
+        let from = format!("[pkg.rustc]\nversion = \"{SELECTED_RELEASE}\"\n");
+        let to = match replacement {
+            Some(replacement) => format!("[pkg.rustc]\nversion = \"{replacement}\"\n"),
+            None => "[pkg.rustc]\n".to_owned(),
+        };
+        self.rewrite(MANIFEST, &from, &to)
+    }
+
     fn command(&self) -> Command {
         let mut command = Command::new(env!("CARGO_BIN_EXE_crab"));
         command
@@ -215,6 +227,39 @@ fn check_a_manifest_of_another_version_differs() -> io::Result<()> {
 #[test]
 fn a_manifest_of_another_version_differs() -> io::Result<()> {
     check_a_manifest_of_another_version_differs()
+}
+
+fn check_an_agreeing_wrong_compiler_differs() -> io::Result<()> {
+    let fixture = Fixture::new("agreeing-wrong-compiler")?;
+    fixture.rewrite_pkg_rustc_version(Some(WRONG_RELEASE))?;
+    let rustc = fixture.pin().join("bin/rustc");
+    fs::remove_file(&rustc)?;
+    fs::write(
+        &rustc,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = \"-vV\" ]; then\n  echo \"rustc 1.99.0 (000000000 2026-01-01)\"\n  echo \"binary: rustc\"\n  echo \"commit-hash: {WRONG_COMMIT}\"\n  echo \"commit-date: 2026-01-01\"\n  echo \"host: x86_64-unknown-linux-gnu\"\n  echo \"release: 1.99.0\"\nfi\n"
+        ),
+    )?;
+    fs::set_permissions(&rustc, fs::Permissions::from_mode(0o755))?;
+    assert_finding(&fixture.doctor()?, &["version: differs"]);
+    Ok(())
+}
+
+#[test]
+fn an_agreeing_wrong_compiler_differs() -> io::Result<()> {
+    check_an_agreeing_wrong_compiler_differs()
+}
+
+fn check_a_missing_pkg_rustc_version_is_missing() -> io::Result<()> {
+    let fixture = Fixture::new("missing-pkg-rustc-version")?;
+    fixture.rewrite_pkg_rustc_version(None)?;
+    assert_finding(&fixture.doctor()?, &["version: missing"]);
+    Ok(())
+}
+
+#[test]
+fn a_missing_pkg_rustc_version_is_missing() -> io::Result<()> {
+    check_a_missing_pkg_rustc_version_is_missing()
 }
 
 fn check_a_removed_component_is_missing() -> io::Result<()> {

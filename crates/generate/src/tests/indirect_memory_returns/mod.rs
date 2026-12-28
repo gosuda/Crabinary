@@ -33,6 +33,7 @@ fn indirect_memory_return_callee_instance() -> (Code, Vec<Constant>, Vec<AbiReco
         ret: indirect(BIG),
         variadic: false,
         fixed_count: 1,
+        promoted: Vec::new(),
         can_unwind: false,
     };
     let mut entry = block(TerminatorKind::Return);
@@ -56,6 +57,7 @@ fn indirect_memory_return_call_instance() -> (Code, Vec<Constant>, Vec<AbiRecord
         ret: direct_u64(),
         variadic: false,
         fixed_count: 0,
+        promoted: Vec::new(),
         can_unwind: false,
     };
     let callee = AbiRecord {
@@ -64,6 +66,7 @@ fn indirect_memory_return_call_instance() -> (Code, Vec<Constant>, Vec<AbiRecord
         ret: indirect(BIG),
         variadic: false,
         fixed_count: 1,
+        promoted: Vec::new(),
         can_unwind: false,
     };
     let call = block(TerminatorKind::Call {
@@ -107,6 +110,7 @@ fn over_aligned_indirect_memory_return_call_instance()
         ret: direct_u64(),
         variadic: false,
         fixed_count: 0,
+        promoted: Vec::new(),
         can_unwind: false,
     };
     let callee = AbiRecord {
@@ -115,6 +119,7 @@ fn over_aligned_indirect_memory_return_call_instance()
         ret: indirect(BIG32),
         variadic: false,
         fixed_count: 1,
+        promoted: Vec::new(),
         can_unwind: false,
     };
     let call = block(TerminatorKind::Call {

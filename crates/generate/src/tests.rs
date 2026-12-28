@@ -33,8 +33,12 @@ mod cast_abi_vector;
 mod cast_abi_wide;
 mod cast_abi_x86;
 mod cmp_ordering;
+mod compile_fail;
 mod copy_nonoverlapping;
 mod debug_lines;
+mod debug_sections;
+pub(crate) mod exec;
+pub(crate) mod fixture;
 mod float_narrow;
 mod float_remainder;
 mod frame_pointers;
@@ -46,17 +50,20 @@ mod i128_switch;
 mod indirect_and_memory;
 mod indirect_memory_arguments;
 mod indirect_memory_returns;
+mod line_sections;
 mod object_formats;
 mod overaligned_temporaries;
 mod pair_abi;
 mod pointer_constants;
 mod pointer_offsets;
 mod probestack;
+mod programs;
 mod scratch;
 mod srem_overflow;
 mod static_relocations;
 mod target_cpu;
 mod unwind;
+mod variadic;
 use crate::{CodeRecord, generate};
 const U32: LayoutId = LayoutId(0);
 const X86_64_LINUX: &str = "x86_64-unknown-linux-gnu";
@@ -78,6 +85,14 @@ fn options() -> Options {
         enable_verifier: true,
         opt_level: OptLevel::None,
         regalloc_checker: false,
+    }
+}
+
+fn checked_options() -> Options {
+    Options {
+        opt_level: OptLevel::Speed,
+        regalloc_checker: true,
+        ..options()
     }
 }
 
@@ -154,6 +169,7 @@ fn abi() -> AbiRecord {
         },
         variadic: false,
         fixed_count: 0,
+        promoted: Vec::new(),
         can_unwind: false,
     }
 }

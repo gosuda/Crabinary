@@ -12,13 +12,11 @@ use crate::record::{
     SymbolRecord,
 };
 
-const DWARF_SECTIONS: [SectionId; 5] = [
-    SectionId::DebugAbbrev,
-    SectionId::DebugInfo,
-    SectionId::DebugLine,
-    SectionId::DebugStr,
-    SectionId::DebugLineStr,
-];
+pub(super) type DebugOutput<'a> = (
+    &'a mut Vec<SectionRecord>,
+    &'a mut Vec<SymbolRecord>,
+    &'a mut Vec<RelocationRecord>,
+);
 
 #[derive(Clone)]
 pub(super) struct DebugBuffer {
@@ -51,99 +49,66 @@ impl RelocateWriter for DebugBuffer {
     }
 }
 
-struct EmittedDebugSection {
-    id: SectionId,
-    section_index: usize,
-    symbol_index: usize,
-}
-
-fn dwarf_buffer(sections: &Sections<DebugBuffer>, id: SectionId) -> Option<&DebugBuffer> {
-    match id {
-        SectionId::DebugAbbrev => Some(&sections.debug_abbrev.0),
-        SectionId::DebugInfo => Some(&sections.debug_info.0),
-        SectionId::DebugLine => Some(&sections.debug_line.0),
-        SectionId::DebugStr => Some(&sections.debug_str.0),
-        SectionId::DebugLineStr => Some(&sections.debug_line_str.0),
-        _ => None,
-    }
-}
-
 pub(super) fn append_dwarf_sections(
-    dwarf_sections: &Sections<DebugBuffer>,
-    sections: &mut Vec<SectionRecord>,
-    symbols: &mut Vec<SymbolRecord>,
-    relocations: &mut Vec<RelocationRecord>,
+    dwarf_sections: &mut Sections<DebugBuffer>,
+    targets: &[usize],
+    (sections, symbols, relocations): DebugOutput<'_>,
 ) -> Lowered<()> {
     let mut emitted = Vec::new();
-    for id in DWARF_SECTIONS {
-        let Some(buffer) = dwarf_buffer(dwarf_sections, id) else {
-            continue;
-        };
+    dwarf_sections.for_each_mut(|id, buffer| {
         if buffer.writer.slice().is_empty() {
-            continue;
+            return Ok(());
         }
-        let section_index = sections.len();
+        let section = sections.len();
         sections.push(SectionRecord {
             name: id.name().to_owned(),
             kind: SectionKind::Debug,
             align: 1,
-            bytes: buffer.writer.slice().to_vec(),
+            bytes: buffer.writer.take(),
         });
-        let symbol_index = symbols.len();
+        emitted.push((id, symbols.len()));
         symbols.push(SymbolRecord {
             name: format!("crab{}", id.name()),
             kind: SymbolKind::Data,
             linkage: SymbolLinkage::Local,
-            section: Some(section_index),
+            section: Some(section),
             offset: 0,
             size: 0,
         });
-        emitted.push(EmittedDebugSection {
-            id,
-            section_index,
-            symbol_index,
-        });
-    }
-    append_dwarf_relocations(dwarf_sections, &emitted, relocations)
-}
-
-fn append_dwarf_relocations(
-    dwarf_sections: &Sections<DebugBuffer>,
-    emitted: &[EmittedDebugSection],
-    relocations: &mut Vec<RelocationRecord>,
-) -> Lowered<()> {
-    for entry in emitted {
-        let buffer = dwarf_buffer(dwarf_sections, entry.id).ok_or_else(unsupported)?;
         for reloc in &buffer.relocations {
-            let (symbol, kind) = translate_dwarf_reloc(reloc, emitted)?;
+            let (symbol, kind) = translate_dwarf_reloc(reloc, &emitted, targets)?;
             let offset = u64::try_from(reloc.offset).map_err(|_| unsupported())?;
             relocations.push(RelocationRecord {
-                section: entry.section_index,
+                section,
                 offset,
                 symbol,
                 kind,
                 addend: reloc.addend,
             });
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 fn translate_dwarf_reloc(
     reloc: &DwarfRelocation,
-    emitted: &[EmittedDebugSection],
+    emitted: &[(SectionId, usize)],
+    targets: &[usize],
 ) -> Lowered<(usize, RelocKind)> {
     if reloc.eh_pe.is_some() {
         return Err(unsupported());
     }
     match (reloc.target, reloc.size) {
-        (DwarfRelocTarget::Symbol(0), 8) => Ok((0, RelocKind::Abs8)),
+        (DwarfRelocTarget::Symbol(index), 8) => {
+            let symbol = *targets.get(index).ok_or_else(unsupported)?;
+            Ok((symbol, RelocKind::Abs8))
+        }
         (DwarfRelocTarget::Section(target_id), 4) => {
-            let found = emitted.iter().find(|entry| entry.id == target_id);
-            Ok((
-                found.ok_or_else(unsupported)?.symbol_index,
-                RelocKind::SecRel4,
-            ))
+            let &(_, symbol) = emitted
+                .iter()
+                .find(|(id, _)| *id == target_id)
+                .ok_or_else(unsupported)?;
+            Ok((symbol, RelocKind::SecRel4))
         }
         _ => Err(unsupported()),
     }

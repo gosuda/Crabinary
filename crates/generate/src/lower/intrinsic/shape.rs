@@ -12,6 +12,7 @@ pub(super) fn scalar_width(scalar: Scalar) -> Option<u64> {
             bits: bits @ 8..=64,
             ..
         } => Some(u64::from(bits) / 8),
+        Scalar::Bool => Some(1),
         Scalar::Pointer => Some(u64::from(types::I64.bytes())),
         _ => None,
     }

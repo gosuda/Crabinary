@@ -6,6 +6,7 @@ use receipt::keys::Pin;
 use crate::failure::Failure;
 use crate::fixture::Scratch;
 use crate::manifest::{Case, Exclusion, Kind, Manifest, listed};
+use crate::run::{Lane, Outcome, OutcomeKind, Pair};
 use crate::run::{Mode, Request, judge, prepare};
 
 const CAPABILITY: &str = "generate.core";
@@ -248,4 +249,33 @@ fn check_verification_requires_the_committed_row_and_changes_no_file() {
     let failure = run(&scratch, "", Mode::VerifyAuthority, "another pin").unwrap_err();
     assert_eq!(failure.code, 1);
     assert_eq!(scratch.read(COMMITTED), table.as_bytes());
+}
+
+fn check_a_changed_panic_column_is_a_difference() {
+    let stdout = "panic-location\tx.rs\t1\t10\n";
+    let pair = Pair {
+        id: "generated/0.rs".to_string(),
+        reference: Outcome {
+            exit_status: 0,
+            kind: OutcomeKind::Ok,
+            lane: Lane::ReferenceCode,
+            panic: Some("x.rs\t1\t10".to_string()),
+            stdout: stdout.to_string(),
+        },
+        candidate: Outcome {
+            exit_status: 0,
+            kind: OutcomeKind::Ok,
+            lane: Lane::ProductCode,
+            panic: Some("x.rs\t1\t11".to_string()),
+            stdout: stdout.to_string(),
+        },
+    };
+    let lines = crate::compare::differences(std::slice::from_ref(&pair));
+    assert_eq!(lines.len(), 1, "{lines:?}");
+    assert!(lines[0].contains(" panic "), "{lines:?}");
+}
+
+#[test]
+fn a_changed_panic_column_is_a_difference() {
+    check_a_changed_panic_column_is_a_difference();
 }

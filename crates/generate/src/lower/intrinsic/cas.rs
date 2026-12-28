@@ -35,19 +35,11 @@ fn cas_values_compatible(
         && lowerer.body.layouts.compatible(type_layout, replacement))
 }
 
-fn unsigned_byte_layout(layouts: &LayoutTable, layout_id: LayoutId) -> bool {
+fn success_layout(layouts: &LayoutTable, layout_id: LayoutId, flag: Scalar) -> bool {
     let Some(layout) = layouts.get(layout_id) else {
         return false;
     };
-    layout.size == 1
-        && layout.align == 1
-        && matches!(
-            layout.repr,
-            Repr::Scalar(Scalar::Int {
-                bits: 8,
-                signed: false
-            })
-        )
+    layout.size == 1 && layout.align == 1 && layout.repr == Repr::Scalar(flag)
 }
 
 fn cas_pair_fields_compatible(
@@ -65,10 +57,13 @@ fn cas_pair_fields_compatible(
     let [first, second] = fields.as_slice() else {
         return false;
     };
+    let Repr::ScalarPair(_, flag) = layout.repr else {
+        return false;
+    };
     first.offset == 0
         && lowerer.body.layouts.compatible(type_layout, first.layout)
         && second.offset == width
-        && unsigned_byte_layout(&lowerer.body.layouts, second.layout)
+        && success_layout(&lowerer.body.layouts, second.layout, flag)
         && layout.size > width
 }
 
@@ -83,10 +78,11 @@ fn cas_destination_compatible(
     };
     let boolean = matches!(
         second,
-        Scalar::Int {
-            bits: 8,
-            signed: false
-        }
+        Scalar::Bool
+            | Scalar::Int {
+                bits: 8,
+                signed: false
+            }
     );
     first == scalar && boolean && cas_pair_fields_compatible(lowerer, type_layout, scalar, layout)
 }

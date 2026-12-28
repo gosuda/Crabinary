@@ -34,7 +34,7 @@ esac
 
 cargo fmt --all --check
 sh scripts/build_adapter
-export CRABINARY_ADAPTER_PATH="$PWD/target/adapter/reference_1_100.dll"
+export CRABINARY_ADAPTER_PATH="$PWD/target/adapter/reference_1_101.dll"
 cargo build -p gate -p crabinary --locked --offline
 target/debug/gate.exe scan floor
 cargo clippy -p platform -p crabinary -p receipt --all-targets --locked --offline -- -D warnings

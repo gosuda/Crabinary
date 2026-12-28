@@ -121,9 +121,9 @@ fn record(layouts: &LayoutTable, abi: &AbiRecord) -> Result<(), VerifyError> {
     let fixed = usize::try_from(abi.fixed_count).unwrap_or(usize::MAX);
     let count = abi.args.len();
     let fits = if abi.variadic {
-        fixed <= count
+        fixed <= count && abi.promoted.len() == count - fixed
     } else {
-        fixed == count
+        fixed == count && abi.promoted.is_empty()
     };
     if fits {
         Ok(())

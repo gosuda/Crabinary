@@ -24,6 +24,7 @@ fn identity_abi() -> AbiRecord {
         ret: direct,
         variadic: false,
         fixed_count: 1,
+        promoted: Vec::new(),
         can_unwind: false,
     }
 }

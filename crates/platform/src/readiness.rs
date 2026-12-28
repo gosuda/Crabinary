@@ -20,19 +20,32 @@ pub enum PinVersionState {
     Missing,
 }
 
-/// Whether the pinned compiler release agrees with its channel manifest.
+/// Whether the manifest and compiler identify the pinned release and compiler revision.
 #[must_use]
 pub fn pinned_rustc_version_state(pin: &Path) -> PinVersionState {
     let Some(expected) = manifest_rustc_version(pin) else {
         return PinVersionState::Missing;
     };
     let rustc = toolchain_executable(pin, "rustc");
-    match successful_first_line(&rustc, "-vV") {
-        None => PinVersionState::Missing,
-        Some(line) if line.strip_prefix("rustc ") == Some(expected.as_str()) => {
-            PinVersionState::Matches
-        }
-        Some(_) => PinVersionState::Differs,
+    let Ok(output) = Command::new(rustc).arg("-vV").output() else {
+        return PinVersionState::Missing;
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut lines = text.lines();
+    let Some(header) = lines
+        .next()
+        .filter(|line| output.status.success() && !line.is_empty())
+    else {
+        return PinVersionState::Missing;
+    };
+    let commit = lines.find_map(|line| line.strip_prefix("commit-hash: "));
+    if header == crate::host::RUSTC_HEADER
+        && header.strip_prefix("rustc ") == Some(expected.as_str())
+        && commit == Some(crate::host::RUSTC_COMMIT)
+    {
+        PinVersionState::Matches
+    } else {
+        PinVersionState::Differs
     }
 }
 
@@ -54,6 +67,8 @@ fn manifest_rustc_version(pin: &Path) -> Option<String> {
     let (version, _) = manifest
         .lines()
         .skip_while(|line| *line != "[pkg.rustc]")
+        .skip(1)
+        .take_while(|line| !line.starts_with('['))
         .find_map(|line| line.strip_prefix("version = \""))
         .and_then(|rest| rest.split_once('"'))?;
     Some(version.to_owned())
@@ -288,7 +303,7 @@ mod tests {
         assert_eq!(pinned_rustc_version_state(&root), PinVersionState::Missing);
         std::fs::write(
             rustlib.join("multirust-channel-manifest.toml"),
-            "[pkg.cargo]\nversion = \"9.9.9\"\n[pkg.rustc]\nversion = \"1.2.3 (abcdef123 2026-01-01)\"\n",
+            "[pkg.cargo]\nversion = \"9.9.9\"\n[pkg.rustc]\nversion = \"1.101.0 (4fe83d837 2026-12-22)\"\n",
         )
         .unwrap();
         write_executable(
@@ -298,7 +313,7 @@ mod tests {
         assert_eq!(pinned_rustc_version_state(&root), PinVersionState::Differs);
         write_executable(
             &bin.join(crate::artifact::executable_name("rustc")),
-            "#!/bin/sh\n[ \"$1\" = -vV ] || exit 42\nprintf '%s\\n' 'rustc 1.2.3 (abcdef123 2026-01-01)'\nprintf '%s\\n' 'host: x86_64-unknown-linux-gnu'\n",
+            "#!/bin/sh\n[ \"$1\" = -vV ] || exit 42\nprintf '%s\\n' 'rustc 1.101.0 (4fe83d837 2026-12-22)'\nprintf '%s\\n' 'commit-hash: 4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25'\nprintf '%s\\n' 'host: x86_64-unknown-linux-gnu'\n",
         );
 
         let found = pinned_rustc_version_state(&root);

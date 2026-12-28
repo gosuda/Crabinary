@@ -41,12 +41,12 @@ pub(super) fn set_discriminant(
     variant: u32,
 ) -> Lowered<()> {
     let id = lowerer.place_layout(target)?;
-    let layout = lowerer.layout_of(id)?.clone();
+    let layout = lowerer.layout_of(id)?;
     if is_matching_single(&layout.variants, variant) {
         return Ok(());
     }
     let addr = place::place_addr_state(lowerer, target)?.addr;
-    write_discriminant_at(lowerer, addr, &layout, variant)
+    write_discriminant_at(lowerer, addr, layout, variant)
 }
 
 /// Writes the tag of `variant` into an enum value at `base_addr`, if tagged.
@@ -140,16 +140,38 @@ pub(super) fn read_discriminant(
     target: &Place,
     dest_id: LayoutId,
 ) -> Lowered<Value> {
+    let id = lowerer.place_layout(target)?;
+    let addr = if matches!(lowerer.layout_of(id)?.variants, Variants::Multiple { .. }) {
+        Some(place::place_addr_state(lowerer, target)?.addr)
+    } else {
+        None
+    };
+    read_at(lowerer, addr, id, dest_id)
+}
+
+pub(super) fn discriminant_at(
+    lowerer: &mut Lowerer<'_>,
+    addr: Value,
+    id: LayoutId,
+    dest_id: LayoutId,
+) -> Lowered<Value> {
+    read_at(lowerer, Some(addr), id, dest_id)
+}
+
+fn read_at(
+    lowerer: &mut Lowerer<'_>,
+    addr: Option<Value>,
+    id: LayoutId,
+    dest_id: LayoutId,
+) -> Lowered<Value> {
     let dest_ty = lowerer.layout_type(dest_id)?;
     if !dest_ty.is_int() {
         return Err(unsupported());
     }
-    let id = lowerer.place_layout(target)?;
-    let variants = lowerer.layout_of(id)?.variants.clone();
-    match variants {
+    match &lowerer.layout_of(id)?.variants {
         Variants::Empty => lowerer.int_constant(0, dest_ty),
         Variants::Single { discriminant, .. } => {
-            lowerer.int_constant(mask_bits(discriminant, dest_ty.bytes()), dest_ty)
+            lowerer.int_constant(mask_bits(*discriminant, dest_ty.bytes()), dest_ty)
         }
         Variants::Multiple {
             tag,
@@ -158,24 +180,24 @@ pub(super) fn read_discriminant(
             variants,
         } => {
             let info = TagInfo {
-                tag,
-                tag_offset,
-                encoding,
+                tag: *tag,
+                tag_offset: *tag_offset,
+                encoding: *encoding,
             };
-            read_multiple_discriminant(lowerer, target, dest_ty, info, &variants)
+            let addr = addr.ok_or_else(unsupported)?;
+            read_multiple_discriminant(lowerer, addr, dest_ty, info, variants)
         }
     }
 }
 
 fn read_multiple_discriminant(
     lowerer: &mut Lowerer<'_>,
-    target: &Place,
+    base_addr: Value,
     dest_ty: Type,
     info: TagInfo,
     variants: &[Variant],
 ) -> Lowered<Value> {
     let tag_ty = tag_int_type(info.tag)?;
-    let base_addr = place::place_addr_state(lowerer, target)?.addr;
     let tag_addr = place::add_const_offset(lowerer, base_addr, info.tag_offset)?;
     let raw_tag = lowerer.load_mem(tag_ty, tag_addr, 0);
     match info.encoding {

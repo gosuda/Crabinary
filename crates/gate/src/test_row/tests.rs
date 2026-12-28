@@ -1,5 +1,7 @@
 use super::*;
 
+mod supervise_identities;
+
 #[test]
 fn a_passing_executable_passes() {
     check_passing();
@@ -258,14 +260,14 @@ fn members_of_a_recorded_group_are_recorded() {
 fn check_group_members() {
     let mut recorded = super::supervise::Recorded::new(100);
     let first = table(&[(100, 1, 100), (200, 100, 200)]);
-    super::supervise::record(100, &first, &mut recorded);
+    super::supervise::record(Some(100), &first, &mut recorded);
     let orphaned = table(&[(150, 1, 200), (300, 1, 300)]);
-    super::supervise::record(100, &orphaned, &mut recorded);
+    super::supervise::record(Some(100), &orphaned, &mut recorded);
     assert!(recorded.pids.contains_key(&150));
     assert!(!recorded.pids.contains_key(&300));
-    super::supervise::record(100, &table(&[]), &mut recorded);
+    super::supervise::record(Some(100), &table(&[]), &mut recorded);
     let reused = table(&[(400, 1, 200)]);
-    super::supervise::record(100, &reused, &mut recorded);
+    super::supervise::record(Some(100), &reused, &mut recorded);
     assert!(!recorded.pids.contains_key(&400));
 }
 

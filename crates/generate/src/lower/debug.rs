@@ -2,12 +2,15 @@
 
 use cranelift_codegen::CompiledCode;
 use cranelift_codegen::ir::{Function, SourceLoc as IrSourceLoc};
-use gimli::write::{Address, AttributeValue, DwarfUnit, FileId, LineProgram, LineString, Sections};
+use gimli::write::{
+    Address, AttributeValue, DwarfUnit, FileId, LineProgram, LineString, Range, RangeList,
+    Sections, StringId,
+};
 use gimli::{Encoding, Format, LineEncoding};
 use instance::body::{Body, Code};
 use instance::mir::SourceLoc;
 
-use super::debug_emit::{DebugBuffer, append_dwarf_sections};
+use super::debug_emit::{DebugBuffer, DebugOutput, append_dwarf_sections};
 use super::{Lowered, unsupported};
 use crate::record::{RelocationRecord, SectionRecord, SymbolRecord};
 
@@ -68,28 +71,66 @@ fn comp_dir_bytes(body: &Body) -> &[u8] {
     }
 }
 
-/// Appends DWARF v4 `.debug_abbrev`, `.debug_info` and `.debug_line` sections for one function.
+#[derive(Default)]
+pub(crate) struct DebugUnit {
+    lines: Option<Box<Lines>>,
+}
+
+struct Lines {
+    dwarf: DwarfUnit,
+    directory: StringId,
+    ranges: Vec<Range>,
+    targets: Vec<usize>,
+}
+
 pub(super) fn append_function_debug(
     body: &Body,
     func: &Function,
     compiled: &CompiledCode,
     locs: &DebugLocs,
-    sections: &mut Vec<SectionRecord>,
-    symbols: &mut Vec<SymbolRecord>,
-    relocations: &mut Vec<RelocationRecord>,
+    group: Option<&mut DebugUnit>,
+    output: DebugOutput<'_>,
 ) -> Lowered<()> {
-    let code_len = u64::try_from(compiled.code_buffer().len()).map_err(|_| unsupported())?;
-    if code_len == 0 {
+    let length = u64::try_from(compiled.code_buffer().len()).map_err(|_| unsupported())?;
+    if length == 0 {
         return Ok(());
     }
     if has_interior_nul(body) {
         return Err(unsupported());
     }
-    let program = build_line_program(body, func, compiled, locs, code_len)?;
-    let mut unit = build_dwarf_unit(body, code_len, program);
-    let mut dwarf_sections = Sections::new(DebugBuffer::new());
-    unit.write(&mut dwarf_sections).map_err(|_| unsupported())?;
-    append_dwarf_sections(&dwarf_sections, sections, symbols, relocations)
+    let rows = collect_source_rows(func, compiled, locs, length);
+    if let Some(group) = group {
+        let lines = group
+            .lines
+            .get_or_insert_with(|| Box::new(Lines::new(body)));
+        return lines.add(body, &rows, length);
+    }
+    let mut lines = Lines::new(body);
+    lines.add(body, &rows, length)?;
+    lines.targets.push(0);
+    lines.write(output)
+}
+
+impl DebugUnit {
+    pub(crate) fn bind(&mut self, symbol: usize) {
+        if let Some(lines) = &mut self.lines
+            && lines.targets.len() < lines.ranges.len()
+        {
+            lines.targets.push(symbol);
+        }
+    }
+
+    pub(crate) fn write(
+        self,
+        sections: &mut Vec<SectionRecord>,
+        symbols: &mut Vec<SymbolRecord>,
+        relocations: &mut Vec<RelocationRecord>,
+    ) -> Lowered<()> {
+        if let Some(lines) = self.lines {
+            lines.write((sections, symbols, relocations))?;
+        }
+        Ok(())
+    }
 }
 
 fn dwarf_encoding() -> Encoding {
@@ -103,6 +144,9 @@ fn dwarf_encoding() -> Encoding {
 fn split_dwarf_path(path: &str) -> (Option<&[u8]>, &[u8]) {
     if path.is_empty() {
         return (None, b"<unknown>");
+    }
+    if !path.starts_with('/') {
+        return (None, path.as_bytes());
     }
     let Some((dir, file)) = path.rsplit_once('/') else {
         return (None, path.as_bytes());
@@ -118,28 +162,74 @@ fn split_dwarf_path(path: &str) -> (Option<&[u8]>, &[u8]) {
     (Some(dir_bytes), file.as_bytes())
 }
 
-fn build_line_program(
-    body: &Body,
-    func: &Function,
-    compiled: &CompiledCode,
-    locs: &DebugLocs,
-    code_len: u64,
-) -> Lowered<LineProgram> {
-    let code = body.code().ok_or_else(unsupported)?;
-    let primary = body.files.first().map_or("<synthetic>", String::as_str);
-    let (primary_dir, primary_file) = split_dwarf_path(primary);
-    let mut program = LineProgram::new(
-        dwarf_encoding(),
-        LineEncoding::default(),
-        LineString::String(Vec::new()),
-        primary_dir.map(|bytes| LineString::String(bytes.to_vec())),
-        LineString::String(primary_file.to_vec()),
-        None,
-    );
-    let file_ids = register_files(&mut program, &body.files);
-    let rows = collect_source_rows(func, compiled, locs, code_len);
-    emit_sequence_rows(&mut program, &file_ids, &rows, entry_loc(code)?, code_len)?;
-    Ok(program)
+impl Lines {
+    fn new(body: &Body) -> Self {
+        let primary = body.files.first().map_or("<synthetic>", String::as_str);
+        let (primary_dir, primary_file) = split_dwarf_path(primary);
+        let mut dwarf = DwarfUnit::new(dwarf_encoding());
+        dwarf.unit.line_program = LineProgram::new(
+            dwarf_encoding(),
+            LineEncoding::default(),
+            LineString::String(Vec::new()),
+            primary_dir.map(|bytes| LineString::String(bytes.to_vec())),
+            LineString::String(primary_file.to_vec()),
+            None,
+        );
+        let name = dwarf.strings.add(primary.as_bytes());
+        let directory = dwarf.strings.add(comp_dir_bytes(body));
+        let root = dwarf.unit.get_mut(dwarf.unit.root());
+        root.set(
+            gimli::DW_AT_language,
+            AttributeValue::Language(gimli::DW_LANG_Rust),
+        );
+        root.set(gimli::DW_AT_name, AttributeValue::StringRef(name));
+        root.set(gimli::DW_AT_comp_dir, AttributeValue::StringRef(directory));
+        Self {
+            dwarf,
+            directory,
+            ranges: Vec::new(),
+            targets: Vec::new(),
+        }
+    }
+
+    fn add(&mut self, body: &Body, rows: &[(u64, SourceLoc)], length: u64) -> Lowered<()> {
+        if self.dwarf.strings.get(self.directory) != comp_dir_bytes(body) {
+            return Err(unsupported());
+        }
+        let entry = entry_loc(body.code().ok_or_else(unsupported)?)?;
+        let begin = Address::Symbol {
+            symbol: self.ranges.len(),
+            addend: 0,
+        };
+        let program = &mut self.dwarf.unit.line_program;
+        let files = register_files(program, &body.files);
+        program.begin_sequence(Some(begin));
+        emit_sequence_rows(program, &files, rows, entry)?;
+        program.end_sequence(length);
+        self.ranges.push(Range::StartLength { begin, length });
+        Ok(())
+    }
+
+    fn write(mut self, output: DebugOutput<'_>) -> Lowered<()> {
+        let root = self.dwarf.unit.root();
+        if let [Range::StartLength { begin, length }] = self.ranges.as_slice() {
+            let symbol = self
+                .targets
+                .first()
+                .and_then(|index| output.1.get(*index))
+                .ok_or_else(unsupported)?;
+            single_function(&mut self.dwarf, &symbol.name, *begin, *length);
+        } else {
+            let ranges = self.dwarf.unit.ranges.add(RangeList(self.ranges));
+            self.dwarf
+                .unit
+                .get_mut(root)
+                .set(gimli::DW_AT_ranges, AttributeValue::RangeListRef(ranges));
+        }
+        let mut sections = Sections::new(DebugBuffer::new());
+        self.dwarf.write(&mut sections).map_err(|_| unsupported())?;
+        append_dwarf_sections(&mut sections, &self.targets, output)
+    }
 }
 
 fn register_files(program: &mut LineProgram, files: &[String]) -> Vec<FileId> {
@@ -196,12 +286,7 @@ fn emit_sequence_rows(
     file_ids: &[FileId],
     rows: &[(u64, SourceLoc)],
     entry: SourceLoc,
-    code_len: u64,
 ) -> Lowered<()> {
-    program.begin_sequence(Some(Address::Symbol {
-        symbol: 0,
-        addend: 0,
-    }));
     if rows.is_empty() {
         emit_one_row(program, file_ids, 0, entry, true)?;
     } else {
@@ -212,7 +297,6 @@ fn emit_sequence_rows(
             emit_one_row(program, file_ids, offset, loc, index == 0)?;
         }
     }
-    program.end_sequence(code_len);
     Ok(())
 }
 
@@ -236,37 +320,16 @@ fn emit_one_row(
     Ok(())
 }
 
-fn build_dwarf_unit(body: &Body, code_len: u64, program: LineProgram) -> DwarfUnit {
-    let primary = body.files.first().map_or("<synthetic>", String::as_str);
-    let fn_addr = Address::Symbol {
-        symbol: 0,
-        addend: 0,
-    };
-    let mut dwarf = DwarfUnit::new(dwarf_encoding());
-    dwarf.unit.line_program = program;
-    let root_id = dwarf.unit.root();
-    let root = dwarf.unit.get_mut(root_id);
-    root.set(
-        gimli::DW_AT_language,
-        AttributeValue::Language(gimli::DW_LANG_Rust),
-    );
-    root.set(
-        gimli::DW_AT_name,
-        AttributeValue::String(primary.as_bytes().to_vec()),
-    );
-    root.set(
-        gimli::DW_AT_comp_dir,
-        AttributeValue::String(comp_dir_bytes(body).to_vec()),
-    );
-    root.set(gimli::DW_AT_low_pc, AttributeValue::Address(fn_addr));
-    root.set(gimli::DW_AT_high_pc, AttributeValue::Udata(code_len));
-
-    let sub_id = dwarf.unit.add(root_id, gimli::DW_TAG_subprogram);
-    let sub = dwarf.unit.get_mut(sub_id);
-    let sym_bytes = body.symbol.as_bytes().to_vec();
-    sub.set(gimli::DW_AT_name, AttributeValue::String(sym_bytes.clone()));
-    sub.set(gimli::DW_AT_linkage_name, AttributeValue::String(sym_bytes));
-    sub.set(gimli::DW_AT_low_pc, AttributeValue::Address(fn_addr));
-    sub.set(gimli::DW_AT_high_pc, AttributeValue::Udata(code_len));
-    dwarf
+fn single_function(dwarf: &mut DwarfUnit, symbol: &str, begin: Address, length: u64) {
+    let root = dwarf.unit.root();
+    let name = dwarf.strings.add(symbol.as_bytes());
+    let sub = dwarf.unit.add(root, gimli::DW_TAG_subprogram);
+    let entry = dwarf.unit.get_mut(sub);
+    entry.set(gimli::DW_AT_name, AttributeValue::StringRef(name));
+    entry.set(gimli::DW_AT_linkage_name, AttributeValue::StringRef(name));
+    for id in [root, sub] {
+        let entry = dwarf.unit.get_mut(id);
+        entry.set(gimli::DW_AT_low_pc, AttributeValue::Address(begin));
+        entry.set(gimli::DW_AT_high_pc, AttributeValue::Udata(length));
+    }
 }

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Component, Path, PathBuf};
 
 use receipt::canonical;
-use receipt::capability::Capability;
+use receipt::capability::{Capability, Owner};
 use receipt::digest::Digest;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
@@ -80,6 +80,7 @@ pub(crate) struct Manifest {
     directory: PathBuf,
     pub(crate) digest: Digest,
     pub(crate) cases: BTreeMap<String, Case>,
+    pub(crate) journals: BTreeMap<String, Digest>,
     pub(crate) outcomes: Option<BTreeMap<String, Mapping>>,
 }
 
@@ -104,6 +105,31 @@ pub(crate) struct Population {
     pub(crate) capability: Capability,
     pub(crate) digest: Digest,
     pub(crate) cases: Vec<Member>,
+}
+
+/// Capabilities generated later: S3 task 26 owns the four omitted variants
+/// (`debug-vars`, `debug-vars-optimized`, `inline-asm`, `global-asm`).
+const LATER_GENERATE: [&str; 4] = [
+    "debug-vars",
+    "debug-vars-optimized",
+    "inline-asm",
+    "global-asm",
+];
+
+/// Returns the S1 populations, covering cases of every kind: the distinct
+/// `Generate` capabilities named by `cases`, excluding the four omitted
+/// variants that S3 task 26 owns (`debug-vars`, `debug-vars-optimized`,
+/// `inline-asm`, `global-asm`).
+pub(crate) fn s1_populations<'a>(
+    cases: impl IntoIterator<Item = &'a Case>,
+) -> BTreeSet<Capability> {
+    cases
+        .into_iter()
+        .flat_map(|case| &case.capabilities)
+        .filter(|capability| capability.owner() == Owner::Generate)
+        .filter(|capability| !LATER_GENERATE.contains(&capability.name()))
+        .cloned()
+        .collect()
 }
 
 /// Parses `bytes` and returns the digest of their canonical form.
@@ -193,6 +219,7 @@ impl Manifest {
             directory,
             digest,
             cases,
+            journals: document.journals,
             outcomes: document.outcomes,
         })
     }
@@ -204,6 +231,24 @@ impl Manifest {
 
 fn unlisted(id: &str) -> Failure {
     Failure::tool(format!("population names unlisted case {id}"))
+}
+
+fn reconcile_members(
+    cases: &[Member],
+    expected: &mut BTreeMap<&str, Option<Exclusion>>,
+) -> Result<(), Failure> {
+    for member in cases {
+        let exclusion = expected
+            .remove(member.id.as_str())
+            .ok_or_else(|| unlisted(&member.id))?;
+        if exclusion != member.exclusion {
+            return Err(Failure::finding(format!(
+                "population difference: different exclusion of case {}",
+                member.id
+            )));
+        }
+    }
+    Ok(())
 }
 
 impl Population {
@@ -242,23 +287,12 @@ impl Population {
             .filter(|case| case.capabilities.contains(&self.capability))
             .map(|case| (case.id.as_str(), case.exclusion))
             .collect();
-        let mut differences = Vec::new();
-        for member in &self.cases {
-            let exclusion = expected
-                .remove(member.id.as_str())
-                .ok_or_else(|| unlisted(&member.id))?;
-            differences.extend(
-                (exclusion != member.exclusion)
-                    .then(|| format!("different exclusion of case {}", member.id)),
-            );
+        reconcile_members(&self.cases, &mut expected)?;
+        if let Some(id) = expected.keys().next() {
+            return Err(Failure::finding(format!(
+                "population difference: missing case {id}"
+            )));
         }
-        differences.extend(expected.keys().map(|id| format!("missing case {id}")));
-        if differences.is_empty() {
-            return Ok(());
-        }
-        Err(Failure::finding(format!(
-            "population difference: {}",
-            differences.join(", ")
-        )))
+        Ok(())
     }
 }

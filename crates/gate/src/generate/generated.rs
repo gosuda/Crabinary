@@ -134,10 +134,14 @@ fn capability(name: &str) -> Result<Capability, Failure> {
 
 /// The distinct labels of the program of seed `seed`, sorted by name bytes.
 pub(crate) fn capabilities(seed: u64) -> Result<Vec<Capability>, Failure> {
-    let probe = probe(seed).0;
-    let mut names = [CORE, UNWIND, probe];
-    names.sort_unstable();
-    names.into_iter().map(capability).collect()
+    let mut labels = vec![
+        capability(CORE)?,
+        capability(UNWIND)?,
+        capability(probe(seed).0)?,
+    ];
+    labels.sort_unstable();
+    labels.dedup();
+    Ok(labels)
 }
 
 /// The manifest case of the program of seed `seed`.

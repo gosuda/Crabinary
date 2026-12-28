@@ -189,6 +189,7 @@ fn pressure_abi() -> AbiRecord {
         },
         variadic: false,
         fixed_count: 7,
+        promoted: Vec::new(),
         can_unwind: false,
     }
 }

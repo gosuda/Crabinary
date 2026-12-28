@@ -107,6 +107,7 @@ fn pair_abi() -> AbiRecord {
         ret: pair_arg(),
         variadic: false,
         fixed_count: 1,
+        promoted: Vec::new(),
         can_unwind: false,
     }
 }
@@ -221,6 +222,7 @@ fn check_wide_pair_components_are_typed_refusals() {
             },
             variadic: false,
             fixed_count: 1,
+            promoted: Vec::new(),
             can_unwind: false,
         };
         let Err(capability) = crate::abi::lower(

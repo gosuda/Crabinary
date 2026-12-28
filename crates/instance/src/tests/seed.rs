@@ -25,7 +25,7 @@ pub const BOOL: LayoutId = LayoutId(2);
 pub const PTR: LayoutId = LayoutId(3);
 
 pub fn pin() -> Pin {
-    Pin::new(Digest::of(b"rustc 1.101.0"))
+    Pin::new(Digest::of(b"reference compiler"))
 }
 
 fn scalar(size: u64, repr: Scalar, pointee: Option<LayoutId>) -> Layout {
@@ -185,6 +185,7 @@ fn abi() -> AbiRecord {
         ret: value,
         variadic: false,
         fixed_count: 1,
+        promoted: Vec::new(),
         can_unwind: true,
     }
 }

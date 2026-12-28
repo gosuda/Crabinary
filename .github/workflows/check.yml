@@ -293,7 +293,7 @@ jobs:
         timeout-minutes: 4
         run: |
           set -eu
-          adapter="$PWD/target/adapter/reference_1_100.so"
+          adapter="$PWD/target/adapter/reference_1_101.so"
           [ -f "$adapter" ] || { echo "infrastructure: adapter artifact is missing" >&2; exit 1; }
           [ -f "$adapter.sha256" ] || { echo "infrastructure: adapter digest is missing" >&2; exit 1; }
           for target in \
@@ -303,7 +303,7 @@ jobs:
             x86_64-pc-windows-msvc \
             aarch64-pc-windows-msvc; do
             echo "typecheck $target"
-            CRABINARY_ADAPTER_PATH="$adapter" scripts/offline cargo check --workspace --exclude reference_1_100 --target "$target" --locked --offline
+            CRABINARY_ADAPTER_PATH="$adapter" scripts/offline cargo check --workspace --exclude reference_1_101 --target "$target" --locked --offline
           done
       - name: "Install Android NDK r28"
         timeout-minutes: 4
@@ -435,7 +435,7 @@ jobs:
         timeout-minutes: 4
         run: |
           set -eu
-          adapter="$PWD/target/adapter/reference_1_100.so"
+          adapter="$PWD/target/adapter/reference_1_101.so"
           sysroot=$(rustc --print sysroot)
           CRABINARY_ADAPTER_PATH="$adapter" RUSTC="$sysroot/bin/rustc" scripts/offline "$sysroot/bin/cargo" build -p crabinary --locked --offline
           repo=$PWD
@@ -756,7 +756,7 @@ jobs:
         id: adapter_digest
         run: |
           set -eu
-          digest=$(cat target/adapter/reference_1_100.so.sha256 2>/dev/null) || { echo "failed: adapter digest missing" >&2; exit 1; }
+          digest=$(cat target/adapter/reference_1_101.so.sha256 2>/dev/null) || { echo "failed: adapter digest missing" >&2; exit 1; }
           case "$digest" in *[!0-9a-f]*|'') echo "failed: adapter digest missing" >&2; exit 1 ;; esac
           [ "${#digest}" -eq 64 ] || { echo "failed: adapter digest missing" >&2; exit 1; }
           echo "adapter_digest=$digest" >> "$GITHUB_OUTPUT"
@@ -846,7 +846,7 @@ jobs:
         id: adapter_digest
         run: |
           set -eu
-          digest=$(cat target/adapter/reference_1_100.so.sha256 2>/dev/null) || { echo "failed: adapter digest missing" >&2; exit 1; }
+          digest=$(cat target/adapter/reference_1_101.so.sha256 2>/dev/null) || { echo "failed: adapter digest missing" >&2; exit 1; }
           case "$digest" in *[!0-9a-f]*|'') echo "failed: adapter digest missing" >&2; exit 1 ;; esac
           [ "${#digest}" -eq 64 ] || { echo "failed: adapter digest missing" >&2; exit 1; }
           echo "adapter_digest=$digest" >> "$GITHUB_OUTPUT"
@@ -910,7 +910,7 @@ jobs:
         id: adapter_digest
         run: |
           set -eu
-          digest=$(cat target/adapter/reference_1_100.so.sha256 2>/dev/null) || { echo "failed: adapter digest missing" >&2; exit 1; }
+          digest=$(cat target/adapter/reference_1_101.so.sha256 2>/dev/null) || { echo "failed: adapter digest missing" >&2; exit 1; }
           case "$digest" in *[!0-9a-f]*|'') echo "failed: adapter digest missing" >&2; exit 1 ;; esac
           [ "${#digest}" -eq 64 ] || { echo "failed: adapter digest missing" >&2; exit 1; }
           echo "adapter_digest=$digest" >> "$GITHUB_OUTPUT"
@@ -1000,7 +1000,7 @@ jobs:
         id: adapter_digest
         run: |
           set -eu
-          digest=$(cat target/adapter/reference_1_100.so.sha256 2>/dev/null) || { echo "failed: adapter digest missing" >&2; exit 1; }
+          digest=$(cat target/adapter/reference_1_101.so.sha256 2>/dev/null) || { echo "failed: adapter digest missing" >&2; exit 1; }
           case "$digest" in *[!0-9a-f]*|'') echo "failed: adapter digest missing" >&2; exit 1 ;; esac
           [ "${#digest}" -eq 64 ] || { echo "failed: adapter digest missing" >&2; exit 1; }
           echo "adapter_digest=$digest" >> "$GITHUB_OUTPUT"
@@ -1110,7 +1110,7 @@ jobs:
         id: adapter_digest
         run: |
           set -eu
-          digest=$(cat target/adapter/reference_1_100.so.sha256 2>/dev/null) || { echo "failed: adapter digest missing" >&2; exit 1; }
+          digest=$(cat target/adapter/reference_1_101.so.sha256 2>/dev/null) || { echo "failed: adapter digest missing" >&2; exit 1; }
           case "$digest" in *[!0-9a-f]*|'') echo "failed: adapter digest missing" >&2; exit 1 ;; esac
           [ "${#digest}" -eq 64 ] || { echo "failed: adapter digest missing" >&2; exit 1; }
           echo "adapter_digest=$digest" >> "$GITHUB_OUTPUT"

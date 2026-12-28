@@ -186,6 +186,7 @@ fn raw_copy(
         ret: arg(UNIT),
         variadic: false,
         fixed_count: 3,
+        promoted: Vec::new(),
         can_unwind: false,
     };
     let statement = Statement {

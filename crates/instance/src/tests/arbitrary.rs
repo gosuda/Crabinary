@@ -37,6 +37,7 @@ fn scalar() -> impl Strategy<Value = Scalar> {
         (any::<u16>(), any::<bool>()).prop_map(|(bits, signed)| Scalar::Int { bits, signed }),
         any::<u16>().prop_map(|bits| Scalar::Float { bits }),
         Just(Scalar::Pointer),
+        Just(Scalar::Bool),
     ]
 }
 
@@ -174,14 +175,20 @@ fn abi() -> impl Strategy<Value = AbiRecord> {
         Just(Convention::SysV64),
         Just(Convention::Win64),
     ];
-    let flags = (any::<bool>(), any::<u32>(), any::<bool>());
+    let flags = (
+        any::<bool>(),
+        any::<u32>(),
+        any::<bool>(),
+        vec(proptest::option::of(scalar()), 0..3),
+    );
     (convention, vec(arg(), 0..3), arg(), flags).prop_map(
-        |(convention, args, ret, (variadic, fixed_count, can_unwind))| AbiRecord {
+        |(convention, args, ret, (variadic, fixed_count, can_unwind, promoted))| AbiRecord {
             convention,
             args,
             ret,
             variadic,
             fixed_count,
+            promoted,
             can_unwind,
         },
     )

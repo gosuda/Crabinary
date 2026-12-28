@@ -1,4 +1,4 @@
-use std::io::Write as _;
+use std::{io::Write as _, path::Path};
 
 use super::names::planted;
 use super::tables::Row;
@@ -60,7 +60,7 @@ pub(super) const BASE: [&str; 3] = ["crabinary", "receipt", "gate"];
 /// Every later crate up to stage S5, in the order of the record.
 const LATER: [(u8, &str); 12] = [
     (1, "platform"),
-    (1, "reference_1_100"),
+    (1, "reference_1_101"),
     (1, "instance"),
     (1, "generate"),
     (1, "store"),
@@ -88,9 +88,9 @@ pub(super) fn advance(tree: &Scratch, stage: u8) {
     let mut lock = LOCK.to_owned();
     for (_, name) in LATER.iter().filter(|(first, _)| *first <= stage) {
         tree.write(&format!("crates/{name}/Cargo.toml"), &manifest(name));
-        if *name == "reference_1_100" {
+        if *name == "reference_1_101" {
             tree.write(
-                "crates/reference_1_100/src/lib.rs",
+                "crates/reference_1_101/src/lib.rs",
                 &format!("extern crate {}{};\n", "rustc", "_driver"),
             );
         } else {
@@ -358,4 +358,42 @@ fn assert_the_edge_rule_follows_the_given_table() {
     assert!(findings.is_empty(), "{findings:?}");
     edges::check(&loaded, &rows(&[]), &mut findings);
     assert_eq!(findings.len(), 1);
+}
+
+#[test]
+fn compiler_namers_must_be_exactly_one() {
+    assert_compiler_namers_must_be_exactly_one();
+}
+
+fn assert_count_finding(tree: &Scratch, count: usize) {
+    let report = match scan(tree.path()) {
+        Ok(report) => report,
+        Err(failure) => panic!("scan of {} failed: {failure:?}", tree.path().display()),
+    };
+    let found: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.detail.starts_with("workspace members"))
+        .collect();
+    assert_eq!(found.len(), 1, "{:?}", report.findings);
+    let finding = found[0];
+    assert_eq!(finding.rule, format!("{}{}", "rustc", "_* confinement"));
+    assert_eq!(finding.path.as_path(), Path::new("Cargo.toml"));
+    let want = format!(": {count} (expected 1)");
+    assert!(finding.detail.contains(&want), "{}", finding.detail);
+    assert_eq!(code(tree), 1);
+}
+
+fn assert_compiler_namers_must_be_exactly_one() {
+    let tree = clean();
+    assert_eq!(code(&tree), 0);
+    advance(&tree, 1);
+    tree.write("crates/reference_1_101/src/lib.rs", "");
+    assert_count_finding(&tree, 0);
+    let source = format!("extern crate {}{};\n", "rustc", "_driver");
+    tree.write("crates/reference_1_101/src/lib.rs", &source);
+    tree.write("crates/reference_1_101/src/extra.rs", &source);
+    assert_eq!(code(&tree), 0);
+    tree.write("crates/receipt/src/lib.rs", &source);
+    assert_count_finding(&tree, 2);
 }

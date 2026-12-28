@@ -395,7 +395,7 @@ dependencies = [
 
 [[package]]
 name = "generate"
-version = "0.1.71"
+version = "0.1.72"
 dependencies = [
  "cranelift-codegen",
  "cranelift-frontend",
@@ -583,6 +583,9 @@ checksum = "f120c8d5021b34abd2f2ffd7ee96687cbcd6c54a3e68d86b6169f4a5cd480ffe"
 [[package]]
 name = "platform"
 version = "0.1.0"
+dependencies = [
+ "receipt",
+]
 
 [[package]]
 name = "proc-macro-crate"
@@ -728,7 +731,7 @@ dependencies = [
 ]
 
 [[package]]
-name = "reference_1_100"
+name = "reference_1_101"
 version = "0.1.0"
 dependencies = [
  "instance",

@@ -1,0 +1,6 @@
+[workspace]
+members = ["asm_unit", "intrinsic"]
+resolver = "3"
+
+[profile.release]
+lto = "fat"

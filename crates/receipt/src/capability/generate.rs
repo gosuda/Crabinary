@@ -112,6 +112,8 @@ pub const GENERATE_CONSTRUCT_CAPABILITIES: &[(&str, &str)] = &[
     ("unwind", "unwind"),
     ("abi-i128", "abi-i128"),
     ("coroutine", "coroutines"),
+    ("coroutine-yield", "coroutines"),
+    ("coroutine-drop", "coroutines"),
     ("tail-call", "tail-calls"),
     ("thread-local", "tls"),
     ("atomic", "atomics"),

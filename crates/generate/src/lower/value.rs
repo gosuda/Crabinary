@@ -4,14 +4,14 @@ use cranelift_codegen::ir::immediates::{Ieee32, Ieee64, Imm64};
 use cranelift_codegen::ir::{
     ExternalName, GlobalValueData, InstBuilder, Type, UserExternalName, Value, types,
 };
-use instance::body::SymbolKind;
+use instance::body::{SymbolId, SymbolKind};
 use instance::constant::{ConstId, ConstScalar, ConstValue, RelocTarget};
 use instance::layout::{Layout, LayoutId, Repr, Scalar};
 use instance::mir::{Operand, Rvalue, UnaryOp};
 use receipt::capability::capability_for_generate_construct;
 
 use super::locals::is_wide_pointer;
-use super::{ALLOCATION_NAMESPACE, Lowered, Lowerer, place, scalar_type, unsupported};
+use super::{ALLOCATION_NAMESPACE, Lowered, Lowerer, memory, place, unsupported};
 
 /// How the integers of an operation are read.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -29,8 +29,8 @@ impl Signedness {
     }
 }
 
-impl Lowerer<'_> {
-    pub(super) fn layout_of(&self, id: LayoutId) -> Lowered<&Layout> {
+impl<'a> Lowerer<'a> {
+    pub(super) fn layout_of(&self, id: LayoutId) -> Lowered<&'a Layout> {
         self.body.layouts.get(id).ok_or_else(unsupported)
     }
 
@@ -40,7 +40,7 @@ impl Lowerer<'_> {
 
     pub(super) fn layout_type(&self, id: LayoutId) -> Lowered<Type> {
         let layout = self.layout_of(id)?;
-        scalar_type(layout)?.ok_or_else(unsupported)
+        super::vector::register_type(layout)
     }
 
     /// Reads a scalar operand from a place or constant.
@@ -157,12 +157,17 @@ impl Lowerer<'_> {
 
     fn constant_value(&mut self, id: ConstId) -> Lowered<Value> {
         let constant = self.body.constant(id).ok_or_else(unsupported)?;
+        if matches!(self.layout_of(constant.layout)?.repr, Repr::Vector { .. }) {
+            return super::vector::constant(self, constant);
+        }
         let ty = self.layout_type(constant.layout)?;
-        let ConstValue::Scalar(scalar) = &constant.value else {
-            return Err(capability_for_generate_construct("scalar-constant"));
-        };
-        let cloned = scalar.clone();
-        self.const_scalar_value(&cloned, ty)
+        match &constant.value {
+            ConstValue::Scalar(scalar) => self.const_scalar_value(scalar, ty),
+            ConstValue::Indirect { alloc, offset } => {
+                memory::constant::read_scalar_constant(self, *alloc, *offset, ty)
+            }
+            _ => Err(capability_for_generate_construct("scalar-constant")),
+        }
     }
 
     pub(super) fn f32_constant(&mut self, bits: u128) -> Lowered<Value> {
@@ -205,19 +210,37 @@ impl Lowerer<'_> {
     pub(super) fn rvalue(&mut self, value: &Rvalue) -> Lowered<Value> {
         match value {
             Rvalue::Use(operand) => self.operand(operand),
-            Rvalue::Cast {
-                kind,
-                operand,
-                layout,
-            } => self.cast(*kind, operand, *layout),
             Rvalue::Binary { op, left, right } => self.binary(*op, left, right),
             Rvalue::Unary { op, operand } => self.unary_or_metadata(*op, operand),
-            Rvalue::ThreadLocalAddress(_) => Err(capability_for_generate_construct("thread-local")),
+            Rvalue::ThreadLocalAddress(id) => self.thread_local_address(*id),
             Rvalue::AddressOf(_)
+            | Rvalue::Cast { .. }
             | Rvalue::Aggregate { .. }
             | Rvalue::Repeat { .. }
-            | Rvalue::Discriminant(_) => Err(unsupported()),
+            | Rvalue::Discriminant(_)
+            | Rvalue::WidePointer { .. } => Err(unsupported()),
         }
+    }
+
+    fn thread_local_address(&mut self, id: SymbolId) -> Lowered<Value> {
+        let symbol = self.body.symbol_ref(id).ok_or_else(unsupported)?;
+        if self.body.target.triple != "x86_64-unknown-linux-gnu"
+            || symbol.kind != SymbolKind::ThreadLocal
+            || symbol.weak
+        {
+            return Err(capability_for_generate_construct("thread-local"));
+        }
+        let name = self
+            .builder
+            .func
+            .declare_imported_user_function(UserExternalName::new(0, id.0));
+        let global = self.builder.create_global_value(GlobalValueData::Symbol {
+            name: ExternalName::user(name),
+            offset: Imm64::new(0),
+            colocated: false,
+            tls: true,
+        });
+        Ok(self.builder.ins().tls_value(types::I64, global))
     }
 
     fn unary_or_metadata(&mut self, op: UnaryOp, operand: &Operand) -> Lowered<Value> {
@@ -235,22 +258,22 @@ impl Lowerer<'_> {
         self.wide_pointer_word(operand, 8)
     }
 
-    /// `Not` of an unsigned byte has no lowering: its layout does not tell a
-    /// `bool` from a `u8`.
     fn unary(&mut self, op: UnaryOp, operand: &Operand) -> Lowered<Value> {
         let value = self.operand(operand)?;
         let ty = self.type_of(value);
-        let sign = self.operand_signedness(operand)?;
         match op {
-            UnaryOp::Not => self.int_not(value, ty, sign),
+            UnaryOp::Not => self.int_not(value, ty, operand),
             UnaryOp::Neg => self.negate(value, ty),
             UnaryOp::PtrMetadata => Err(unsupported()),
         }
     }
 
-    fn int_not(&mut self, value: Value, ty: Type, sign: Signedness) -> Lowered<Value> {
-        let maybe_bool = ty == types::I8 && sign == Signedness::Unsigned;
-        if !ty.is_int() || maybe_bool {
+    fn int_not(&mut self, value: Value, ty: Type, operand: &Operand) -> Lowered<Value> {
+        let layout = self.layout_of(self.operand_layout(operand)?)?;
+        if layout.repr == Repr::Scalar(Scalar::Bool) {
+            return Ok(self.builder.ins().bxor_imm_u(value, 1));
+        }
+        if !ty.is_int() {
             return Err(unsupported());
         }
         Ok(self.builder.ins().bnot(value))

@@ -294,7 +294,7 @@ fn write_fake_artifact_cargo(
     copied_rlib: &Path,
 ) -> io::Result<()> {
     let line = format!(
-        "{{\"reason\":\"compiler-artifact\",\"package_id\":\"{pkg_id}\",\"manifest_path\":\"{}\",\"target\":{{\"name\":\"sample\"}},\"profile\":{{\"opt_level\":\"0\",\"debuginfo\":2,\"test\":false}},\"filenames\":[\"{}\"],\"fresh\":true}}",
+        "{{\"reason\":\"compiler-artifact\",\"package_id\":\"{pkg_id}\",\"manifest_path\":\"{}\",\"target\":{{\"name\":\"sample\",\"kind\":[\"lib\"]}},\"profile\":{{\"opt_level\":\"0\",\"debuginfo\":2,\"test\":false}},\"filenames\":[\"{}\"],\"fresh\":true}}",
         manifest.display(),
         copied_rlib.display()
     );

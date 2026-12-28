@@ -7,7 +7,7 @@ use super::tables::Row;
 use super::tree::{Dependency, Member, Section, Tree};
 use crate::scan_floor::lex::Token;
 
-const ADAPTER: &str = "reference_1_100";
+const ADAPTER: &str = "reference_1_101";
 const LEAF: &str = "receipt";
 const STANDARD: [&str; 5] = ["std", "core", "alloc", "proc_macro", "test"];
 

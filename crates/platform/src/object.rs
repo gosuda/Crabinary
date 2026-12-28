@@ -3,43 +3,88 @@
 use std::io;
 use std::path::Path;
 
+/// Producer strings of one object or of each named archive member, in file order.
+pub enum ElfComments {
+    /// A loose ELF object.
+    Object(Vec<String>),
+    /// Each archive member, including members without producer strings.
+    Archive(Vec<(String, Vec<String>)>),
+}
+
 /// The non-empty strings of the `.comment` section of one ELF object.
-///
-/// This is the bootstrap Linux inspection implementation. It does not claim
-/// Mach-O or COFF producer-comment support.
 ///
 /// # Errors
 ///
-/// Returns the host error when the inspection tool cannot run, or when it
-/// rejects the object.
-#[cfg(target_os = "linux")]
+/// Returns the inspection error or `Unsupported` on an unqualified host.
 pub fn elf_comment_strings(object: &Path) -> io::Result<Vec<String>> {
+    match elf_comments(object)? {
+        ElfComments::Object(strings) => Ok(strings),
+        ElfComments::Archive(members) => Ok(members
+            .into_iter()
+            .flat_map(|(_, strings)| strings)
+            .collect()),
+    }
+}
+
+/// Inspects `.comment` without flattening archive members together.
+///
+/// # Errors
+///
+/// Returns the host error when the tool cannot run, rejects the object or
+/// reports an invalid member header. Other hosts return `Unsupported`.
+#[cfg(target_os = "linux")]
+pub fn elf_comments(object: &Path) -> io::Result<ElfComments> {
     let output = std::process::Command::new("readelf")
+        .env("LC_ALL", "C")
         .args(["-p", ".comment"])
         .arg(object)
         .output()?;
     if !output.status.success() {
         return Err(io::Error::other(output.status.to_string()));
     }
-    Ok(String::from_utf8_lossy(&output.stdout)
-        .lines()
-        .filter_map(|line| line.split_once(']').map(|(_, text)| text.trim().to_owned()))
-        .filter(|text| !text.is_empty())
-        .collect())
+    let mut members = Vec::new();
+    let mut loose = Vec::new();
+    for line in String::from_utf8_lossy(&output.stdout).lines() {
+        if let Some(header) = line.strip_prefix("File: ") {
+            let name = member_name(header, object)?;
+            members.push((name.to_owned(), Vec::new()));
+        } else if let Some((_, text)) = line.split_once(']')
+            && !text.trim().is_empty()
+        {
+            let strings = members
+                .last_mut()
+                .map_or(&mut loose, |(_, strings)| strings);
+            strings.push(text.trim().to_owned());
+        }
+    }
+    if members.is_empty() {
+        Ok(ElfComments::Object(loose))
+    } else {
+        Ok(ElfComments::Archive(members))
+    }
 }
 
-/// The non-empty strings of the `.comment` section of one ELF object.
-///
-/// This is the bootstrap Linux inspection implementation. It does not claim
-/// Mach-O or COFF producer-comment support.
+#[cfg(target_os = "linux")]
+fn member_name<'a>(header: &'a str, archive: &Path) -> io::Result<&'a str> {
+    header
+        .strip_prefix(archive.to_string_lossy().as_ref())
+        .and_then(|rest| rest.strip_prefix('('))
+        .and_then(|rest| rest.strip_suffix(')'))
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "malformed archive member header",
+            )
+        })
+}
+
+/// Inspects `.comment` without flattening archive members together.
 ///
 /// # Errors
 ///
-/// Returns `Unsupported` on a host with no ELF object-inspection
-/// implementation.
+/// Returns `Unsupported` on a host without ELF object inspection.
 #[cfg(not(target_os = "linux"))]
-pub fn elf_comment_strings(object: &Path) -> io::Result<Vec<String>> {
-    let _ = object;
+pub fn elf_comments(_object: &Path) -> io::Result<ElfComments> {
     Err(io::Error::new(
         io::ErrorKind::Unsupported,
         "unsupported host operation",

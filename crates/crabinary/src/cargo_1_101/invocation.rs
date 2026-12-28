@@ -3,8 +3,18 @@
 use std::ffi::OsString;
 
 use super::{
-    effective_message_format, has_help_or_version, run_cargo_option_len, run_double_dash_position,
+    MessageFormat, cargo_option_step, effective_message_format, has_help_or_version,
+    run_cargo_option_len, run_double_dash_position,
 };
+
+/// Rejected `--message-format` decoding in a Cargo invocation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CargoInvocationError {
+    /// A message-format token is not a pinned Cargo token.
+    InvalidFormat,
+    /// Repeated or comma-separated tokens name conflicting format families.
+    Conflict,
+}
 
 /// Normalized Cargo child argv and stdout stream expectations for one Cargo invocation.
 pub(crate) struct NormalizedCargoInvocation {
@@ -50,75 +60,86 @@ fn split_at_double_dash<'a>(
 
 /// Decodes `--message-format <FMT>` and `--message-format=<FMT>` from Cargo's option prefix
 /// and synthesizes the normalized Cargo child argv.
-#[must_use]
+///
+/// `before_dash` must already have any Crabinary-only `--no-store` removed from its Cargo
+/// option prefix. Repeated and comma-separated tokens must name one format family. User JSON
+/// forms are forwarded verbatim in place; text forms are replaced by a synthesized JSON form
+/// unless `--help` or `--version` is present.
 pub(crate) fn normalize_cargo_invocation(
     command: &str,
     before_dash: &[OsString],
     dash_tail: &[OsString],
-) -> NormalizedCargoInvocation {
+) -> Result<NormalizedCargoInvocation, CargoInvocationError> {
     let cargo_end = if command == "run" {
         run_cargo_option_len(before_dash)
     } else {
         before_dash.len()
     };
-    let help_or_version = has_help_or_version(&before_dash[..cargo_end]);
-    let (filtered_args, user_format) = extract_message_format_args(before_dash, cargo_end);
-    let mut cargo_args = Vec::with_capacity(filtered_args.len() + dash_tail.len() + 2);
+    let (options, positional) = before_dash.split_at(cargo_end);
+    let stream = !has_help_or_version(options);
+    let mut cargo_args = Vec::with_capacity(before_dash.len() + dash_tail.len() + 2);
     cargo_args.push(OsString::from(command));
-    if help_or_version {
-        cargo_args.extend(filtered_args);
-        cargo_args.extend_from_slice(dash_tail);
-        return NormalizedCargoInvocation {
-            cargo_args,
-            json_stream: false,
-            user_wants_json_stdout: false,
-        };
-    }
-    let (format_flag, user_wants_json_stdout) = effective_message_format(user_format.as_deref());
-    cargo_args.push(OsString::from(format_flag));
-    cargo_args.extend(filtered_args);
-    cargo_args.extend_from_slice(dash_tail);
-    NormalizedCargoInvocation {
-        cargo_args,
-        json_stream: true,
-        user_wants_json_stdout,
-    }
-}
-
-fn extract_message_format_args(
-    before_dash: &[OsString],
-    cargo_end: usize,
-) -> (Vec<OsString>, Option<String>) {
-    let mut args = Vec::with_capacity(before_dash.len());
-    let mut user_format = None;
+    let mut format = None;
     let mut idx = 0;
-    while idx < before_dash.len() {
-        if idx >= cargo_end {
-            args.extend_from_slice(&before_dash[idx..]);
-            break;
-        }
-        idx += consume_one_cargo_option(before_dash, idx, &mut args, &mut user_format);
+    while idx < options.len() {
+        idx += consume_option(options, idx, &mut format, &mut cargo_args)?;
     }
-    (args, user_format)
+    let user_json = format == Some(MessageFormat::Json);
+    if stream && !user_json {
+        let flag = match format {
+            Some(MessageFormat::Short) => {
+                "--message-format=json-diagnostic-short,json-render-diagnostics"
+            }
+            _ => "--message-format=json-render-diagnostics",
+        };
+        cargo_args.insert(1, OsString::from(flag));
+    }
+    cargo_args.extend_from_slice(positional);
+    cargo_args.extend_from_slice(dash_tail);
+    Ok(NormalizedCargoInvocation {
+        cargo_args,
+        json_stream: stream,
+        user_wants_json_stdout: stream && user_json,
+    })
 }
 
-fn consume_one_cargo_option(
-    before_dash: &[OsString],
+fn add_format(format: &mut Option<MessageFormat>, value: &str) -> Result<(), CargoInvocationError> {
+    for token in value.split(',') {
+        let next = effective_message_format(token).ok_or(CargoInvocationError::InvalidFormat)?;
+        if format.is_some_and(|old| old != next) {
+            return Err(CargoInvocationError::Conflict);
+        }
+        *format = Some(next);
+    }
+    Ok(())
+}
+
+fn consume_option(
+    args: &[OsString],
     idx: usize,
-    args: &mut Vec<OsString>,
-    user_format: &mut Option<String>,
-) -> usize {
-    let text = before_dash[idx].to_str();
-    if text == Some("--message-format")
-        && let Some(val) = before_dash.get(idx + 1).and_then(|v| v.to_str())
+    format: &mut Option<MessageFormat>,
+    out: &mut Vec<OsString>,
+) -> Result<usize, CargoInvocationError> {
+    let arg = &args[idx];
+    let (value, step) = if arg == "--message-format" {
+        let value = args
+            .get(idx + 1)
+            .and_then(|value| value.to_str())
+            .ok_or(CargoInvocationError::InvalidFormat)?;
+        (value, 2)
+    } else if let Some(value) = arg
+        .to_str()
+        .and_then(|v| v.strip_prefix("--message-format="))
     {
-        *user_format = Some(val.to_owned());
-        return 2;
+        (value, 1)
+    } else {
+        let end = (idx + cargo_option_step(args, idx)).min(args.len());
+        out.extend_from_slice(&args[idx..end]);
+        return Ok(end - idx);
+    };
+    add_format(format, value)?;
+    if *format == Some(MessageFormat::Json) {
+        out.extend_from_slice(&args[idx..idx + step]);
     }
-    if let Some(val) = text.and_then(|word| word.strip_prefix("--message-format=")) {
-        *user_format = Some(val.to_owned());
-        return 1;
-    }
-    args.push(before_dash[idx].clone());
-    1
+    Ok(step)
 }

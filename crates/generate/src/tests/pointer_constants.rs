@@ -98,6 +98,7 @@ fn pointer_raw(triple: &str, target: RelocTarget, addend: i64, kind: SymbolKind)
         },
         variadic: false,
         fixed_count: 0,
+        promoted: Vec::new(),
         can_unwind: false,
     }]);
     raw

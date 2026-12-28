@@ -154,6 +154,40 @@ fn check_lto_bitcode_cases() {
     );
 }
 
+/// D45: both LTO queries must use the last setting across equivalent spellings.
+/// Ignoring underscores wrongly requires bitcode for an rlib with embedding off.
+#[test]
+fn last_codegen_setting_wins_across_lto_spellings() {
+    check_lto_spellings();
+}
+
+fn check_lto_spellings() {
+    use LtoRequested::{Bitcode, None, ThinLocal};
+    for (off, on) in [
+        ("-Cembed_bitcode=no", "embed-bitcode=yes"),
+        ("-Cembed-bitcode=no", "embed_bitcode=yes"),
+    ] {
+        check_lto(&["--crate-type=rlib", off], false, None);
+        check_lto(&["--crate-type=rlib", off, "-C", on], true, Bitcode);
+        check_lto(&["--crate-type=rlib", "-C", on, off], false, None);
+    }
+    for (on, off) in [
+        ("-Clinker_plugin_lto", "linker-plugin-lto=off"),
+        ("-Clinker-plugin-lto", "linker_plugin_lto=off"),
+    ] {
+        check_lto(&[on], true, Bitcode);
+        check_lto(&[on, "-C", off], false, None);
+        check_lto(&["-C", off, on], true, Bitcode);
+    }
+    for (one, two) in [
+        ("codegen_units=1", "-Ccodegen-units=2"),
+        ("codegen-units=1", "-Ccodegen_units=2"),
+    ] {
+        check_lto(&["-O", two, "-C", one], false, None);
+        check_lto(&["-O", "-C", one, two], false, ThinLocal);
+    }
+}
+
 #[test]
 fn lto_performed_mode() {
     check_lto_performed_mode();
