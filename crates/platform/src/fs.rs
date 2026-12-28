@@ -1,6 +1,5 @@
 //! Host filesystem primitives.
 
-use std::fs::Metadata;
 use std::io;
 use std::path::Path;
 
@@ -20,7 +19,7 @@ pub use private::{
     create_private_append_file, directory_allows_execution, effective_user_tag,
     ensure_owned_private_directory, ensure_trusted_artifact, ensure_trusted_temp_parent,
     is_owned_by_effective_user, is_owner_only_writable, open_private_update_file, sync_directory,
-    verify_private_neighbor_file,
+    verify_owner_only_file,
 };
 pub use store_directory::{raw_store_environment, store_directory};
 pub use temporary::{set_child_temporary_root, temporary_root};
@@ -59,23 +58,6 @@ pub fn open_library(path: &Path) -> io::Result<std::fs::File> {
         options.share_mode(FILE_SHARE_READ);
     }
     options.open(path)
-}
-
-/// Reports whether `metadata` is a regular file with any executable mode bit set on Unix.
-#[cfg(unix)]
-#[must_use]
-pub fn is_executable(metadata: &Metadata) -> bool {
-    use std::os::unix::fs::PermissionsExt as _;
-
-    metadata.is_file() && (metadata.permissions().mode() & 0o111 != 0)
-}
-
-/// Reports whether `metadata` carries host executable mode bits on non-Unix hosts.
-#[cfg(not(unix))]
-#[must_use]
-pub fn is_executable(metadata: &Metadata) -> bool {
-    let _ = metadata;
-    false
 }
 
 /// Marks `path` executable on this host.
@@ -134,23 +116,12 @@ pub fn make_directory_private(path: &Path) -> io::Result<()> {
     std::fs::set_permissions(path, permissions)
 }
 
-/// Restricts the directory `path` to its owner via a protected DACL on Windows.
-///
-/// # Errors
-///
-/// Returns `InvalidInput` when `path` is not a non-reparse directory, or the
-/// host error when applying or validating the protected DACL fails.
-#[cfg(windows)]
-pub fn make_directory_private(path: &Path) -> io::Result<()> {
-    nofollow::tighten_windows_private_dir(path)
-}
-
 /// Restricts the directory `path` to its owner on this host.
 ///
 /// # Errors
 ///
 /// Returns `Unsupported` on a host with no owner-only directory implementation.
-#[cfg(not(any(unix, windows)))]
+#[cfg(not(unix))]
 pub fn make_directory_private(path: &Path) -> io::Result<()> {
     let _ = path;
     Err(io::Error::new(

@@ -1,13 +1,17 @@
-//! Contained atomic receipt persistence and `(st_dev, st_ino)` output index records (D51).
+//! Atomic receipt persistence and `(st_dev, st_ino)` output index records (D51).
 
+use std::fs::{self, File};
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use platform::artifact::FileIdentity;
-use platform::fs::ContainedDirectory;
 use receipt::canonical;
 use receipt::digest::Digest;
 use receipt::keys::UnitKey;
 use serde::{Deserialize, Serialize};
+
+static TEMP_NONCE: AtomicU64 = AtomicU64::new(0);
 
 /// One `<CRABINARY_RECEIPTS>/outputs/<st_dev>-<st_ino>` index entry written by the compiler role (D51).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,20 +36,65 @@ pub fn index_entry_name(identity: FileIdentity) -> String {
     format!("{}-{}", identity.device(), identity.node())
 }
 
-/// Serializes `value` as canonical JSON (no trailing newline) and writes `file_name` atomically inside `dir`.
+/// Serializes `value` as canonical JSON (no trailing newline) and writes it atomically to `destination`.
 ///
 /// # Errors
 ///
-/// Returns `destination` as a [`PathBuf`] if serialization or no-follow atomic replacement fails.
-pub fn write_contained_canonical_json<T: Serialize>(
-    dir: &ContainedDirectory,
-    file_name: &str,
-    destination: &Path,
-    value: &T,
-) -> Result<(), PathBuf> {
+/// Returns the failed `destination` path when directory creation, temporary write, `fsync`, or rename fails.
+pub fn write_canonical_json<T: Serialize>(destination: &Path, value: &T) -> Result<(), PathBuf> {
     let bytes = canonical::to_vec(value).map_err(|_| destination.to_path_buf())?;
-    let _ = dir
-        .write_atomic_file(file_name, &bytes)
-        .map_err(|_| destination.to_path_buf())?;
+    write_atomic_bytes(destination, &bytes)
+}
+
+/// Writes `bytes` to `destination` via a new temporary sibling file, `sync_all`, and atomic rename (D51).
+///
+/// Preserves any existing file at `destination` on failure and removes any incomplete temporary file.
+///
+/// # Errors
+///
+/// Returns `destination` as a [`PathBuf`] on failure.
+pub fn write_atomic_bytes(destination: &Path, bytes: &[u8]) -> Result<(), PathBuf> {
+    let parent = destination
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .ok_or_else(|| destination.to_path_buf())?;
+    fs::create_dir_all(parent).map_err(|_| destination.to_path_buf())?;
+    let (mut file, temp_path) =
+        create_sibling_temp(parent, destination).ok_or_else(|| destination.to_path_buf())?;
+    if write_and_sync(&mut file, bytes).is_err() {
+        drop(file);
+        let _ = fs::remove_file(&temp_path);
+        return Err(destination.to_path_buf());
+    }
+    drop(file);
+    if fs::rename(&temp_path, destination).is_err() {
+        let _ = fs::remove_file(&temp_path);
+        return Err(destination.to_path_buf());
+    }
     Ok(())
+}
+
+fn write_and_sync(file: &mut File, bytes: &[u8]) -> std::io::Result<()> {
+    file.write_all(bytes)?;
+    file.sync_all()
+}
+
+fn create_sibling_temp(parent: &Path, destination: &Path) -> Option<(File, PathBuf)> {
+    let base = destination
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("receipt");
+    let pid = platform::process::current_process_id();
+    for _ in 0..64 {
+        let seq = TEMP_NONCE.fetch_add(1, Ordering::Relaxed);
+        let candidate = parent.join(format!(".tmp-{base}-{pid}-{seq}"));
+        if let Ok(file) = File::options()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+        {
+            return Some((file, candidate));
+        }
+    }
+    None
 }

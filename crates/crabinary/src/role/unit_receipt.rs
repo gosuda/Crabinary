@@ -19,7 +19,10 @@ use super::env::request_policy;
 use super::state::RoleState;
 use crate::cargo_1_101;
 use crate::compiler_1_101::{self, CompilerUnitFacts};
-use crate::receipt_auth::{AuthWritePartition, load_role_key, open_contained_receipts_dir};
+use crate::receipt_auth::{
+    OUTPUT_INDEX_DOMAIN, UNIT_RECEIPT_DOMAIN, load_role_key, open_contained_receipts_dir,
+    write_record_tag,
+};
 use crate::receipt_io::{OutputIndexEntry, index_entry_name};
 use discover::{IndexedOutput, hash_and_stat_outputs, snapshot_source_inputs};
 
@@ -88,20 +91,12 @@ pub fn persist(attempt: &UnitAttempt<'_>) -> Result<(), PathBuf> {
     let receipt =
         build_unit_receipt(attempt, inputs, &indexed).ok_or_else(|| receipts_dir.clone())?;
     let contained = open_contained_receipts_dir(&receipts_dir).map_err(|_| receipts_dir.clone())?;
-    let partition = match auth_key.as_ref() {
-        Some(key) => Some(
-            AuthWritePartition::open(&contained, key)
-                .map_err(|_| receipts_dir.clone())?
-                .with_key(key),
-        ),
-        None => None,
-    };
     persist_authenticated_unit_receipt(
         &receipts_dir,
         &contained,
         attempt.state.unit_key(),
         &receipt,
-        partition.as_ref(),
+        auth_key.as_ref(),
     )?;
     write_output_index_entries(
         &receipts_dir,
@@ -109,22 +104,8 @@ pub fn persist(attempt: &UnitAttempt<'_>) -> Result<(), PathBuf> {
         &receipt,
         attempt.state.unit_key(),
         &indexed,
-        partition.as_ref(),
+        auth_key.as_ref(),
     )
-}
-
-struct KeyedPartition<'a> {
-    partition: AuthWritePartition,
-    key: &'a [u8; KEY_LEN],
-}
-
-impl AuthWritePartition {
-    fn with_key(self, key: &[u8; KEY_LEN]) -> KeyedPartition<'_> {
-        KeyedPartition {
-            partition: self,
-            key,
-        }
-    }
 }
 
 fn persist_authenticated_unit_receipt(
@@ -132,7 +113,7 @@ fn persist_authenticated_unit_receipt(
     contained: &ContainedDirectory,
     unit_key: receipt::keys::UnitKey,
     receipt: &Receipt<Saved>,
-    auth: Option<&KeyedPartition<'_>>,
+    auth_key: Option<&[u8; KEY_LEN]>,
 ) -> Result<(), PathBuf> {
     let file_name = format!("{}.json", unit_key.digest().to_hex());
     let dest_path = receipts_dir.join(&file_name);
@@ -140,10 +121,12 @@ fn persist_authenticated_unit_receipt(
     let _ = contained
         .write_atomic_file(&file_name, &bytes)
         .map_err(|_| dest_path.clone())?;
-    if let Some(auth_ctx) = auth {
-        auth_ctx
-            .partition
-            .write_unit(&file_name, &bytes, auth_ctx.key)
+    if let Some(key) = auth_key {
+        let auth_units = contained
+            .ensure_child("auth")
+            .and_then(|auth| auth.ensure_child("units"))
+            .map_err(|_| dest_path.clone())?;
+        write_record_tag(&auth_units, &file_name, UNIT_RECEIPT_DOMAIN, &bytes, key)
             .map_err(|_| dest_path)?;
     }
     Ok(())
@@ -249,17 +232,26 @@ fn write_output_index_entries(
     receipt: &Receipt<Saved>,
     unit_key: receipt::keys::UnitKey,
     indexed: &[IndexedOutput],
-    auth: Option<&KeyedPartition<'_>>,
+    auth_key: Option<&[u8; KEY_LEN]>,
 ) -> Result<(), PathBuf> {
     let outputs_base = receipts_dir.join("outputs");
     let outputs_dir = contained
-        .ensure_shared_child("outputs")
+        .ensure_child("outputs")
         .map_err(|_| outputs_base.clone())?;
+    let auth_outputs = match auth_key {
+        Some(_) => Some(
+            contained
+                .ensure_child("auth")
+                .and_then(|auth| auth.ensure_child("outputs"))
+                .map_err(|_| outputs_base.clone())?,
+        ),
+        None => None,
+    };
     for (idx, item) in indexed.iter().enumerate() {
         write_single_output_entry(
             &outputs_base,
             &outputs_dir,
-            auth,
+            auth_outputs.as_ref().zip(auth_key),
             receipt,
             unit_key,
             (idx, item),
@@ -271,7 +263,7 @@ fn write_output_index_entries(
 fn write_single_output_entry(
     outputs_base: &Path,
     outputs_dir: &ContainedDirectory,
-    auth: Option<&KeyedPartition<'_>>,
+    auth: Option<(&ContainedDirectory, &[u8; KEY_LEN])>,
     receipt: &Receipt<Saved>,
     unit_key: receipt::keys::UnitKey,
     indexed_pair: (usize, &IndexedOutput),
@@ -294,10 +286,8 @@ fn write_single_output_entry(
     let _ = outputs_dir
         .write_atomic_file(&file_name, &bytes)
         .map_err(|_| entry_path.clone())?;
-    if let Some(auth_ctx) = auth {
-        auth_ctx
-            .partition
-            .write_output(&file_name, &bytes, auth_ctx.key)
+    if let Some((tag_dir, key)) = auth {
+        write_record_tag(tag_dir, &file_name, OUTPUT_INDEX_DOMAIN, &bytes, key)
             .map_err(|_| entry_path)?;
     }
     Ok(())

@@ -93,18 +93,14 @@ fn print_version() -> Option<u8> {
     let text = version_text()?;
     let policy = request_policy()?;
     let mut stdout = std::io::stdout().lock();
-    write_base_version_and_policy(&mut stdout, &text, &policy)?;
+    write_version_header(&mut stdout, &text, &policy)?;
     write_receipt_key_id(&mut stdout)?;
     write_no_store_run(&mut stdout)?;
     stdout.flush().ok()?;
     Some(0)
 }
 
-fn write_base_version_and_policy(
-    stdout: &mut impl std::io::Write,
-    text: &str,
-    policy: &str,
-) -> Option<()> {
+fn write_version_header(stdout: &mut impl std::io::Write, text: &str, policy: &str) -> Option<()> {
     stdout.write_all(text.as_bytes()).ok()?;
     if !text.ends_with('\n') {
         stdout.write_all(b"\n").ok()?;
@@ -112,21 +108,20 @@ fn write_base_version_and_policy(
     writeln!(stdout, "crabinary-policy: {policy}").ok()
 }
 
-fn active_receipt_key_id() -> Option<String> {
-    if let Ok(id) = std::env::var("CRABINARY_RECEIPT_KEY_ID")
-        && !id.is_empty()
-    {
-        return Some(id);
-    }
-    let key = crate::receipt_auth::load_role_key().ok().flatten()?;
-    Some(crate::receipt_auth::receipt_key_id(&key))
-}
-
 fn write_receipt_key_id(stdout: &mut impl std::io::Write) -> Option<()> {
-    let Some(key_id) = active_receipt_key_id() else {
-        return Some(());
-    };
-    writeln!(stdout, "crabinary-receipt-key: {key_id}").ok()
+    let key_id = std::env::var("CRABINARY_RECEIPT_KEY_ID")
+        .ok()
+        .filter(|val| !val.is_empty())
+        .or_else(|| {
+            crate::receipt_auth::load_role_key()
+                .ok()
+                .flatten()
+                .map(|key| crate::receipt_auth::derive_receipt_key_id(&key))
+        });
+    match key_id {
+        Some(id) => writeln!(stdout, "crabinary-receipt-key: {id}").ok(),
+        None => Some(()),
+    }
 }
 
 fn write_no_store_run(stdout: &mut impl std::io::Write) -> Option<()> {
