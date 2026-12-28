@@ -11,6 +11,7 @@ use super::{
 use crate::CodeRecord;
 
 mod merged_external;
+mod weak;
 
 const X86_64_WINDOWS: &str = "x86_64-pc-windows-msvc";
 const AARCH64_WINDOWS: &str = "aarch64-pc-windows-msvc";
@@ -337,10 +338,12 @@ fn check_zero_data_classification_boundaries_hold() {
             external_zero_data_record(triple, Visibility::Default).sections()[0].kind,
             crate::SectionKind::UninitializedData
         );
-        assert_eq!(
-            weak_zero_data_record(triple).sections()[0].kind,
+        let weak_kind = if triple == X86_64_MACOS {
             crate::SectionKind::Data
-        );
+        } else {
+            crate::SectionKind::UninitializedData
+        };
+        assert_eq!(weak_zero_data_record(triple).sections()[0].kind, weak_kind);
         assert_eq!(
             immutable_zero_data_record(triple).sections()[0].kind,
             crate::SectionKind::ReadOnlyData
