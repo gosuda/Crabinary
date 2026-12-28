@@ -55,6 +55,10 @@ fn compare(attempt: &mut Attempt, input: RawInstance, opts: Options) -> CodeReco
     actual
 }
 
+fn has_section(record: &CodeRecord, kind: SectionKind) -> bool {
+    record.sections().iter().any(|s| s.kind == kind)
+}
+
 fn check_mixed_inputs() {
     let debug = Options {
         debug_lines: true,
@@ -71,7 +75,7 @@ fn check_mixed_inputs() {
         assert_eq!(attempt.retained(), (mode != Fresh, mode == Both));
         let small = multiline_raw(AARCH64_LINUX, "mixed", 42);
         let lines = compare(&mut attempt, small, debug);
-        assert!(lines.sections().iter().any(|s| s.kind == SectionKind::Debug));
+        assert!(has_section(&lines, SectionKind::Debug));
         let mut tuned = raw(X86_64_LINUX, true);
         tuned.body.target.cpu = "x86-64-v3".to_owned();
         compare(&mut attempt, tuned, speed);
@@ -81,12 +85,12 @@ fn check_mixed_inputs() {
         let mut unwind = raw(X86_64_LINUX, true);
         unwind.abis.0[0].can_unwind = true;
         let frame = compare(&mut attempt, unwind, debug);
-        assert!(frame.sections().iter().any(|s| s.kind == SectionKind::Unwind));
+        assert!(has_section(&frame, SectionKind::Unwind));
         compare(&mut attempt, raw(AARCH64_LINUX, false), speed);
         let again = compare(&mut attempt, raw(X86_64_LINUX, true), options());
         assert_eq!(again.sections()[0].kind, SectionKind::Text);
-        assert!(again.sections().iter().all(|s| s.kind != SectionKind::Debug));
-        assert!(again.sections().iter().all(|s| s.kind != SectionKind::Unwind));
+        assert!(!has_section(&again, SectionKind::Debug));
+        assert!(!has_section(&again, SectionKind::Unwind));
     }
 }
 
