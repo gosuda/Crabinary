@@ -120,6 +120,10 @@ fn thread_vars_evidence(object: &object::File<'_>) -> (object::read::SectionInde
         .section_by_index(evidence.0)
         .expect("the TLS variables section parses");
     assert_eq!(section.size(), 24);
+    assert_eq!(
+        section.data().expect("the TLS variables section has data"),
+        [0; 24]
+    );
     evidence
 }
 
