@@ -1,4 +1,5 @@
 mod aarch64;
+mod x86_macho;
 
 use instance::abi::{AbiId, AbiRecord, AbiRecords, ArgAbi, Convention, Extension, PassMode};
 use instance::body::{BodyKind, Symbol, SymbolId, SymbolKind};
@@ -22,6 +23,7 @@ use crate::CodeRecord;
 const U64: LayoutId = LayoutId(0);
 const PTR: LayoutId = LayoutId(1);
 const X86_64_MACOS: &str = "x86_64-apple-darwin";
+const AARCH64_MACOS: &str = "aarch64-apple-darwin";
 const X86_64_WINDOWS: &str = "x86_64-pc-windows-msvc";
 const TLS_SEQUENCE: [u8; 16] = [
     0x66, 0x48, 0x8d, 0x3d, 0, 0, 0, 0, 0x66, 0x66, 0x48, 0xe8, 0, 0, 0, 0,
@@ -300,7 +302,7 @@ fn expect_tls_refusal(result: Result<CodeRecord, Capability>, context: &str) {
 }
 
 fn check_tls_target_and_shape_boundaries_are_typed_refusals() {
-    for triple in [X86_64_MACOS, X86_64_WINDOWS] {
+    for triple in [AARCH64_MACOS, X86_64_WINDOWS] {
         expect_tls_refusal(
             tls_function_record(triple, SymbolKind::ThreadLocal, false),
             &format!("{triple} TLS address"),
