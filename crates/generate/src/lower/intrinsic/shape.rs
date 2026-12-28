@@ -45,11 +45,7 @@ pub(super) fn pointer_rmw_type_layouts(
 ) -> Lowered<(Type, LayoutId, LayoutId, u64)> {
     if !matches!(
         operation,
-        AtomicRmwOp::Add
-            | AtomicRmwOp::Sub
-            | AtomicRmwOp::And
-            | AtomicRmwOp::Or
-            | AtomicRmwOp::Xor
+        AtomicRmwOp::Add | AtomicRmwOp::Sub | AtomicRmwOp::And | AtomicRmwOp::Or | AtomicRmwOp::Xor
     ) {
         return Err(atomic());
     }
