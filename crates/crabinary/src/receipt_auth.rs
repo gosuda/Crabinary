@@ -1,9 +1,13 @@
 //! Caller-private `HMAC-SHA256` receipt and output-index authentication plus trusted temporary roots.
 
 use std::collections::hash_map::RandomState;
-use std::fs::{self, File};
+use std::fs;
+#[cfg(unix)]
+use std::fs::File;
 use std::hash::{BuildHasher as _, Hasher as _};
-use std::io::{self, Read as _};
+use std::io;
+#[cfg(unix)]
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
