@@ -115,6 +115,14 @@ pub enum RelocKind {
     GotPcRel4,
     /// The x86-64 ELF general-dynamic TLS sequence relocation.
     X86ElfTlsGd,
+    /// The page of an `AArch64` ELF TLS descriptor.
+    Aarch64TlsDescAdrPage21,
+    /// The low bits of an `AArch64` ELF TLS descriptor load.
+    Aarch64TlsDescLd64Lo12,
+    /// The low bits of an `AArch64` ELF TLS descriptor address add.
+    Aarch64TlsDescAddLo12,
+    /// An `AArch64` ELF TLS descriptor call.
+    Aarch64TlsDescCall,
 }
 
 /// One relocation of a code record.
@@ -226,6 +234,14 @@ impl ObjectFormat {
 
     pub(crate) fn is_macho(self) -> bool {
         self.binary_format == BinaryFormat::MachO
+    }
+
+    pub(crate) fn supports_elf_tls(self) -> bool {
+        self.binary_format == BinaryFormat::Elf
+            && matches!(
+                self.architecture,
+                Architecture::X86_64 | Architecture::Aarch64
+            )
     }
 }
 

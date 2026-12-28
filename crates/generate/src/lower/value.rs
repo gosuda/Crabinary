@@ -130,14 +130,16 @@ impl<'a> Lowerer<'a> {
         Ok(self.pointer_global_value(UserExternalName::new(0, id.0), addend))
     }
 
-    fn x86_elf_tls_target(&self) -> bool {
-        self.target_triple.architecture == Architecture::X86_64
-            && self.target_triple.binary_format == BinaryFormat::Elf
+    fn elf_tls_target(&self) -> bool {
+        matches!(
+            self.target_triple.architecture,
+            Architecture::X86_64 | Architecture::Aarch64(_)
+        ) && self.target_triple.binary_format == BinaryFormat::Elf
     }
 
     fn thread_local_value(&mut self, id: instance::body::SymbolId, addend: i64) -> Lowered<Value> {
         let symbol = self.body.symbol_ref(id).ok_or_else(unsupported)?;
-        if symbol.kind != SymbolKind::ThreadLocal || !self.x86_elf_tls_target() {
+        if symbol.kind != SymbolKind::ThreadLocal || !self.elf_tls_target() {
             return Err(capability_for_generate_construct("thread-local"));
         }
         if symbol.weak {

@@ -64,7 +64,7 @@ pub(super) fn static_record(
 }
 
 fn check_tls_static_target(body: &Body, data: StaticData, format: ObjectFormat) -> Lowered<()> {
-    if data.thread_local && (format != ObjectFormat::ELF_X86_64 || body.section.is_some()) {
+    if data.thread_local && (!format.supports_elf_tls() || body.section.is_some()) {
         return Err(capability_for_generate_construct("thread-local"));
     }
     Ok(())
@@ -314,6 +314,10 @@ fn aarch64_reloc_kind(reloc: Reloc) -> Option<RelocKind> {
         Reloc::Arm64Call => Some(RelocKind::Aarch64Call),
         Reloc::Aarch64AdrGotPage21 => Some(RelocKind::Aarch64AdrGotPage21),
         Reloc::Aarch64Ld64GotLo12Nc => Some(RelocKind::Aarch64Ld64GotLo12Nc),
+        Reloc::Aarch64TlsDescAdrPage21 => Some(RelocKind::Aarch64TlsDescAdrPage21),
+        Reloc::Aarch64TlsDescLd64Lo12 => Some(RelocKind::Aarch64TlsDescLd64Lo12),
+        Reloc::Aarch64TlsDescAddLo12 => Some(RelocKind::Aarch64TlsDescAddLo12),
+        Reloc::Aarch64TlsDescCall => Some(RelocKind::Aarch64TlsDescCall),
         _ => None,
     }
 }
