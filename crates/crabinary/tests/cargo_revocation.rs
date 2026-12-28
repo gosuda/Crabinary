@@ -1,6 +1,9 @@
 //! S1 Cargo coordinator live `<authority>/revocations` post-run verification and single-retry tests (D20, D51).
 #![cfg(unix)]
 
+#[path = "support/receipt_mac.rs"]
+mod receipt_mac;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io;
@@ -18,6 +21,8 @@ use receipt::lane::{FrontLane, GenerationLane, LaneReason};
 use receipt::receipt::{Receipt, ReceiptId, ReceiptOutput, UnitMetadata, UnitProfile};
 use receipt::snapshot::Saved;
 use serde::Serialize;
+
+const TEST_NAME: &str = "live_revocation_triggers_single_retry_and_second_revocation_fails_closed";
 
 #[derive(Serialize)]
 struct RevocationRow {
@@ -198,6 +203,7 @@ fn write_revocation_shim(
 ) -> io::Result<()> {
     let (granted, clean, index_file, rev_src) = files;
     let manifest = pkg.join("Cargo.toml");
+    let signer = std::env::current_exe()?;
     let body = format!(
         "#!/bin/sh
 set -eu
@@ -219,6 +225,8 @@ elif [ \"${{SHIM_FAIL_RETRY:-0}}\" -eq 0 ]; then
   OUT_LABEL=\"CLEAN_RETRY_ATTEMPT\"
 fi
 sed \"s/__POLICY_PLACEHOLDER__/$CRABINARY_REQUEST_POLICY/g\" \"$TPL\" | tr -d '\\n' > \"$CRABINARY_RECEIPTS/{unit_hex}.json\"
+SHIM_SIGN_KIND=output SHIM_SIGN_ID='{index_name}' SHIM_SIGN_FILE=\"$CRABINARY_RECEIPTS/outputs/{index_name}\" '{}' --exact {TEST_NAME} >/dev/null
+SHIM_SIGN_KIND=unit SHIM_SIGN_ID='{unit_hex}.json' SHIM_SIGN_FILE=\"$CRABINARY_RECEIPTS/{unit_hex}.json\" '{}' --exact {TEST_NAME} >/dev/null
 printf '%s\\n' '{{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file://{}#0.1.0\",\"manifest_path\":\"{}\",\"target\":{{\"name\":\"mini\"}},\"profile\":{{\"opt_level\":\"0\",\"debuginfo\":2,\"test\":false}},\"filenames\":[\"{}\"],\"fresh\":false}}'
 printf '%s\\n' '{{\"reason\":\"build-finished\",\"success\":true}}'
 printf '%s\\n' \"$OUT_LABEL\"
@@ -227,6 +235,8 @@ printf '%s\\n' \"$OUT_LABEL\"
         granted.display(),
         rev_src.display(),
         clean.display(),
+        signer.display(),
+        signer.display(),
         pkg.display(),
         manifest.display(),
         artifact_path.display(),
@@ -235,12 +245,24 @@ printf '%s\\n' \"$OUT_LABEL\"
 }
 
 fn check_live_revocation_triggers_single_retry_and_second_revocation_fails() -> io::Result<()> {
-    let root = fixture_dir("live-revoke")?;
-    let pkg = write_minimal_lib(&root)?;
+    if receipt_mac::maybe_run_shim_signer()? {
+        return Ok(());
+    }
+    run_live_revocation_suite()
+}
+
+fn prepare_revocation_dirs(root: &Path) -> io::Result<(PathBuf, PathBuf)> {
     let state = root.join("state");
     let store = root.join("store");
     fs::create_dir_all(&state)?;
     fs::create_dir_all(&store)?;
+    Ok((state, store))
+}
+
+fn run_live_revocation_suite() -> io::Result<()> {
+    let root = fixture_dir("live-revoke")?;
+    let pkg = write_minimal_lib(&root)?;
+    let (state, store) = prepare_revocation_dirs(&root)?;
     let script = write_shim_fixture_files(&root, &pkg, current_pin()?)?;
 
     assert_first_retry_succeeds(&root, &pkg, &state, &store, &script)?;
@@ -267,7 +289,12 @@ fn assert_first_retry_succeeds(
         .env_remove("CARGO_TARGET_DIR")
         .env_remove("CARGO_BUILD_TARGET_DIR")
         .output()?;
-    assert_eq!(first.status.code(), Some(0));
+    assert_eq!(
+        first.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
     assert_eq!(fs::read_to_string(&count_one)?, "2");
     assert_eq!(
         String::from_utf8_lossy(&first.stdout),

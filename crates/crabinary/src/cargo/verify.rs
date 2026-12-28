@@ -1,22 +1,24 @@
-//! D21 / D51 unit receipt and `(st_dev, st_ino)` output index verification over normalized artifact facts.
+//! D21 / D51 authenticated unit receipt and `(st_dev, st_ino)` output index verification.
+
+mod index;
 
 use std::collections::BTreeSet;
-use std::fs::{self, File, Metadata};
+use std::fs::{self, File};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
-use platform::artifact::file_identity;
-use receipt::canonical;
+use platform::fs::{ContainedDirectory, is_owned_by_effective_user};
 use receipt::capability::{Capability, Uses};
 use receipt::digest::Digest;
 use receipt::grant::Binding;
 use receipt::keys::UnitKey;
 use receipt::lane::{FrontLane, GenerationLane, LaneReason};
-use receipt::receipt::{Receipt, ReceiptId, UnitProfile};
+use receipt::mac::KEY_LEN;
+use receipt::receipt::{Receipt, UnitProfile};
 use receipt::snapshot::{Saved, Snapshot};
 
 use crate::cargo_1_101::ReportedArtifact;
-use crate::receipt_io::{OutputIndexEntry, index_entry_name};
+use index::{ReceiptAuthTree, load_authenticated_unit_receipt, match_output_key};
 
 type FileDigestPair<'a> = (&'a str, Digest);
 
@@ -99,33 +101,71 @@ impl VerifyAccumulator {
     }
 }
 
-struct ExpectedArtifact<'a> {
-    pkg: &'a str,
-    manifest_dir: &'a Path,
-    target: &'a str,
-    policy: &'a str,
-    profile: &'a str,
+pub(super) struct ExpectedArtifact<'a> {
+    pub(super) pkg: &'a str,
+    pub(super) manifest_dir: &'a Path,
+    pub(super) target: &'a str,
+    pub(super) policy: &'a str,
+    pub(super) profile: &'a str,
 }
 
-/// Validates every normalized unit artifact against `<receipts_dir>/outputs/` and `<unit_key>.json`.
+/// Validates every normalized unit artifact against authenticated `<receipts_dir>/outputs/` and `<unit_key>.json`.
 pub(crate) fn verify_artifacts(
     artifacts: &[ReportedArtifact],
     receipts_dir: &Path,
+    auth_key: &[u8; KEY_LEN],
     expected_policy: &str,
     request_profile: &str,
 ) -> Result<VerifiedUnits, String> {
     let mut acc = VerifyAccumulator::default();
+    if artifacts.is_empty() {
+        return acc.finish(receipts_dir);
+    }
+    let first_label = first_artifact_label(&artifacts[0]);
+    let tree = open_receipt_auth_tree(receipts_dir, auth_key, &first_label)?;
     for artifact in artifacts {
         let (unit_key, receipt, files) =
-            verify_single_artifact(artifact, receipts_dir, expected_policy, request_profile)?;
+            verify_single_artifact(artifact, &tree, expected_policy, request_profile)?;
         acc.push(unit_key, &receipt, files);
     }
     acc.finish(receipts_dir)
 }
 
+fn first_artifact_label(artifact: &ReportedArtifact) -> String {
+    artifact
+        .filenames
+        .first()
+        .cloned()
+        .unwrap_or_else(|| artifact.manifest_path.clone())
+}
+
+fn open_receipt_auth_tree<'a>(
+    receipts_dir: &Path,
+    auth_key: &'a [u8; KEY_LEN],
+    err_label: &str,
+) -> Result<ReceiptAuthTree<'a>, String> {
+    let root = ContainedDirectory::open_existing_private(receipts_dir)
+        .map_err(|_| err_label.to_owned())?;
+    let outputs = root
+        .open_child("outputs")
+        .map_err(|_| err_label.to_owned())?;
+    let auth = root.open_child("auth").map_err(|_| err_label.to_owned())?;
+    let auth_units = auth.open_child("units").map_err(|_| err_label.to_owned())?;
+    let auth_outputs = auth
+        .open_child("outputs")
+        .map_err(|_| err_label.to_owned())?;
+    Ok(ReceiptAuthTree {
+        root,
+        outputs,
+        auth_units,
+        auth_outputs,
+        key: auth_key,
+    })
+}
+
 fn verify_single_artifact(
     artifact: &ReportedArtifact,
-    receipts_dir: &Path,
+    tree: &ReceiptAuthTree<'_>,
     expected_policy: &str,
     request_profile: &str,
 ) -> Result<(UnitKey, Receipt<Saved>, Vec<VerifiedArtifactFile>), String> {
@@ -143,16 +183,15 @@ fn verify_single_artifact(
         policy: expected_policy,
         profile: request_profile,
     };
-    let (unit_key, file_digests, files) =
-        resolve_artifact_files(artifact, receipts_dir, &expected)?;
-    let receipt = load_canonical_unit_receipt(receipts_dir, unit_key, first)?;
+    let (unit_key, file_digests, files) = resolve_artifact_files(artifact, tree, &expected)?;
+    let receipt = load_authenticated_unit_receipt(tree, unit_key, first)?;
     validate_receipt_metadata(&receipt, artifact, &expected, &file_digests)?;
     Ok((unit_key, receipt, files))
 }
 
 fn resolve_artifact_files<'a>(
     artifact: &'a ReportedArtifact,
-    receipts_dir: &Path,
+    tree: &ReceiptAuthTree<'_>,
     expected: &ExpectedArtifact<'_>,
 ) -> Result<(UnitKey, Vec<FileDigestPair<'a>>, Vec<VerifiedArtifactFile>), String> {
     let mut resolved_key: Option<UnitKey> = None;
@@ -160,7 +199,7 @@ fn resolve_artifact_files<'a>(
     let mut retained_files = Vec::new();
     for file_str in &artifact.filenames {
         let (key, digest, retained) =
-            resolve_output_unit_key(Path::new(file_str), file_str, receipts_dir, expected)?;
+            resolve_output_unit_key(Path::new(file_str), file_str, tree, expected)?;
         if resolved_key.is_some_and(|prev| prev != key) {
             return Err(file_str.clone());
         }
@@ -175,19 +214,24 @@ fn resolve_artifact_files<'a>(
 fn resolve_output_unit_key(
     file_path: &Path,
     display_name: &str,
-    receipts_dir: &Path,
+    tree: &ReceiptAuthTree<'_>,
     expected: &ExpectedArtifact<'_>,
 ) -> Result<(UnitKey, Digest, Option<VerifiedArtifactFile>), String> {
-    if !fs::symlink_metadata(file_path).is_ok_and(|m| !m.file_type().is_symlink()) {
+    if !fs::symlink_metadata(file_path)
+        .is_ok_and(|m| !m.file_type().is_symlink() && is_owned_by_effective_user(&m))
+    {
         return Err(display_name.to_owned());
     }
     let mut file = platform::fs::open_library(file_path).map_err(|_| display_name.to_owned())?;
     let meta = file.metadata().map_err(|_| display_name.to_owned())?;
+    if !is_owned_by_effective_user(&meta) {
+        return Err(display_name.to_owned());
+    }
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
         .map_err(|_| display_name.to_owned())?;
     let actual_digest = Digest::of(&bytes);
-    let key = match_output_key(&meta, receipts_dir, actual_digest, expected, display_name)?;
+    let key = match_output_key(&meta, tree, actual_digest, expected, display_name)?;
     let retained = retain_runtime_handle(file_path).then(|| VerifiedArtifactFile {
         path: file_path.to_path_buf(),
         file,
@@ -201,114 +245,6 @@ fn retain_runtime_handle(file_path: &Path) -> bool {
         file_path.extension().and_then(|ext| ext.to_str()),
         Some("rlib" | "rmeta" | "d" | "pdb")
     )
-}
-
-fn match_output_key(
-    meta: &Metadata,
-    receipts_dir: &Path,
-    actual_digest: Digest,
-    expected: &ExpectedArtifact<'_>,
-    display_name: &str,
-) -> Result<UnitKey, String> {
-    let outputs_dir = receipts_dir.join("outputs");
-    if let Ok(identity) = file_identity(meta) {
-        let direct_path = outputs_dir.join(index_entry_name(identity));
-        if direct_path.exists() {
-            let entry = read_index_entry(&direct_path).ok_or_else(|| display_name.to_owned())?;
-            return (entry.digest == actual_digest)
-                .then_some(entry.unit_key)
-                .ok_or_else(|| display_name.to_owned());
-        }
-    }
-    lookup_copied_output(
-        receipts_dir,
-        &outputs_dir,
-        actual_digest,
-        expected,
-        display_name,
-    )
-}
-
-fn lookup_copied_output(
-    receipts_dir: &Path,
-    outputs_dir: &Path,
-    actual_digest: Digest,
-    expected: &ExpectedArtifact<'_>,
-    display_name: &str,
-) -> Result<UnitKey, String> {
-    let entries = fs::read_dir(outputs_dir).map_err(|_| display_name.to_owned())?;
-    let mut matched = BTreeSet::new();
-    for item in entries.flatten() {
-        let path = item.path();
-        if is_temp_or_non_file(&path) {
-            continue;
-        }
-        if let Some(unit_key) =
-            match_copied_index_file(&path, receipts_dir, actual_digest, expected, display_name)?
-        {
-            matched.insert(unit_key);
-        }
-    }
-    (matched.len() == 1)
-        .then(|| matched.into_iter().next())
-        .flatten()
-        .ok_or_else(|| display_name.to_owned())
-}
-
-fn match_copied_index_file(
-    index_path: &Path,
-    receipts_dir: &Path,
-    actual_digest: Digest,
-    expected: &ExpectedArtifact<'_>,
-    display_name: &str,
-) -> Result<Option<UnitKey>, String> {
-    let entry = read_index_entry(index_path).ok_or_else(|| display_name.to_owned())?;
-    if !entry_matches_copy(&entry, actual_digest, expected) {
-        return Ok(None);
-    }
-    let receipt = load_canonical_unit_receipt(receipts_dir, entry.unit_key, display_name)?;
-    Ok((receipt.policy() == Some(expected.policy)).then_some(entry.unit_key))
-}
-
-fn is_temp_or_non_file(path: &Path) -> bool {
-    !path.is_file()
-        || path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|name| name.starts_with(".tmp-"))
-}
-
-fn entry_matches_copy(
-    entry: &OutputIndexEntry,
-    actual_digest: Digest,
-    expected: &ExpectedArtifact<'_>,
-) -> bool {
-    entry.digest == actual_digest
-        && entry.package == expected.pkg
-        && entry.target == expected.target
-        && paths_equivalent(Path::new(&entry.manifest_dir), expected.manifest_dir)
-}
-
-fn read_index_entry(path: &Path) -> Option<OutputIndexEntry> {
-    let bytes = fs::read(path).ok()?;
-    let entry: OutputIndexEntry = canonical::from_slice(&bytes).ok()?;
-    (canonical::to_vec(&entry).ok().as_deref() == Some(bytes.as_slice())).then_some(entry)
-}
-
-fn load_canonical_unit_receipt(
-    receipts_dir: &Path,
-    unit_key: UnitKey,
-    fallback_file: &str,
-) -> Result<Receipt<Saved>, String> {
-    let path = receipts_dir.join(format!("{}.json", unit_key.digest().to_hex()));
-    let bytes = fs::read(&path).map_err(|_| fallback_file.to_owned())?;
-    let receipt: Receipt<Saved> =
-        canonical::from_slice(&bytes).map_err(|_| fallback_file.to_owned())?;
-    let canonical_bytes = canonical::to_vec(&receipt).map_err(|_| fallback_file.to_owned())?;
-    if canonical_bytes != bytes || receipt.id() != (ReceiptId::Unit { unit_key }) {
-        return Err(fallback_file.to_owned());
-    }
-    Ok(receipt)
 }
 
 fn validate_receipt_metadata(
@@ -374,7 +310,7 @@ fn profile_family(name: &str) -> &str {
     }
 }
 
-fn paths_equivalent(left: &Path, right: &Path) -> bool {
+pub(super) fn paths_equivalent(left: &Path, right: &Path) -> bool {
     if left == right {
         return true;
     }

@@ -1,6 +1,9 @@
 //! Regression tests ensuring post-execution grant revocations never replay runtime commands (D20, D51).
 #![cfg(unix)]
 
+#[path = "support/receipt_mac.rs"]
+mod receipt_mac;
+
 use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, BufRead as _, BufReader, Read as _};
@@ -18,6 +21,8 @@ use receipt::lane::{FrontLane, GenerationLane, LaneReason};
 use receipt::receipt::{Receipt, ReceiptId, ReceiptOutput, UnitMetadata, UnitProfile};
 use receipt::snapshot::Saved;
 use serde::Serialize;
+
+const SIGNER_TEST: &str = "runtime_revocation_after_build_finished_does_not_replay_side_effects";
 
 #[derive(Serialize)]
 struct RevocationRow {
@@ -169,6 +174,7 @@ fn write_runtime_shim(
 ) -> io::Result<()> {
     let (granted, clean, index_file) = templates;
     let manifest = pkg.join("Cargo.toml");
+    let signer = std::env::current_exe()?;
     let body = format!(
         "#!/bin/sh
 set -eu
@@ -183,6 +189,8 @@ if [ \"$COUNT\" -gt 1 ]; then
   TPL='{}'
 fi
 sed \"s/__POLICY_PLACEHOLDER__/$CRABINARY_REQUEST_POLICY/g\" \"$TPL\" | tr -d '\\n' > \"$CRABINARY_RECEIPTS/{unit_hex}.json\"
+SHIM_SIGN_KIND=output SHIM_SIGN_ID='{index_name}' SHIM_SIGN_FILE=\"$CRABINARY_RECEIPTS/outputs/{index_name}\" '{}' --exact {SIGNER_TEST} >/dev/null
+SHIM_SIGN_KIND=unit SHIM_SIGN_ID='{unit_hex}.json' SHIM_SIGN_FILE=\"$CRABINARY_RECEIPTS/{unit_hex}.json\" '{}' --exact {SIGNER_TEST} >/dev/null
 printf '%s\\n' '{{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file://{}#0.1.0\",\"manifest_path\":\"{}\",\"target\":{{\"name\":\"rt_app\"}},\"profile\":{{\"opt_level\":\"0\",\"debuginfo\":2,\"test\":false}},\"filenames\":[\"{}\"],\"fresh\":false}}'
 printf '%s\\n' '{{\"reason\":\"build-finished\",\"success\":true}}'
 if [ \"$COUNT\" -eq 1 ]; then
@@ -200,6 +208,8 @@ fi
         index_file.display(),
         granted.display(),
         clean.display(),
+        signer.display(),
+        signer.display(),
         pkg.display(),
         manifest.display(),
         artifact_path.display(),
@@ -352,6 +362,9 @@ fn read_child_stderr(child: &mut Child) -> io::Result<String> {
 }
 
 fn check_runtime_revocation_does_not_replay_side_effects() -> io::Result<()> {
+    if receipt_mac::maybe_run_shim_signer()? {
+        return Ok(());
+    }
     let fix = setup_runtime_fixture("no-replay")?;
     let res = drive_runtime_revocation(&fix, &["run", "--offline"])?;
     assert_eq!(res.code, Some(101), "{}", res.stderr);

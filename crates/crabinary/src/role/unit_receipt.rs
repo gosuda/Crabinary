@@ -6,9 +6,12 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
+use platform::fs::ContainedDirectory;
+use receipt::canonical;
 use receipt::capability::{Capability, Uses, generate_named_capability};
 use receipt::keys::Pin;
 use receipt::lane::{FrontLane, GenerationLane, LaneReason};
+use receipt::mac::KEY_LEN;
 use receipt::receipt::{Receipt, ReceiptId, ReceiptOutput, UnitMetadata};
 use receipt::snapshot::{Saved, Snapshot};
 
@@ -16,7 +19,11 @@ use super::env::request_policy;
 use super::state::RoleState;
 use crate::cargo_1_101;
 use crate::compiler_1_101::{self, CompilerUnitFacts};
-use crate::receipt_io::{OutputIndexEntry, index_entry_name, write_canonical_json};
+use crate::receipt_auth::{
+    OUTPUT_INDEX_DOMAIN, UNIT_RECEIPT_DOMAIN, load_role_key, open_contained_receipts_dir,
+    write_record_tag,
+};
+use crate::receipt_io::{OutputIndexEntry, index_entry_name};
 use discover::{IndexedOutput, hash_and_stat_outputs, snapshot_source_inputs};
 
 /// Why an unforced S1 compiler role selected `ReferenceCode` before or during analysis.
@@ -67,24 +74,62 @@ pub fn should_persist(args: &[OsString]) -> bool {
 ///
 /// # Errors
 ///
-/// Returns the failed destination path if writing or syncing any receipt or index entry fails.
+/// Returns the failed destination path if writing or syncing any receipt, index entry, or MAC fails.
 pub fn persist(attempt: &UnitAttempt<'_>) -> Result<(), PathBuf> {
     let Some(receipts_os) = std::env::var_os("CRABINARY_RECEIPTS").filter(|val| !val.is_empty())
     else {
         return Ok(());
     };
     let receipts_dir = PathBuf::from(receipts_os);
+    let auth_key = load_role_key().map_err(|()| receipts_dir.clone())?;
     let target_dir = receipts_dir.parent().and_then(Path::parent);
     let indexed = hash_and_stat_outputs(&attempt.facts.output_paths, target_dir, &receipts_dir)?;
-    let inputs = snapshot_source_inputs(&attempt.facts.source_paths);
+    let inputs = snapshot_source_inputs(
+        &attempt.facts.source_paths,
+        attempt.state.observed_sources(),
+    );
     let receipt =
         build_unit_receipt(attempt, inputs, &indexed).ok_or_else(|| receipts_dir.clone())?;
-    let receipt_path = receipts_dir.join(format!(
-        "{}.json",
-        attempt.state.unit_key().digest().to_hex()
-    ));
-    write_canonical_json(&receipt_path, &receipt)?;
-    write_output_index_entries(&receipts_dir, &receipt, attempt.state.unit_key(), &indexed)
+    let contained = open_contained_receipts_dir(&receipts_dir).map_err(|_| receipts_dir.clone())?;
+    persist_authenticated_unit_receipt(
+        &receipts_dir,
+        &contained,
+        attempt.state.unit_key(),
+        &receipt,
+        auth_key.as_ref(),
+    )?;
+    write_output_index_entries(
+        &receipts_dir,
+        &contained,
+        &receipt,
+        attempt.state.unit_key(),
+        &indexed,
+        auth_key.as_ref(),
+    )
+}
+
+fn persist_authenticated_unit_receipt(
+    receipts_dir: &Path,
+    contained: &ContainedDirectory,
+    unit_key: receipt::keys::UnitKey,
+    receipt: &Receipt<Saved>,
+    auth_key: Option<&[u8; KEY_LEN]>,
+) -> Result<(), PathBuf> {
+    let file_name = format!("{}.json", unit_key.digest().to_hex());
+    let dest_path = receipts_dir.join(&file_name);
+    let bytes = canonical::to_vec(receipt).map_err(|_| dest_path.clone())?;
+    let _ = contained
+        .write_atomic_file(&file_name, &bytes)
+        .map_err(|_| dest_path.clone())?;
+    if let Some(key) = auth_key {
+        let auth_units = contained
+            .ensure_child("auth")
+            .and_then(|auth| auth.ensure_child("units"))
+            .map_err(|_| dest_path.clone())?;
+        write_record_tag(&auth_units, &file_name, UNIT_RECEIPT_DOMAIN, &bytes, key)
+            .map_err(|_| dest_path)?;
+    }
+    Ok(())
 }
 
 fn build_unit_receipt(
@@ -183,29 +228,67 @@ fn resolve_generation_lane(eff_lane: u8, origin: &ReferenceOrigin) -> Option<Gen
 
 fn write_output_index_entries(
     receipts_dir: &Path,
+    contained: &ContainedDirectory,
     receipt: &Receipt<Saved>,
     unit_key: receipt::keys::UnitKey,
     indexed: &[IndexedOutput],
+    auth_key: Option<&[u8; KEY_LEN]>,
 ) -> Result<(), PathBuf> {
-    let package = receipt.package().unwrap_or_default().to_owned();
-    let manifest_dir = receipt.manifest_dir().unwrap_or_default().to_owned();
-    let target = receipt.target().unwrap_or_default().to_owned();
-    let outputs_dir = receipts_dir.join("outputs");
+    let outputs_base = receipts_dir.join("outputs");
+    let outputs_dir = contained
+        .ensure_child("outputs")
+        .map_err(|_| outputs_base.clone())?;
+    let auth_outputs = match auth_key {
+        Some(_) => Some(
+            contained
+                .ensure_child("auth")
+                .and_then(|auth| auth.ensure_child("outputs"))
+                .map_err(|_| outputs_base.clone())?,
+        ),
+        None => None,
+    };
     for (idx, item) in indexed.iter().enumerate() {
-        let entry = OutputIndexEntry {
-            digest: item.digest,
-            manifest_dir: manifest_dir.clone(),
-            package: package.clone(),
-            path: item.relative_path.clone(),
-            target: target.clone(),
+        write_single_output_entry(
+            &outputs_base,
+            &outputs_dir,
+            auth_outputs.as_ref().zip(auth_key),
+            receipt,
             unit_key,
-        };
-        let file_name = item.identity.map_or_else(
-            || format!("copy-{}-{idx}", item.digest.to_hex()),
-            index_entry_name,
-        );
-        let entry_path = outputs_dir.join(file_name);
-        write_canonical_json(&entry_path, &entry)?;
+            (idx, item),
+        )?;
+    }
+    Ok(())
+}
+
+fn write_single_output_entry(
+    outputs_base: &Path,
+    outputs_dir: &ContainedDirectory,
+    auth: Option<(&ContainedDirectory, &[u8; KEY_LEN])>,
+    receipt: &Receipt<Saved>,
+    unit_key: receipt::keys::UnitKey,
+    indexed_pair: (usize, &IndexedOutput),
+) -> Result<(), PathBuf> {
+    let (idx, item) = indexed_pair;
+    let entry = OutputIndexEntry {
+        digest: item.digest,
+        manifest_dir: receipt.manifest_dir().unwrap_or_default().to_owned(),
+        package: receipt.package().unwrap_or_default().to_owned(),
+        path: item.relative_path.clone(),
+        target: receipt.target().unwrap_or_default().to_owned(),
+        unit_key,
+    };
+    let file_name = item.identity.map_or_else(
+        || format!("copy-{}-{idx}", item.digest.to_hex()),
+        index_entry_name,
+    );
+    let entry_path = outputs_base.join(&file_name);
+    let bytes = canonical::to_vec(&entry).map_err(|_| entry_path.clone())?;
+    let _ = outputs_dir
+        .write_atomic_file(&file_name, &bytes)
+        .map_err(|_| entry_path.clone())?;
+    if let Some((tag_dir, key)) = auth {
+        write_record_tag(tag_dir, &file_name, OUTPUT_INDEX_DOMAIN, &bytes, key)
+            .map_err(|_| entry_path)?;
     }
     Ok(())
 }

@@ -1,7 +1,8 @@
-//! Output file hashing, `(st_dev, st_ino)` identity recording, and source input snapshotting for S1 unit receipts (D51).
+//! Output file hashing, `(st_dev, st_ino)` identity recording, and compiler-observed source snapshotting for S1 unit receipts (D51).
 
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 
 use platform::artifact::{FileIdentity, file_identity};
 use receipt::digest::Digest;
@@ -46,15 +47,77 @@ fn relative_output_path(path: &Path, target_dir: Option<&Path>) -> String {
     path.to_string_lossy().into_owned()
 }
 
-pub(super) fn snapshot_source_inputs(paths: &[PathBuf]) -> Vec<Snapshot<Saved>> {
-    paths
-        .iter()
-        .filter_map(|path| {
-            let bytes = fs::read(path).ok()?;
-            Some(Snapshot::new(
-                path.to_string_lossy().into_owned(),
-                Digest::of(&bytes),
-            ))
-        })
+pub(super) fn snapshot_source_inputs(
+    paths: &[PathBuf],
+    observed: &[(PathBuf, Digest)],
+) -> Vec<Snapshot<Saved>> {
+    let index = build_observed_index(observed);
+    let mut covered_keys = BTreeSet::new();
+    let mut by_path = BTreeMap::new();
+    for path in paths {
+        if let Some(digest) = lookup_or_read_source(path, &index, &mut covered_keys) {
+            by_path.insert(path.to_string_lossy().into_owned(), digest);
+        }
+    }
+    for (obs_path, digest) in observed {
+        let norm = normalize_lexical(obs_path);
+        if !covered_keys.contains(&norm) {
+            covered_keys.insert(norm);
+            by_path
+                .entry(obs_path.to_string_lossy().into_owned())
+                .or_insert(*digest);
+        }
+    }
+    by_path
+        .into_iter()
+        .map(|(path, digest)| Snapshot::new(path, digest))
         .collect()
+}
+
+fn build_observed_index(observed: &[(PathBuf, Digest)]) -> BTreeMap<PathBuf, Digest> {
+    let mut map = BTreeMap::new();
+    for (path, digest) in observed {
+        map.entry(path.clone()).or_insert(*digest);
+        map.entry(normalize_lexical(path)).or_insert(*digest);
+        if let Ok(canon) = path.canonicalize() {
+            map.entry(canon).or_insert(*digest);
+        }
+    }
+    map
+}
+
+fn lookup_or_read_source(
+    path: &Path,
+    index: &BTreeMap<PathBuf, Digest>,
+    covered_keys: &mut BTreeSet<PathBuf>,
+) -> Option<Digest> {
+    let norm = normalize_lexical(path);
+    if let Some(digest) = index.get(path).or_else(|| index.get(&norm)).copied() {
+        covered_keys.insert(norm);
+        return Some(digest);
+    }
+    if let Ok(canon) = path.canonicalize()
+        && let Some(digest) = index.get(&canon).copied()
+    {
+        covered_keys.insert(norm);
+        covered_keys.insert(canon);
+        return Some(digest);
+    }
+    let bytes = fs::read(path).ok()?;
+    covered_keys.insert(norm);
+    Some(Digest::of(&bytes))
+}
+
+fn normalize_lexical(path: &Path) -> PathBuf {
+    let mut clean = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                let _ = clean.pop();
+            }
+            other => clean.push(other.as_os_str()),
+        }
+    }
+    clean
 }

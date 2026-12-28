@@ -3,12 +3,9 @@
 use std::path::{Path, PathBuf};
 
 use instance::callback::{
-    GenerateRequest, PublishInstanceRequest, ReadInstanceRequest, ReportMissRequest, VerifyReply,
-    VerifyRequest,
+    GenerateRequest, PublishInstanceRequest, ReadInstanceRequest, ReportMissRequest, SourceDigest,
+    VerifyReply, VerifyRequest,
 };
-use instance::key::{InstanceKey, KeyInputs, Options as GenOptions};
-use instance::record::RawInstance;
-use instance::verify::verify as verify_instance;
 use receipt::candidate::CandidateView;
 use receipt::capability::{Capability, Uses, generate_named_capability};
 use receipt::digest::Digest;
@@ -75,6 +72,7 @@ pub struct RoleState {
     expected_outputs: Vec<PathBuf>,
     aborted_outputs: Vec<PathBuf>,
     standard_library: Option<Vec<String>>,
+    observed_sources: Vec<(PathBuf, Digest)>,
     effective_lane: Option<u8>,
     active_capability: Option<Capability>,
     failure: Option<FailureKind>,
@@ -100,6 +98,7 @@ impl RoleState {
             expected_outputs: Vec::new(),
             aborted_outputs: Vec::new(),
             standard_library: None,
+            observed_sources: Vec::new(),
             effective_lane: None,
             active_capability: None,
             failure: None,
@@ -134,6 +133,12 @@ impl RoleState {
     #[must_use]
     pub fn standard_library(&self) -> Option<&[String]> {
         self.standard_library.as_deref()
+    }
+
+    /// Non-secret source files and SHA-256 digests actually consumed by the compiler session.
+    #[must_use]
+    pub fn observed_sources(&self) -> &[(PathBuf, Digest)] {
+        &self.observed_sources
     }
 
     /// Instance record digests hit in the store during this attempt.
@@ -190,18 +195,19 @@ impl RoleCallbacks for RoleState {
                 body,
                 abis,
                 options,
-            } => handle_verify_instance(self, *body, abis, options),
+            } => lowering::handle_verify_instance(self, *body, abis, options),
             VerifyRequest::UnitCapabilities {
                 capabilities,
                 outputs,
                 created_outputs,
                 standard_library,
+                sources,
             } => check_caps(
                 self,
                 &capabilities,
-                &outputs,
-                &created_outputs,
+                (&outputs, &created_outputs),
                 standard_library,
+                &sources,
             ),
             VerifyRequest::PreclassifyUnwind => handle_preclassify_unwind(self),
         }
@@ -261,16 +267,7 @@ impl RoleCallbacks for RoleState {
         };
         self.aborted_outputs = decode_paths(&packet.created_outputs);
         let capability = parse_capability_or_unknown(&packet.capability);
-        let sources = packet
-            .sources
-            .iter()
-            .filter_map(|entry| {
-                Some((
-                    HOST_PATH_CODEC.decode_path(&entry.path)?,
-                    Digest::from_hex(&entry.digest).ok()?,
-                ))
-            })
-            .collect();
+        let sources = decode_source_digests(&packet.sources);
         self.failure = Some(FailureKind::Miss(CapabilityMiss::new(
             self.unit_key,
             capability,
@@ -324,49 +321,29 @@ fn decode_paths(encoded: &[Vec<u8>]) -> Vec<PathBuf> {
         .collect()
 }
 
-fn handle_verify_instance(
-    state: &mut RoleState,
-    body: instance::body::Body,
-    abis: instance::abi::AbiRecords,
-    options: GenOptions,
-) -> CallbackOutcome {
-    let raw = RawInstance {
-        pin: state.pin,
-        body,
-        abis,
-    };
-    let Ok((verified_body, verified_abis)) = verify_instance(raw, &state.pin) else {
-        state.failure = Some(FailureKind::VerifyFailed);
-        return CallbackOutcome::Error;
-    };
-    let Ok((key, verified_bytes)) = InstanceKey::with_record(&KeyInputs {
-        body: &verified_body,
-        abis: &verified_abis,
-        generator: crate::GENERATOR_VERSION,
-        options,
-        pin: state.pin,
-    }) else {
-        state.failure = Some(FailureKind::VerifyFailed);
-        return CallbackOutcome::Error;
-    };
-    let reply = VerifyReply::Verified {
-        pin_hex: state.pin.digest().to_hex(),
-        instance_key: key.digest().to_hex(),
-        verified_bytes,
-    };
-    CallbackOutcome::Ok(reply.encode_bytes())
+fn decode_source_digests(entries: &[SourceDigest]) -> Vec<(PathBuf, Digest)> {
+    entries
+        .iter()
+        .filter_map(|entry| {
+            Some((
+                HOST_PATH_CODEC.decode_path(&entry.path)?,
+                Digest::from_hex(&entry.digest).ok()?,
+            ))
+        })
+        .collect()
 }
 
 fn check_caps(
     state: &mut RoleState,
     capabilities: &[String],
-    outputs: &[Vec<u8>],
-    created_outputs: &[Vec<u8>],
+    output_sets: (&[Vec<u8>], &[Vec<u8>]),
     standard_library: Option<Vec<String>>,
+    sources: &[SourceDigest],
 ) -> CallbackOutcome {
-    state.expected_outputs = decode_paths(outputs);
-    state.aborted_outputs = decode_paths(created_outputs);
+    state.expected_outputs = decode_paths(output_sets.0);
+    state.aborted_outputs = decode_paths(output_sets.1);
     state.standard_library = standard_library;
+    state.observed_sources = decode_source_digests(sources);
     for text in capabilities {
         let cap = parse_capability_or_unknown(text);
         if let Err(missed) = state.check_grant(&cap) {

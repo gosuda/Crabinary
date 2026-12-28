@@ -1,12 +1,48 @@
 use generate::{CodeRecord, empty_record, generate as lower_instance};
-use instance::callback::GenerateRequest;
-use instance::key::Options as GenOptions;
-use instance::record::decode as decode_verified;
+use instance::abi::AbiRecords;
+use instance::body::Body;
+use instance::callback::{GenerateRequest, VerifyReply};
+use instance::key::{InstanceKey, KeyInputs, Options as GenOptions};
+use instance::record::{RawInstance, decode as decode_verified};
+use instance::verify::verify as verify_instance;
 use receipt::capability::{Capability, generate_named_capability};
 use receipt::keys::Pin;
 
 use super::super::abi::CallbackOutcome;
 use super::{FailureKind, RoleState, parse_capability_or_unknown};
+
+pub(super) fn handle_verify_instance(
+    state: &mut RoleState,
+    body: Body,
+    abis: AbiRecords,
+    options: GenOptions,
+) -> CallbackOutcome {
+    let raw = RawInstance {
+        pin: state.pin,
+        body,
+        abis,
+    };
+    let Ok((verified_body, verified_abis)) = verify_instance(raw, &state.pin) else {
+        state.failure = Some(FailureKind::VerifyFailed);
+        return CallbackOutcome::Error;
+    };
+    let Ok((key, verified_bytes)) = InstanceKey::with_record(&KeyInputs {
+        body: &verified_body,
+        abis: &verified_abis,
+        generator: crate::GENERATOR_VERSION,
+        options,
+        pin: state.pin,
+    }) else {
+        state.failure = Some(FailureKind::VerifyFailed);
+        return CallbackOutcome::Error;
+    };
+    let reply = VerifyReply::Verified {
+        pin_hex: state.pin.digest().to_hex(),
+        instance_key: key.digest().to_hex(),
+        verified_bytes,
+    };
+    CallbackOutcome::Ok(reply.encode_bytes())
+}
 
 pub(super) fn handle_generate(state: &mut RoleState, packet: GenerateRequest) -> CallbackOutcome {
     let (GenerateRequest::Single { capability, .. }

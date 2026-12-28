@@ -1,4 +1,4 @@
-//! Integration regressions for group-writable configured-runner rejection, private staged executable runs, symlinked `--target-dir` parent resolution, two-step conditional `rustflags`, alphabetical `cfg(...)` table ordering, and CLI `--config` file aliases.
+//! Integration regressions for group-writable configured-runner rejection, private staged executable runs with `$ORIGIN` shared libraries and `noexec` `TMPDIR`, receipt HMAC authentication, untrusted non-sticky `TMPDIR` rejection, caller `CRABINARY_STORE` preservation, symlinked `--target-dir` parent resolution, two-step conditional `rustflags`, and CLI `--config` file aliases.
 
 #![cfg(unix)]
 
@@ -96,6 +96,20 @@ fn check_group_writable_target_rejects_runner_but_stages_direct_run() -> io::Res
     assert_ok_exit(&direct);
     assert!(String::from_utf8_lossy(&direct.stdout).contains("direct-staged-ok"));
 
+    let blocked = run_with_configured_runner(&root, &pkg, &state, &store)?;
+    assert_eq!(blocked.0.status.code(), Some(101));
+    assert!(!blocked.1.exists());
+    verify_unauthenticated_receipt_tampering_fails(&pkg, &state, &store)?;
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+fn run_with_configured_runner(
+    root: &Path,
+    pkg: &Path,
+    state: &Path,
+    store: &Path,
+) -> io::Result<(Output, PathBuf)> {
     let marker = root.join("runner_ran.marker");
     let wrap = root.join("wrap.sh");
     write_marker_wrapper(&wrap, &marker)?;
@@ -104,15 +118,27 @@ fn check_group_writable_target_rejects_runner_but_stages_direct_run() -> io::Res
         platform::host::HOST_TRIPLE,
         wrap.display()
     );
-    let blocked = run_crab(
-        &pkg,
-        &state,
-        &store,
-        &["run", "--offline", "--config", &cfg],
-    )?;
-    let _ = fs::remove_dir_all(&root);
-    assert_eq!(blocked.status.code(), Some(101));
-    assert!(!marker.exists());
+    let out = run_crab(pkg, state, store, &["run", "--offline", "--config", &cfg])?;
+    Ok((out, marker))
+}
+
+fn verify_unauthenticated_receipt_tampering_fails(
+    pkg: &Path,
+    state: &Path,
+    store: &Path,
+) -> io::Result<()> {
+    let auth_outputs = pkg.join("target/crabinary/receipts/auth/outputs");
+    for entry in fs::read_dir(&auth_outputs)? {
+        let path = entry?.path();
+        if path.is_file() {
+            fs::write(&path, "0".repeat(64))?;
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    let tampered = run_crab(pkg, state, store, &["run", "--offline"])?;
+    assert_eq!(tampered.status.code(), Some(101));
+    assert!(String::from_utf8_lossy(&tampered.stderr).contains("crab: ReceiptMissing:"));
+    assert!(!String::from_utf8_lossy(&tampered.stdout).contains("direct-staged-ok"));
     Ok(())
 }
 
@@ -179,4 +205,141 @@ fn check_symlinked_target_dir_and_config_aliases_and_two_step_flags() -> io::Res
 fn symlinked_target_dir_config_aliases_and_two_step_conditional_rustflags_succeed() -> io::Result<()>
 {
     check_symlinked_target_dir_and_config_aliases_and_two_step_flags()
+}
+
+#[cfg(target_os = "linux")]
+fn build_native_cdylib(root: &Path) -> io::Result<PathBuf> {
+    let dylib_dir = root.join("native_lib");
+    fs::create_dir_all(&dylib_dir)?;
+    let src = dylib_dir.join("lib.rs");
+    fs::write(
+        &src,
+        "#[unsafe(no_mangle)]\npub extern \"C\" fn crab_origin_magic() -> i32 { 77 }\n",
+    )?;
+    let out_so = dylib_dir.join("libcrab_origin.so");
+    let rustc = platform::artifact::toolchain_executable(&platform::host::pin_directory(), "rustc");
+    let status = Command::new(rustc)
+        .args(["--crate-type=cdylib", "--edition=2024", "-o"])
+        .arg(&out_so)
+        .arg(&src)
+        .status()?;
+    assert!(status.success());
+    Ok(out_so)
+}
+
+#[cfg(target_os = "linux")]
+fn write_origin_consumer_project(root: &Path, so_path: &Path) -> io::Result<PathBuf> {
+    let pkg = write_bin_project(
+        root,
+        "origin_app",
+        concat!(
+            "unsafe extern \"C\" { fn crab_origin_magic() -> i32; }\n",
+            "fn main() {\n",
+            "    let store = std::env::var(\"CRABINARY_STORE\").unwrap_or_default();\n",
+            "    println!(\"origin={};store={store}\", unsafe { crab_origin_magic() });\n",
+            "}\n",
+        ),
+    )?;
+    let search_dir = so_path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing dylib dir"))?;
+    fs::write(
+        pkg.join("build.rs"),
+        format!(
+            "fn main() {{\n    println!(\"cargo:rustc-link-search=native={}\");\n    println!(\"cargo:rustc-link-lib=dylib=crab_origin\");\n    println!(\"cargo:rustc-link-arg=-Wl,-rpath,$ORIGIN\");\n}}\n",
+            search_dir.display()
+        ),
+    )?;
+    Ok(pkg)
+}
+
+#[cfg(target_os = "linux")]
+fn allocate_noexec_or_fallback_tmp(root: &Path) -> io::Result<PathBuf> {
+    let shm = Path::new("/dev/shm").join(format!(
+        "crab-staged-noexec-{}",
+        platform::process::current_process_id()
+    ));
+    let _ = fs::remove_dir_all(&shm);
+    if fs::create_dir_all(&shm).is_ok() {
+        fs::set_permissions(&shm, fs::Permissions::from_mode(0o700))?;
+        return Ok(shm);
+    }
+    let fallback = root.join("fallback_tmp");
+    fs::create_dir_all(&fallback)?;
+    fs::set_permissions(&fallback, fs::Permissions::from_mode(0o700))?;
+    Ok(fallback)
+}
+
+#[cfg(target_os = "linux")]
+fn prepare_staged_origin_fixture(root: &Path) -> io::Result<(PathBuf, PathBuf, PathBuf)> {
+    let so_path = build_native_cdylib(root)?;
+    let pkg = write_origin_consumer_project(root, &so_path)?;
+    let (state, store) = create_state_and_store(root)?;
+    assert_ok_exit(&run_crab(&pkg, &state, &store, &["build", "--offline"])?);
+    fs::copy(&so_path, pkg.join("target/debug/libcrab_origin.so"))?;
+    fs::set_permissions(
+        pkg.join("target/debug/origin_app"),
+        fs::Permissions::from_mode(0o775),
+    )?;
+    Ok((pkg, state, store))
+}
+
+#[cfg(target_os = "linux")]
+fn assert_untrusted_tmp_ignored(
+    root: &Path,
+    pkg: &Path,
+    state: &Path,
+    store: &Path,
+) -> io::Result<()> {
+    let untrusted_tmp = root.join("untrusted_world_tmp");
+    fs::create_dir_all(&untrusted_tmp)?;
+    fs::set_permissions(&untrusted_tmp, fs::Permissions::from_mode(0o777))?;
+    assert_staged_origin_run(pkg, state, store, &untrusted_tmp)?;
+    assert_eq!(fs::read_dir(&untrusted_tmp)?.count(), 0);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn check_staged_origin_noexec_untrusted_tmp_and_store_override() -> io::Result<()> {
+    let root = fixture_dir("origin-noexec-store")?;
+    let (pkg, state, store) = prepare_staged_origin_fixture(&root)?;
+    let noexec_tmp = allocate_noexec_or_fallback_tmp(&root)?;
+    assert_staged_origin_run(&pkg, &state, &store, &noexec_tmp)?;
+    assert_untrusted_tmp_ignored(&root, &pkg, &state, &store)?;
+    let _ = fs::remove_dir_all(&noexec_tmp);
+    let _ = fs::remove_dir_all(&root);
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn assert_staged_origin_run(
+    pkg: &Path,
+    state: &Path,
+    store: &Path,
+    tmpdir: &Path,
+) -> io::Result<()> {
+    let out = Command::new(env!("CARGO_BIN_EXE_crab"))
+        .current_dir(pkg)
+        .args(["run", "--offline"])
+        .env("TMPDIR", tmpdir)
+        .env("XDG_STATE_HOME", state)
+        .env("CRABINARY_STORE", store)
+        .env_remove("HOME")
+        .env_remove("XDG_CACHE_HOME")
+        .env_remove("LD_LIBRARY_PATH")
+        .env_remove("CARGO_TARGET_DIR")
+        .env_remove("CARGO_BUILD_TARGET_DIR")
+        .output()?;
+    assert_ok_exit(&out);
+    let expected = format!("origin=77;store={}", store.display());
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(stdout.contains(&expected), "stdout={stdout}");
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn staged_direct_run_preserves_origin_shared_libs_under_noexec_or_untrusted_tmpdir_and_store_env()
+-> io::Result<()> {
+    check_staged_origin_noexec_untrusted_tmp_and_store_override()
 }
