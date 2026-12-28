@@ -1,0 +1,135 @@
+use instance::verify::verify;
+use object::read::{ObjectSection, ObjectSymbol as _};
+use object::{BinaryFormat, Object, macho};
+
+use super::{object_bytes, options, raw, static_raw};
+use crate::{CodeRecord, generate};
+
+const X86_64_MACOS: &str = "x86_64-apple-darwin";
+const AARCH64_MACOS: &str = "aarch64-apple-darwin";
+const X86_64_IOS: &str = "x86_64-apple-ios";
+const AARCH64_IOS: &str = "aarch64-apple-ios";
+const AARCH64_IOS_SIM: &str = "aarch64-apple-ios-sim";
+
+fn target_rows() -> [(&'static str, object::Architecture); 5] {
+    [
+        (X86_64_MACOS, object::Architecture::X86_64),
+        (AARCH64_MACOS, object::Architecture::Aarch64),
+        (X86_64_IOS, object::Architecture::X86_64),
+        (AARCH64_IOS, object::Architecture::Aarch64),
+        (AARCH64_IOS_SIM, object::Architecture::Aarch64),
+    ]
+}
+
+fn function_record(
+    triple: &str,
+    section: &str,
+) -> Result<CodeRecord, receipt::capability::Capability> {
+    let mut raw = raw(triple, true);
+    raw.body.section = Some(section.to_owned());
+    let pin = raw.pin;
+    let (body, abis) = verify(raw, &pin).expect("the custom-section function verifies");
+    generate(body, abis, options())
+}
+
+fn static_record(
+    triple: &str,
+    section: &str,
+) -> Result<CodeRecord, receipt::capability::Capability> {
+    let mut raw = static_raw(triple);
+    raw.body.section = Some(section.to_owned());
+    let pin = raw.pin;
+    let (body, abis) = verify(raw, &pin).expect("the custom-section static verifies");
+    generate(body, abis, options())
+}
+
+fn check_custom_section(
+    record: &CodeRecord,
+    architecture: object::Architecture,
+    segment: &str,
+    section_name: &str,
+    symbol_name: &str,
+    kind: object::SymbolKind,
+) {
+    let bytes = object_bytes(record);
+    let object = object::File::parse(bytes.as_slice()).expect("the custom-section object parses");
+    assert_eq!(object.format(), BinaryFormat::MachO);
+    assert_eq!(object.architecture(), architecture);
+    let section = object
+        .sections()
+        .find(|section| {
+            section.segment_name() == Ok(Some(segment)) && section.name() == Ok(section_name)
+        })
+        .expect("the custom Mach-O segment and section exist");
+    let flags = if kind == object::SymbolKind::Text {
+        macho::S_REGULAR | macho::S_ATTR_SOME_INSTRUCTIONS
+    } else {
+        macho::S_REGULAR.into()
+    };
+    assert_eq!(
+        section.flags(),
+        object::SectionFlags::MachO {
+            flags,
+            reserved2: 0,
+        }
+    );
+    let symbol = object
+        .symbols()
+        .find(|symbol| symbol.name() == Ok(symbol_name))
+        .expect("the custom-section object symbol exists");
+    assert_eq!(symbol.kind(), kind);
+    assert_eq!(symbol.section_index(), Some(section.index()));
+}
+
+fn check_macho_custom_sections_match_target_oracles() {
+    for (triple, architecture) in target_rows() {
+        let function = function_record(triple, "__TEXT,__crab_text")
+            .expect("custom Mach-O function generation succeeds");
+        check_custom_section(
+            &function,
+            architecture,
+            "__TEXT",
+            "__crab_text",
+            "_caller",
+            object::SymbolKind::Text,
+        );
+        let static_record = static_record(triple, "__DATA,__crab_data")
+            .expect("custom Mach-O static generation succeeds");
+        check_custom_section(
+            &static_record,
+            architecture,
+            "__DATA",
+            "__crab_data",
+            "_static",
+            object::SymbolKind::Data,
+        );
+    }
+}
+
+fn check_macho_custom_section_boundaries_are_typed_refusals() {
+    for section in [
+        ".text.custom",
+        "__TEXT",
+        "__TEXT,",
+        ",__text",
+        "__TEXT,__text,extra",
+        "__123456789012345,__text",
+        "__TEXT,__123456789012345",
+        "__TEXT,__te\0xt",
+    ] {
+        assert!(
+            function_record(AARCH64_MACOS, section).is_err(),
+            "malformed Mach-O custom function section {section:?}"
+        );
+    }
+}
+
+#[test]
+fn macho_custom_sections_match_target_oracles() {
+    check_macho_custom_sections_match_target_oracles();
+}
+
+#[test]
+fn macho_custom_section_boundaries_are_typed_refusals() {
+    check_macho_custom_section_boundaries_are_typed_refusals();
+}

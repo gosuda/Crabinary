@@ -163,7 +163,12 @@ pub(super) fn function_record(
 }
 
 fn section_name(body: &Body, default_name: &str, format: ObjectFormat) -> Lowered<String> {
-    if body.section.is_some() && format.is_macho() {
+    if format.is_macho()
+        && body
+            .section
+            .as_ref()
+            .is_some_and(|section| crate::record::macho_section::parse(section).is_none())
+    {
         return Err(unsupported());
     }
     Ok(body

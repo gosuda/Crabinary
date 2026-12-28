@@ -52,6 +52,7 @@ mod indirect_and_memory;
 mod indirect_memory_arguments;
 mod indirect_memory_returns;
 mod line_sections;
+mod macho_sections;
 mod object_formats;
 mod overaligned_temporaries;
 mod pair_abi;

@@ -1,5 +1,5 @@
 use object::write::{Object, SectionFlags, SectionId, SectionKind as ObjectSectionKind};
-use object::{Architecture, BinaryFormat, elf};
+use object::{Architecture, BinaryFormat, elf, macho};
 
 use super::super::record::{ObjectFormat, SectionKind, SectionRecord};
 use super::{RecordError, debug};
@@ -14,6 +14,15 @@ pub(super) fn add_sections(
         validate_section_format(format, section.kind)?;
         let (segment, name) = object_section_name(format, section)?;
         let id = object.add_section(segment, name, write_section_kind(format, section.kind));
+        if format.binary_format() == BinaryFormat::MachO
+            && section.kind == SectionKind::Text
+            && crate::record::macho_section::parse(&section.name).is_some()
+        {
+            *object.section_flags_mut(id) = SectionFlags::MachO {
+                flags: macho::S_REGULAR | macho::S_ATTR_SOME_INSTRUCTIONS,
+                reserved2: 0,
+            };
+        }
         if format.binary_format() == BinaryFormat::Elf {
             *object.section_flags_mut(id) = object_section_flags(format, section.kind);
         }
@@ -67,6 +76,12 @@ fn object_section_name(
     }
     if section.kind == SectionKind::Debug {
         return debug::macho_debug_section_name(&section.name);
+    }
+    if section.name.contains(',') {
+        let Some((segment, name)) = crate::record::macho_section::parse(&section.name) else {
+            return Err(RecordError::UnsupportedSection(section.kind));
+        };
+        return Ok((segment.as_bytes().to_vec(), name.as_bytes().to_vec()));
     }
     if let Some(names) = macho_data_section_name(section) {
         return Ok((names.0.to_vec(), names.1.to_vec()));

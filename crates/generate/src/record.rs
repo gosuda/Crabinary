@@ -1,6 +1,7 @@
 //! The code record of one instance: relocatable machine code with its
 //! sections, symbols and relocations (D1).
 
+pub(crate) mod macho_section;
 mod merge;
 
 use std::vec::Vec;
