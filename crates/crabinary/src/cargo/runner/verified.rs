@@ -13,17 +13,20 @@ use super::normalize_lexical_path;
 static DOCTEST_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 pub(super) type RawIdentity = (u64, u64);
+pub(super) type StageRemap = Option<(PathBuf, PathBuf)>;
 
 pub(super) struct VerifiedTarget {
     pub(super) exec_path: PathBuf,
     pub(super) identity: Option<RawIdentity>,
     pub(super) pinned_file: Option<File>,
+    pub(super) stage_remap: StageRemap,
 }
 
 struct VerifiedRecord {
     key: PathBuf,
     exec_path: PathBuf,
     identity: Option<RawIdentity>,
+    stage_remap: StageRemap,
 }
 
 pub(super) fn lookup_verified_target(
@@ -34,11 +37,14 @@ pub(super) fn lookup_verified_target(
         .read_private_file("verified-execs")
         .map_err(|_| ())?;
     let records = parse_verified_table(&bytes).ok_or(())?;
-    if let Some((exec_path, identity)) = resolve_verified_entry(&records, artifact_path) {
+    if let Some((exec_path, identity, stage_remap)) =
+        resolve_verified_entry(&records, artifact_path)
+    {
         return Ok(VerifiedTarget {
             exec_path,
             identity,
             pinned_file: None,
+            stage_remap,
         });
     }
     if std::env::var_os("CRABINARY_RUSTDOC_DOCTEST").as_deref() == Some(OsStr::new("1")) {
@@ -63,6 +69,7 @@ pub(super) fn open_pinned_doctest_target(artifact_path: &Path) -> Result<Verifie
             exec_path: fd_path,
             identity,
             pinned_file: Some(file),
+            stage_remap: None,
         }),
         Err(err) if err.kind() == io::ErrorKind::Unsupported => {
             stage_doctest_copy(artifact_path, &mut file, identity)
@@ -119,6 +126,7 @@ fn stage_doctest_copy(
         exec_path: staged,
         identity,
         pinned_file: Some(lock),
+        stage_remap: None,
     })
 }
 
@@ -139,20 +147,32 @@ pub(super) fn pin_verified_pathname(
 }
 
 fn parse_verified_table(bytes: &[u8]) -> Option<Vec<VerifiedRecord>> {
-    let mut rest = bytes.strip_prefix(b"VEXEC2\0")?;
+    let mut rest = bytes.strip_prefix(b"VEXEC3\0")?;
     let mut out = Vec::new();
     while !rest.is_empty() {
         let (key, after_key) = read_length_prefixed_path(rest)?;
         let (exec_path, after_val) = read_length_prefixed_path(after_key)?;
         let (identity, after_id) = read_optional_identity(after_val)?;
+        let (stage_remap, after_remap) = read_optional_remap(after_id)?;
         out.push(VerifiedRecord {
             key,
             exec_path,
             identity,
+            stage_remap,
         });
-        rest = after_id;
+        rest = after_remap;
     }
     Some(out)
+}
+
+fn read_optional_remap(bytes: &[u8]) -> Option<(StageRemap, &[u8])> {
+    let (&tag, rest) = bytes.split_first()?;
+    if tag == 0 {
+        return Some((None, rest));
+    }
+    let (orig, after_orig) = read_length_prefixed_path(rest)?;
+    let (staged, after_staged) = read_length_prefixed_path(after_orig)?;
+    Some((Some((orig, staged)), after_staged))
 }
 
 fn read_length_prefixed_path(bytes: &[u8]) -> Option<(PathBuf, &[u8])> {
@@ -165,7 +185,7 @@ fn read_length_prefixed_path(bytes: &[u8]) -> Option<(PathBuf, &[u8])> {
     Some((platform::fs::decode_path(raw_path)?, rest))
 }
 
-fn read_optional_identity(bytes: &[u8]) -> Option<(Option<RawIdentity>, &[u8])> {
+fn read_optional_identity(bytes: &[u8]) -> Option<(Option<RawIdentity>, &[u8])>> {
     let (chunk, rest) = bytes.split_first_chunk::<17>()?;
     if chunk[0] == 0 {
         return Some((None, rest));
@@ -183,16 +203,16 @@ fn read_optional_identity(bytes: &[u8]) -> Option<(Option<RawIdentity>, &[u8])> 
 fn resolve_verified_entry(
     records: &[VerifiedRecord],
     artifact_path: &Path,
-) -> Option<(PathBuf, Option<RawIdentity>)> {
+) -> Option<(PathBuf, Option<RawIdentity>, StageRemap)> {
     let cwd = platform::process::working_directory().ok()?;
     let lexical = normalize_lexical_path(&cwd.join(artifact_path));
     if let Some(rec) = records.iter().find(|item| item.key == lexical) {
-        return Some((rec.exec_path.clone(), rec.identity));
+        return Some((rec.exec_path.clone(), rec.identity, rec.stage_remap.clone()));
     }
     let (parent, name) = (lexical.parent()?, lexical.file_name()?);
     let canon = parent.canonicalize().ok()?.join(name);
     records
         .iter()
         .find(|item| item.key == canon)
-        .map(|rec| (rec.exec_path.clone(), rec.identity))
+        .map(|rec| (rec.exec_path.clone(), rec.identity, rec.stage_remap.clone()))
 }

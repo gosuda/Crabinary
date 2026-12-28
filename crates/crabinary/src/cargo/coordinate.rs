@@ -6,7 +6,7 @@ mod terminal;
 
 use std::ffi::OsString;
 use std::io::{self, BufReader, IsTerminal as _, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::time::{Instant, SystemTime};
 
@@ -53,7 +53,7 @@ pub fn execute(
     if !req.json_stream {
         return run_informational(&req);
     }
-    let store_dir = platform::fs::store_directory();
+    let store_dir = resolve_coordinator_store_dir();
     if !req.no_store && store_dir.is_none() {
         return finish_with_error(&req, grants, started, &CoordinatorFailure::StoreMissing);
     }
@@ -82,6 +82,14 @@ pub fn execute(
         &auth_key,
         started,
     )
+}
+
+fn resolve_coordinator_store_dir() -> Option<PathBuf> {
+    let dir = platform::fs::store_directory()?;
+    if dir.is_absolute() {
+        return Some(dir);
+    }
+    Some(platform::process::working_directory().map_or(dir.clone(), |cwd| cwd.join(dir)))
 }
 
 fn run_informational(req: &CargoRequest) -> io::Result<u8> {
@@ -214,6 +222,7 @@ fn build_cargo_command(
         .env("CRABINARY_REQUEST_POLICY", env.policy_hex)
         .env("CRABINARY_RECEIPTS", &req.receipts_dir)
         .env("CRABINARY_RECEIPT_KEY_FILE", env.auth_key.key_file())
+        .env("CRABINARY_RECEIPT_KEY_ID", env.auth_key.key_id())
         .env("CRABINARY_PROFILE", &req.profile);
     match env.store_dir {
         Some(dir) => cmd.env("CRABINARY_STORE", dir),
