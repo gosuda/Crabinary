@@ -123,6 +123,8 @@ pub enum RelocKind {
     Aarch64TlsDescAddLo12,
     /// An `AArch64` ELF TLS descriptor call.
     Aarch64TlsDescCall,
+    /// The x86-64 Mach-O thread-local variable reference.
+    MachOX86_64Tlv,
 }
 
 /// One relocation of a code record.
@@ -242,6 +244,12 @@ impl ObjectFormat {
                 self.architecture,
                 Architecture::X86_64 | Architecture::Aarch64
             )
+    }
+
+    pub(crate) fn supports_tls(self) -> bool {
+        self.supports_elf_tls()
+            || (self.binary_format == BinaryFormat::MachO
+                && self.architecture == Architecture::X86_64)
     }
 }
 
