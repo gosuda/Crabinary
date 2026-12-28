@@ -230,6 +230,7 @@ fn run_capture(
     }
     release_and_forward(
         req,
+        auth_key,
         child,
         reader,
         control,
@@ -247,6 +248,7 @@ fn run_capture(
 
 fn release_and_forward(
     req: &CargoRequest,
+    auth_key: &[u8; KEY_LEN],
     child: &mut Child,
     reader: &mut BufReader<ChildStdout>,
     control: &mut CaptureControl,
@@ -263,7 +265,7 @@ fn release_and_forward(
     }
     if build_succeeded
         && (control
-            .write_verified_executables(executable_files)
+            .write_verified_executables(executable_files, (&req.receipts_dir, auth_key))
             .is_err()
             || control.release().is_err())
     {

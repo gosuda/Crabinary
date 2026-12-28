@@ -15,7 +15,7 @@ use std::path::Path;
 
 use super::abi::{CallbackOutcome, CallbackTable, Reply, RoleCallbacks};
 pub use super::adapter_io::{AdapterDamageKind, LoadError, write_descriptor};
-use super::adapter_io::{create_private_temp_file, hash_file, verified_adapter};
+use super::adapter_io::{create_private_temp_file, hash_file, verified_store_adapter};
 
 const CAPTURE_FAILED: &[u8] = b"crab: EffectFailed: effect failed: check the effect receipt\n";
 
@@ -90,12 +90,7 @@ impl Adapter {
     pub fn load(store_root: Option<&Path>) -> Result<Adapter, LoadError> {
         open_driver()?;
         let root = store_root.ok_or(LoadError::StoreMissing)?;
-        let path = root.join("adapter").join(format!(
-            "{}{}",
-            crate::ADAPTER_DIGEST,
-            platform::artifact::DYNAMIC_LIBRARY_EXTENSION
-        ));
-        let file = verified_adapter(&path)?;
+        let file = verified_store_adapter(root)?;
         let entry = load_from_file(&file)?;
         Ok(Adapter { entry })
     }

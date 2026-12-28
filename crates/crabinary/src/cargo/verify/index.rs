@@ -13,8 +13,10 @@ use receipt::mac::KEY_LEN;
 use receipt::receipt::{Receipt, ReceiptId};
 use receipt::snapshot::Saved;
 
-use super::{ExpectedArtifact, paths_equivalent};
-use crate::receipt_auth::{OUTPUT_INDEX_DOMAIN, UNIT_RECEIPT_DOMAIN, read_authenticated_record};
+use super::{ExpectedArtifact, VerificationError, paths_equivalent};
+use crate::receipt_auth::{
+    AuthRecordStatus, OUTPUT_INDEX_DOMAIN, UNIT_RECEIPT_DOMAIN, read_authenticated_record_status,
+};
 use crate::receipt_io::{OutputIndexEntry, index_entry_name};
 
 pub(super) struct ReceiptAuthTree<'a> {
@@ -25,21 +27,31 @@ pub(super) struct ReceiptAuthTree<'a> {
     pub(super) key: &'a [u8; KEY_LEN],
 }
 
+enum ParsedRecord<T> {
+    Verified(T),
+    ForeignContext,
+    Invalid,
+}
+
 pub(super) fn match_output_key(
     meta: &Metadata,
     tree: &ReceiptAuthTree<'_>,
     actual_digest: Digest,
     expected: &ExpectedArtifact<'_>,
     display_name: &str,
-) -> Result<UnitKey, String> {
+) -> Result<UnitKey, VerificationError> {
     if let Ok(identity) = file_identity(meta) {
         let entry_name = index_entry_name(identity);
-        if tree.outputs.open_readonly_file(&entry_name).is_ok() {
-            let entry = read_authenticated_index_entry(tree, &entry_name)
-                .ok_or_else(|| display_name.to_owned())?;
-            return entry_matches(&entry, actual_digest, expected)
-                .then_some(entry.unit_key)
-                .ok_or_else(|| display_name.to_owned());
+        if tree.outputs.open_readonly_file(&entry_name).is_ok()
+            && let Some(unit_key) = match_index_entry_for_artifact(
+                &entry_name,
+                tree,
+                actual_digest,
+                expected,
+                display_name,
+            )?
+        {
+            return Ok(unit_key);
         }
     }
     lookup_copied_output(tree, actual_digest, expected, display_name)
@@ -50,39 +62,51 @@ fn lookup_copied_output(
     actual_digest: Digest,
     expected: &ExpectedArtifact<'_>,
     display_name: &str,
-) -> Result<UnitKey, String> {
+) -> Result<UnitKey, VerificationError> {
     let names = tree
         .outputs
         .child_file_names()
-        .map_err(|_| display_name.to_owned())?;
+        .map_err(|_| expected.missing_index(display_name))?;
     let mut matched = BTreeSet::new();
     for entry_name in names {
-        if let Some(unit_key) =
-            match_copied_index_name(&entry_name, tree, actual_digest, expected, display_name)?
-        {
+        if let Some(unit_key) = match_index_entry_for_artifact(
+            &entry_name,
+            tree,
+            actual_digest,
+            expected,
+            display_name,
+        )? {
             matched.insert(unit_key);
         }
     }
     (matched.len() == 1)
         .then(|| matched.into_iter().next())
         .flatten()
-        .ok_or_else(|| display_name.to_owned())
+        .ok_or_else(|| expected.missing_index(display_name))
 }
 
-fn match_copied_index_name(
+fn match_index_entry_for_artifact(
     entry_name: &str,
     tree: &ReceiptAuthTree<'_>,
     actual_digest: Digest,
     expected: &ExpectedArtifact<'_>,
     display_name: &str,
-) -> Result<Option<UnitKey>, String> {
-    let entry =
-        read_authenticated_index_entry(tree, entry_name).ok_or_else(|| display_name.to_owned())?;
+) -> Result<Option<UnitKey>, VerificationError> {
+    let entry = match read_index_entry_status(tree, entry_name) {
+        ParsedRecord::Verified(entry) => entry,
+        ParsedRecord::ForeignContext => return Ok(None),
+        ParsedRecord::Invalid => return Err(expected.missing_index(display_name)),
+    };
     if !entry_matches(&entry, actual_digest, expected) {
         return Ok(None);
     }
-    let receipt = load_authenticated_unit_receipt(tree, entry.unit_key, display_name)?;
-    Ok((receipt.policy() == Some(expected.policy)).then_some(entry.unit_key))
+    match read_unit_receipt_status(tree, entry.unit_key) {
+        ParsedRecord::Verified(receipt) => {
+            Ok((receipt.policy() == Some(expected.policy)).then_some(entry.unit_key))
+        }
+        ParsedRecord::ForeignContext => Ok(None),
+        ParsedRecord::Invalid => Err(expected.missing_receipt()),
+    }
 }
 
 fn entry_matches(
@@ -96,19 +120,92 @@ fn entry_matches(
         && paths_equivalent(Path::new(&entry.manifest_dir), expected.manifest_dir)
 }
 
-fn read_authenticated_index_entry(
+pub(super) fn verify_neighbor_output_digest(
+    tree: &ReceiptAuthTree<'_>,
+    meta: &Metadata,
+    actual_digest: Digest,
+) -> bool {
+    if let Ok(identity) = file_identity(meta) {
+        let direct_name = index_entry_name(identity);
+        if tree.outputs.open_readonly_file(&direct_name).is_ok()
+            && entry_has_verified_digest(tree, &direct_name, actual_digest)
+        {
+            return true;
+        }
+    }
+    let Ok(names) = tree.outputs.child_file_names() else {
+        return false;
+    };
+    names
+        .iter()
+        .any(|name| entry_has_verified_digest(tree, name, actual_digest))
+}
+
+fn entry_has_verified_digest(
     tree: &ReceiptAuthTree<'_>,
     entry_name: &str,
-) -> Option<OutputIndexEntry> {
-    let bytes = read_authenticated_record(
+    actual_digest: Digest,
+) -> bool {
+    let ParsedRecord::Verified(entry) = read_index_entry_status(tree, entry_name) else {
+        return false;
+    };
+    entry.digest == actual_digest
+        && matches!(
+            read_unit_receipt_status(tree, entry.unit_key),
+            ParsedRecord::Verified(_)
+        )
+}
+
+fn read_index_entry_status(
+    tree: &ReceiptAuthTree<'_>,
+    entry_name: &str,
+) -> ParsedRecord<OutputIndexEntry> {
+    let bytes = match read_authenticated_record_status(
         &tree.outputs,
         &tree.auth_outputs,
         entry_name,
         OUTPUT_INDEX_DOMAIN,
         tree.key,
-    )?;
-    let entry: OutputIndexEntry = canonical::from_slice(&bytes).ok()?;
-    (canonical::to_vec(&entry).ok().as_deref() == Some(bytes.as_slice())).then_some(entry)
+    ) {
+        AuthRecordStatus::Verified(bytes) => bytes,
+        AuthRecordStatus::ForeignContext => return ParsedRecord::ForeignContext,
+        AuthRecordStatus::Invalid => return ParsedRecord::Invalid,
+    };
+    let Ok(entry) = canonical::from_slice::<OutputIndexEntry>(&bytes) else {
+        return ParsedRecord::Invalid;
+    };
+    if canonical::to_vec(&entry).ok().as_deref() == Some(bytes.as_slice()) {
+        ParsedRecord::Verified(entry)
+    } else {
+        ParsedRecord::Invalid
+    }
+}
+
+fn read_unit_receipt_status(
+    tree: &ReceiptAuthTree<'_>,
+    unit_key: UnitKey,
+) -> ParsedRecord<Receipt<Saved>> {
+    let file_name = format!("{}.json", unit_key.digest().to_hex());
+    let bytes = match read_authenticated_record_status(
+        &tree.root,
+        &tree.auth_units,
+        &file_name,
+        UNIT_RECEIPT_DOMAIN,
+        tree.key,
+    ) {
+        AuthRecordStatus::Verified(bytes) => bytes,
+        AuthRecordStatus::ForeignContext => return ParsedRecord::ForeignContext,
+        AuthRecordStatus::Invalid => return ParsedRecord::Invalid,
+    };
+    let Ok(receipt) = canonical::from_slice::<Receipt<Saved>>(&bytes) else {
+        return ParsedRecord::Invalid;
+    };
+    let canonical_ok = canonical::to_vec(&receipt).ok().as_deref() == Some(bytes.as_slice());
+    if canonical_ok && receipt.id() == (ReceiptId::Unit { unit_key }) {
+        ParsedRecord::Verified(receipt)
+    } else {
+        ParsedRecord::Invalid
+    }
 }
 
 pub(super) fn load_authenticated_unit_receipt(
@@ -116,20 +213,8 @@ pub(super) fn load_authenticated_unit_receipt(
     unit_key: UnitKey,
     fallback_file: &str,
 ) -> Result<Receipt<Saved>, String> {
-    let file_name = format!("{}.json", unit_key.digest().to_hex());
-    let bytes = read_authenticated_record(
-        &tree.root,
-        &tree.auth_units,
-        &file_name,
-        UNIT_RECEIPT_DOMAIN,
-        tree.key,
-    )
-    .ok_or_else(|| fallback_file.to_owned())?;
-    let receipt: Receipt<Saved> =
-        canonical::from_slice(&bytes).map_err(|_| fallback_file.to_owned())?;
-    let canonical_bytes = canonical::to_vec(&receipt).map_err(|_| fallback_file.to_owned())?;
-    if canonical_bytes != bytes || receipt.id() != (ReceiptId::Unit { unit_key }) {
-        return Err(fallback_file.to_owned());
+    match read_unit_receipt_status(tree, unit_key) {
+        ParsedRecord::Verified(receipt) => Ok(receipt),
+        ParsedRecord::ForeignContext | ParsedRecord::Invalid => Err(fallback_file.to_owned()),
     }
-    Ok(receipt)
 }

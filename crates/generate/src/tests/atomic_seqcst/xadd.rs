@@ -82,52 +82,6 @@ fn check_exact_xadd_widths_match_object_oracles() {
     }
 }
 
-fn check_exact_xadd_orderings_match_seqcst_object_oracle() {
-    for triple in [X86_64_LINUX, AARCH64_LINUX] {
-        let seqcst = super::integer::exact_integer_rmw("atomic_xadd", triple, U64)
-            .expect("SeqCst atomic xadd generation succeeds");
-        for ordering in [
-            ATOMIC_ORDERING_RELAXED,
-            ATOMIC_ORDERING_ACQUIRE,
-            ATOMIC_ORDERING_RELEASE,
-            ATOMIC_ORDERING_ACQ_REL,
-        ] {
-            let weaker =
-                super::integer::integer_rmw_record("atomic_xadd", triple, U64, vec![ordering])
-                    .expect("valid atomic xadd ordering generation succeeds");
-            assert_eq!(
-                text(&weaker),
-                text(&seqcst),
-                "{triple} ordering {ordering} does not use the SeqCst atomic-xadd implementation"
-            );
-        }
-    }
-}
-
-fn check_non_exact_xadd_orderings_and_types_are_typed_refusals() {
-    for const_args in [
-        vec![4],
-        vec![5],
-        vec![6],
-        vec![],
-        vec![ATOMIC_ORDERING_SEQ_CST, 0],
-        vec![ATOMIC_ORDERING_SEQ_CST, 0, 0],
-    ] {
-        assert_eq!(
-            super::integer::integer_rmw_record("atomic_xadd", X86_64_LINUX, U64, const_args)
-                .expect_err("a non-exact atomic xadd ordering or shape is refused")
-                .name(),
-            "atomics"
-        );
-    }
-    assert_eq!(
-        super::integer::exact_integer_rmw("atomic_xadd", X86_64_LINUX, U128)
-            .expect_err("an i128 SeqCst atomic xadd is refused")
-            .name(),
-        "atomics"
-    );
-}
-
 #[test]
 fn exact_xadd_widths_match_object_oracles() {
     check_exact_xadd_widths_match_object_oracles();
@@ -135,12 +89,12 @@ fn exact_xadd_widths_match_object_oracles() {
 
 #[test]
 fn exact_xadd_orderings_match_seqcst_object_oracle() {
-    check_exact_xadd_orderings_match_seqcst_object_oracle();
+    super::integer::check_exact_rmw_orderings_match_seqcst_object_oracle("atomic_xadd");
 }
 
 #[test]
 fn non_exact_xadd_orderings_and_types_are_typed_refusals() {
-    check_non_exact_xadd_orderings_and_types_are_typed_refusals();
+    super::integer::check_invalid_ordering_bits_and_i128_are_typed_refusals("atomic_xadd");
 }
 
 #[test]

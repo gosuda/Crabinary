@@ -279,6 +279,51 @@ fn malformed_shapes(intrinsic: &str, result_layout: LayoutId) -> Vec<RawInstance
     ]
 }
 
+pub(super) fn check_exact_rmw_orderings_match_seqcst_object_oracle(intrinsic: &str) {
+    for triple in [X86_64_LINUX, AARCH64_LINUX] {
+        let seqcst = exact_integer_rmw(intrinsic, triple, U64)
+            .expect("SeqCst atomic RMW generation succeeds");
+        for ordering in [
+            ATOMIC_ORDERING_RELAXED,
+            ATOMIC_ORDERING_ACQUIRE,
+            ATOMIC_ORDERING_RELEASE,
+            ATOMIC_ORDERING_ACQ_REL,
+        ] {
+            let weaker = integer_rmw_record(intrinsic, triple, U64, vec![ordering])
+                .expect("valid atomic RMW ordering generation succeeds");
+            assert_eq!(
+                text(&weaker),
+                text(&seqcst),
+                "{triple} ordering {ordering} does not use the SeqCst atomic-RMW implementation"
+            );
+        }
+    }
+}
+
+pub(super) fn check_invalid_ordering_bits_and_i128_are_typed_refusals(intrinsic: &str) {
+    for const_args in [
+        vec![4],
+        vec![5],
+        vec![6],
+        vec![],
+        vec![ATOMIC_ORDERING_SEQ_CST, 0],
+        vec![ATOMIC_ORDERING_SEQ_CST, 0, 0],
+    ] {
+        assert_eq!(
+            integer_rmw_record(intrinsic, X86_64_LINUX, U64, const_args)
+                .expect_err("an invalid atomic RMW ordering or shape is refused")
+                .name(),
+            "atomics"
+        );
+    }
+    assert_eq!(
+        exact_integer_rmw(intrinsic, X86_64_LINUX, U128)
+            .expect_err("an i128 SeqCst atomic RMW is refused")
+            .name(),
+        "atomics"
+    );
+}
+
 pub(super) fn check_non_exact_orderings_and_types_are_typed_refusals(intrinsic: &str) {
     check_non_exact_orderings_and_types_are_typed_refusals_with_layout(intrinsic, U64);
 }

@@ -9,13 +9,32 @@ use std::io::{self, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+#[cfg(windows)]
+pub(super) use portable::current_windows_sid_tag;
 use portable::{
-    create_dir_0700, ensure_non_symlink_root, open_child_os_impl, open_existing_dir_impl,
-    open_file_options_nofollow, tighten_open_file_0600, verify_anchor_impl,
+    create_child_dir, create_dir_0700, ensure_non_symlink_root, open_child_os_impl,
+    open_existing_dir_impl, open_file_options_nofollow, tighten_open_file_0600, verify_anchor_impl,
     verify_regular_file_impl,
 };
+#[cfg(not(unix))]
+pub(super) use portable::{is_link_or_reparse, verify_non_unix_owner_only_file};
 
 static TEMP_NONCE: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ChildMode {
+    Private0700,
+    VerifyPrivate0700,
+    OwnerWritable,
+    Preserve,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum OpenDirPolicy {
+    AnyOwned,
+    OwnerWritable,
+    Private0700,
+}
 
 /// An open directory handle that rejects symbolic links and enforces owner and device containment.
 #[derive(Debug)]
@@ -38,16 +57,25 @@ impl ContainedDirectory {
     /// Returns an error if `path` is a symbolic link, is not a directory, or cannot be created.
     pub fn open_root(path: &Path) -> io::Result<Self> {
         ensure_non_symlink_root(path)?;
-        open_existing_dir_impl(path, false)
+        open_existing_dir_impl(path, OpenDirPolicy::AnyOwned)
     }
 
-    /// Opens an existing non-symlink directory owned exclusively (`0700` on Unix) by the effective user.
+    /// Opens an existing non-symlink directory owned exclusively (`0700` on Unix; protected owner DACL on Windows).
     ///
     /// # Errors
     ///
-    /// Returns an error if `path` does not exist, is a symlink, belongs to another user, or permits group/world access.
+    /// Returns an error if `path` does not exist, is a symlink, belongs to another user, or permits non-owner access.
     pub fn open_existing_private(path: &Path) -> io::Result<Self> {
-        open_existing_dir_impl(path, true)
+        open_existing_dir_impl(path, OpenDirPolicy::Private0700)
+    }
+
+    /// Opens an existing non-symlink directory owned by the effective user that denies non-owner writes.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `path` does not exist, is a symlink, belongs to another user, or permits group/world writes.
+    pub fn open_existing_owner_writable(path: &Path) -> io::Result<Self> {
+        open_existing_dir_impl(path, OpenDirPolicy::OwnerWritable)
     }
 
     /// Atomically creates a brand-new `0700` direct child `name` under `parent` and opens it as a private directory.
@@ -59,7 +87,7 @@ impl ContainedDirectory {
         validate_single_name(name)?;
         let candidate = parent.join(name);
         create_dir_0700(&candidate, false)?;
-        open_existing_dir_impl(&candidate, true)
+        open_existing_dir_impl(&candidate, OpenDirPolicy::Private0700)
     }
 
     /// Creates direct child directory `name` (mode `0700`) if absent and opens it without following symlinks.
@@ -69,10 +97,40 @@ impl ContainedDirectory {
     /// Returns an error if `name` is invalid, resolves to a symlink or non-directory,
     /// belongs to another user, or crosses a filesystem boundary.
     pub fn ensure_child(&self, name: &str) -> io::Result<Self> {
+        self.ensure_child_with_mode(name, ChildMode::Private0700)
+    }
+
+    /// Creates direct child directory `name` (mode `0700` if new) while preserving existing owner-only-writable modes
+    /// (such as `0755`) so collaborator read access is not revoked.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `name` is invalid, a symlink, foreign-owned, or writable by group/others.
+    pub fn ensure_owner_writable_child(&self, name: &str) -> io::Result<Self> {
+        self.ensure_child_with_mode(name, ChildMode::OwnerWritable)
+    }
+
+    /// Creates direct child directory `name` if absent without restricting existing shared permissions.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `name` is invalid, resolves to a symlink or non-directory,
+    /// belongs to another user, or crosses a filesystem boundary.
+    pub fn ensure_shared_child(&self, name: &str) -> io::Result<Self> {
+        self.ensure_child_with_mode(name, ChildMode::Preserve)
+    }
+
+    fn ensure_child_with_mode(&self, name: &str, mode: ChildMode) -> io::Result<Self> {
         validate_single_name(name)?;
         verify_anchor_impl(self)?;
-        create_dir_0700(&self.access_path.join(name), true)?;
-        open_child_os_impl(self, OsStr::new(name), None, true)
+        create_child_dir(&self.access_path.join(name), mode)?;
+        open_child_os_impl(self, OsStr::new(name), None, mode)
+    }
+
+    /// Returns the verified access path for this open directory handle.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.access_path
     }
 
     /// Opens an existing direct child directory `name` without following symlinks.
@@ -84,7 +142,18 @@ impl ContainedDirectory {
     pub fn open_child(&self, name: &str) -> io::Result<Self> {
         validate_single_name(name)?;
         verify_anchor_impl(self)?;
-        open_child_os_impl(self, OsStr::new(name), None, false)
+        open_child_os_impl(self, OsStr::new(name), None, ChildMode::Preserve)
+    }
+
+    /// Opens an existing owner-private (`0700`) direct child directory `name` without modifying it.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if `name` is invalid, missing, a symlink, foreign-owned, or accessible to non-owners.
+    pub fn open_private_child(&self, name: &str) -> io::Result<Self> {
+        validate_single_name(name)?;
+        verify_anchor_impl(self)?;
+        open_child_os_impl(self, OsStr::new(name), None, ChildMode::VerifyPrivate0700)
     }
 
     /// Opens or creates a private (`0600`) regular file `name` inside this directory without following symlinks.
@@ -143,7 +212,7 @@ fn open_private_file_impl(dir: &ContainedDirectory, name: &str) -> io::Result<Fi
     let target = dir.access_path.join(name);
     let file = open_file_options_nofollow(&target, (true, true, true, false, false))?;
     verify_regular_file_impl(dir, &target, &file, false)?;
-    tighten_open_file_0600(&file)?;
+    tighten_open_file_0600(&target, &file)?;
     Ok(file)
 }
 
@@ -162,7 +231,7 @@ fn append_private_file_impl(dir: &ContainedDirectory, name: &str, bytes: &[u8]) 
     let target = dir.access_path.join(name);
     let mut file = open_file_options_nofollow(&target, (false, false, true, false, true))?;
     verify_regular_file_impl(dir, &target, &file, false)?;
-    tighten_open_file_0600(&file)?;
+    tighten_open_file_0600(&target, &file)?;
     file.write_all(bytes)?;
     file.flush()
 }
@@ -171,8 +240,9 @@ fn write_atomic_impl(dir: &ContainedDirectory, name: &str, bytes: &[u8]) -> io::
     validate_single_name(name)?;
     verify_anchor_impl(dir)?;
     let (mut temp_file, temp_path) = create_temp_file(&dir.access_path, name)?;
-    let _ = tighten_open_file_0600(&temp_file);
-    if write_and_sync(&mut temp_file, bytes).is_err() {
+    if tighten_open_file_0600(&temp_path, &temp_file).is_err()
+        || write_and_sync(&mut temp_file, bytes).is_err()
+    {
         drop(temp_file);
         let _ = std::fs::remove_file(&temp_path);
         return Err(io::Error::other("atomic temp write failed"));

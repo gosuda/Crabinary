@@ -23,8 +23,9 @@ use receipt::digest::Digest;
 use receipt::keys::{Pin, UnitKey};
 use receipt::lane::{GenerationLane, LaneReason};
 use report::{ReportContext, finish, report_effect_failed, report_load_failure};
-use state::{AuthorityView, HOST_PATH_CODEC, RoleState};
-use store::{RecordKey, RecordKind, Store, s1_unit_key};
+pub(crate) use state::HOST_PATH_CODEC;
+use state::{AuthorityView, RoleState};
+use store::s1_unit_key;
 use unit_receipt::ReferenceOrigin;
 
 const EMPTY_REASON: &str = "crab: EffectFailed: empty forced lane reason: rebuild the workspace";
@@ -187,15 +188,11 @@ fn select_unforced_lane(
     if let Some(kind) = crate::compiler_1_101::preclassified_emit_kind(args) {
         return (1, ReferenceOrigin::Preclassified(kind));
     }
-    if let Some(root) = store_root {
-        let store = Store::new(root.to_path_buf(), &HOST_PATH_CODEC);
-        let key = RecordKey::new(RecordKind::Restart, unit_key.digest());
-        if let Some(first) = store.lookup_restart(key, store::digest_of).first() {
-            return (
-                1,
-                ReferenceOrigin::PersistedMiss(first.capability().clone()),
-            );
-        }
+    if let Some(root) = store_root
+        && let Some(cap) =
+            crate::receipt_auth::lookup_store_restart(root, unit_key, &HOST_PATH_CODEC)
+    {
+        return (1, ReferenceOrigin::PersistedMiss(cap));
     }
     (0, ReferenceOrigin::None)
 }

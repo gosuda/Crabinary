@@ -11,7 +11,7 @@ use receipt::capability::Capability;
 use receipt::digest::Digest;
 use receipt::grant::Binding;
 use receipt::keys::{Pin, UnitKey};
-use store::{CapabilityMiss, RecordKey, RecordKind, Store};
+use store::CapabilityMiss;
 
 use super::loader::{LoadError, write_descriptor};
 use super::staging::Staging;
@@ -123,10 +123,7 @@ fn handle_miss(ctx: &ReportContext<'_>, miss: &CapabilityMiss) -> u8 {
         );
     }
     let store_failure = ctx.store_root.as_ref().and_then(|root| {
-        let store = Store::new(root.clone(), &HOST_PATH_CODEC);
-        let key = RecordKey::new(RecordKind::Restart, miss.unit_key().digest());
-        let error = store.record_miss(key, miss.clone()).err()?;
-        Some(error.path().unwrap_or(root).clone())
+        crate::receipt_auth::record_store_miss(root, miss, &HOST_PATH_CODEC).err()
     });
     spawn_restart_child(ctx.args, miss.capability(), store_failure.as_deref())
 }

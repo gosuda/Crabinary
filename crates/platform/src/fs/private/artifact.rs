@@ -44,13 +44,32 @@ pub fn is_owner_only_writable(metadata: &Metadata) -> bool {
     true
 }
 
-/// Verifies that `path` and its directory chain cannot be modified or replaced by any non-owner
-/// local user (including shared group members, unmapped userns peers, ACL grantees, or world-writable paths).
+/// Verifies that regular file `path` is owned by the effective user and denies non-owner writes.
 ///
 /// # Errors
 ///
-/// Returns `PermissionDenied` when `path` is a symbolic link, its owner differs from the
-/// effective user, or `path` or an enclosing non-sticky directory allows group, ACL, or world writes.
+/// Returns `PermissionDenied` if `path` is a symlink, foreign-owned, or shared-writable.
+#[cfg(unix)]
+pub fn verify_owner_only_file(path: &Path, metadata: &Metadata) -> io::Result<()> {
+    let uid = super::effective_uid().ok_or_else(identity_unavailable)?;
+    verify_unix_artifact_node(path, metadata, uid)
+}
+
+/// Verifies that regular file `path` is non-symlink and owner-only writable on non-Unix hosts.
+///
+/// # Errors
+///
+/// Returns `PermissionDenied` if `path` is a symlink or permits non-owner writes.
+#[cfg(not(unix))]
+pub fn verify_owner_only_file(path: &Path, metadata: &Metadata) -> io::Result<()> {
+    super::super::nofollow::verify_non_unix_owner_only_file(path, metadata)
+}
+
+/// Verifies that `path` and its directory chain cannot be modified or replaced by any non-owner local user.
+///
+/// # Errors
+///
+/// Returns `PermissionDenied` when `path` is a symlink, foreign-owned, or writable by group, ACL, or others.
 #[cfg(unix)]
 pub fn ensure_trusted_artifact(path: &Path, metadata: &Metadata) -> io::Result<()> {
     let uid = super::effective_uid().ok_or_else(identity_unavailable)?;
@@ -59,38 +78,33 @@ pub fn ensure_trusted_artifact(path: &Path, metadata: &Metadata) -> io::Result<(
     verify_unix_parent_chain(parent_or_dot(path), uid)
 }
 
-/// Verifies that `path` is not a symbolic link before passing it to an external runner on Windows.
+/// Verifies that `path` is not a symbolic link or reparse point before passing it to an external runner.
 ///
 /// # Errors
 ///
-/// Returns `PermissionDenied` when `path` is a symbolic link.
+/// Returns `PermissionDenied` when `path` is a symbolic link or reparse point.
 #[cfg(not(unix))]
 pub fn ensure_trusted_artifact(path: &Path, metadata: &Metadata) -> io::Result<()> {
-    let _ = metadata;
     let link_meta = std::fs::symlink_metadata(path)?;
-    if link_meta.file_type().is_symlink() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "artifact path is a symbolic link",
-        ));
+    if super::super::nofollow::is_link_or_reparse(&link_meta)
+        || super::super::nofollow::is_link_or_reparse(metadata)
+    {
+        return Err(denied("artifact path is a symbolic link"));
     }
     Ok(())
 }
 
-/// Verifies that `dir` is safe to hold caller-private `0700` temporary subdirectories without
-/// allowing unprivileged local peers to rename or substitute entries inside `dir`.
+/// Verifies that `dir` is safe to hold caller-private `0700` temporary subdirectories.
 ///
 /// # Errors
 ///
-/// Returns `PermissionDenied` when `dir` or an ancestor is owned by an untrusted user, traverses
-/// an untrusted symlink, or is writable by group/others without the sticky bit (`0o1000`).
+/// Returns `PermissionDenied` when `dir` or an ancestor is untrusted or non-sticky shared-writable.
 #[cfg(unix)]
 pub fn ensure_trusted_temp_parent(dir: &Path) -> io::Result<()> {
     let uid = super::effective_uid().ok_or_else(identity_unavailable)?;
     verify_unix_symlink_ancestors(dir, uid, 0)?;
     let canonical = dir.canonicalize()?;
-    let meta = std::fs::metadata(&canonical)?;
-    if !meta.is_dir() {
+    if !std::fs::metadata(&canonical)?.is_dir() {
         return Err(denied("temporary parent path is not a directory"));
     }
     verify_unix_outer_ancestor(&canonical, uid)?;
@@ -100,19 +114,16 @@ pub fn ensure_trusted_temp_parent(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Verifies that `dir` is an existing non-symlink directory on non-Unix hosts.
+/// Verifies that `dir` is an existing non-symlink, non-reparse directory on non-Unix hosts.
 ///
 /// # Errors
 ///
-/// Returns `PermissionDenied` if `dir` is a symbolic link or not a directory.
+/// Returns `PermissionDenied` if `dir` is a symbolic link, reparse point, or non-directory.
 #[cfg(not(unix))]
 pub fn ensure_trusted_temp_parent(dir: &Path) -> io::Result<()> {
     let link_meta = std::fs::symlink_metadata(dir)?;
-    if link_meta.file_type().is_symlink() || !link_meta.is_dir() {
-        return Err(io::Error::new(
-            io::ErrorKind::PermissionDenied,
-            "temporary parent path is untrusted",
-        ));
+    if super::super::nofollow::is_link_or_reparse(&link_meta) || !link_meta.is_dir() {
+        return Err(denied("temporary parent path is untrusted"));
     }
     Ok(())
 }
@@ -180,7 +191,6 @@ fn parent_or_dot(path: &Path) -> &Path {
         .unwrap_or_else(|| Path::new("."))
 }
 
-#[cfg(unix)]
 fn denied(message: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::PermissionDenied, message)
 }
@@ -189,7 +199,7 @@ fn denied(message: &'static str) -> io::Error {
 fn identity_unavailable() -> io::Error {
     io::Error::new(
         io::ErrorKind::Unsupported,
-        "effective user identity is unavailable",
+        "effective user identity unavailable",
     )
 }
 
@@ -197,7 +207,7 @@ fn identity_unavailable() -> io::Error {
 fn reject_group_or_world_writable(mode: u32) -> io::Result<()> {
     if mode & 0o022 != 0 {
         return Err(denied(
-            "artifact or target directory is writable by group or others",
+            "artifact or target directory allows non-owner writes",
         ));
     }
     Ok(())
@@ -257,7 +267,7 @@ fn verify_unix_parent_chain(parent: &Path, uid: u32) -> io::Result<()> {
     let immediate = std::fs::metadata(&canonical)?;
     if immediate.uid() != uid {
         return Err(denied(
-            "artifact directory owner differs from the effective user",
+            "artifact directory owner differs from effective user",
         ));
     }
     reject_group_or_world_writable(immediate.permissions().mode())?;
@@ -277,13 +287,8 @@ fn verify_unix_outer_ancestor(ancestor: &Path, uid: u32) -> io::Result<()> {
         return Err(denied("canonical ancestor resolved to a symbolic link"));
     }
     let mode = link_meta.permissions().mode();
-    if !is_trusted_ancestor_owner(
-        ancestor,
-        link_meta.uid(),
-        mode,
-        uid,
-        unmapped_root_overflow_uid(),
-    ) {
+    let overflow = unmapped_root_overflow_uid();
+    if !is_trusted_ancestor_owner(ancestor, link_meta.uid(), mode, uid, overflow) {
         return Err(denied("ancestor directory owner is untrusted"));
     }
     if mode & 0o1000 == 0 {

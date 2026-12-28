@@ -319,7 +319,7 @@ pub(super) fn check_atomic_seqcst_intrinsic_projection() {
         }
         #[unsafe(no_mangle)] pub fn swap_atomic(value: &AtomicU64, next: u64) -> u64 { value.swap(next, Ordering::SeqCst) ^ value.swap(next, Ordering::AcqRel) ^ value.swap(next, Ordering::Release) ^ value.swap(next, Ordering::Acquire) ^ value.swap(next, Ordering::Relaxed) }
         #[unsafe(no_mangle)] pub fn add_atomic(value: &AtomicU64, next: u64) -> u64 { value.fetch_add(next, Ordering::SeqCst) ^ value.fetch_add(next, Ordering::AcqRel) ^ value.fetch_add(next, Ordering::Release) ^ value.fetch_add(next, Ordering::Acquire) ^ value.fetch_add(next, Ordering::Relaxed) }
-        rmw!(sub_atomic, fetch_sub, AtomicU64, u64);
+        #[unsafe(no_mangle)] pub fn sub_atomic(value: &AtomicU64, next: u64) -> u64 { value.fetch_sub(next, Ordering::SeqCst) ^ value.fetch_sub(next, Ordering::AcqRel) ^ value.fetch_sub(next, Ordering::Release) ^ value.fetch_sub(next, Ordering::Acquire) ^ value.fetch_sub(next, Ordering::Relaxed) }
         rmw!(and_atomic, fetch_and, AtomicU64, u64);
         rmw!(or_atomic, fetch_or, AtomicU64, u64);
         rmw!(xor_atomic, fetch_xor, AtomicU64, u64);
@@ -365,8 +365,8 @@ pub(super) fn check_atomic_seqcst_intrinsic_projection() {
     ] {
         assert_projected_ordering(&found, "atomic_xchg", &[ordering]);
         assert_projected_ordering(&found, "atomic_xadd", &[ordering]);
+        assert_projected_ordering(&found, "atomic_xsub", &[ordering]);
     }
-    assert_projected_ordering(&found, "atomic_xsub", &[ATOMIC_ORDERING_SEQ_CST]);
     assert_projected_ordering(&found, "atomic_and", &[ATOMIC_ORDERING_SEQ_CST]);
     assert_projected_ordering(&found, "atomic_or", &[ATOMIC_ORDERING_SEQ_CST]);
     assert_projected_ordering(&found, "atomic_xor", &[ATOMIC_ORDERING_SEQ_CST]);

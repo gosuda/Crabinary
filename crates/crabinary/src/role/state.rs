@@ -11,9 +11,10 @@ use receipt::capability::{Capability, Uses, generate_named_capability};
 use receipt::digest::Digest;
 use receipt::grant::{Binding, Grant};
 use receipt::keys::{Pin, UnitKey};
-use store::{CapabilityMiss, PathCodec, Store};
+use store::{CapabilityMiss, PathCodec};
 
 use super::abi::{CallbackOutcome, RoleCallbacks};
+use crate::receipt_auth::PrivateInstanceCache;
 
 mod lowering;
 #[cfg(test)]
@@ -71,6 +72,7 @@ pub struct RoleState {
     unit_key: UnitKey,
     authority: AuthorityView,
     store_root: Option<PathBuf>,
+    instance_cache: Option<PrivateInstanceCache>,
     used_grants: Vec<(Capability, Binding)>,
     store_hits: Vec<Digest>,
     pub(super) expected_outputs: Vec<PathBuf>,
@@ -98,6 +100,7 @@ impl RoleState {
             unit_key,
             authority,
             store_root,
+            instance_cache: None,
             used_grants: Vec::new(),
             store_hits: Vec::new(),
             expected_outputs: Vec::new(),
@@ -232,17 +235,22 @@ impl RoleCallbacks for RoleState {
         else {
             return CallbackOutcome::Refuse(Vec::new());
         };
-        match Store::new(root.clone(), &HOST_PATH_CODEC).read_instance(digest) {
-            Ok(Some(bytes)) => {
-                self.store_hits.push(digest);
-                CallbackOutcome::Ok(bytes)
-            }
-            _ => CallbackOutcome::Refuse(Vec::new()),
+        if self.instance_cache.is_none() {
+            self.instance_cache = PrivateInstanceCache::open_existing_for_read(root);
         }
+        let Some(bytes) = self
+            .instance_cache
+            .as_ref()
+            .and_then(|cache| cache.read_instance(digest))
+        else {
+            return CallbackOutcome::Refuse(Vec::new());
+        };
+        self.store_hits.push(digest);
+        CallbackOutcome::Ok(bytes)
     }
 
     fn on_publish_instance(&mut self, request: &[u8]) -> CallbackOutcome {
-        let Some(root) = &self.store_root else {
+        let Some(root) = self.store_root.as_deref() else {
             return CallbackOutcome::Ok(Vec::new());
         };
         let Some((digest, bytes)) = PublishInstanceRequest::decode_bytes(request)
@@ -252,10 +260,15 @@ impl RoleCallbacks for RoleState {
             self.failure = Some(FailureKind::VerifyFailed);
             return CallbackOutcome::Error;
         };
-        match Store::new(root.clone(), &HOST_PATH_CODEC).publish_instance(digest, &bytes) {
+        let cache = match &mut self.instance_cache {
+            Some(cache) => Ok(cache),
+            slot @ None => {
+                PrivateInstanceCache::open_for_publish(root).map(|cache| slot.insert(cache))
+            }
+        };
+        match cache.and_then(|cache| cache.publish_instance(digest, &bytes)) {
             Ok(()) => CallbackOutcome::Ok(Vec::new()),
-            Err(err) => {
-                let path = err.path().cloned().unwrap_or_else(|| root.clone());
+            Err(path) => {
                 self.failure = Some(FailureKind::StoreWriteFailed(path));
                 CallbackOutcome::Error
             }

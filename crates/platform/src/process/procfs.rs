@@ -38,12 +38,20 @@ pub(super) fn read_stat(dir: &Path, bytes: &mut Vec<u8>) -> Option<Process> {
     parse_stat(bytes)
 }
 
-fn parse_stat(bytes: &[u8]) -> Option<Process> {
+fn live_stat_fields(bytes: &[u8]) -> Option<impl Iterator<Item = &[u8]>> {
     let close = bytes.iter().rposition(|byte| *byte == b')')?;
     let mut tokens = bytes[close + 1..]
         .split(u8::is_ascii_whitespace)
         .filter(|token| !token.is_empty());
-    let _ = tokens.next()?;
+    let state = tokens.next()?;
+    if matches!(state, [b'Z' | b'X' | b'x']) {
+        return None;
+    }
+    Some(tokens)
+}
+
+fn parse_stat(bytes: &[u8]) -> Option<Process> {
+    let mut tokens = live_stat_fields(bytes)?;
     Some(Process {
         parent: parse_field(tokens.next()?)?,
         unit: parse_field(tokens.next()?)?,
@@ -86,6 +94,12 @@ mod tests {
         assert_eq!(parsed.parent, 111);
         assert_eq!(parsed.unit, 222);
         assert_eq!(parsed.start, 4444);
+        let mut dead = stat.to_vec();
+        let close = dead.iter().rposition(|byte| *byte == b')').unwrap();
+        for &dead_state in b"ZXx" {
+            dead[close + 2] = dead_state;
+            assert!(parse_stat(&dead).is_none());
+        }
         assert!(parse_stat(b"4242 (fake) S 111 222").is_none());
     }
 

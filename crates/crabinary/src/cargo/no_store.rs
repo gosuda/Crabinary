@@ -79,7 +79,7 @@ fn open_no_store_base(
     let root = ContainedDirectory::open_root(target_dir)
         .map_err(|_| NoStoreError::StoreWriteFailed(base_path.to_path_buf()))?;
     let crabinary_dir = root
-        .ensure_child("crabinary")
+        .ensure_shared_child("crabinary")
         .map_err(|_| NoStoreError::StoreWriteFailed(crabinary_path))?;
     crabinary_dir
         .ensure_child("no-store")

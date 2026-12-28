@@ -1,5 +1,6 @@
 //! S1 Cargo request resolution: `--no-store`, profile, workspace, target directory, and `RequestDigest` (D46, D51).
 
+use std::borrow::Cow;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -7,7 +8,7 @@ use std::path::{Component, Path, PathBuf};
 use receipt::keys::Pin;
 use receipt::request::{CommandRequest, RequestDigest};
 
-use crate::cargo_1_101::{self, MessageFormat};
+use crate::cargo_1_101;
 
 /// Resolved parameters for one `crab` Cargo command request.
 pub struct CargoRequest {
@@ -17,9 +18,9 @@ pub struct CargoRequest {
     pub targets: Vec<String>,
     /// Whether this command only builds artifacts or executes compiled runtime code.
     pub execution: cargo_1_101::ExecutionKind,
-    /// Whether `--no-store` was requested before `--`.
+    /// Whether `--no-store` was requested inside the Cargo option prefix.
     pub no_store: bool,
-    /// Whether `--message-format=json...` is active on Cargo's stdout.
+    /// Whether Cargo's stdout emits structured JSON messages.
     pub json_stream: bool,
     /// Whether the caller explicitly asked for JSON on stdout.
     pub user_wants_json_stdout: bool,
@@ -49,6 +50,15 @@ pub(super) enum RequestError {
 impl From<io::Error> for RequestError {
     fn from(error: io::Error) -> Self {
         Self::Io(error)
+    }
+}
+
+impl From<cargo_1_101::CargoInvocationError> for RequestError {
+    fn from(error: cargo_1_101::CargoInvocationError) -> Self {
+        match error {
+            cargo_1_101::CargoInvocationError::InvalidFormat => Self::InvalidFormat,
+            cargo_1_101::CargoInvocationError::Conflict => Self::Conflict,
+        }
     }
 }
 
@@ -97,16 +107,17 @@ impl CargoRequest {
             .first()
             .map_or_else(String::new, |word| word.to_string_lossy().into_owned());
         let after_cmd = args.get(1..).unwrap_or(&[]);
-        let (before_dash, dash_tail) = split_at_double_dash(&command, after_cmd);
-        let scan_len = cargo_option_len(&command, before_dash);
-        let scan = &before_dash[..scan_len];
-        let no_store = scan.iter().any(|arg| arg.to_str() == Some("--no-store"));
-        let profile = cargo_1_101::selected_profile(&command, scan);
-        let execution = cargo_1_101::execution_kind(&command, scan);
-        let (cargo_args, json_stream, user_wants_json_stdout) =
-            build_cargo_args(&command, before_dash, dash_tail)?;
+        let (before_dash, scan, dash_tail) = cargo_1_101::split_command_args(&command, after_cmd);
+        let stripped_before_dash = strip_crabinary_no_store(before_dash, scan.len());
+        let removed = before_dash.len() - stripped_before_dash.len();
+        let no_store = removed != 0;
+        let stripped_scan = &stripped_before_dash[..scan.len() - removed];
+        let profile = cargo_1_101::selected_profile(&command, stripped_scan);
+        let execution = cargo_1_101::execution_kind(&command, stripped_scan);
+        let normalized =
+            cargo_1_101::normalize_cargo_invocation(&command, &stripped_before_dash, dash_tail)?;
         let (workspace, target_dir, build_dir) =
-            resolve_workspace_and_target_dir(scan, &cwd, json_stream);
+            resolve_workspace_and_target_dir(stripped_scan, &cwd, normalized.json_stream);
         let request_digest = RequestDigest::of(&CommandRequest {
             command: &command,
             args: after_cmd,
@@ -118,12 +129,12 @@ impl CargoRequest {
         })?;
         let receipts_dir = target_dir.join("crabinary").join("receipts");
         Ok(CargoRequest {
-            cargo_args,
+            cargo_args: normalized.cargo_args,
             targets: targets.to_vec(),
             execution,
             no_store,
-            json_stream,
-            user_wants_json_stdout,
+            json_stream: normalized.json_stream,
+            user_wants_json_stdout: normalized.user_wants_json_stdout,
             profile,
             target_dir,
             receipts_dir,
@@ -135,103 +146,23 @@ impl CargoRequest {
     }
 }
 
-fn split_at_double_dash<'a>(
-    command: &str,
-    args: &'a [OsString],
-) -> (&'a [OsString], &'a [OsString]) {
-    if command == "run" {
-        return match cargo_1_101::run_double_dash_position(args) {
-            Some(pos) => (&args[..pos], &args[pos..]),
-            None => (args, &[]),
-        };
-    }
-    if let Some(pos) = args.iter().position(|arg| arg.to_str() == Some("--")) {
-        (&args[..pos], &args[pos..])
-    } else {
-        (args, &[])
-    }
-}
-
-fn cargo_option_len(command: &str, before_dash: &[OsString]) -> usize {
-    if command == "run" {
-        cargo_1_101::run_cargo_option_len(before_dash)
-    } else {
-        before_dash.len()
-    }
-}
-
-fn add_format(format: &mut Option<MessageFormat>, value: &str) -> Result<(), RequestError> {
-    for token in value.split(',') {
-        let next =
-            cargo_1_101::effective_message_format(token).ok_or(RequestError::InvalidFormat)?;
-        if format.is_some_and(|old| old != next) {
-            return Err(RequestError::Conflict);
-        }
-        *format = Some(next);
-    }
-    Ok(())
-}
-
-fn consume_option(
-    args: &[OsString],
-    idx: usize,
-    format: &mut Option<MessageFormat>,
-    out: &mut Vec<OsString>,
-) -> Result<usize, RequestError> {
-    let arg = &args[idx];
-    if arg == "--no-store" {
-        return Ok(1);
-    }
-    let (value, step) = if arg == "--message-format" {
-        let value = args
-            .get(idx + 1)
-            .and_then(|v| v.to_str())
-            .ok_or(RequestError::InvalidFormat)?;
-        (value, 2)
-    } else if let Some(value) = arg
-        .to_str()
-        .and_then(|v| v.strip_prefix("--message-format="))
-    {
-        (value, 1)
-    } else {
-        let end = (idx + cargo_1_101::cargo_option_step(args, idx)).min(args.len());
-        out.extend_from_slice(&args[idx..end]);
-        return Ok(end - idx);
-    };
-    add_format(format, value)?;
-    if *format == Some(MessageFormat::Json) {
-        out.extend_from_slice(&args[idx..idx + step]);
-    }
-    Ok(step)
-}
-
-fn build_cargo_args(
-    command: &str,
-    before_dash: &[OsString],
-    dash_tail: &[OsString],
-) -> Result<(Vec<OsString>, bool, bool), RequestError> {
-    let (options, positional) = before_dash.split_at(cargo_option_len(command, before_dash));
-    let stream = !cargo_1_101::has_help_or_version(options);
-    let mut out = Vec::with_capacity(before_dash.len() + dash_tail.len() + 2);
-    out.push(OsString::from(command));
-    let mut format = None;
+fn strip_crabinary_no_store(before_dash: &[OsString], option_len: usize) -> Cow<'_, [OsString]> {
+    let options = &before_dash[..option_len];
+    let mut retained = Vec::new();
+    let mut start = 0;
     let mut idx = 0;
     while idx < options.len() {
-        idx += consume_option(options, idx, &mut format, &mut out)?;
+        if options[idx] == "--no-store" {
+            retained.extend_from_slice(&options[start..idx]);
+            start = idx + 1;
+        }
+        idx += cargo_1_101::cargo_option_step(options, idx);
     }
-    let user_json = format == Some(MessageFormat::Json);
-    if stream && !user_json {
-        let flag = match format {
-            Some(MessageFormat::Short) => {
-                "--message-format=json-diagnostic-short,json-render-diagnostics"
-            }
-            _ => "--message-format=json-render-diagnostics",
-        };
-        out.insert(1, OsString::from(flag));
+    if start == 0 {
+        return Cow::Borrowed(before_dash);
     }
-    out.extend_from_slice(positional);
-    out.extend_from_slice(dash_tail);
-    Ok((out, stream, stream && user_json))
+    retained.extend_from_slice(&before_dash[start..]);
+    Cow::Owned(retained)
 }
 
 fn resolve_workspace_and_target_dir(

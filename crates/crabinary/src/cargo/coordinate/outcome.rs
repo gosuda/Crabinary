@@ -14,7 +14,8 @@ use receipt::snapshot::Saved;
 use super::super::request::CargoRequest;
 use super::super::verify::{VerificationError, VerifiedUnits};
 use crate::policy;
-use crate::receipt_io::write_canonical_json;
+use crate::receipt_auth::open_contained_receipts_dir;
+use crate::receipt_io::write_canonical_json_in;
 
 pub(super) struct AttemptOutcome {
     pub(super) exit_status: u8,
@@ -123,15 +124,23 @@ pub(super) fn build_command_receipt(
     .with_ignored_wrappers(req.ignored_wrappers.clone())
 }
 
+fn write_contained_command_receipt(
+    req: &CargoRequest,
+    receipt: &Receipt<Saved>,
+) -> Result<(), PathBuf> {
+    let file_name = format!("{}.json", req.request_digest.digest().to_hex());
+    let destination = req.receipts_dir.join(&file_name);
+    let receipts =
+        open_contained_receipts_dir(&req.receipts_dir).map_err(|_| destination.clone())?;
+    write_canonical_json_in(&receipts, &file_name, &destination, receipt)
+}
+
 pub(super) fn persist_command_receipt(
     req: &CargoRequest,
     receipt: Receipt<Saved>,
     status: u8,
 ) -> io::Result<u8> {
-    let destination = req
-        .receipts_dir
-        .join(format!("{}.json", req.request_digest.digest().to_hex()));
-    match write_canonical_json(&destination, &receipt) {
+    match write_contained_command_receipt(req, &receipt) {
         Ok(()) => Ok(status),
         Err(failed_path) => emit_receipt_write_failure(&failed_path, receipt),
     }
@@ -173,16 +182,19 @@ pub(super) fn finish_with_error(
     failure: &CoordinatorFailure,
 ) -> io::Result<u8> {
     let receipt = build_error_receipt(req, grants, started);
-    if let CoordinatorFailure::StoreWriteFailed(path) = failure {
-        return emit_failure_line(
-            failure,
-            &receipt.with_store_failure(path.to_string_lossy().into_owned()),
-        );
-    }
-    let destination = req
-        .receipts_dir
-        .join(format!("{}.json", req.request_digest.digest().to_hex()));
-    match write_canonical_json(&destination, &receipt) {
+    let receipt = if let CoordinatorFailure::StoreWriteFailed(path) = failure {
+        let receipt = receipt.with_store_failure(path.to_string_lossy().into_owned());
+        if path == &req.receipts_dir {
+            return emit_error_with_receipt_fallback(failure, path, receipt);
+        }
+        receipt
+    } else {
+        receipt
+    };
+    match write_contained_command_receipt(req, &receipt) {
+        Ok(()) if matches!(failure, CoordinatorFailure::StoreWriteFailed(_)) => {
+            emit_failure_line(failure, &receipt)
+        }
         Ok(()) => {
             eprintln!("{}", failure.diagnostic());
             Ok(101)

@@ -1,20 +1,26 @@
 //! Host-specific no-follow regular-file operations for [`ContainedDirectory`].
 
-use std::fs::{File, OpenOptions};
+use std::fs::{File, Metadata, OpenOptions};
 use std::io;
 use std::path::Path;
 
-#[cfg(unix)]
-use super::permission_denied;
-use super::{ContainedDirectory, invalid_input, is_link_or_reparse};
+use super::{ContainedDirectory, invalid_input, permission_denied};
 
 #[cfg(unix)]
-pub(in crate::fs::nofollow) fn tighten_open_file_0600(file: &File) -> io::Result<()> {
+pub(in crate::fs::nofollow) fn tighten_open_file_0600(path: &Path, file: &File) -> io::Result<()> {
+    let _ = path;
     super::fchmod_unix(file, 0o600)
 }
 
-#[cfg(not(unix))]
-pub(in crate::fs::nofollow) fn tighten_open_file_0600(file: &File) -> io::Result<()> {
+#[cfg(windows)]
+pub(in crate::fs::nofollow) fn tighten_open_file_0600(path: &Path, file: &File) -> io::Result<()> {
+    let _ = file;
+    super::windows_acl::tighten_file_0600_windows(path)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(in crate::fs::nofollow) fn tighten_open_file_0600(path: &Path, file: &File) -> io::Result<()> {
+    let _ = path;
     file.metadata().map(|_| ())
 }
 
@@ -116,7 +122,7 @@ pub(in crate::fs::nofollow) fn verify_regular_file_impl(
     file: &File,
     reject_shared_write: bool,
 ) -> io::Result<()> {
-    let _ = (dir, reject_shared_write);
+    let _ = dir;
     let meta = file.metadata()?;
     let link_meta = std::fs::symlink_metadata(path)?;
     if is_link_or_reparse(&meta)
@@ -126,5 +132,81 @@ pub(in crate::fs::nofollow) fn verify_regular_file_impl(
     {
         return Err(invalid_input("target is not a non-symlink regular file"));
     }
+    #[cfg(windows)]
+    if reject_shared_write {
+        super::windows_acl::verify_file_owner_only_writable_windows(path)?;
+    }
+    #[cfg(not(windows))]
+    let _ = reject_shared_write;
+    Ok(())
+}
+
+#[cfg(windows)]
+pub(super) fn open_dir_nofollow_windows(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+
+    const FILE_SHARE_READ_WRITE: u32 = 1 | 2;
+    const DIR_REPARSE_FLAGS: u32 = 0x0200_0000 | 0x0020_0000;
+    let link_meta = std::fs::symlink_metadata(path)?;
+    if is_link_or_reparse(&link_meta) || !link_meta.is_dir() {
+        return Err(invalid_input(
+            "directory path is a symlink or non-directory",
+        ));
+    }
+    let file = OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ_WRITE)
+        .custom_flags(DIR_REPARSE_FLAGS)
+        .open(path)?;
+    let meta = file.metadata()?;
+    if is_link_or_reparse(&meta) || !meta.is_dir() {
+        return Err(invalid_input(
+            "opened handle is a reparse point or non-directory",
+        ));
+    }
+    Ok(file)
+}
+
+#[cfg(not(any(unix, windows)))]
+pub(super) fn open_dir_nofollow_windows(path: &Path) -> io::Result<File> {
+    let link_meta = std::fs::symlink_metadata(path)?;
+    if link_meta.file_type().is_symlink() || !link_meta.is_dir() {
+        return Err(invalid_input(
+            "directory path is a symlink or non-directory",
+        ));
+    }
+    File::open(path)
+}
+
+#[cfg(windows)]
+pub(in crate::fs) fn is_link_or_reparse(meta: &Metadata) -> bool {
+    use std::os::windows::fs::MetadataExt as _;
+
+    const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+    meta.file_type().is_symlink() || (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+}
+
+#[cfg(not(windows))]
+pub(in crate::fs) fn is_link_or_reparse(meta: &Metadata) -> bool {
+    meta.file_type().is_symlink()
+}
+
+#[cfg(not(unix))]
+pub(in crate::fs) fn verify_non_unix_owner_only_file(
+    path: &Path,
+    metadata: &Metadata,
+) -> io::Result<()> {
+    let link_meta = std::fs::symlink_metadata(path)?;
+    if is_link_or_reparse(&link_meta)
+        || is_link_or_reparse(metadata)
+        || !link_meta.is_file()
+        || !metadata.is_file()
+    {
+        return Err(permission_denied(
+            "file path is a symlink or non-regular file",
+        ));
+    }
+    #[cfg(windows)]
+    super::windows_acl::verify_file_owner_only_writable_windows(path)?;
     Ok(())
 }
