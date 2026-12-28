@@ -14,8 +14,7 @@ use receipt::snapshot::Saved;
 use super::super::request::CargoRequest;
 use super::super::verify::VerifiedUnits;
 use crate::policy;
-use crate::receipt_auth::ensure_private_receipts_tree;
-use crate::receipt_io::write_contained_canonical_json;
+use crate::receipt_io::write_canonical_json;
 
 pub(super) struct AttemptOutcome {
     pub(super) exit_status: u8,
@@ -92,21 +91,13 @@ pub(super) fn persist_command_receipt(
     receipt: Receipt<Saved>,
     status: u8,
 ) -> io::Result<u8> {
-    match write_command_receipt_contained(req, &receipt) {
+    let destination = req
+        .receipts_dir
+        .join(format!("{}.json", req.request_digest.digest().to_hex()));
+    match write_canonical_json(&destination, &receipt) {
         Ok(()) => Ok(status),
         Err(failed_path) => emit_receipt_write_failure(&failed_path, receipt),
     }
-}
-
-fn write_command_receipt_contained(
-    req: &CargoRequest,
-    receipt: &Receipt<Saved>,
-) -> Result<(), PathBuf> {
-    let file_name = format!("{}.json", req.request_digest.digest().to_hex());
-    let destination = req.receipts_dir.join(&file_name);
-    let contained = ensure_private_receipts_tree(&req.target_dir, &req.receipts_dir, None)
-        .map_err(|_| destination.clone())?;
-    write_contained_canonical_json(&contained, &file_name, &destination, receipt)
 }
 
 fn build_error_receipt(req: &CargoRequest, grants: &[Grant], started: Instant) -> Receipt<Saved> {
@@ -144,7 +135,11 @@ pub(super) fn finish_with_error(
     failure: &CoordinatorFailure,
 ) -> io::Result<u8> {
     let receipt = build_error_receipt(req, grants, started);
-    match write_command_receipt_contained(req, &receipt) {
+    let _ = crate::receipt_auth::ensure_private_receipts_tree(&req.target_dir, &req.receipts_dir);
+    let destination = req
+        .receipts_dir
+        .join(format!("{}.json", req.request_digest.digest().to_hex()));
+    match write_canonical_json(&destination, &receipt) {
         Ok(()) => {
             eprintln!("{}", failure.diagnostic());
             Ok(101)

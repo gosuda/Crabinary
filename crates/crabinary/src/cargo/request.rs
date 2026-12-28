@@ -11,15 +11,15 @@ use crate::cargo_1_101;
 
 /// Resolved parameters for one `crab` Cargo command request.
 pub struct CargoRequest {
-    /// Arguments passed to the pinned Cargo child (with `--no-store` removed and normalized by the Cargo adapter).
+    /// Arguments passed to the pinned Cargo child (with `--no-store` removed and JSON format injected).
     pub cargo_args: Vec<OsString>,
     /// Resolved compilation target triples for this invocation.
     pub targets: Vec<String>,
     /// Whether this command only builds artifacts or executes compiled runtime code.
     pub execution: cargo_1_101::ExecutionKind,
-    /// Whether `--no-store` was requested before `--`.
+    /// Whether `--no-store` was requested inside the Cargo option prefix.
     pub no_store: bool,
-    /// Whether structured build messages are active on Cargo's stdout.
+    /// Whether Cargo's stdout emits structured JSON messages.
     pub json_stream: bool,
     /// Whether the caller explicitly asked for JSON on stdout.
     pub user_wants_json_stdout: bool,
@@ -47,15 +47,21 @@ impl CargoRequest {
             .first()
             .map_or_else(String::new, |word| word.to_string_lossy().into_owned());
         let after_cmd = args.get(1..).unwrap_or(&[]);
-        let (before_dash, dash_tail) = split_at_double_dash(&command, after_cmd);
-        let (cargo_before_dash, no_store) = strip_no_store_option(&command, before_dash);
-        let scan_len = cargo_option_len(&command, &cargo_before_dash);
-        let scan = &cargo_before_dash[..scan_len];
-        let profile = cargo_1_101::selected_profile(&command, scan);
-        let execution = cargo_1_101::execution_kind(&command, scan);
-        let (cargo_args, json_stream, user_wants_json_stdout) =
-            build_cargo_args(&command, before_dash, dash_tail);
-        let (workspace, target_dir) = resolve_workspace_and_target_dir(scan, &cwd, json_stream);
+        let (before_dash, scan, dash_tail) = cargo_1_101::split_command_args(&command, after_cmd);
+        let no_store = scan.iter().any(|arg| arg.to_str() == Some("--no-store"));
+        let stripped_before_dash = strip_crabinary_no_store(before_dash, scan.len());
+        let stripped_scan_len = scan.len()
+            - scan
+                .iter()
+                .filter(|arg| arg.to_str() == Some("--no-store"))
+                .count();
+        let stripped_scan = &stripped_before_dash[..stripped_scan_len];
+        let profile = cargo_1_101::selected_profile(&command, stripped_scan);
+        let execution = cargo_1_101::execution_kind(&command, stripped_scan);
+        let normalized =
+            cargo_1_101::normalize_cargo_invocation(&command, &stripped_before_dash, dash_tail);
+        let (workspace, target_dir) =
+            resolve_workspace_and_target_dir(stripped_scan, &cwd, normalized.json_stream);
         let request_digest = RequestDigest::of(&CommandRequest {
             command: &command,
             args: after_cmd,
@@ -67,12 +73,12 @@ impl CargoRequest {
         })?;
         let receipts_dir = target_dir.join("crabinary").join("receipts");
         Ok(CargoRequest {
-            cargo_args,
+            cargo_args: normalized.cargo_args,
             targets: targets.to_vec(),
             execution,
             no_store,
-            json_stream,
-            user_wants_json_stdout,
+            json_stream: normalized.json_stream,
+            user_wants_json_stdout: normalized.user_wants_json_stdout,
             profile,
             target_dir,
             receipts_dir,
@@ -82,65 +88,15 @@ impl CargoRequest {
     }
 }
 
-fn split_at_double_dash<'a>(
-    command: &str,
-    args: &'a [OsString],
-) -> (&'a [OsString], &'a [OsString]) {
-    if command == "run" {
-        return match cargo_1_101::run_double_dash_position(args) {
-            Some(pos) => (&args[..pos], &args[pos..]),
-            None => (args, &[]),
-        };
-    }
-    if let Some(pos) = args.iter().position(|arg| arg.to_str() == Some("--")) {
-        (&args[..pos], &args[pos..])
-    } else {
-        (args, &[])
-    }
-}
-
-fn cargo_option_len(command: &str, before_dash: &[OsString]) -> usize {
-    if command == "run" {
-        cargo_1_101::run_cargo_option_len(before_dash)
-    } else {
-        before_dash.len()
-    }
-}
-
-fn strip_no_store_option(command: &str, before_dash: &[OsString]) -> (Vec<OsString>, bool) {
-    let cargo_end = cargo_option_len(command, before_dash);
+fn strip_crabinary_no_store(before_dash: &[OsString], option_len: usize) -> Vec<OsString> {
     let mut out = Vec::with_capacity(before_dash.len());
-    let mut no_store = false;
-    let mut idx = 0;
-    while idx < cargo_end {
-        if before_dash[idx].to_str() == Some("--no-store") {
-            no_store = true;
-            idx += 1;
+    for (idx, arg) in before_dash.iter().enumerate() {
+        if idx < option_len && arg.to_str() == Some("--no-store") {
             continue;
         }
-        let step = cargo_1_101::cargo_option_step(&before_dash[..cargo_end], idx);
-        let end = (idx + step).min(cargo_end);
-        out.extend_from_slice(&before_dash[idx..end]);
-        idx = end;
+        out.push(arg.clone());
     }
-    if cargo_end < before_dash.len() {
-        out.extend_from_slice(&before_dash[cargo_end..]);
-    }
-    (out, no_store)
-}
-
-fn build_cargo_args(
-    command: &str,
-    before_dash: &[OsString],
-    dash_tail: &[OsString],
-) -> (Vec<OsString>, bool, bool) {
-    let (cargo_before_dash, _) = strip_no_store_option(command, before_dash);
-    let rewritten = cargo_1_101::rewrite_command_args(command, &cargo_before_dash, dash_tail);
-    (
-        rewritten.cargo_args,
-        rewritten.json_stream,
-        rewritten.user_wants_json_stdout,
-    )
+    out
 }
 
 fn resolve_workspace_and_target_dir(
@@ -183,7 +139,7 @@ fn fallback_workspace_dir(before_dash: &[OsString], cwd: &Path) -> PathBuf {
     .unwrap_or_else(|| cwd.to_path_buf())
 }
 
-pub(super) fn resolve_path(cwd: &Path, path: &Path) -> PathBuf {
+fn resolve_path(cwd: &Path, path: &Path) -> PathBuf {
     if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -191,7 +147,7 @@ pub(super) fn resolve_path(cwd: &Path, path: &Path) -> PathBuf {
     }
 }
 
-pub(super) fn normalize_absolute(path: &Path) -> PathBuf {
+fn normalize_absolute(path: &Path) -> PathBuf {
     let comps: Vec<Component<'_>> = path.components().collect();
     for split in (1..=comps.len()).rev() {
         let prefix: PathBuf = comps[..split].iter().collect();

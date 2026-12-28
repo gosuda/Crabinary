@@ -5,6 +5,8 @@ use std::io::{self, BufReader, IsTerminal as _};
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command};
 
+use receipt::mac::KEY_LEN;
+
 use super::super::request::CargoRequest;
 use super::super::verify::{VerifiedArtifactFile, VerifiedUnits};
 use super::AttemptEnv;
@@ -14,7 +16,6 @@ use crate::cargo_1_101::{
     self, CaptureRunnerRequest, ExecutionKind, SynthesizedCaptureArgs,
     synthesize_capture_runner_args,
 };
-use crate::receipt_auth::ReceiptAuthKey;
 
 struct PreparedCapture {
     command: Command,
@@ -68,7 +69,7 @@ pub(super) fn spawn_capture_runtime(
     let mut reader = BufReader::new(stdout);
     run_capture(
         req,
-        (env.policy_hex, env.auth_key),
+        (env.policy_hex, env.auth_key.key()),
         &mut child,
         &mut reader,
         &mut control,
@@ -209,7 +210,7 @@ fn isolate_unless_terminal(command: &mut Command) -> bool {
 
 fn run_capture(
     req: &CargoRequest,
-    policy_and_key: (&str, &ReceiptAuthKey),
+    policy_and_key: (&str, &[u8; KEY_LEN]),
     child: &mut Child,
     reader: &mut BufReader<ChildStdout>,
     control: &mut CaptureControl,
@@ -231,6 +232,7 @@ fn run_capture(
     }
     release_and_forward(
         req,
+        auth_key,
         child,
         reader,
         control,
@@ -250,6 +252,7 @@ fn run_capture(
 
 fn release_and_forward(
     req: &CargoRequest,
+    auth_key: &[u8; KEY_LEN],
     child: &mut Child,
     reader: &mut BufReader<ChildStdout>,
     control: &mut CaptureControl,
@@ -266,7 +269,7 @@ fn release_and_forward(
     }
     if build_succeeded
         && (control
-            .write_verified_executables(executable_files)
+            .write_verified_executables(executable_files, (&req.receipts_dir, auth_key))
             .is_err()
             || control.release().is_err())
     {

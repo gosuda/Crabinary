@@ -10,6 +10,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use platform::fs::ContainedDirectory;
+use receipt::mac::KEY_LEN;
 
 use super::super::runner::normalize_lexical_path;
 use super::super::verify::VerifiedArtifactFile;
@@ -17,7 +18,9 @@ use crate::cargo_1_101::ResolvedRunner;
 use crate::receipt_auth::{
     allocate_contained_private_dir, remove_empty_non_symlink_dir, select_trusted_temp_root,
 };
-use stage::ProfileStageCache;
+use stage::{StageAuth, StagedProfiles, resolve_or_stage_exec};
+
+type StageRemap = Option<(PathBuf, PathBuf)>;
 
 pub(super) struct CaptureControl {
     dir_path: PathBuf,
@@ -79,6 +82,7 @@ impl CaptureControl {
     pub(super) fn write_verified_executables(
         &mut self,
         files: &[VerifiedArtifactFile],
+        auth: (&Path, &[u8; KEY_LEN]),
     ) -> io::Result<()> {
         if self.hold.is_none() {
             return Ok(());
@@ -88,6 +92,10 @@ impl CaptureControl {
             &self.stage_path,
             &mut self.staged_locks,
             files,
+            StageAuth {
+                receipts_dir: auth.0,
+                key: auth.1,
+            },
         )?;
         let _ = self
             .dir_handle
@@ -131,20 +139,36 @@ fn build_verified_executables_table(
     stage_path: &Path,
     staged_locks: &mut Vec<File>,
     files: &[VerifiedArtifactFile],
+    auth: StageAuth<'_>,
 ) -> io::Result<Vec<u8>> {
     let pid = platform::process::current_process_id();
     let cwd = platform::process::working_directory()?;
-    let mut cache = ProfileStageCache::new(stage_handle, stage_path);
-    let mut out = Vec::from(b"VEXEC2\0");
+    let mut profiles = StagedProfiles::default();
+    let mut out = Vec::from(b"VEXEC3\0");
     for item in files {
-        let exec_path = cache.resolve_or_stage_exec(pid, item, files, staged_locks)?;
+        let (exec_path, remap) = resolve_or_stage_exec(
+            stage_handle,
+            stage_path,
+            pid,
+            item,
+            files,
+            auth,
+            (&mut profiles, staged_locks),
+        )?;
         let identity = item
             .file
             .metadata()
             .ok()
             .and_then(|meta| platform::artifact::file_identity(&meta).ok())
             .map(|id| (id.device(), id.node()));
-        append_verified_aliases(&mut out, &cwd, &item.path, &exec_path, identity)?;
+        append_verified_aliases(
+            &mut out,
+            &cwd,
+            &item.path,
+            &exec_path,
+            identity,
+            remap.as_ref(),
+        )?;
     }
     Ok(out)
 }
@@ -155,15 +179,16 @@ fn append_verified_aliases(
     artifact_path: &Path,
     exec_path: &Path,
     identity: Option<(u64, u64)>,
+    remap: Option<&(PathBuf, PathBuf)>,
 ) -> io::Result<()> {
     let lexical = normalize_lexical_path(&cwd.join(artifact_path));
-    append_verified_record(out, &lexical, exec_path, identity)?;
+    append_verified_record(out, &lexical, exec_path, identity, remap)?;
     if let (Some(parent), Some(name)) = (lexical.parent(), lexical.file_name())
         && let Ok(canon_parent) = parent.canonicalize()
     {
         let canon = canon_parent.join(name);
         if canon != lexical {
-            append_verified_record(out, &canon, exec_path, identity)?;
+            append_verified_record(out, &canon, exec_path, identity, remap)?;
         }
     }
     Ok(())
@@ -174,6 +199,7 @@ fn append_verified_record(
     key: &Path,
     value: &Path,
     identity: Option<(u64, u64)>,
+    remap: Option<&(PathBuf, PathBuf)>,
 ) -> io::Result<()> {
     append_length_prefixed_path(out, key)?;
     append_length_prefixed_path(out, value)?;
@@ -184,6 +210,14 @@ fn append_verified_record(
             out.extend_from_slice(&ino.to_le_bytes());
         }
         None => out.extend_from_slice(&[0; 17]),
+    }
+    match remap {
+        Some((orig_root, staged_root)) => {
+            out.push(1);
+            append_length_prefixed_path(out, orig_root)?;
+            append_length_prefixed_path(out, staged_root)?;
+        }
+        None => out.push(0),
     }
     Ok(())
 }

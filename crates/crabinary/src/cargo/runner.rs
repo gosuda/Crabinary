@@ -10,8 +10,11 @@ use std::process::{Command, Stdio};
 
 use platform::fs::{ContainedDirectory, ensure_trusted_temp_parent};
 
+use crate::cargo_1_101::remap_profile_library_subpath;
 use crate::policy::REMOVED_VARIABLES;
-use verified::{lookup_verified_target, open_pinned_doctest_target, pin_verified_pathname};
+use verified::{
+    StageRemap, lookup_verified_target, open_pinned_doctest_target, pin_verified_pathname,
+};
 
 pub(crate) const CAPTURE_INVOCATION: &str = "__crabinary_capture_runner";
 
@@ -20,6 +23,7 @@ struct PreparedCommand {
     arg0_override: Option<OsString>,
     args: Vec<OsString>,
     _pinned_file: Option<File>,
+    stage_remap: StageRemap,
 }
 
 enum ChainOutcome {
@@ -88,6 +92,7 @@ fn direct_tail_command(tail: &[OsString]) -> ChainOutcome {
         arg0_override: Some(first.clone()),
         args: rest.to_vec(),
         _pinned_file: target.pinned_file,
+        stage_remap: target.stage_remap,
     })
 }
 
@@ -107,6 +112,7 @@ fn build_chained_command(
             arg0_override: Some(artifact_arg.clone()),
             args: program_args.to_vec(),
             _pinned_file: target.pinned_file,
+            stage_remap: target.stage_remap,
         });
     }
     let Ok(chained_pin) = pin_verified_pathname(artifact_path, target.identity) else {
@@ -120,6 +126,7 @@ fn build_chained_command(
         arg0_override: None,
         args: runner_words,
         _pinned_file: Some(chained_pin),
+        stage_remap: None,
     })
 }
 
@@ -208,10 +215,69 @@ fn execute_captured(
     if let Some(entry) = added_path.as_deref() {
         strip_added_path_entry(&mut command, Path::new(entry));
     }
+    if let Some((orig_root, staged_root)) = prepared.stage_remap.as_ref() {
+        remap_staged_library_env(&mut command, orig_root, staged_root);
+    }
     let mut child = command.spawn()?;
     record_spawned_child(control, child.id());
     let status = child.wait()?;
     Ok(u8::try_from(platform::process::exit_code(status)).unwrap_or(101))
+}
+
+fn remap_staged_library_env(command: &mut Command, orig_root: &Path, staged_root: &Path) {
+    for var in [
+        "LD_LIBRARY_PATH",
+        "DYLD_LIBRARY_PATH",
+        "DYLD_FALLBACK_LIBRARY_PATH",
+    ] {
+        let Some(raw) = std::env::var_os(var) else {
+            continue;
+        };
+        let remapped = remap_library_search_entries(&raw, orig_root, staged_root);
+        if remapped.is_empty() {
+            command.env_remove(var);
+        } else if let Ok(joined) = std::env::join_paths(remapped) {
+            command.env(var, joined);
+        }
+    }
+}
+
+fn remap_library_search_entries(raw: &OsStr, orig_root: &Path, staged_root: &Path) -> Vec<PathBuf> {
+    let cwd = platform::process::working_directory().unwrap_or_default();
+    let canon_orig = canonical_or_lexical(orig_root);
+    std::env::split_paths(raw)
+        .filter_map(|entry| remap_single_library_entry(entry, &cwd, &canon_orig, staged_root))
+        .collect()
+}
+
+fn remap_single_library_entry(
+    entry: PathBuf,
+    cwd: &Path,
+    canon_orig: &Path,
+    staged_root: &Path,
+) -> Option<PathBuf> {
+    let norm = canonical_or_lexical(&normalize_lexical_path(&cwd.join(&entry)));
+    let Ok(rel) = norm.strip_prefix(canon_orig) else {
+        return Some(entry);
+    };
+    if let Some(mapped) = remap_profile_library_subpath(rel, staged_root) {
+        return Some(mapped);
+    }
+    std::fs::metadata(&norm)
+        .is_ok_and(|meta| platform::fs::is_owner_only_writable(&meta))
+        .then_some(entry)
+}
+
+fn canonical_or_lexical(path: &Path) -> PathBuf {
+    if let Ok(canon) = path.canonicalize() {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (path.parent(), path.file_name())
+        && let Ok(canon_parent) = parent.canonicalize()
+    {
+        return canon_parent.join(name);
+    }
+    path.to_path_buf()
 }
 
 fn strip_added_path_entry(command: &mut Command, added: &Path) {
