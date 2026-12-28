@@ -23,6 +23,7 @@ fn shift_abi() -> AbiRecord {
         ret: direct,
         variadic: false,
         fixed_count: 2,
+        promoted: Vec::new(),
         can_unwind: false,
     }
 }

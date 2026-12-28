@@ -90,6 +90,7 @@ pub(super) fn second_raw(triple: &str) -> RawInstance {
             ret: direct,
             variadic: false,
             fixed_count: 2,
+            promoted: Vec::new(),
             can_unwind: false,
         }]),
     }
@@ -133,6 +134,7 @@ pub(super) fn constant_raw(triple: &str) -> RawInstance {
         ret: direct(),
         variadic: false,
         fixed_count: 0,
+        promoted: Vec::new(),
         can_unwind: false,
     }]);
     raw

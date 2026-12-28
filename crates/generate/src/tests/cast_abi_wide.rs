@@ -59,6 +59,7 @@ fn wide_pressure_caller_abi() -> AbiRecord {
         ret: scalar_arg(),
         variadic: false,
         fixed_count: 1,
+        promoted: Vec::new(),
         can_unwind: false,
     }
 }
@@ -77,6 +78,7 @@ fn wide_pressure_abi(before_wide: usize, after_wide: usize) -> AbiRecord {
         ret: scalar_arg(),
         variadic: false,
         fixed_count: u32::try_from(before_wide + after_wide + 3).expect("the count fits u32"),
+        promoted: Vec::new(),
         can_unwind: false,
     }
 }

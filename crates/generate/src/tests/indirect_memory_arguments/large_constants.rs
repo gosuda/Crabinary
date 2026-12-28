@@ -27,6 +27,7 @@ fn constant_call_instance(
         ret: direct_u64(),
         variadic: false,
         fixed_count: 0,
+        promoted: Vec::new(),
         can_unwind: false,
     };
     let callee = AbiRecord {
@@ -35,6 +36,7 @@ fn constant_call_instance(
         ret: direct_u64(),
         variadic: false,
         fixed_count: 1,
+        promoted: Vec::new(),
         can_unwind: false,
     };
     let call = block(TerminatorKind::Call {

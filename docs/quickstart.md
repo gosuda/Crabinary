@@ -19,7 +19,9 @@ prints one line per shipped grant row. See the command reference in
 ## Time target
 
 The 300 s figure for this quickstart is a target, not a measured
-result. The measurement record is `quickstart.elapsed_s` in
-`crates/gate/measurements/s1.toml`. That file is the only source for
-the measured value, its command, its machine and its date. Until the
-record exists, no measured quickstart time is stated here.
+result. The `quickstart` table in
+`crates/gate/measurements/s1.toml` records its own
+`measured_at` run stamp, host, processor, command, and host class,
+as well as `elapsed_s` and its verdict. The command is
+(`target/debug/gate docs --quickstart crates/gate/cases/quickstart`). Until the record exists, no
+measured quickstart time is stated here.

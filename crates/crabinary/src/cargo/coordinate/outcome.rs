@@ -12,9 +12,9 @@ use receipt::receipt::{Receipt, ReceiptId};
 use receipt::snapshot::Saved;
 
 use super::super::request::CargoRequest;
-use super::super::verify::VerifiedUnits;
+use super::super::verify::{VerificationError, VerifiedUnits};
 use crate::policy;
-use crate::receipt_auth::ensure_private_receipts_tree;
+use crate::receipt_auth::open_contained_receipts_dir;
 use crate::receipt_io::write_canonical_json_in;
 
 pub(super) struct AttemptOutcome {
@@ -28,7 +28,9 @@ pub(super) enum CoordinatorFailure {
     StoreMissing,
     StoreWriteFailed(PathBuf),
     AdapterDamaged,
-    ReceiptMissing(String),
+    Verification(VerificationError),
+    InvalidStream,
+    EffectFailed,
     RevokedAfterRetry,
     RevokedAfterExecution,
     StdoutForwardFailed(String),
@@ -41,15 +43,19 @@ impl CoordinatorFailure {
                 "crab: StoreWriteFailed: store directory is unavailable: set CRABINARY_STORE or HOME",
             ),
             CoordinatorFailure::StoreWriteFailed(path) => format!(
-                "crab: StoreWriteFailed: store write failed: {}: check store permissions",
-                path.display()
+                "crab: StoreWriteFailed: store write failed at {}: check free space and write access",
+                crate::cli::escaped(&path.to_string_lossy())
             ),
             CoordinatorFailure::AdapterDamaged => String::from(
                 "crab: AdapterDamaged: adapter digest or load failure: check the pinned toolchain",
             ),
-            CoordinatorFailure::ReceiptMissing(file) => format!(
-                "crab: ReceiptMissing: missing or invalid unit receipt for {file}: rebuild the workspace"
+            CoordinatorFailure::Verification(error) => verification_diagnostic(error),
+            CoordinatorFailure::InvalidStream => String::from(
+                "crab: EffectFailed: invalid Cargo message stream: check the Cargo process output",
             ),
+            CoordinatorFailure::EffectFailed => {
+                String::from("crab: EffectFailed: effect failed: check the effect receipt")
+            }
             CoordinatorFailure::RevokedAfterRetry => String::from(
                 "crab: EffectFailed: used grant was revoked on retry: rerun the command",
             ),
@@ -60,6 +66,36 @@ impl CoordinatorFailure {
                 "crab: EffectFailed: stdout forwarding failed ({cause}): check standard output"
             ),
         }
+    }
+}
+
+fn verification_diagnostic(error: &VerificationError) -> String {
+    use crate::cli::escaped;
+    match error {
+        VerificationError::IndexEntry { path, package } => format!(
+            "crab: ReceiptMissing: no index entry for {}: cargo clean -p {}",
+            escaped(path),
+            escaped(package)
+        ),
+        VerificationError::PackageIdentity { path } => format!(
+            "crab: ReceiptMissing: no package identity for {}: check the compiler-artifact message",
+            escaped(path)
+        ),
+        VerificationError::UnitReceipt { package, target } => {
+            let package = escaped(package);
+            format!(
+                "crab: ReceiptMissing: no valid unit receipt for {package} target {}: cargo clean -p {package}",
+                escaped(target)
+            )
+        }
+        VerificationError::LaneViolation { unit_key } => format!(
+            "crab: LaneViolation: invalid lane for {}: check the unit receipt",
+            unit_key.digest().to_hex()
+        ),
+        VerificationError::Unavailable(file) => format!(
+            "crab: ReceiptMissing: missing or invalid unit receipt for {}: rebuild the workspace",
+            escaped(file)
+        ),
     }
 }
 
@@ -85,6 +121,7 @@ pub(super) fn build_command_receipt(
     .with_revocations(outcome.revocations_label.clone())
     .with_units(outcome.verified.unit_keys.clone())
     .with_exit_status(outcome.exit_status)
+    .with_ignored_wrappers(req.ignored_wrappers.clone())
 }
 
 fn write_contained_command_receipt(
@@ -93,8 +130,8 @@ fn write_contained_command_receipt(
 ) -> Result<(), PathBuf> {
     let file_name = format!("{}.json", req.request_digest.digest().to_hex());
     let destination = req.receipts_dir.join(&file_name);
-    let receipts = ensure_private_receipts_tree(&req.target_dir, &req.receipts_dir)
-        .map_err(|_| destination.clone())?;
+    let receipts =
+        open_contained_receipts_dir(&req.receipts_dir).map_err(|_| destination.clone())?;
     write_canonical_json_in(&receipts, &file_name, &destination, receipt)
 }
 
@@ -129,7 +166,8 @@ fn build_error_receipt(req: &CargoRequest, grants: &[Grant], started: Instant) -
     )
     .with_revocations(revocations_label)
     .with_units(Vec::new())
-    .with_exit_status(101);
+    .with_exit_status(101)
+    .with_ignored_wrappers(req.ignored_wrappers.clone());
     if policy_hex.is_empty() {
         receipt
     } else {
@@ -144,7 +182,19 @@ pub(super) fn finish_with_error(
     failure: &CoordinatorFailure,
 ) -> io::Result<u8> {
     let receipt = build_error_receipt(req, grants, started);
+    let receipt = if let CoordinatorFailure::StoreWriteFailed(path) = failure {
+        let receipt = receipt.with_store_failure(path.to_string_lossy().into_owned());
+        if path == &req.receipts_dir {
+            return emit_error_with_receipt_fallback(failure, path, receipt);
+        }
+        receipt
+    } else {
+        receipt
+    };
     match write_contained_command_receipt(req, &receipt) {
+        Ok(()) if matches!(failure, CoordinatorFailure::StoreWriteFailed(_)) => {
+            emit_failure_line(failure, &receipt)
+        }
         Ok(()) => {
             eprintln!("{}", failure.diagnostic());
             Ok(101)
@@ -158,23 +208,26 @@ fn emit_error_with_receipt_fallback(
     failed_path: &Path,
     receipt: Receipt<Saved>,
 ) -> io::Result<u8> {
-    if matches!(failure, CoordinatorFailure::StoreWriteFailed(_)) {
-        return emit_receipt_write_failure(failed_path, receipt);
-    }
-    eprintln!("{}", failure.diagnostic());
-    let fallback = receipt.with_receipt_write_failed(failed_path.to_string_lossy().into_owned());
-    let line = canonical::to_line(&fallback).map_err(io::Error::other)?;
-    io::stderr().write_all(&line)?;
-    Ok(101)
+    emit_failure_line(
+        failure,
+        &receipt.with_receipt_write_failed(failed_path.to_string_lossy().into_owned()),
+    )
 }
 
 fn emit_receipt_write_failure(failed_path: &Path, receipt: Receipt<Saved>) -> io::Result<u8> {
-    eprintln!(
-        "crab: StoreWriteFailed: store write failed: {}: check store permissions",
-        failed_path.display()
-    );
-    let fallback = receipt.with_receipt_write_failed(failed_path.to_string_lossy().into_owned());
-    let line = canonical::to_line(&fallback).map_err(io::Error::other)?;
+    let path = failed_path.to_string_lossy().into_owned();
+    let receipt = receipt
+        .with_store_failure(path.clone())
+        .with_receipt_write_failed(path);
+    emit_failure_line(
+        &CoordinatorFailure::StoreWriteFailed(failed_path.to_path_buf()),
+        &receipt,
+    )
+}
+
+fn emit_failure_line(failure: &CoordinatorFailure, receipt: &Receipt<Saved>) -> io::Result<u8> {
+    eprintln!("{}", failure.diagnostic());
+    let line = canonical::to_line(receipt).map_err(io::Error::other)?;
     io::stderr().write_all(&line)?;
     Ok(101)
 }

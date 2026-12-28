@@ -20,7 +20,7 @@ git archive "$base" .cargo Cargo.toml Cargo.lock crates rust-toolchain.toml \
 ln -s "$repo/vendor" "$temp/tree/vendor"
 cc -std=gnu11 -O2 -Wall -Wextra -Werror scripts/codegen/time_child.c -o "$temp/timed"
 ./scripts/build_adapter --release
-export CRABINARY_ADAPTER_PATH="$repo/target/release-adapter/reference_1_100.so"
+export CRABINARY_ADAPTER_PATH="$repo/target/release-adapter/reference_1_101.so"
 # Share the release adapter only if both revisions used identical sources.
 base_adapter=$CRABINARY_ADAPTER_PATH
 if ! git diff --quiet "$base" -- 'crates/reference_*' crates/instance; then

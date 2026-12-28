@@ -1,7 +1,7 @@
 //! The code record of one instance: its section, symbols and relocations.
 
 use cranelift_codegen::binemit::Reloc;
-use cranelift_codegen::ir::{ExternalName, Function, LibCall};
+use cranelift_codegen::ir::{ExternalName, Function};
 use cranelift_codegen::isa::TargetIsa;
 use cranelift_codegen::{CompiledCode, MachReloc, RelocTarget};
 use instance::body::{
@@ -11,8 +11,11 @@ use instance::constant::AllocId;
 use receipt::capability::capability_for_generate_construct;
 
 use super::compiler_rt::{COMPILER_RT_NAMESPACE, compiler_rt_symbol};
-use super::debug::{self, DebugLocs};
+use super::debug::{self, DebugUnit};
+use super::function::FunctionExtras;
+use super::terminator::{append_thunks, libcall_name};
 use super::{ALLOCATION_NAMESPACE, Lowered, unsupported, unwind};
+use crate::variadic::THUNK_NAMESPACE;
 mod allocations;
 
 use crate::record::{
@@ -20,7 +23,7 @@ use crate::record::{
     SymbolLinkage, SymbolRecord,
 };
 
-const TEXT_ALIGN: u64 = 16;
+pub(super) const TEXT_ALIGN: u64 = 16;
 
 /// The record linkage of the defined symbol.
 fn linkage_of(body: &Body) -> SymbolLinkage {
@@ -38,28 +41,21 @@ fn linkage_of(body: &Body) -> SymbolLinkage {
 }
 
 /// The code record of a static body from its allocation.
-///
-/// Thread-local statics have no lowering yet.
+/// Thread-local definitions use the Linux x86-64 general-dynamic TLS model.
 pub(super) fn static_record(
     body: &Body,
     data: StaticData,
     format: ObjectFormat,
 ) -> Lowered<CodeRecord> {
-    if data.thread_local {
+    if data.thread_local && body.target.triple != "x86_64-unknown-linux-gnu" {
         return Err(capability_for_generate_construct("thread-local"));
     }
     let memory = body.allocation(data.alloc).ok_or_else(unsupported)?;
-    let relocated = !memory.relocations.is_empty();
-    let (kind, default_name) = if memory.mutable {
-        (SectionKind::Data, ".data")
-    } else if relocated {
-        let name = match format.binary_format() {
-            object::BinaryFormat::Coff => ".rdata",
-            _ => ".data.rel.ro",
-        };
-        (SectionKind::ReadOnlyDataWithRel, name)
+    let (kind, default_name, symbol_kind) = if data.thread_local {
+        (SectionKind::ThreadData, ".tdata", SymbolKind::Tls)
     } else {
-        (SectionKind::ReadOnlyData, immutable_data_name(format))
+        let (kind, name) = data_section(memory, format);
+        (kind, name, SymbolKind::Data)
     };
     let section = SectionRecord {
         name: section_name(body, default_name, format)?,
@@ -68,7 +64,7 @@ pub(super) fn static_record(
         bytes: memory.bytes.clone(),
     };
     let mut sections = vec![section];
-    let mut symbols = vec![defined_symbol(body, SymbolKind::Data, &sections[0])?];
+    let mut symbols = vec![defined_symbol(body, symbol_kind, &sections[0])?];
     let mut allocation_symbols = vec![(data.alloc, 0)];
     let relocations = allocations::static_relocations(
         body,
@@ -79,6 +75,23 @@ pub(super) fn static_record(
         format,
     )?;
     Ok(CodeRecord::new(format, sections, symbols, relocations))
+}
+
+fn data_section(
+    memory: &instance::constant::Allocation,
+    format: ObjectFormat,
+) -> (SectionKind, &'static str) {
+    if memory.mutable {
+        return (SectionKind::Data, ".data");
+    }
+    if memory.relocations.is_empty() {
+        return (SectionKind::ReadOnlyData, immutable_data_name(format));
+    }
+    let name = match format.binary_format() {
+        object::BinaryFormat::Coff => ".rdata",
+        _ => ".data.rel.ro",
+    };
+    (SectionKind::ReadOnlyDataWithRel, name)
 }
 
 fn immutable_data_name(format: ObjectFormat) -> &'static str {
@@ -96,7 +109,7 @@ fn imported_linkage(weak: bool) -> SymbolLinkage {
     }
 }
 
-fn imported_symbol_index(
+pub(super) fn imported_symbol_index(
     body: &Body,
     symbols: &mut Vec<SymbolRecord>,
     referenced: &Symbol,
@@ -106,6 +119,15 @@ fn imported_symbol_index(
         BodySymbolKind::Data => SymbolKind::Data,
         BodySymbolKind::ThreadLocal => return Err(unsupported()),
     };
+    intern_symbol(body, symbols, referenced, kind)
+}
+
+fn intern_symbol(
+    body: &Body,
+    symbols: &mut Vec<SymbolRecord>,
+    referenced: &Symbol,
+    kind: SymbolKind,
+) -> Lowered<usize> {
     let linkage = imported_linkage(referenced.weak);
     if let Some(index) = symbols
         .iter()
@@ -137,8 +159,11 @@ pub(super) fn function_record(
     func: &Function,
     compiled: &CompiledCode,
     format: ObjectFormat,
-    debug_locs: Option<&DebugLocs>,
-    unwind_isa: Option<&dyn TargetIsa>,
+    (extras, unwind_isa, group): (
+        &FunctionExtras,
+        Option<&dyn TargetIsa>,
+        Option<&mut DebugUnit>,
+    ),
 ) -> Lowered<CodeRecord> {
     let section = SectionRecord {
         name: section_name(body, ".text", format)?,
@@ -148,27 +173,23 @@ pub(super) fn function_record(
     };
     let mut sections = vec![section];
     let mut symbols = vec![defined_symbol(body, SymbolKind::Function, &sections[0])?];
-    let mut allocation_symbols = Vec::new();
     let mut relocations = Vec::new();
-    for reloc in compiled.buffer.relocs() {
-        let (symbol, mut allocation_relocations) = referenced_symbol_index(
+    let mut references = References {
+        body,
+        func,
+        format,
+        allocations: Vec::new(),
+        thunks: append_thunks(
             body,
-            func,
-            reloc,
-            &mut sections,
-            &mut symbols,
-            &mut allocation_symbols,
-            format,
-        )?;
-        relocations.append(&mut allocation_relocations);
-        relocations.push(RelocationRecord {
-            section: 0,
-            offset: u64::from(reloc.offset),
-            symbol,
-            kind: reloc_kind(reloc.kind)?,
-            addend: reloc.addend,
-        });
-    }
+            &extras.thunks,
+            (&mut sections, &mut symbols, &mut relocations),
+        )?,
+    };
+    append_relocations(
+        &mut references,
+        compiled,
+        (&mut sections, &mut symbols, &mut relocations),
+    )?;
     if let Some(isa) = unwind_isa {
         unwind::append_function_unwind(
             isa,
@@ -178,15 +199,14 @@ pub(super) fn function_record(
             &mut relocations,
         )?;
     }
-    if let Some(locs) = debug_locs {
+    if let Some(locs) = &extras.debug {
         debug::append_function_debug(
             body,
             func,
             compiled,
             locs,
-            &mut sections,
-            &mut symbols,
-            &mut relocations,
+            group,
+            (&mut sections, &mut symbols, &mut relocations),
         )?;
     }
     Ok(CodeRecord::new(format, sections, symbols, relocations))
@@ -213,48 +233,97 @@ fn defined_symbol(body: &Body, kind: SymbolKind, section: &SectionRecord) -> Low
     })
 }
 
-/// The symbol index that a relocation references.
+struct References<'a> {
+    body: &'a Body,
+    func: &'a Function,
+    format: ObjectFormat,
+    allocations: Vec<(AllocId, usize)>,
+    thunks: Vec<usize>,
+}
+
+fn append_relocations(
+    references: &mut References<'_>,
+    compiled: &CompiledCode,
+    (sections, symbols, relocations): (
+        &mut Vec<SectionRecord>,
+        &mut Vec<SymbolRecord>,
+        &mut Vec<RelocationRecord>,
+    ),
+) -> Lowered<()> {
+    for reloc in compiled.buffer.relocs() {
+        let (symbol, mut nested) = referenced_symbol_index(references, reloc, sections, symbols)?;
+        relocations.append(&mut nested);
+        relocations.push(RelocationRecord {
+            section: 0,
+            offset: u64::from(reloc.offset),
+            symbol,
+            kind: reloc_kind(reloc.kind)?,
+            addend: reloc.addend,
+        });
+    }
+    Ok(())
+}
+
 fn referenced_symbol_index(
-    body: &Body,
-    func: &Function,
+    refs: &mut References<'_>,
     reloc: &MachReloc,
     sections: &mut Vec<SectionRecord>,
     symbols: &mut Vec<SymbolRecord>,
-    allocation_symbols: &mut Vec<(AllocId, usize)>,
-    format: ObjectFormat,
 ) -> Lowered<(usize, Vec<RelocationRecord>)> {
-    if reloc.target == RelocTarget::ExternalName(ExternalName::LibCall(LibCall::Memcpy)) {
-        return symbol_index(symbols, "memcpy").map(|index| (index, Vec::new()));
-    }
-    let RelocTarget::ExternalName(ExternalName::User(reference)) = &reloc.target else {
-        return Err(unsupported());
+    let reference = match &reloc.target {
+        RelocTarget::ExternalName(ExternalName::LibCall(call)) => {
+            return Ok((symbol_index(symbols, libcall_name(*call)?)?, Vec::new()));
+        }
+        RelocTarget::ExternalName(ExternalName::User(reference)) => reference,
+        _ => return Err(unsupported()),
     };
-    let name = func
+    let name = refs
+        .func
         .params
         .user_named_funcs()
         .get(*reference)
         .ok_or_else(unsupported)?;
-    if name.namespace == COMPILER_RT_NAMESPACE {
-        let compiler = compiler_rt_symbol(name.index).ok_or_else(unsupported)?;
-        return symbol_index(symbols, compiler).map(|index| (index, Vec::new()));
-    }
     if name.namespace == ALLOCATION_NAMESPACE {
         return allocations::allocation_symbol_index(
-            body,
+            refs.body,
             AllocId(name.index),
             sections,
             symbols,
-            allocation_symbols,
-            format,
+            &mut refs.allocations,
+            refs.format,
         );
     }
-    if name.namespace != 0 {
-        return Err(unsupported());
+    let index = named_symbol(refs, symbols, (name.namespace, name.index), reloc.kind)?;
+    Ok((index, Vec::new()))
+}
+
+fn named_symbol(
+    refs: &References<'_>,
+    symbols: &mut Vec<SymbolRecord>,
+    (namespace, index): (u32, u32),
+    kind: Reloc,
+) -> Lowered<usize> {
+    match namespace {
+        COMPILER_RT_NAMESPACE => {
+            symbol_index(symbols, compiler_rt_symbol(index).ok_or_else(unsupported)?)
+        }
+        THUNK_NAMESPACE => usize::try_from(index)
+            .ok()
+            .and_then(|i| refs.thunks.get(i))
+            .copied()
+            .ok_or_else(unsupported),
+        0 => {
+            let symbol = refs
+                .body
+                .symbol_ref(SymbolId(index))
+                .ok_or_else(unsupported)?;
+            if kind == Reloc::ElfX86_64TlsGd && symbol.kind == BodySymbolKind::ThreadLocal {
+                return intern_symbol(refs.body, symbols, symbol, SymbolKind::Tls);
+            }
+            imported_symbol_index(refs.body, symbols, symbol)
+        }
+        _ => Err(unsupported()),
     }
-    let symbol = body
-        .symbol_ref(SymbolId(name.index))
-        .ok_or_else(unsupported)?;
-    imported_symbol_index(body, symbols, symbol).map(|index| (index, Vec::new()))
 }
 
 /// The index of the symbol with this name, adding an import when it is new.
@@ -303,6 +372,7 @@ fn aarch64_reloc_kind(reloc: Reloc) -> Option<RelocKind> {
 
 fn x86_reloc_kind(reloc: Reloc) -> Option<RelocKind> {
     match reloc {
+        Reloc::ElfX86_64TlsGd => Some(RelocKind::TlsGd),
         Reloc::X86PCRel4 => Some(RelocKind::PcRel4),
         Reloc::X86CallPCRel4 => Some(RelocKind::CallPcRel4),
         Reloc::X86CallPLTRel4 => Some(RelocKind::CallPltPcRel4),

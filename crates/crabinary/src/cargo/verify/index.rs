@@ -13,7 +13,7 @@ use receipt::mac::KEY_LEN;
 use receipt::receipt::{Receipt, ReceiptId};
 use receipt::snapshot::Saved;
 
-use super::{ExpectedArtifact, paths_equivalent};
+use super::{ExpectedArtifact, VerificationError, paths_equivalent};
 use crate::receipt_auth::{
     AuthRecordStatus, OUTPUT_INDEX_DOMAIN, UNIT_RECEIPT_DOMAIN, read_authenticated_record_status,
 };
@@ -39,7 +39,7 @@ pub(super) fn match_output_key(
     actual_digest: Digest,
     expected: &ExpectedArtifact<'_>,
     display_name: &str,
-) -> Result<UnitKey, String> {
+) -> Result<UnitKey, VerificationError> {
     if let Ok(identity) = file_identity(meta) {
         let entry_name = index_entry_name(identity);
         if tree.outputs.open_readonly_file(&entry_name).is_ok()
@@ -62,11 +62,11 @@ fn lookup_copied_output(
     actual_digest: Digest,
     expected: &ExpectedArtifact<'_>,
     display_name: &str,
-) -> Result<UnitKey, String> {
+) -> Result<UnitKey, VerificationError> {
     let names = tree
         .outputs
         .child_file_names()
-        .map_err(|_| display_name.to_owned())?;
+        .map_err(|_| expected.missing_index(display_name))?;
     let mut matched = BTreeSet::new();
     for entry_name in names {
         if let Some(unit_key) = match_index_entry_for_artifact(
@@ -82,7 +82,7 @@ fn lookup_copied_output(
     (matched.len() == 1)
         .then(|| matched.into_iter().next())
         .flatten()
-        .ok_or_else(|| display_name.to_owned())
+        .ok_or_else(|| expected.missing_index(display_name))
 }
 
 fn match_index_entry_for_artifact(
@@ -91,13 +91,13 @@ fn match_index_entry_for_artifact(
     actual_digest: Digest,
     expected: &ExpectedArtifact<'_>,
     display_name: &str,
-) -> Result<Option<UnitKey>, String> {
+) -> Result<Option<UnitKey>, VerificationError> {
     let entry = match read_index_entry_status(tree, entry_name) {
         ParsedRecord::Verified(entry) => entry,
         ParsedRecord::ForeignContext => return Ok(None),
-        ParsedRecord::Invalid => return Err(display_name.to_owned()),
+        ParsedRecord::Invalid => return Err(expected.missing_index(display_name)),
     };
-    if !entry_matches_copy(&entry, actual_digest, expected) {
+    if !entry_matches(&entry, actual_digest, expected) {
         return Ok(None);
     }
     match read_unit_receipt_status(tree, entry.unit_key) {
@@ -105,11 +105,11 @@ fn match_index_entry_for_artifact(
             Ok((receipt.policy() == Some(expected.policy)).then_some(entry.unit_key))
         }
         ParsedRecord::ForeignContext => Ok(None),
-        ParsedRecord::Invalid => Err(display_name.to_owned()),
+        ParsedRecord::Invalid => Err(expected.missing_receipt()),
     }
 }
 
-fn entry_matches_copy(
+fn entry_matches(
     entry: &OutputIndexEntry,
     actual_digest: Digest,
     expected: &ExpectedArtifact<'_>,

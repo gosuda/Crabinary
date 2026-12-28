@@ -181,22 +181,28 @@ pub(crate) fn lookup_store_restart(
 }
 
 /// Persists `miss` into `<store_root>`, partitioning shared stores into the caller's `0700` cache directory.
-pub(crate) fn record_store_miss(store_root: &Path, miss: &CapabilityMiss, codec: &dyn PathCodec) {
-    let Ok(store) = ContainedDirectory::open_root(store_root) else {
-        return;
-    };
-    let Ok(meta) = fs::symlink_metadata(store_root) else {
-        return;
+pub(crate) fn record_store_miss(
+    store_root: &Path,
+    miss: &CapabilityMiss,
+    codec: &dyn PathCodec,
+) -> Result<(), PathBuf> {
+    let store = ContainedDirectory::open_root(store_root).map_err(|_| store_root.to_path_buf())?;
+    let meta = fs::symlink_metadata(store_root).map_err(|_| store_root.to_path_buf())?;
+    let user_cache;
+    let root = if is_owner_only_writable(&meta) {
+        store_root
+    } else {
+        let name = user_cache_subdir_name();
+        user_cache = store
+            .ensure_child(&name)
+            .map_err(|_| store_root.join(name))?;
+        user_cache.path()
     };
     let key = RecordKey::new(RecordKind::Restart, miss.unit_key().digest());
-    if is_owner_only_writable(&meta) {
-        let _ = Store::new(store_root.to_path_buf(), codec).record_miss(key, miss.clone());
-        return;
-    }
-    let Ok(user_cache) = store.ensure_child(&user_cache_subdir_name()) else {
-        return;
-    };
-    let _ = Store::new(user_cache.path().to_path_buf(), codec).record_miss(key, miss.clone());
+    Store::new(root.to_path_buf(), codec)
+        .record_miss(key, miss.clone())
+        .map(|_| ())
+        .map_err(|error| error.path().cloned().unwrap_or_else(|| root.to_path_buf()))
 }
 
 #[cfg(test)]

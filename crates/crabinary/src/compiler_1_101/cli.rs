@@ -11,19 +11,29 @@ pub(crate) fn is_query_invocation(args: &[OsString]) -> bool {
         let Some(text) = arg.to_str() else {
             continue;
         };
-        if is_immediate_query_flag(text) {
-            return true;
+        if text == "--" {
+            break;
         }
-        if text == "--print" && next_print_is_non_compiling(&mut iter) {
-            return true;
-        }
-        if let Some(spec) = text.strip_prefix("--print=")
-            && !is_compiling_print_spec(spec)
-        {
+        if query_flag(text, &mut iter) {
             return true;
         }
     }
     false
+}
+
+fn query_flag<'a>(text: &str, rest: &mut impl Iterator<Item = &'a OsString>) -> bool {
+    if is_immediate_query_flag(text) {
+        return true;
+    }
+    if text == "--print" {
+        return next_print_is_non_compiling(rest);
+    }
+    if super::takes_separate_value(text) {
+        let _ = rest.next();
+        return false;
+    }
+    text.strip_prefix("--print=")
+        .is_some_and(|spec| !is_compiling_print_spec(spec))
 }
 
 fn is_immediate_query_flag(text: &str) -> bool {

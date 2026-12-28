@@ -138,6 +138,7 @@ pub(super) fn cast_abi(rest_size: u64) -> AbiRecord {
         ret: cast_arg(rest_size),
         variadic: false,
         fixed_count: 1,
+        promoted: Vec::new(),
         can_unwind: false,
     }
 }

@@ -4,9 +4,10 @@ use std::fs;
 use receipt::digest::Digest;
 use receipt::keys::Pin;
 
-use super::{CargoRequest, normalize_absolute, strip_crabinary_no_store};
+use super::{CargoRequest, RequestError, normalize_absolute, strip_crabinary_no_store};
 use crate::cargo_1_101::{
-    ExecutionKind, execution_kind, normalize_cargo_invocation, selected_profile, split_command_args,
+    CargoInvocationError, ExecutionKind, execution_kind, normalize_cargo_invocation,
+    selected_profile, split_command_args,
 };
 
 fn os_args(items: &[&str]) -> Vec<OsString> {
@@ -70,7 +71,7 @@ fn check_run_program_arguments_do_not_change_cargo_option_classification() {
     let raw = os_args(&["input.txt", "--help", "--message-format=json", "--no-store"]);
     let (before_dash, scan, dash_tail) = split_command_args("run", &raw);
     let stripped = strip_crabinary_no_store(before_dash, scan.len());
-    let norm = normalize_cargo_invocation("run", &stripped, dash_tail);
+    let norm = normalize_cargo_invocation("run", &stripped, dash_tail).unwrap();
     assert!(norm.json_stream);
     assert!(!norm.user_wants_json_stdout);
     assert_eq!(
@@ -95,7 +96,7 @@ fn check_run_double_dash_before_a_program_argument_still_separates_cargo_options
     let raw = os_args(&["--release", "--", "input.txt"]);
     let (before_dash, scan, dash_tail) = split_command_args("run", &raw);
     let stripped = strip_crabinary_no_store(before_dash, scan.len());
-    let norm = normalize_cargo_invocation("run", &stripped, dash_tail);
+    let norm = normalize_cargo_invocation("run", &stripped, dash_tail).unwrap();
     assert_eq!(
         norm.cargo_args,
         os_args(&[
@@ -122,6 +123,11 @@ fn check_request_resolve_rewrites_both_message_format_argument_forms() {
     let pin = Pin::new(Digest::of(b"pin"));
     let targets = vec![String::from("x86_64-unknown-linux-gnu")];
 
+    let invalid = os_args(&["build", "--message-format", "--no-store", "json"]);
+    assert!(matches!(
+        CargoRequest::resolve(pin, &targets, &invalid),
+        Err(RequestError::InvalidFormat)
+    ));
     let separate = CargoRequest::resolve(
         pin,
         &targets,
@@ -181,7 +187,13 @@ fn check_request_resolve_rewrites_both_message_format_argument_forms() {
     assert!(json_sep.user_wants_json_stdout);
     assert_eq!(
         json_sep.cargo_args,
-        os_args(&["build", "--message-format=json", "--manifest-path", m_str])
+        os_args(&[
+            "build",
+            "--manifest-path",
+            m_str,
+            "--message-format",
+            "json"
+        ])
     );
     let _ = fs::remove_dir_all(&root);
 }
@@ -208,4 +220,79 @@ fn check_symlinked_target_dir_resolves_link_before_parent() {
 #[test]
 fn symlinked_target_dir_resolves_link_before_parent_components() {
     check_symlinked_target_dir_resolves_link_before_parent();
+}
+
+fn check_inserts_json_render_for_no_format() {
+    let norm = normalize_cargo_invocation("build", &os_args(&["--offline"]), &[]).unwrap();
+    assert!(norm.json_stream);
+    assert!(!norm.user_wants_json_stdout);
+    assert_eq!(
+        norm.cargo_args[1],
+        "--message-format=json-render-diagnostics"
+    );
+}
+
+#[test]
+fn inserts_json_render_for_no_format() {
+    check_inserts_json_render_for_no_format();
+}
+
+fn check_rewrites_text_formats() {
+    let short =
+        normalize_cargo_invocation("build", &os_args(&["--message-format=short"]), &[]).unwrap();
+    assert_eq!(
+        short.cargo_args[1],
+        "--message-format=json-diagnostic-short,json-render-diagnostics"
+    );
+    let human =
+        normalize_cargo_invocation("build", &os_args(&["--message-format=human"]), &[]).unwrap();
+    assert_eq!(
+        human.cargo_args[1],
+        "--message-format=json-render-diagnostics"
+    );
+}
+
+#[test]
+fn rewrites_text_formats() {
+    check_rewrites_text_formats();
+}
+
+fn check_keeps_json_formats_and_preserves_after_separator() {
+    let before = os_args(&["--message-format=json"]);
+    let tail = os_args(&["--", "--message-format=human"]);
+    let norm = normalize_cargo_invocation("run", &before, &tail).unwrap();
+    assert!(norm.user_wants_json_stdout);
+    assert_eq!(norm.cargo_args[3], "--message-format=human");
+    let repeated = os_args(&[
+        "--message-format=json,json-diagnostic-short",
+        "--message-format",
+        "json-diagnostic-rendered-ansi",
+    ]);
+    let norm = normalize_cargo_invocation("build", &repeated, &[]).unwrap();
+    assert!(norm.user_wants_json_stdout);
+    assert_eq!(&norm.cargo_args[1..], repeated.as_slice());
+}
+
+#[test]
+fn keeps_json_formats_and_preserves_after_separator() {
+    check_keeps_json_formats_and_preserves_after_separator();
+}
+
+fn check_rejects_two_kinds() {
+    for input in [
+        &["--message-format=human,json"][..],
+        &["--message-format=short,json-diagnostic-short"][..],
+        &["--message-format=human", "--message-format=short"][..],
+        &["--message-format=human", "--message-format=json"][..],
+    ] {
+        assert!(matches!(
+            normalize_cargo_invocation("build", &os_args(input), &[]),
+            Err(CargoInvocationError::Conflict)
+        ));
+    }
+}
+
+#[test]
+fn rejects_two_kinds() {
+    check_rejects_two_kinds();
 }

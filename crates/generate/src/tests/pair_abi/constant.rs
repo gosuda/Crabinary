@@ -30,6 +30,7 @@ fn pair64_abi(args: Vec<ArgAbi>, fixed_count: u32) -> AbiRecord {
         ret: pair64_arg(),
         variadic: false,
         fixed_count,
+        promoted: Vec::new(),
         can_unwind: false,
     }
 }

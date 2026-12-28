@@ -6,19 +6,21 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use platform::process::{ExitKind, exit_kind};
 use receipt::capability::Capability;
+use receipt::digest::Digest;
 use receipt::grant::Binding;
 use receipt::keys::{Pin, UnitKey};
 use store::CapabilityMiss;
 
 use super::loader::{LoadError, write_descriptor};
+use super::staging::Staging;
 use super::state::{FailureKind, HOST_PATH_CODEC, RoleState};
 use super::unit_receipt::{self, ReferenceOrigin, UnitAttempt};
 use super::wire_json::{
-    format_crash_line, format_done_line, format_load_error_line, format_miss_line,
+    DoneOutputs, format_crash_line, format_done_line, format_load_error_line, format_miss_line,
     format_named_error_line,
 };
-use crate::authority_host::PLATFORM_AUTHORITY_HOST;
 use crate::compiler_1_101;
 
 /// Invocation context driving post-adapter reporting and restart handling.
@@ -33,8 +35,6 @@ pub struct ReportContext<'a> {
     pub origin: ReferenceOrigin,
     /// Whether `CRABINARY_FORCE_LANE` was active.
     pub forced: bool,
-    /// Whether `CRABINARY_ADAPTER_COPY` (`--no-store`) was active.
-    pub no_store: bool,
     /// Optional report pipe file descriptor (`< 0` when absent).
     pub report_fd: c_int,
     /// Resolved store directory when store writes are active.
@@ -70,50 +70,62 @@ pub fn report_effect_failed(diagnostic: &str, unit_key: Option<UnitKey>, report_
 
 /// Finalizes the unit outcome after `crabinary_adapter_v1` returns.
 #[must_use]
-pub fn finish(
+pub(super) fn finish(
     ctx: &ReportContext<'_>,
     state: &mut RoleState,
-    exit_code: c_int,
-    captured_stderr: &[u8],
+    result: (c_int, Vec<u8>),
+    staging: Option<Staging>,
 ) -> u8 {
-    match state.take_failure() {
-        Some(FailureKind::Miss(miss)) => {
-            cleanup_aborted_outputs(state.aborted_outputs());
-            handle_miss(ctx, &miss)
+    let Some(failure) = state.take_failure() else {
+        return handle_normal_completion(ctx, state, result, staging);
+    };
+    if staging.is_none() {
+        for path in state.aborted_outputs() {
+            let _ = fs::remove_file(path);
         }
-        Some(FailureKind::Crash { capability, grants }) => {
-            cleanup_aborted_outputs(state.aborted_outputs());
+    }
+    drop(staging);
+    drop(result);
+    match failure {
+        FailureKind::Miss(miss) => handle_miss(ctx, &miss),
+        FailureKind::Refused(capability) => report_effect_failed(
+            &refusal_diagnostic(&capability),
+            Some(state.unit_key()),
+            ctx.report_fd,
+        ),
+        FailureKind::Crash { capability, grants } => {
             handle_crash(ctx, state.unit_key(), &capability, &grants)
         }
-        Some(FailureKind::StoreWriteFailed(path)) => {
-            cleanup_aborted_outputs(state.aborted_outputs());
+        FailureKind::StoreWriteFailed(path) => {
             handle_store_write_failed(ctx.report_fd, state.unit_key(), &path)
         }
-        Some(FailureKind::VerifyFailed) => {
-            cleanup_aborted_outputs(state.aborted_outputs());
-            handle_verify_failed(ctx.report_fd, state.unit_key())
-        }
-        None => handle_normal_completion(ctx, state, exit_code, captured_stderr),
+        FailureKind::VerifyFailed => handle_verify_failed(ctx.report_fd, state.unit_key()),
     }
 }
 
+pub(super) fn refusal_diagnostic(capability: &Capability) -> String {
+    let name = String::from(capability.clone());
+    format!(
+        "crab: EffectFailed: product lowering refused allowed capability {name}: check the effect receipt"
+    )
+}
+
 fn handle_miss(ctx: &ReportContext<'_>, miss: &CapabilityMiss) -> u8 {
-    if ctx.forced {
+    if ctx.forced || ctx.report_fd >= 0 {
         emit_line(ctx.report_fd, format_miss_line(miss));
         return 101;
     }
-    if ctx.report_fd >= 0 {
-        if let Some(line) = format_miss_line(miss) {
-            let _ = write_descriptor(ctx.report_fd, &line);
-        }
-        return 101;
+    if matches!(ctx.origin, ReferenceOrigin::Restart(_)) {
+        return report_effect_failed(
+            "crab: EffectFailed: effect failed: check the effect receipt",
+            Some(miss.unit_key()),
+            ctx.report_fd,
+        );
     }
-    if !ctx.no_store
-        && let Some(root) = &ctx.store_root
-    {
-        crate::receipt_auth::record_store_miss(root, miss, &HOST_PATH_CODEC);
-    }
-    spawn_restart_child(ctx.args, miss.capability())
+    let store_failure = ctx.store_root.as_ref().and_then(|root| {
+        crate::receipt_auth::record_store_miss(root, miss, &HOST_PATH_CODEC).err()
+    });
+    spawn_restart_child(ctx.args, miss.capability(), store_failure.as_deref())
 }
 
 fn handle_crash(
@@ -129,17 +141,11 @@ fn handle_crash(
             ctx.report_fd,
         );
     }
-    if ctx.forced {
+    if ctx.forced || ctx.report_fd >= 0 {
         emit_line(
             ctx.report_fd,
             format_crash_line(unit_key, capability, grants),
         );
-        return 101;
-    }
-    if ctx.report_fd >= 0 {
-        if let Some(line) = format_crash_line(unit_key, capability, grants) {
-            let _ = write_descriptor(ctx.report_fd, &line);
-        }
         return 101;
     }
     let authority = platform::fs::authority_directory();
@@ -148,7 +154,7 @@ fn handle_crash(
             authority.as_deref(),
             used_cap,
             binding,
-            &PLATFORM_AUTHORITY_HOST,
+            &platform::fs::Authority,
         )
         .is_err()
         {
@@ -158,7 +164,7 @@ fn handle_crash(
             return 101;
         }
     }
-    spawn_restart_child(ctx.args, capability)
+    spawn_restart_child(ctx.args, capability, None)
 }
 
 fn handle_store_write_failed(report_fd: c_int, unit_key: UnitKey, path: &Path) -> u8 {
@@ -189,36 +195,91 @@ fn handle_verify_failed(report_fd: c_int, unit_key: UnitKey) -> u8 {
 
 fn handle_normal_completion(
     ctx: &ReportContext<'_>,
-    state: &RoleState,
-    exit_code: c_int,
-    captured_stderr: &[u8],
+    state: &mut RoleState,
+    result: (c_int, Vec<u8>),
+    staging: Option<Staging>,
 ) -> u8 {
+    let (exit_code, mut diagnostics) = result;
     let status = u8::try_from(exit_code).unwrap_or(101);
-    let eff_lane = state.effective_lane(ctx.lane);
-    if status == 0
-        && !ctx.forced
-        && ctx.report_fd < 0
-        && let Err(failed_path) =
-            persist_unit_receipt_if_needed(ctx, state, eff_lane, captured_stderr)
-    {
-        return handle_store_write_failed(ctx.report_fd, state.unit_key(), &failed_path);
+    if status != 0 {
+        if staging.is_some() {
+            super::staging::discard_artifacts(&mut diagnostics);
+        }
+        drop(staging);
+        release_diagnostics(&diagnostics);
+        return status;
     }
-    if !captured_stderr.is_empty() {
-        let _ = std::io::stderr().write_all(captured_stderr);
+    let installed = match publish(
+        staging,
+        &mut state.expected_outputs,
+        &mut diagnostics,
+        ctx.report_fd,
+    ) {
+        Ok(outputs) => outputs,
+        Err(path) => return handle_store_write_failed(ctx.report_fd, state.unit_key(), &path),
+    };
+    let eff_lane = state.effective_lane(ctx.lane);
+    if !ctx.forced
+        && ctx.report_fd < 0
+        && let Err(path) = persist_unit_receipt_if_needed(ctx, state, eff_lane, &diagnostics)
+    {
+        return handle_store_write_failed(ctx.report_fd, state.unit_key(), &path);
+    }
+    release_diagnostics(&diagnostics);
+    report_done(ctx.report_fd, state, eff_lane, installed)
+}
+
+fn report_done(
+    report_fd: c_int,
+    state: &RoleState,
+    eff_lane: u8,
+    installed: Option<Installed>,
+) -> u8 {
+    if report_fd < 0 {
+        return 0;
+    }
+    let outputs = installed.map_or(
+        DoneOutputs::Expected(&state.expected_outputs),
+        DoneOutputs::Installed,
+    );
+    let used = state.sorted_used_grants();
+    let Some(line) = format_done_line(eff_lane, state.unit_key(), &used, outputs) else {
+        return 101;
+    };
+    match write_descriptor(report_fd, &line) {
+        Ok(()) => 0,
+        Err(_) => 101,
+    }
+}
+
+type Installed = Vec<(PathBuf, Digest)>;
+
+fn publish(
+    staging: Option<Staging>,
+    expected: &mut Vec<PathBuf>,
+    diagnostics: &mut Vec<u8>,
+    report_fd: c_int,
+) -> Result<Option<Installed>, PathBuf> {
+    let Some(staging) = staging else {
+        return Ok(None);
+    };
+    staging.rebase_outputs(expected, diagnostics)?;
+    if report_fd < 0 {
+        staging.publish()?;
+        return Ok(None);
+    }
+    let mut installed = staging.publish_report()?;
+    if !expected.is_empty() {
+        installed.retain(|(path, _)| expected.contains(path));
+    }
+    Ok(Some(installed))
+}
+
+fn release_diagnostics(diagnostics: &[u8]) {
+    if !diagnostics.is_empty() {
+        let _ = std::io::stderr().write_all(diagnostics);
         let _ = std::io::stderr().flush();
     }
-    if status == 0 && ctx.report_fd >= 0 {
-        let used = state.sorted_used_grants();
-        let Some(line) =
-            format_done_line(eff_lane, state.unit_key(), &used, state.expected_outputs())
-        else {
-            return 101;
-        };
-        if write_descriptor(ctx.report_fd, &line).is_err() {
-            return 101;
-        }
-    }
-    status
 }
 
 fn persist_unit_receipt_if_needed(
@@ -234,7 +295,7 @@ fn persist_unit_receipt_if_needed(
     let facts = compiler_1_101::collect_unit_facts(
         ctx.args,
         &cwd,
-        state.expected_outputs(),
+        &state.expected_outputs,
         captured_stderr,
     );
     let attempt = UnitAttempt {
@@ -256,32 +317,40 @@ fn emit_line(report_fd: c_int, line: Option<Vec<u8>>) {
     if report_fd >= 0 {
         let _ = write_descriptor(report_fd, &bytes);
     } else {
-        let _ = std::io::stderr().write_all(&bytes);
-        let _ = std::io::stderr().flush();
+        release_diagnostics(&bytes);
     }
 }
 
-fn spawn_restart_child(args: &[OsString], capability: &Capability) -> u8 {
+fn spawn_restart_child(
+    args: &[OsString],
+    capability: &Capability,
+    store_failure: Option<&Path>,
+) -> u8 {
+    const STARTUP: &str =
+        "crab: EffectFailed: reference-compiler startup failed: check the effect receipt";
     let Ok(exe) = platform::process::current_executable() else {
+        eprintln!("{STARTUP}");
         return 101;
     };
-    let cap_name = String::from(capability.clone());
-    let status = Command::new(&exe)
+    let mut command = Command::new(exe);
+    command
         .args(args)
         .env("CRABINARY_ROLE", "compiler")
-        .env("CRABINARY_RESTART", cap_name)
-        .status();
-    match status {
-        Ok(exit) => exit
-            .code()
-            .and_then(|code| u8::try_from(code).ok())
-            .unwrap_or(101),
-        Err(_) => 101,
+        .env("CRABINARY_RESTART", String::from(capability.clone()))
+        .env_remove("CRABINARY_FORCE_LANE")
+        .env_remove("CRABINARY_CANDIDATE_FD")
+        .env_remove("CRABINARY_REPORT_FD")
+        .env_remove("CRABINARY_UNIT_KEY")
+        .env_remove("CRABINARY_STORE_FAILURE");
+    if let Some(path) = store_failure {
+        command.env("CRABINARY_STORE_FAILURE", path);
     }
-}
-
-fn cleanup_aborted_outputs(paths: &[PathBuf]) {
-    for path in paths {
-        let _ = fs::remove_file(path);
+    match command.status().map(exit_kind) {
+        Ok(ExitKind::Code(code)) => return u8::try_from(code).unwrap_or(101),
+        Ok(ExitKind::Signal(signal)) => eprintln!(
+            "crab: EffectFailed: reference-compiler ended on signal {signal}: check the effect receipt"
+        ),
+        Ok(ExitKind::Unknown) | Err(_) => eprintln!("{STARTUP}"),
     }
+    101
 }

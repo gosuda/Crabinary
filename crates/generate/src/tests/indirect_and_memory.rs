@@ -1,7 +1,6 @@
 use instance::abi::{AbiId, AbiRecord, AbiRecords, ArgAbi, Convention, Extension, PassMode};
 use instance::body::{Body, BodyKind, Code, Linkage, TargetDescriptor, Visibility};
 use instance::constant::{ConstId, ConstScalar, ConstValue, Constant};
-use instance::key::{OptLevel, Options};
 use instance::layout::{
     Field, Fields, Layout, LayoutId, LayoutTable, Repr, Scalar, Tail, Variants,
 };
@@ -28,15 +27,6 @@ const USIZE: LayoutId = LayoutId(2);
 const FN_PTR: LayoutId = LayoutId(3);
 const U128: LayoutId = LayoutId(4);
 const BOX_U128: LayoutId = LayoutId(5);
-
-fn checked_options() -> Options {
-    Options {
-        debug_lines: false,
-        enable_verifier: true,
-        opt_level: OptLevel::Speed,
-        regalloc_checker: true,
-    }
-}
 
 fn scalar_layout(size: u64, repr: Scalar, pointee: Option<LayoutId>) -> Layout {
     Layout {
@@ -141,7 +131,7 @@ fn compile_checked(
     };
     let pin = raw.pin;
     let (verified, abis) = verify(raw, &pin).expect("the indirect-memory instance verifies");
-    generate(verified, abis, checked_options())
+    generate(verified, abis, super::checked_options())
 }
 
 fn text_section(record: &CodeRecord) -> Vec<u8> {
@@ -161,6 +151,7 @@ fn indirect_call_instance(can_unwind: bool) -> (Code, Vec<AbiRecord>) {
         ret: direct_arg(U32),
         variadic: false,
         fixed_count: 2,
+        promoted: Vec::new(),
         can_unwind: false,
     };
     let target_abi = AbiRecord {
@@ -169,6 +160,7 @@ fn indirect_call_instance(can_unwind: bool) -> (Code, Vec<AbiRecord>) {
         ret: direct_arg(U32),
         variadic: false,
         fixed_count: 1,
+        promoted: Vec::new(),
         can_unwind,
     };
     let call_block = block(TerminatorKind::Call {
@@ -245,6 +237,7 @@ fn deref_offset_and_copy_code() -> (Code, Vec<Constant>, Vec<AbiRecord>) {
         ret: direct_arg(U32),
         variadic: false,
         fixed_count: 3,
+        promoted: Vec::new(),
         can_unwind: false,
     };
     let mut entry = block(TerminatorKind::Return);
@@ -312,6 +305,7 @@ fn i128_aggregate_indirect_code() -> (Code, Vec<Constant>, Vec<AbiRecord>) {
         ret: direct_arg(U128),
         variadic: false,
         fixed_count: 1,
+        promoted: Vec::new(),
         can_unwind: false,
     };
     let callee = AbiRecord {
@@ -320,6 +314,7 @@ fn i128_aggregate_indirect_code() -> (Code, Vec<Constant>, Vec<AbiRecord>) {
         ret: direct_arg(U128),
         variadic: false,
         fixed_count: 1,
+        promoted: Vec::new(),
         can_unwind: false,
     };
     let field_u128 = Place {

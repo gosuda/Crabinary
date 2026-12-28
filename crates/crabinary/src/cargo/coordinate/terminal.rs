@@ -8,7 +8,7 @@ use std::process::{Child, ChildStdout, Command};
 use receipt::mac::KEY_LEN;
 
 use super::super::request::CargoRequest;
-use super::super::verify::{VerifiedArtifactFile, VerifiedUnits};
+use super::super::verify::{VerificationError, VerifiedArtifactFile, VerifiedUnits};
 use super::AttemptEnv;
 use super::capture::{CaptureControl, terminate_descendants_of};
 use super::outcome::CoordinatorFailure;
@@ -59,12 +59,10 @@ pub(super) fn spawn_capture_runtime(
     let mut child = prepared
         .command
         .spawn()
-        .map_err(|_| CoordinatorFailure::StoreWriteFailed(req.receipts_dir.clone()))?;
+        .map_err(|_| CoordinatorFailure::EffectFailed)?;
     let Some(stdout) = child.stdout.take() else {
         stop_capture(&mut child, &mut control, prepared.isolated);
-        return Err(CoordinatorFailure::StoreWriteFailed(
-            req.receipts_dir.clone(),
-        ));
+        return Err(CoordinatorFailure::EffectFailed);
     };
     let mut reader = BufReader::new(stdout);
     run_capture(
@@ -219,7 +217,7 @@ fn run_capture(
     let (policy_hex, auth_key) = policy_and_key;
     let (isolated, has_user_runner) = flags;
     let (buffered_stdout, verified, build_succeeded) =
-        match super::read_and_verify_build(req, policy_hex, auth_key, child, reader) {
+        match super::read_and_verify_build(req, policy_hex, auth_key, reader) {
             Ok(tuple) => tuple,
             Err(err) => {
                 stop_capture(child, control, isolated);
@@ -244,10 +242,8 @@ fn run_capture(
             has_user_runner,
         ),
     )?;
-    let status = child
-        .wait()
-        .map_err(|_| CoordinatorFailure::StoreWriteFailed(req.receipts_dir.clone()))?;
-    super::post_wait_outcome(req, status, verified)
+    let status = child.wait().map_err(|_| CoordinatorFailure::EffectFailed)?;
+    super::post_wait_outcome(req, status, verified, build_succeeded)
 }
 
 fn release_and_forward(
@@ -287,12 +283,16 @@ fn release_and_forward(
 
 fn verify_runner_pathname_safety(files: &[VerifiedArtifactFile]) -> Result<(), CoordinatorFailure> {
     for item in files {
-        let meta = item
-            .file
-            .metadata()
-            .map_err(|_| CoordinatorFailure::ReceiptMissing(item.path.display().to_string()))?;
-        platform::fs::ensure_trusted_artifact(&item.path, &meta)
-            .map_err(|_| CoordinatorFailure::ReceiptMissing(item.path.display().to_string()))?;
+        let meta = item.file.metadata().map_err(|_| {
+            CoordinatorFailure::Verification(VerificationError::Unavailable(
+                item.path.display().to_string(),
+            ))
+        })?;
+        platform::fs::ensure_trusted_artifact(&item.path, &meta).map_err(|_| {
+            CoordinatorFailure::Verification(VerificationError::Unavailable(
+                item.path.display().to_string(),
+            ))
+        })?;
     }
     Ok(())
 }

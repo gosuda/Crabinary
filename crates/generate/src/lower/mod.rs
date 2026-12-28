@@ -9,6 +9,8 @@
 mod aggregate;
 mod apple;
 mod arithmetic;
+mod bits;
+mod builtins;
 mod bulk;
 mod cast;
 mod cast_abi;
@@ -16,6 +18,7 @@ mod compiler_rt;
 mod debug;
 mod debug_emit;
 mod discriminant;
+mod float;
 mod function;
 mod index;
 mod intrinsic;
@@ -23,6 +26,7 @@ mod locals;
 mod memory;
 mod params;
 mod place;
+mod pointer;
 mod target_format;
 mod target_isa;
 mod terminator;
@@ -30,6 +34,7 @@ mod unit;
 mod unwind;
 mod unwind_call;
 mod value;
+mod vector;
 
 use cranelift_codegen::ir::{
     Block, InstBuilder, MemFlagsData, StackSlot, StackSlotData, StackSlotKind, Type, Value, types,
@@ -45,13 +50,17 @@ use instance::record::InstanceBody;
 use receipt::capability::{Capability, capability_for_generate_construct};
 
 use self::debug::DebugLocs;
+pub(crate) use self::debug::DebugUnit;
 pub use self::function::Generator;
 pub(crate) use self::function::generate_body;
 #[cfg(test)]
 pub(crate) use self::function::{Attempt, Reuse};
 pub(crate) use self::target_format::format_for_triple;
+pub(crate) use self::vector::register_type;
 use crate::abi::{CallSignature, Passing};
 use crate::record::CodeRecord;
+#[cfg(test)]
+pub(crate) use crate::unit::generate_many;
 
 /// The result of a lowering step: the capability that owns the construct.
 pub(crate) type Lowered<T> = Result<T, Capability>;
@@ -67,7 +76,7 @@ pub(super) const ALLOCATION_NAMESPACE: u32 = 2;
 /// The Cranelift register type of one primitive scalar.
 pub(super) fn scalar_value_type(scalar: Scalar) -> Lowered<Type> {
     Ok(match scalar {
-        Scalar::Int { bits: 8, .. } => types::I8,
+        Scalar::Bool | Scalar::Int { bits: 8, .. } => types::I8,
         Scalar::Int { bits: 16, .. } => types::I16,
         Scalar::Int { bits: 32, .. } => types::I32,
         Scalar::Int { bits: 64, .. } | Scalar::Pointer => types::I64,
@@ -116,6 +125,7 @@ struct Lowerer<'a> {
     supports_unwind: bool,
     exc_ptr_slot: Option<StackSlot>,
     debug_locs: Option<DebugLocs>,
+    thunks: Vec<crate::variadic::Thunk>,
 }
 
 /// Lowers one instance to its code record.

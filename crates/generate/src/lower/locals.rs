@@ -39,7 +39,11 @@ pub(super) fn declare_argument_local(
 fn checked_local_layout(body: &Body, id: LayoutId) -> Lowered<&Layout> {
     let layout = body.layouts.get(id).ok_or_else(unsupported)?;
     match layout.repr {
-        Repr::Vector { .. } | Repr::Memory(Tail::Slice | Tail::TraitObject) => Err(unsupported()),
+        Repr::Memory(Tail::Slice | Tail::TraitObject) => Err(unsupported()),
+        Repr::Vector { .. } => {
+            super::vector::check_layout(layout)?;
+            Ok(layout)
+        }
         Repr::Scalar(_) | Repr::ScalarPair(_, _) | Repr::Memory(Tail::Sized) => Ok(layout),
     }
 }
@@ -108,7 +112,10 @@ fn is_plain_single(variants: &Variants) -> bool {
 }
 
 fn is_compound_repr(repr: &Repr) -> bool {
-    matches!(repr, Repr::Memory(Tail::Sized) | Repr::ScalarPair(_, _))
+    matches!(
+        repr,
+        Repr::Memory(Tail::Sized) | Repr::ScalarPair(_, _) | Repr::Vector { .. }
+    )
 }
 
 fn layout_needs_slot(layout: &Layout) -> bool {
@@ -160,7 +167,11 @@ fn mark_rvalue(value: &Rvalue, flags: &mut [bool]) -> Lowered<()> {
         | Rvalue::Repeat { value: op, .. }
         | Rvalue::Cast { operand: op, .. }
         | Rvalue::Unary { operand: op, .. } => mark_operand(op, flags),
-        Rvalue::Binary { left, right, .. } => {
+        Rvalue::Binary { left, right, .. }
+        | Rvalue::WidePointer {
+            data: left,
+            metadata: right,
+        } => {
             mark_operand(left, flags)?;
             mark_operand(right, flags)
         }

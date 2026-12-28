@@ -170,6 +170,7 @@ fn empty_abi() -> AbiRecord {
         ret: direct_u64(),
         variadic: false,
         fixed_count: 0,
+        promoted: Vec::new(),
         can_unwind: false,
     }
 }

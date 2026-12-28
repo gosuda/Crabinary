@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 use crate::failure::Failure;
 
-const COMMAND: &str = "cargo check --workspace --exclude reference_1_100 --locked --offline";
+const COMMAND: &str = "cargo check --workspace --exclude reference_1_101 --locked --offline";
 const FAILED: &str = "failed";
 const MEASUREMENT_FAILED: &str = "measurement failed";
 
@@ -26,6 +26,7 @@ struct Opts {
     host: String,
     processor: String,
     gate_full_elapsed: Option<PathBuf>,
+    quickstart_elapsed: Option<PathBuf>,
     owner_yes_date: String,
 }
 
@@ -156,6 +157,7 @@ fn path_field<'a>(opts: &'a mut Opts, flag: &str) -> Result<&'a mut Option<PathB
         "--hyperfine" => Ok(&mut opts.hyperfine),
         "--metadata" => Ok(&mut opts.metadata),
         "--gate-full-elapsed" => Ok(&mut opts.gate_full_elapsed),
+        "--quickstart-elapsed" => Ok(&mut opts.quickstart_elapsed),
         other => Err(Failure::tool(format!("unknown flag: {other}"))),
     }
 }
@@ -252,6 +254,10 @@ fn budget_value(median: f64) -> Result<toml::Value, Failure> {
     ))
 }
 
+pub(crate) fn quickstart_verdict(elapsed_s: f64) -> &'static str {
+    if elapsed_s <= 300.0 { "met" } else { "missed" }
+}
+
 fn measurement_path(stage: &str) -> PathBuf {
     PathBuf::from(format!(
         "crates/gate/measurements/{}.toml",
@@ -280,6 +286,20 @@ mod tests {
     #[test]
     fn one_entry_holding_five_times_is_refused() {
         check_single_entry();
+    }
+
+    #[test]
+    fn quickstart_verdict_boundary() {
+        check_quickstart_verdict();
+    }
+
+    fn check_quickstart_verdict() {
+        assert_eq!(quickstart_verdict(300.0), "met");
+        assert_eq!(quickstart_verdict(300.0_f64.next_up()), "missed");
+        let met: f64 = format!("{:?}", 300.0).parse().unwrap();
+        let missed: f64 = format!("{:?}", 300.0_f64.next_up()).parse().unwrap();
+        assert_eq!(quickstart_verdict(met), "met");
+        assert_eq!(quickstart_verdict(missed), "missed");
     }
 
     fn check_single_entry() {

@@ -37,12 +37,8 @@ fn scalar_arg() -> ArgAbi {
 
 fn caller_abi() -> AbiRecord {
     AbiRecord {
-        convention: Convention::Rust,
-        args: vec![cast_arg(16)],
         ret: scalar_arg(),
-        variadic: false,
-        fixed_count: 1,
-        can_unwind: false,
+        ..super::cast_abi::cast_abi(16)
     }
 }
 
@@ -57,6 +53,7 @@ fn callee_abi(scalar_count: usize) -> AbiRecord {
         ret: scalar_arg(),
         variadic: false,
         fixed_count: u32::try_from(scalar_count + 2).expect("the count fits u32"),
+        promoted: Vec::new(),
         can_unwind: false,
     }
 }

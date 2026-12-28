@@ -3,6 +3,7 @@
 use std::ffi::c_int;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use platform::fs::ContainedDirectory;
 use receipt::digest::Digest;
@@ -65,6 +66,18 @@ impl std::fmt::Display for LoadError {
 
 impl std::error::Error for LoadError {}
 
+pub(super) fn create_private_temp_file(root: &Path) -> Option<File> {
+    static STDERR_NONCE: AtomicU64 = AtomicU64::new(0);
+    let pid = platform::process::current_process_id();
+    for _ in 0..64 {
+        let seq = STDERR_NONCE.fetch_add(1, Ordering::Relaxed);
+        let path = root.join(format!(".crab-stderr-{pid}-{seq}.tmp"));
+        if let Some(file) = super::loader::try_open_private_temp(&path) {
+            return Some(file);
+        }
+    }
+    None
+}
 pub(super) fn hash_file(path: &Path) -> std::io::Result<(File, Digest)> {
     let mut file = platform::fs::open_library(path)?;
     let digest = Digest::from_reader(&mut file)?;

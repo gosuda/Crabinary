@@ -15,6 +15,7 @@ fn check_indirect_memory_argument_abi_is_one_pointer() {
         },
         variadic: false,
         fixed_count: 1,
+        promoted: Vec::new(),
         can_unwind: false,
     };
     let lowered = crate::abi::lower(
@@ -53,6 +54,7 @@ fn check_indirect_pointer_after_spilled_i128_boundary_is_refused() {
         },
         variadic: false,
         fixed_count: 7,
+        promoted: Vec::new(),
         can_unwind: false,
     };
     let Err(capability) = crate::abi::lower(
@@ -86,6 +88,7 @@ fn check_non_pointer_indirect_arguments_are_typed_refusals() {
             },
             variadic: false,
             fixed_count: 1,
+            promoted: Vec::new(),
             can_unwind: false,
         };
         let Err(capability) = crate::abi::lower(

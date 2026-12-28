@@ -13,7 +13,8 @@ use serde::Deserialize;
 
 pub(crate) use cli::{is_query_invocation, is_rustdoc_invocation, rewrite_rustdoc_args};
 pub(crate) use unit_args::{
-    preclassified_emit_kind, step_codegen_arg, target_triple, unit_debuginfo,
+    needs_codegen, preclassified_emit_kind, step_codegen_arg, takes_separate_value, target_triple,
+    unit_debuginfo,
 };
 
 /// Version-independent unit facts decoded from compiler arguments, stderr messages, and dep-info outputs.
@@ -61,7 +62,7 @@ pub(crate) fn collect_unit_facts(
 }
 
 fn compute_requested_lto(args: &[OsString]) -> Option<LtoRequested> {
-    if !unit_args::needs_codegen(args) {
+    if !needs_codegen(args) {
         return None;
     }
     let string_args: Vec<String> = args
@@ -106,19 +107,21 @@ fn resolve_against(cwd: &Path, path: &Path) -> PathBuf {
 }
 
 fn decode_stderr_artifacts(captured_stderr: &[u8]) -> Vec<PathBuf> {
-    let mut paths = Vec::new();
-    for line in captured_stderr.split(|byte| *byte == b'\n') {
-        if !line.starts_with(b"{") {
-            continue;
-        }
-        if let Ok(parsed) = sonic_rs::from_slice::<WireCompilerArtifactLine>(line)
-            && parsed.message_type.as_deref() == Some("artifact")
-            && let Some(artifact) = parsed.artifact
-        {
-            paths.push(PathBuf::from(artifact));
-        }
+    captured_stderr
+        .split(|byte| *byte == b'\n')
+        .filter_map(stderr_artifact)
+        .collect()
+}
+
+pub(crate) fn stderr_artifact(line: &[u8]) -> Option<PathBuf> {
+    if !line.starts_with(b"{") {
+        return None;
     }
-    paths
+    let parsed = sonic_rs::from_slice::<WireCompilerArtifactLine>(line).ok()?;
+    if parsed.message_type.as_deref() != Some("artifact") {
+        return None;
+    }
+    parsed.artifact.map(PathBuf::from)
 }
 
 fn discover_source_paths(args: &[OsString], cwd: &Path, outputs: &[PathBuf]) -> Vec<PathBuf> {
@@ -136,10 +139,7 @@ fn discover_source_paths(args: &[OsString], cwd: &Path, outputs: &[PathBuf]) -> 
     }
     candidates
         .into_iter()
-        .filter(|path| {
-            let resolved = path.canonicalize().unwrap_or_else(|_| path.clone());
-            !is_secret_path(&resolved)
-        })
+        .filter(|path| !is_secret_path(path))
         .collect()
 }
 
@@ -180,12 +180,96 @@ fn flush_word(words: &mut Vec<String>, current: &mut String) {
     }
 }
 
-fn is_secret_path(path: &Path) -> bool {
-    let Some(name) = path.file_name().map(|val| val.to_string_lossy()) else {
-        return false;
-    };
-    let ext = path.extension();
-    name.starts_with(".env") || ext.is_some_and(|item| item == "pem" || item == "key")
+pub(crate) fn is_secret_path(path: &Path) -> bool {
+    if protected_name(path)
+        || path
+            .canonicalize()
+            .is_ok_and(|target| protected_name(&target))
+    {
+        return true;
+    }
+    let mut current = path.to_path_buf();
+    for _ in 0..8 {
+        let Ok(target) = std::fs::read_link(&current) else {
+            return false;
+        };
+        current = current.parent().unwrap_or(Path::new("")).join(target);
+        if protected_name(&current) {
+            return true;
+        }
+    }
+    true
+}
+
+fn protected_name(path: &Path) -> bool {
+    path.components().any(|part| part.as_os_str() == ".git")
+        || path
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .is_some_and(secret_name)
+}
+
+fn secret_name(name: &str) -> bool {
+    if name.starts_with(".env")
+        || matches!(
+            name,
+            ".aws"
+                | ".credentials"
+                | ".dockercfg"
+                | ".git-credentials"
+                | ".gnupg"
+                | ".htpasswd"
+                | ".netrc"
+                | "_netrc"
+                | ".npmrc"
+                | ".passwd"
+                | ".pypirc"
+                | ".ssh"
+                | "access_token"
+                | "auth.json"
+                | "client_secret.json"
+                | "credentials"
+                | "credentials.json"
+                | "credentials.toml"
+                | "id_dsa"
+                | "id_ecdsa"
+                | "id_ed25519"
+                | "id_ed448"
+                | "id_elliptic_curve"
+                | "id_rsa"
+                | "keystore"
+                | "krb5.keytab"
+                | "passwd"
+                | "password"
+                | "passwords"
+                | "secret"
+                | "secret.json"
+                | "secret.key"
+                | "secret.toml"
+                | "secret.txt"
+                | "secret.yaml"
+                | "secret.yml"
+                | "secrets"
+                | "secrets.json"
+                | "secrets.toml"
+                | "secrets.txt"
+                | "secrets.yaml"
+                | "secrets.yml"
+                | "service-account.json"
+                | "service_account.json"
+                | "serviceaccount.json"
+                | "shadow"
+                | "token"
+                | "token.json"
+        )
+    {
+        return true;
+    }
+    name.rsplit_once('.').is_some_and(|(_, extension)| {
+        ["jks", "kdbx", "key", "keystore", "p12", "pem", "pfx", "ppk"]
+            .iter()
+            .any(|suffix| extension.eq_ignore_ascii_case(suffix))
+    })
 }
 
 #[cfg(test)]

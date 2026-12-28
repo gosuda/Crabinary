@@ -70,7 +70,7 @@ fn owners(paths: &[String]) -> BTreeSet<String> {
 }
 
 fn owner(name: &str, file: &str) -> String {
-    let lowered = name == "instance" || (name == "reference_1_100" && !EXEMPT.contains(&file));
+    let lowered = name == "instance" || (name == "reference_1_101" && !EXEMPT.contains(&file));
     match name {
         _ if lowered => "generate".to_string(),
         "runner" => "execute".to_string(),

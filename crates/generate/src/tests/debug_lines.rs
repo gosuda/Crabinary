@@ -81,6 +81,7 @@ pub(super) fn multiline_raw(triple: &str, symbol: &str, base: u32) -> RawInstanc
         ret: direct_u32,
         variadic: false,
         fixed_count: 1,
+        promoted: Vec::new(),
         can_unwind: false,
     };
     let body = Body {

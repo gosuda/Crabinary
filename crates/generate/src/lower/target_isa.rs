@@ -26,6 +26,11 @@ pub(super) fn build(body: &Body, triple: &Triple, options: Options) -> Lowered<A
     for (name, value) in values {
         flags.set(name, &value).map_err(|_| unsupported())?;
     }
+    if body.target.triple == "x86_64-unknown-linux-gnu" {
+        flags
+            .set("tls_model", "elf_gd")
+            .map_err(|_| unsupported())?;
+    }
     let mut builder = isa::lookup(triple.clone()).map_err(|_| unsupported())?;
     if triple.architecture == Architecture::X86_64 {
         builder

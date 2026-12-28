@@ -42,7 +42,7 @@ fn match_reference_emit(kind: &str) -> Option<&'static str> {
 
 /// Whether the finalized `--emit` set requires code generation (D22).
 #[must_use]
-pub(super) fn needs_codegen(args: &[OsString]) -> bool {
+pub(crate) fn needs_codegen(args: &[OsString]) -> bool {
     let specs = emit_specs(args);
     if specs.is_empty() {
         return true;
@@ -135,7 +135,7 @@ fn is_rust_source_positional(text: &str) -> bool {
             .is_some_and(|ext| ext.eq_ignore_ascii_case("rs"))
 }
 
-fn takes_separate_value(flag: &str) -> bool {
+pub(crate) fn takes_separate_value(flag: &str) -> bool {
     matches!(
         flag,
         "--crate-name"
@@ -163,6 +163,14 @@ fn takes_separate_value(flag: &str) -> bool {
             | "-F"
             | "--cap-lints"
             | "--color"
+            | "--diagnostic-width"
+            | "--remap-path-scope"
+            | "--explain"
+            | "--force-warn"
+            | "--allow"
+            | "--warn"
+            | "--deny"
+            | "--forbid"
     )
 }
 
@@ -180,6 +188,9 @@ fn collect_flag_values(args: &[OsString], flag: &str, prefix: &str) -> Vec<Strin
     let mut values = Vec::new();
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
         if let Some(val) = step_flag_value(arg, flag, prefix, &mut iter) {
             values.push(val);
         }
@@ -196,6 +207,10 @@ fn step_flag_value<'a>(
     let text = arg.to_str()?;
     if text == flag {
         return iter.next()?.to_str().map(str::to_owned);
+    }
+    if takes_separate_value(text) {
+        let _ = iter.next();
+        return None;
     }
     text.strip_prefix(prefix).map(str::to_owned)
 }

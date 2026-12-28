@@ -8,17 +8,16 @@ use std::ffi::{CString, OsString, c_char, c_int, c_void};
 #[cfg(unix)]
 use std::fs;
 use std::fs::File;
-use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
+use std::io::{Read as _, Seek as _, Write as _};
 #[cfg(unix)]
 use std::os::fd::AsRawFd as _;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::abi::{CallbackOutcome, CallbackTable, Reply, RoleCallbacks};
 pub use super::adapter_io::{AdapterDamageKind, LoadError, write_descriptor};
-use super::adapter_io::{hash_file, verified_store_adapter};
+use super::adapter_io::{create_private_temp_file, hash_file, verified_store_adapter};
 
-static STDERR_NONCE: AtomicU64 = AtomicU64::new(0);
+const CAPTURE_FAILED: &[u8] = b"crab: EffectFailed: effect failed: check the effect receipt\n";
 
 /// The entry context of the adapter.
 #[repr(C)]
@@ -178,20 +177,23 @@ pub(super) fn invoke_capturing_stderr(
     report_fd: c_int,
 ) -> (c_int, Vec<u8>) {
     let Some((mut capture_file, saved_fd)) = redirect_stderr() else {
-        return (adapter.invoke(args, lane, table, report_fd), Vec::new());
+        return (101, CAPTURE_FAILED.to_vec());
     };
     let code = adapter.invoke(args, lane, table, report_fd);
     let _ = std::io::stderr().flush();
     restore_stderr(saved_fd);
     let mut captured = Vec::new();
-    if capture_file.seek(SeekFrom::Start(0)).is_ok() {
-        let _ = capture_file.read_to_end(&mut captured);
+    match capture_file
+        .rewind()
+        .and_then(|()| capture_file.read_to_end(&mut captured))
+    {
+        Ok(_) => (code, captured),
+        Err(_) => (101, CAPTURE_FAILED.to_vec()),
     }
-    (code, captured)
 }
 
 #[cfg(unix)]
-fn try_open_private_temp(path: &Path) -> Option<File> {
+pub(super) fn try_open_private_temp(path: &Path) -> Option<File> {
     let file = File::options()
         .read(true)
         .write(true)
@@ -204,18 +206,6 @@ fn try_open_private_temp(path: &Path) -> Option<File> {
     }
     let _ = fs::remove_file(path);
     Some(file)
-}
-
-fn create_private_temp_file(root: &Path) -> Option<File> {
-    let pid = platform::process::current_process_id();
-    for _ in 0..64 {
-        let seq = STDERR_NONCE.fetch_add(1, Ordering::Relaxed);
-        let path = root.join(format!(".crab-stderr-{pid}-{seq}.tmp"));
-        if let Some(file) = try_open_private_temp(&path) {
-            return Some(file);
-        }
-    }
-    None
 }
 
 #[cfg(unix)]
@@ -368,7 +358,7 @@ fn load_from_file(file: &File) -> Result<Entry, LoadError> {
 const STD_ERROR_HANDLE: u32 = (-12_i32).cast_unsigned();
 
 #[cfg(windows)]
-fn try_open_private_temp(path: &Path) -> Option<File> {
+pub(super) fn try_open_private_temp(path: &Path) -> Option<File> {
     platform::fs::temporary_capture(path).ok()
 }
 

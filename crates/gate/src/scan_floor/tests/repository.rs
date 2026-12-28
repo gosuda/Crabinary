@@ -35,7 +35,7 @@ pub(super) fn versions() {
         repo.clean();
     }
     let repo = owners();
-    repo.write("crates/reference_1_100/src/project_b1.rs", "fn f() {}\n");
+    repo.write("crates/reference_1_101/src/project_b1.rs", "fn f() {}\n");
     repo.clean();
     committed();
 }

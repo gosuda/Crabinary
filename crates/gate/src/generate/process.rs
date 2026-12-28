@@ -1,37 +1,60 @@
 //! Child processes of a forced-lane case: one private directory, the status
 //! classes of S0 task 9 and the wall time limit.
 
+use std::collections::VecDeque;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, Output, Stdio};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc;
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-
-use platform::process::{ExitKind, exit_code, exit_kind};
 
 use crate::failure::Failure;
 use crate::run::{Lane, Outcome, OutcomeKind};
+use platform::process::{ExitKind, current_process_id, exit_code, exit_kind};
+
+#[cfg(test)]
+mod tests;
 
 const LIMIT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(20);
+/// Bounds the wait for the pipe readers after a kill.
+const GRACE: Duration = Duration::from_secs(2);
 
-/// A private directory below `TMPDIR` that lives as long as one build.
-pub(super) struct Scratch(pub(super) PathBuf);
+/// A private directory below `TMPDIR` that lives as long as one build. Each
+/// directory is unique within the process.
+pub(crate) struct Scratch(pub(crate) PathBuf);
 
 impl Drop for Scratch {
     fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
+        if let Err(error) = std::fs::remove_dir_all(&self.0) {
+            eprintln!("gate: {}: {error}", self.0.display());
+        }
     }
 }
 
 impl Scratch {
-    pub(super) fn new(tag: &str) -> Result<Scratch, Failure> {
+    pub(crate) fn new(tag: &str) -> Result<Scratch, Failure> {
+        static NEXT: AtomicU64 = AtomicU64::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let root = platform::fs::temporary_root()
             .map_err(|error| Failure::tool(format!("temporary root: {error}")))?;
-        let path = root.join(format!(
-            "gate-generated-{}-{tag}",
-            platform::process::current_process_id()
-        ));
-        std::fs::create_dir_all(&path).map_err(|error| Failure::at(&path, error))?;
+        let path = root.join(format!("gate-generated-{}-{tag}-{n}", current_process_id()));
+        Self::acquire(path)
+    }
+
+    fn acquire(path: PathBuf) -> Result<Scratch, Failure> {
+        let parent = path
+            .parent()
+            .ok_or_else(|| Failure::at(&path, "missing scratch parent"))?;
+        let name = path
+            .file_name()
+            .and_then(std::ffi::OsStr::to_str)
+            .ok_or_else(|| Failure::at(&path, "invalid scratch name"))?;
+        platform::fs::ContainedDirectory::create_new_private_child(parent, name)
+            .map_err(|error| Failure::at(&path, error))?;
         Ok(Scratch(path))
     }
 }
@@ -49,7 +72,7 @@ pub(super) fn with<T, R>(locked: &Mutex<T>, action: impl FnOnce(&mut T) -> R) ->
 /// The outcome of a process: a zero status is `ok`, a signal is `timeout`,
 /// a nonzero status is `crash`, and status 101 of the compiler role is a
 /// capability miss under a forced lane.
-pub(super) fn outcome(status: std::process::ExitStatus, lane: Lane, stdout: String) -> Outcome {
+pub(crate) fn outcome(status: std::process::ExitStatus, lane: Lane, stdout: String) -> Outcome {
     let kind = match exit_kind(status) {
         ExitKind::Code(0) => OutcomeKind::Ok,
         ExitKind::Code(101) => OutcomeKind::Fallback,
@@ -87,9 +110,9 @@ fn spawn_child(
     Ok(child)
 }
 
-/// Polls `child` until it exits or `LIMIT` elapses, returning whether it
+/// Polls `child` until it exits or `limit` elapses, returning whether it
 /// exited in time.
-fn wait_for_exit(child: &mut Child, program: &Path) -> Result<bool, Failure> {
+fn wait_for_exit(child: &mut Child, program: &Path, limit: Duration) -> Result<bool, Failure> {
     let start = Instant::now();
     loop {
         let status = child
@@ -97,70 +120,119 @@ fn wait_for_exit(child: &mut Child, program: &Path) -> Result<bool, Failure> {
             .map_err(|error| Failure::at(program, error))?;
         match status {
             Some(_) => return Ok(true),
-            None if start.elapsed() >= LIMIT => return Ok(false),
+            None if start.elapsed() >= limit => return Ok(false),
             None => std::thread::sleep(POLL),
         }
     }
 }
 
+fn reader(
+    pipe: Option<impl Read + Send + 'static>,
+    finished: mpsc::Sender<std::io::Result<Vec<u8>>>,
+) -> JoinHandle<()> {
+    std::thread::spawn(move || {
+        let mut captured = Vec::new();
+        let result = match pipe {
+            Some(mut pipe) => match pipe.read_to_end(&mut captured) {
+                Ok(_) => Ok(captured),
+                Err(error) => Err(error),
+            },
+            None => Ok(captured),
+        };
+        let _ = finished.send(result);
+    })
+}
+
+/// A process which outlives the limit may leave a grandchild holding the
+/// pipe, so the wait for its output is bounded and an overrun yields no
+/// output.
+fn collected(
+    receiver: &mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    program: &Path,
+) -> Result<Vec<u8>, Failure> {
+    match receiver.recv_timeout(GRACE) {
+        Ok(Ok(bytes)) => Ok(bytes),
+        Ok(Err(error)) => Err(Failure::at(program, error)),
+        Err(_) => Ok(Vec::new()),
+    }
+}
+
 /// Starts `command` with `input` on its standard input, or without one, and
-/// returns its status and standard output. A process that outlives `LIMIT` is
-/// killed.
-pub(super) fn run(
+/// returns its status, standard output and standard error within `LIMIT`.
+pub(crate) fn run(command: &mut Command, input: Option<&[u8]>) -> Result<Output, Failure> {
+    run_within(command, input, LIMIT)
+}
+
+/// Starts `command` with `input` on its standard input, or without one, and
+/// returns its status, standard output and standard error. A process that
+/// outlives `limit` is killed. Standard output and standard error are drained
+/// on reader threads while waiting, so a chatty child cannot block on a full
+/// pipe.
+pub(crate) fn run_within(
     command: &mut Command,
     input: Option<&[u8]>,
-) -> Result<(std::process::ExitStatus, Vec<u8>), Failure> {
+    limit: Duration,
+) -> Result<Output, Failure> {
     let program = command.get_program().to_owned();
     let program = Path::new(&program);
     let mut child = spawn_child(command, input, program)?;
-    let ended = wait_for_exit(&mut child, program)?;
+    let (stdout_finished, stdout_receiver) = mpsc::channel();
+    let (stderr_finished, stderr_receiver) = mpsc::channel();
+    let _stdout_reader = reader(child.stdout.take(), stdout_finished);
+    let _stderr_reader = reader(child.stderr.take(), stderr_finished);
+    let ended = wait_for_exit(&mut child, program, limit)?;
     if !ended {
         child.kill().map_err(|error| Failure::at(program, error))?;
     }
-    let output = child
-        .wait_with_output()
-        .map_err(|error| Failure::at(program, error))?;
-    Ok((output.status, output.stdout))
+    let status = child.wait().map_err(|error| Failure::at(program, error))?;
+    Ok(Output {
+        status,
+        stdout: collected(&stdout_receiver, program)?,
+        stderr: collected(&stderr_receiver, program)?,
+    })
 }
 
-#[cfg(test)]
-mod tests {
-    #[cfg(target_os = "linux")]
-    use super::*;
-
-    #[cfg(target_os = "linux")]
-    fn shell_status(arguments: &[&str]) -> std::process::ExitStatus {
-        Command::new("sh")
-            .args(arguments)
-            .status()
-            .expect("the shell status probe runs")
+fn drain<T, R>(
+    queue: &Mutex<VecDeque<(usize, T)>>,
+    work: &(impl Fn(T) -> Result<R, Failure> + Sync),
+    found: &Mutex<Vec<(usize, R)>>,
+    failed: &Mutex<Vec<(usize, Failure)>>,
+) {
+    while let Some((index, item)) = with(queue, VecDeque::pop_front) {
+        match work(item) {
+            Ok(value) => with(found, |found| found.push((index, value))),
+            Err(error) => with(failed, |failed| failed.push((index, error))),
+        }
     }
+}
 
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn a_signalled_child_is_a_timeout_outcome() {
-        check_a_signalled_child_is_a_timeout_outcome();
+/// Runs `work` on every item with at most `nproc` workers at a time and
+/// returns each result at the position of its item, whatever order the
+/// workers end in. A failure of one item never stops the others; after every
+/// item ended, the failure of the earliest item is returned.
+pub(crate) fn bounded<T, R>(
+    items: Vec<T>,
+    work: impl Fn(T) -> Result<R, Failure> + Sync,
+) -> Result<Vec<R>, Failure>
+where
+    T: Send,
+    R: Send,
+{
+    let queue = Mutex::new(items.into_iter().enumerate().collect::<VecDeque<_>>());
+    let found = Mutex::new(Vec::new());
+    let failed = Mutex::new(Vec::new());
+    let workers = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| drain(&queue, &work, &found, &failed));
+        }
+    });
+    let mut failed = with(&failed, std::mem::take);
+    failed.sort_unstable_by_key(|(index, _)| *index);
+    if let Some((_, failure)) = failed.into_iter().next() {
+        return Err(failure);
     }
-
-    #[cfg(target_os = "linux")]
-    fn check_a_signalled_child_is_a_timeout_outcome() {
-        let status = shell_status(&["-c", "kill -TERM $$"]);
-        let found = outcome(status, Lane::ReferenceCode, String::new());
-        assert_eq!(found.kind, OutcomeKind::Timeout);
-        assert_eq!(found.exit_status, 143);
-    }
-
-    #[test]
-    #[cfg(target_os = "linux")]
-    fn status_101_is_a_capability_fallback_outcome() {
-        check_status_101_is_a_capability_fallback_outcome();
-    }
-
-    #[cfg(target_os = "linux")]
-    fn check_status_101_is_a_capability_fallback_outcome() {
-        let status = shell_status(&["-c", "exit 101"]);
-        let found = outcome(status, Lane::ReferenceCode, String::new());
-        assert_eq!(found.kind, OutcomeKind::Fallback);
-        assert_eq!(found.exit_status, 101);
-    }
+    let mut found = with(&found, std::mem::take);
+    found.sort_unstable_by_key(|(index, _)| *index);
+    Ok(found.into_iter().map(|(_, value)| value).collect())
 }

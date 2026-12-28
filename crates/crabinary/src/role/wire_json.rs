@@ -118,11 +118,16 @@ pub(super) fn format_named_error_line(
     canonical::to_line(&ErrorEnvelope { error: body }).ok()
 }
 
+pub(super) enum DoneOutputs<'a> {
+    Expected(&'a [PathBuf]),
+    Installed(Vec<(PathBuf, Digest)>),
+}
+
 pub(super) fn format_done_line(
     lane: u8,
     unit_key: UnitKey,
     used: &[(Capability, Binding)],
-    expected_outputs: &[PathBuf],
+    expected_outputs: DoneOutputs<'_>,
 ) -> Option<Vec<u8>> {
     let grants: Vec<GrantEntry<'_>> = used
         .iter()
@@ -131,7 +136,16 @@ pub(super) fn format_done_line(
             capability,
         })
         .collect();
-    let mut outputs = collect_output_digests(expected_outputs)?;
+    let mut outputs = match expected_outputs {
+        DoneOutputs::Expected(paths) => collect_output_digests(paths)?,
+        DoneOutputs::Installed(files) => files
+            .into_iter()
+            .map(|(path, digest)| PathDigestEntry {
+                digest,
+                path: path.to_string_lossy().into_owned(),
+            })
+            .collect(),
+    };
     outputs.sort_by(|left, right| left.path.as_bytes().cmp(right.path.as_bytes()));
     outputs.dedup_by(|left, right| left.path == right.path);
     let generation = if lane == 0 {
@@ -215,7 +229,7 @@ mod tests {
     use receipt::digest::Digest;
     use receipt::keys::UnitKey;
 
-    use super::format_done_line;
+    use super::{DoneOutputs, format_done_line};
 
     #[test]
     fn missing_expected_output_rejects_done_report() {
@@ -232,8 +246,8 @@ mod tests {
         let key = UnitKey::new(Digest::of(b"unit"));
         let single = std::slice::from_ref(&existing);
         let pair = [existing.clone(), missing];
-        assert!(format_done_line(0, key, &[], single).is_some());
-        assert!(format_done_line(0, key, &[], &pair).is_none());
+        assert!(format_done_line(0, key, &[], DoneOutputs::Expected(single)).is_some());
+        assert!(format_done_line(0, key, &[], DoneOutputs::Expected(&pair)).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 }

@@ -35,12 +35,25 @@ pub(super) fn call(
     else {
         return Err(unsupported());
     };
+    if name.starts_with("simd_") || name.starts_with("llvm.x86.") {
+        return super::vector::call(lowerer, name, site);
+    }
     if !name.starts_with("atomic_") {
-        return Err(unsupported());
+        return super::builtins::call(lowerer, callee, unwind, site);
     }
     if unwind != UnwindAction::Unreachable {
         return Err(capability_for_generate_construct("unwind"));
     }
+    emit_atomic(lowerer, name, type_args, const_args, site)
+}
+
+fn emit_atomic(
+    lowerer: &mut Lowerer<'_>,
+    name: &str,
+    type_args: &[LayoutId],
+    const_args: &[u128],
+    site: &CallSite<'_>,
+) -> Lowered<()> {
     if let Some(operation) = integer_rmw_operation(name) {
         return atomic_integer_rmw(
             lowerer,
@@ -52,7 +65,7 @@ pub(super) fn call(
             operation,
         );
     }
-    match name.as_str() {
+    match name {
         "atomic_load" => atomic_load(
             lowerer,
             type_args,

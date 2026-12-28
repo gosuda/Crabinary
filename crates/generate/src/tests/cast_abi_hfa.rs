@@ -85,6 +85,7 @@ fn hfa_abi_for(layout: LayoutId, mode: &PassMode) -> AbiRecord {
         ret: arg,
         variadic: false,
         fixed_count: 1,
+        promoted: Vec::new(),
         can_unwind: false,
     }
 }
@@ -162,6 +163,7 @@ fn homogeneous_shape(unit_size: u64, count: u64) -> (Vec<Type>, Vec<Type>) {
         ret: arg,
         variadic: false,
         fixed_count: 1,
+        promoted: Vec::new(),
         can_unwind: false,
     };
     let lowered = crate::abi::lower(
@@ -269,6 +271,7 @@ pub(super) fn check_partial_float_pressure_is_a_typed_refusal() {
         ret: scalar,
         variadic: false,
         fixed_count: 9,
+        promoted: Vec::new(),
         can_unwind: false,
     };
     let result = crate::abi::lower(

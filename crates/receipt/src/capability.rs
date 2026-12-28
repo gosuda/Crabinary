@@ -217,7 +217,7 @@ impl From<Uses> for Vec<(Capability, Binding)> {
 }
 
 /// A capability miss for one unit key, with the sources the session read (D21, D51).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize)]
 pub struct CapabilityMiss {
     unit_key: UnitKey,
     capability: Capability,
@@ -283,6 +283,25 @@ impl CapabilityMiss {
     #[must_use]
     pub fn sources(&self) -> &[(PathBuf, Digest)] {
         &self.sources
+    }
+
+    /// Consumes the miss into its launch key, capability and sorted source list.
+    #[must_use]
+    pub fn into_parts(self) -> (UnitKey, Capability, Vec<(PathBuf, Digest)>) {
+        (self.unit_key, self.capability, self.sources)
+    }
+
+    /// A match requires every recorded source to still have its recorded digest.
+    pub fn matches(&self, digest_of: impl Fn(&std::path::Path) -> Option<Digest>) -> bool {
+        self.sources
+            .iter()
+            .all(|(path, digest)| digest_of(path) == Some(*digest))
+    }
+}
+
+impl From<(UnitKey, Capability, Vec<(PathBuf, Digest)>)> for CapabilityMiss {
+    fn from(parts: (UnitKey, Capability, Vec<(PathBuf, Digest)>)) -> CapabilityMiss {
+        CapabilityMiss::new(parts.0, parts.1, parts.2)
     }
 }
 

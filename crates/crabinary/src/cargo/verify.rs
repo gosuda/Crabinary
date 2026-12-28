@@ -42,6 +42,14 @@ pub(crate) struct VerifiedUnits {
     pub(crate) executable_files: Vec<VerifiedArtifactFile>,
 }
 
+pub(super) enum VerificationError {
+    IndexEntry { path: String, package: String },
+    PackageIdentity { path: String },
+    UnitReceipt { package: String, target: String },
+    LaneViolation { unit_key: UnitKey },
+    Unavailable(String),
+}
+
 #[derive(Default)]
 struct VerifyAccumulator {
     unit_keys: Vec<UnitKey>,
@@ -112,26 +120,46 @@ pub(super) struct ExpectedArtifact<'a> {
     pub(super) profile: &'a str,
 }
 
+impl ExpectedArtifact<'_> {
+    fn missing_index(&self, path: &str) -> VerificationError {
+        VerificationError::IndexEntry {
+            path: path.to_owned(),
+            package: self.pkg.to_owned(),
+        }
+    }
+
+    fn missing_receipt(&self) -> VerificationError {
+        VerificationError::UnitReceipt {
+            package: self.pkg.to_owned(),
+            target: self.target.to_owned(),
+        }
+    }
+}
+
 /// Validates every normalized unit artifact against authenticated `<receipts_dir>/outputs/` and `<unit_key>.json`.
-pub(crate) fn verify_artifacts(
+pub(super) fn verify_artifacts(
     artifacts: &[ReportedArtifact],
     receipts_dir: &Path,
     auth_key: &[u8; KEY_LEN],
     expected_policy: &str,
     request_profile: &str,
-) -> Result<VerifiedUnits, String> {
+) -> Result<VerifiedUnits, VerificationError> {
     let mut acc = VerifyAccumulator::default();
     if artifacts.is_empty() {
-        return acc.finish(receipts_dir);
+        return acc
+            .finish(receipts_dir)
+            .map_err(VerificationError::Unavailable);
     }
     let first_label = first_artifact_label(&artifacts[0]);
-    let tree = open_receipt_auth_tree(receipts_dir, auth_key, &first_label)?;
+    let tree = open_receipt_auth_tree(receipts_dir, auth_key, &first_label)
+        .map_err(VerificationError::Unavailable)?;
     for artifact in artifacts {
         let (unit_key, receipt, files) =
             verify_single_artifact(artifact, &tree, expected_policy, request_profile)?;
         acc.push(unit_key, &receipt, files);
     }
     acc.finish(receipts_dir)
+        .map_err(VerificationError::Unavailable)
 }
 
 fn first_artifact_label(artifact: &ReportedArtifact) -> String {
@@ -171,24 +199,33 @@ fn verify_single_artifact(
     tree: &ReceiptAuthTree<'_>,
     expected_policy: &str,
     request_profile: &str,
-) -> Result<(UnitKey, Receipt<Saved>, Vec<VerifiedArtifactFile>), String> {
+) -> Result<(UnitKey, Receipt<Saved>, Vec<VerifiedArtifactFile>), VerificationError> {
     let first = artifact
         .filenames
         .first()
-        .ok_or_else(|| artifact.manifest_path.clone())?;
+        .ok_or_else(|| VerificationError::Unavailable(artifact.manifest_path.clone()))?;
     let expected = ExpectedArtifact {
-        pkg: artifact.package.as_deref().ok_or_else(|| first.clone())?,
+        pkg: artifact
+            .package
+            .as_deref()
+            .ok_or_else(|| VerificationError::PackageIdentity {
+                path: first.clone(),
+            })?,
         manifest_dir: artifact
             .manifest_dir
             .as_deref()
-            .ok_or_else(|| first.clone())?,
+            .ok_or_else(|| VerificationError::Unavailable(first.clone()))?,
         target: artifact.target_name.as_str(),
         policy: expected_policy,
         profile: request_profile,
     };
     let (unit_key, file_digests, files) = resolve_artifact_files(artifact, tree, &expected)?;
-    let receipt = load_authenticated_unit_receipt(tree, unit_key, first)?;
-    validate_receipt_metadata(&receipt, artifact, &expected, &file_digests)?;
+    let missing = |_| expected.missing_receipt();
+    let receipt = load_authenticated_unit_receipt(tree, unit_key, first).map_err(missing)?;
+    if !matches!(receipt.front(), Some(FrontLane::ReferenceFront { .. })) {
+        return Err(VerificationError::LaneViolation { unit_key });
+    }
+    validate_receipt_metadata(&receipt, artifact, &expected, &file_digests).map_err(missing)?;
     Ok((unit_key, receipt, files))
 }
 
@@ -196,7 +233,7 @@ fn resolve_artifact_files<'a>(
     artifact: &'a ReportedArtifact,
     tree: &ReceiptAuthTree<'_>,
     expected: &ExpectedArtifact<'_>,
-) -> Result<(UnitKey, Vec<FileDigestPair<'a>>, Vec<VerifiedArtifactFile>), String> {
+) -> Result<(UnitKey, Vec<FileDigestPair<'a>>, Vec<VerifiedArtifactFile>), VerificationError> {
     let mut resolved_key: Option<UnitKey> = None;
     let mut file_digests = Vec::with_capacity(artifact.filenames.len());
     let mut retained_files = Vec::new();
@@ -204,13 +241,13 @@ fn resolve_artifact_files<'a>(
         let (key, digest, retained) =
             resolve_output_unit_key(Path::new(file_str), file_str, tree, expected)?;
         if resolved_key.is_some_and(|prev| prev != key) {
-            return Err(file_str.clone());
+            return Err(expected.missing_index(file_str));
         }
         resolved_key = Some(key);
         file_digests.push((file_str.as_str(), digest));
         retained_files.extend(retained);
     }
-    let unit_key = resolved_key.ok_or_else(|| artifact.manifest_path.clone())?;
+    let unit_key = resolved_key.ok_or_else(|| expected.missing_index(&artifact.manifest_path))?;
     Ok((unit_key, file_digests, retained_files))
 }
 
@@ -219,20 +256,23 @@ fn resolve_output_unit_key(
     display_name: &str,
     tree: &ReceiptAuthTree<'_>,
     expected: &ExpectedArtifact<'_>,
-) -> Result<(UnitKey, Digest, Option<VerifiedArtifactFile>), String> {
+) -> Result<(UnitKey, Digest, Option<VerifiedArtifactFile>), VerificationError> {
     if !fs::symlink_metadata(file_path)
         .is_ok_and(|m| !m.file_type().is_symlink() && is_owned_by_effective_user(&m))
     {
-        return Err(display_name.to_owned());
+        return Err(expected.missing_index(display_name));
     }
-    let mut file = platform::fs::open_library(file_path).map_err(|_| display_name.to_owned())?;
-    let meta = file.metadata().map_err(|_| display_name.to_owned())?;
+    let mut file =
+        platform::fs::open_library(file_path).map_err(|_| expected.missing_index(display_name))?;
+    let meta = file
+        .metadata()
+        .map_err(|_| expected.missing_index(display_name))?;
     if !is_owned_by_effective_user(&meta) {
-        return Err(display_name.to_owned());
+        return Err(expected.missing_index(display_name));
     }
     let mut bytes = Vec::new();
     file.read_to_end(&mut bytes)
-        .map_err(|_| display_name.to_owned())?;
+        .map_err(|_| expected.missing_index(display_name))?;
     let actual_digest = Digest::of(&bytes);
     let key = match_output_key(&meta, tree, actual_digest, expected, display_name)?;
     let retained = retain_runtime_handle(file_path).then(|| VerifiedArtifactFile {
