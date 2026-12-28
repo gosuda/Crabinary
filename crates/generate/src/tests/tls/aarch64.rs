@@ -12,23 +12,25 @@ fn word(text: &[u8], offset: usize) -> u32 {
 }
 
 fn tlsdesc_sequence(text: &[u8]) -> Option<(usize, u32)> {
-    (0..=text.len().saturating_sub(24)).step_by(4).find_map(|offset| {
-        let adrp = word(text, offset);
-        let ldr = word(text, offset + 4);
-        let add_lo = word(text, offset + 8);
-        let blr = word(text, offset + 12);
-        let mrs = word(text, offset + 16);
-        let add_thread = word(text, offset + 20);
-        let tmp = ldr & 31;
-        let valid = adrp == 0x9000_0000
-            && ldr & 0xffff_ffe0 == 0xf940_0000
-            && (1..30).contains(&tmp)
-            && add_lo == 0x9100_0000
-            && blr == 0xd63f_0000 | (tmp << 5)
-            && mrs == 0xd53b_d040 | tmp
-            && add_thread == 0x8b00_0000 | (tmp << 16);
-        valid.then_some((offset, tmp))
-    })
+    (0..=text.len().saturating_sub(24))
+        .step_by(4)
+        .find_map(|offset| {
+            let adrp = word(text, offset);
+            let ldr = word(text, offset + 4);
+            let add_lo = word(text, offset + 8);
+            let blr = word(text, offset + 12);
+            let mrs = word(text, offset + 16);
+            let add_thread = word(text, offset + 20);
+            let tmp = ldr & 31;
+            let valid = adrp == 0x9000_0000
+                && ldr & 0xffff_ffe0 == 0xf940_0000
+                && (1..30).contains(&tmp)
+                && add_lo == 0x9100_0000
+                && blr == 0xd63f_0000 | (tmp << 5)
+                && mrs == 0xd53b_d040 | tmp
+                && add_thread == 0x8b00_0000 | (tmp << 16);
+            valid.then_some((offset, tmp))
+        })
 }
 
 fn check_aarch64_tls_address_matches_tlsdesc_oracle() {
@@ -38,9 +40,11 @@ fn check_aarch64_tls_address_matches_tlsdesc_oracle() {
     let (sequence, _) = tlsdesc_sequence(text).expect("the text has the TLSDESC oracle");
     let names = relocation_names(&record);
     assert_eq!(names.len(), 4);
-    assert!(names.iter().all(|(name, addend)| {
-        name == "tls_variable" && *addend == 0
-    }));
+    assert!(
+        names
+            .iter()
+            .all(|(name, addend)| { name == "tls_variable" && *addend == 0 })
+    );
 
     let bytes = object_bytes(&record);
     let relocations = object_relocations(&bytes);
