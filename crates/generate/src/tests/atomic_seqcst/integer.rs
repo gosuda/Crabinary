@@ -280,8 +280,15 @@ fn malformed_shapes(intrinsic: &str, result_layout: LayoutId) -> Vec<RawInstance
 }
 
 pub(super) fn check_exact_rmw_orderings_match_seqcst_object_oracle(intrinsic: &str) {
+    check_exact_rmw_orderings_match_seqcst_object_oracle_with_layout(intrinsic, U64);
+}
+
+pub(super) fn check_exact_rmw_orderings_match_seqcst_object_oracle_with_layout(
+    intrinsic: &str,
+    result_layout: LayoutId,
+) {
     for triple in [X86_64_LINUX, AARCH64_LINUX] {
-        let seqcst = exact_integer_rmw(intrinsic, triple, U64)
+        let seqcst = exact_integer_rmw(intrinsic, triple, result_layout)
             .expect("SeqCst atomic RMW generation succeeds");
         for ordering in [
             ATOMIC_ORDERING_RELAXED,
@@ -289,7 +296,7 @@ pub(super) fn check_exact_rmw_orderings_match_seqcst_object_oracle(intrinsic: &s
             ATOMIC_ORDERING_RELEASE,
             ATOMIC_ORDERING_ACQ_REL,
         ] {
-            let weaker = integer_rmw_record(intrinsic, triple, U64, vec![ordering])
+            let weaker = integer_rmw_record(intrinsic, triple, result_layout, vec![ordering])
                 .expect("valid atomic RMW ordering generation succeeds");
             assert_eq!(
                 text(&weaker),
@@ -301,6 +308,13 @@ pub(super) fn check_exact_rmw_orderings_match_seqcst_object_oracle(intrinsic: &s
 }
 
 pub(super) fn check_invalid_ordering_bits_and_i128_are_typed_refusals(intrinsic: &str) {
+    check_invalid_ordering_bits_and_i128_are_typed_refusals_with_layout(intrinsic, U64);
+}
+
+pub(super) fn check_invalid_ordering_bits_and_i128_are_typed_refusals_with_layout(
+    intrinsic: &str,
+    result_layout: LayoutId,
+) {
     for const_args in [
         vec![4],
         vec![5],
@@ -312,7 +326,7 @@ pub(super) fn check_invalid_ordering_bits_and_i128_are_typed_refusals(intrinsic:
         vec![ATOMIC_ORDERING_SEQ_CST, 0, 0],
     ] {
         assert_eq!(
-            integer_rmw_record(intrinsic, X86_64_LINUX, U64, const_args)
+            integer_rmw_record(intrinsic, X86_64_LINUX, result_layout, const_args)
                 .expect_err("an invalid atomic RMW ordering or shape is refused")
                 .name(),
             "atomics"
@@ -335,41 +349,6 @@ pub(super) fn check_invalid_ordering_bits_and_i128_are_typed_refusals(intrinsic:
             .name(),
         "atomics"
     );
-}
-pub(super) fn check_non_exact_orderings_and_types_are_typed_refusals_with_layout(
-    intrinsic: &str,
-    result_layout: LayoutId,
-) {
-    for const_args in [
-        vec![0],
-        vec![1],
-        vec![2],
-        vec![3],
-        vec![4],
-        vec![5],
-        vec![6],
-        vec![],
-        vec![ATOMIC_ORDERING_SEQ_CST, 0],
-        vec![ATOMIC_ORDERING_SEQ_CST, 0, 0],
-    ] {
-        assert_eq!(
-            integer_rmw_record(intrinsic, X86_64_LINUX, result_layout, const_args)
-                .expect_err("a non-exact atomic RMW ordering or shape is refused")
-                .name(),
-            "atomics"
-        );
-    }
-    for layout in [U128, PTR] {
-        if layout == PTR && matches!(intrinsic, "atomic_xadd" | "atomic_xsub") {
-            continue;
-        }
-        assert_eq!(
-            exact_integer_rmw(intrinsic, X86_64_LINUX, layout)
-                .expect_err("an unsupported SeqCst atomic RMW type is refused")
-                .name(),
-            "atomics"
-        );
-    }
 }
 pub(super) fn check_malformed_shapes_are_typed_refusals(intrinsic: &str) {
     check_malformed_shapes_are_typed_refusals_with_layout(intrinsic, U64);

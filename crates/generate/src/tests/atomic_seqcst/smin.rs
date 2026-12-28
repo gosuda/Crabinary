@@ -6,8 +6,16 @@ fn exact_smin_widths_match_object_oracles() {
 }
 
 #[test]
-fn non_exact_smin_orderings_and_types_are_typed_refusals() {
-    super::integer::check_non_exact_orderings_and_types_are_typed_refusals_with_layout(
+fn exact_smin_orderings_match_seqcst_object_oracle() {
+    super::integer::check_exact_rmw_orderings_match_seqcst_object_oracle_with_layout(
+        MinMax::SignedMin.intrinsic(),
+        super::I64,
+    );
+}
+
+#[test]
+fn invalid_smin_ordering_bits_and_128_bit_width_are_typed_refusals() {
+    super::integer::check_invalid_ordering_bits_and_i128_are_typed_refusals_with_layout(
         MinMax::SignedMin.intrinsic(),
         super::I64,
     );
