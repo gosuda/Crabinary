@@ -319,6 +319,8 @@ fn aarch64_reloc_kind(reloc: Reloc) -> Option<RelocKind> {
         Reloc::Aarch64TlsDescLd64Lo12 => Some(RelocKind::Aarch64TlsDescLd64Lo12),
         Reloc::Aarch64TlsDescAddLo12 => Some(RelocKind::Aarch64TlsDescAddLo12),
         Reloc::Aarch64TlsDescCall => Some(RelocKind::Aarch64TlsDescCall),
+        Reloc::MachOAarch64TlsAdrPage21 => Some(RelocKind::MachOAarch64TlsAdrPage21),
+        Reloc::MachOAarch64TlsAdrPageOff12 => Some(RelocKind::MachOAarch64TlsAdrPageOff12),
         _ => None,
     }
 }

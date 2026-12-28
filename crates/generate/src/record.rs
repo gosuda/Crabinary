@@ -125,6 +125,10 @@ pub enum RelocKind {
     Aarch64TlsDescCall,
     /// The x86-64 Mach-O thread-local variable reference.
     MachOX86_64Tlv,
+    /// The page of an `AArch64` Mach-O thread-local variable pointer.
+    MachOAarch64TlsAdrPage21,
+    /// The low bits of an `AArch64` Mach-O thread-local variable pointer.
+    MachOAarch64TlsAdrPageOff12,
 }
 
 /// One relocation of a code record.
@@ -249,7 +253,10 @@ impl ObjectFormat {
     pub(crate) fn supports_tls(self) -> bool {
         self.supports_elf_tls()
             || (self.binary_format == BinaryFormat::MachO
-                && self.architecture == Architecture::X86_64)
+                && matches!(
+                    self.architecture,
+                    Architecture::X86_64 | Architecture::Aarch64
+                ))
     }
 }
 
