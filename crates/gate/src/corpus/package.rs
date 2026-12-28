@@ -47,13 +47,13 @@ struct Manifest {
 }
 
 #[derive(Debug)]
-pub(super) struct Package {
-    pub(super) root: PathBuf,
+pub(crate) struct Package {
+    pub(crate) root: PathBuf,
     manifest: Manifest,
 }
 
 impl Package {
-    pub(super) fn open(root: PathBuf) -> Result<Package, Failure> {
+    pub(crate) fn open(root: PathBuf) -> Result<Package, Failure> {
         let path = root.join("Cargo.toml");
         let text = String::from_utf8(read(&path)?).map_err(|error| Failure::at(&path, error))?;
         let manifest = toml::from_str(&text).map_err(|error| Failure::at(&path, error))?;
@@ -67,7 +67,7 @@ impl Package {
     }
 
     /// The `(table, target name)` pairs that declare `harness = false`.
-    pub(super) fn own_harnesses(&self) -> BTreeSet<(&'static str, String)> {
+    pub(crate) fn own_harnesses(&self) -> BTreeSet<(&'static str, String)> {
         let manifest = &self.manifest;
         let library = manifest.package.name.replace('-', "_");
         let tables = [
@@ -123,7 +123,7 @@ impl Package {
     }
 
     /// The variables that `executable` gets on top of the inherited ones.
-    pub(super) fn test_env(&self, build: &Build, executable: &Executable) -> Vec<(String, String)> {
+    pub(crate) fn test_env(&self, build: &Build, executable: &Executable) -> Vec<(String, String)> {
         let mut env = self.metadata_env();
         let manifest = self.root.join("Cargo.toml");
         env.push((
@@ -170,7 +170,7 @@ fn version_parts(version: &str) -> (&str, &str) {
 }
 
 /// The library search path of pinned Cargo for the test executables.
-pub(super) fn library_path(
+pub(crate) fn library_path(
     build: &Build,
     target: &Path,
     pin_libraries: &Path,

@@ -7,17 +7,17 @@ use serde::Deserialize;
 
 use crate::failure::Failure;
 
-#[derive(Debug, Deserialize)]
-pub(super) struct Target {
-    pub(super) name: String,
-    pub(super) kind: Vec<String>,
+#[derive(Clone, Debug, Deserialize)]
+pub(crate) struct Target {
+    pub(crate) name: String,
+    pub(crate) kind: Vec<String>,
     #[serde(default)]
-    pub(super) crate_types: Vec<String>,
+    pub(crate) crate_types: Vec<String>,
 }
 
 impl Target {
     /// The manifest table that declares the target.
-    pub(super) fn table(&self) -> &str {
+    pub(crate) fn table(&self) -> &str {
         match self.kind.first().map(String::as_str) {
             Some(kind @ ("bin" | "test" | "example" | "bench")) => kind,
             _ => "lib",
@@ -35,6 +35,8 @@ struct Line {
     reason: String,
     #[serde(default)]
     package_id: String,
+    #[serde(default)]
+    manifest_path: String,
     target: Option<Target>,
     profile: Option<Profile>,
     executable: Option<String>,
@@ -46,32 +48,41 @@ struct Line {
     linked_paths: Vec<String>,
 }
 
-#[derive(Debug)]
-pub(super) struct Executable {
-    pub(super) package_id: String,
-    pub(super) target: Target,
-    pub(super) path: String,
-    pub(super) test: bool,
+#[derive(Clone, Debug)]
+pub(crate) struct Artifact {
+    pub(crate) manifest_path: String,
+    pub(crate) target: Target,
+    pub(crate) filenames: Vec<String>,
+    pub(crate) executable: Option<String>,
 }
 
-#[derive(Debug)]
-pub(super) struct Script {
-    pub(super) package_id: String,
-    pub(super) env: Vec<(String, String)>,
-    pub(super) linked_paths: Vec<String>,
+#[derive(Clone, Debug)]
+pub(crate) struct Executable {
+    pub(crate) package_id: String,
+    pub(crate) target: Target,
+    pub(crate) path: String,
+    pub(crate) test: bool,
 }
 
-#[derive(Debug, Default)]
-pub(super) struct Build {
-    pub(super) executables: Vec<Executable>,
-    pub(super) scripts: Vec<Script>,
+#[derive(Clone, Debug)]
+pub(crate) struct Script {
+    pub(crate) package_id: String,
+    pub(crate) env: Vec<(String, String)>,
+    pub(crate) linked_paths: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Build {
+    pub(crate) artifacts: Vec<Artifact>,
+    pub(crate) executables: Vec<Executable>,
+    pub(crate) scripts: Vec<Script>,
     /// Reported files of Rust `dylib` units.
-    pub(super) dylib_files: BTreeSet<PathBuf>,
+    pub(crate) dylib_files: BTreeSet<PathBuf>,
 }
 
 impl Build {
     /// Reads the output of `cargo --message-format=json`.
-    pub(super) fn parse(stdout: &str) -> Result<Build, Failure> {
+    pub(crate) fn parse(stdout: &str) -> Result<Build, Failure> {
         let mut build = Build::default();
         for text in stdout.lines().filter(|line| line.starts_with('{')) {
             let line: Line = sonic_rs::from_str(text)
@@ -101,6 +112,12 @@ impl Build {
             self.dylib_files
                 .extend(line.filenames.iter().map(PathBuf::from));
         }
+        self.artifacts.push(Artifact {
+            manifest_path: line.manifest_path,
+            target: target.clone(),
+            filenames: line.filenames,
+            executable: line.executable.clone(),
+        });
         if let (Some(profile), Some(path)) = (line.profile, line.executable) {
             self.executables.push(Executable {
                 package_id: line.package_id,
@@ -113,7 +130,7 @@ impl Build {
 }
 
 /// The names of `--list --format terse`, sorted.
-pub(super) fn listed_tests(stdout: &str) -> BTreeSet<&str> {
+pub(crate) fn listed_tests(stdout: &str) -> BTreeSet<&str> {
     stdout
         .lines()
         .filter_map(|line| {
@@ -124,7 +141,7 @@ pub(super) fn listed_tests(stdout: &str) -> BTreeSet<&str> {
 }
 
 /// The outcome of one test run alone with `--exact`.
-pub(super) fn outcome(name: &str, status: i32, stdout: &str) -> &'static str {
+pub(crate) fn outcome(name: &str, status: i32, stdout: &str) -> &'static str {
     let ignored = format!("test {name} ... ignored");
     if status != 0 {
         "failed"
