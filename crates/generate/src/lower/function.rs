@@ -11,8 +11,8 @@ use instance::abi::AbiRecords;
 use instance::body::{Body, BodyKind, Code};
 use instance::key::Options;
 
-pub use self::reuse::Generator;
 use self::reuse::Buffers;
+pub use self::reuse::Generator;
 use super::debug::DebugLocs;
 use super::target_format::CompilationTarget;
 use super::{Lowered, Lowerer, target_format, target_isa, unit, unsupported, unwind_call};

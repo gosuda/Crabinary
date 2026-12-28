@@ -58,7 +58,7 @@ probe() {
         echo "codegen-refusal $name $arm $status"
         head -c 500 report.json
         echo
-        if ((status == 101)) && jq -e '.miss.capability' report.json >/dev/null; then
+        if ((status == 101)) && jq -er '.miss.capability' report.json >"$temp/$arm/miss"; then
             return 101
         fi
         return 2
@@ -88,7 +88,8 @@ measure() {
     probe base || left=$?
     probe head || right=$?
     if ((left == 101 && right == 101)); then
-        echo "codegen-unsupported $name"
+        cmp "$temp/base/miss" "$temp/head/miss"
+        echo "codegen-unsupported $name $(cat "$temp/base/miss")"
         return
     fi
     ((left == 0 && right == 0)) || exit 1
@@ -101,6 +102,9 @@ measure() {
         "$temp/$arm/run" >actual
         cmp expected actual
     done
+    nm -g --defined-only "$lib" 2>/dev/null | awk '$2 ~ /^[TtWw]$/ {print $3}' | sort -u >exports
+    nm --defined-only "$temp/head/run" | awk '$2 ~ /^[TtWw]$/ {print $3}' | sort -u >linked
+    echo "codegen-symbols $name $(wc -l <exports) $(comm -12 exports linked | wc -l)"
     echo "codegen-validated $name $objects $(cat expected) $(sha256sum "$lib" | cut -d' ' -f1)"
     for ((pair=1;pair<=30;pair++)); do
         if ((pair%2)); then

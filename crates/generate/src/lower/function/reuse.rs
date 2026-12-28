@@ -136,7 +136,12 @@ fn machine_for<'a>(
 fn small_body(code: &Code) -> bool {
     code.blocks.len() < MAX_BLOCKS
         && code.locals.len() <= MAX_ENTITIES
-        && code.blocks.iter().map(|b| b.statements.len()).sum::<usize>() <= MAX_ENTITIES
+        && code
+            .blocks
+            .iter()
+            .map(|b| b.statements.len())
+            .sum::<usize>()
+            <= MAX_ENTITIES
 }
 
 fn compile(

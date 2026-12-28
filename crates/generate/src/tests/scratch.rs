@@ -301,3 +301,25 @@ fn bounded_reuse_preserves_small_buffers_across_outliers() {
 fn bounded_reuse_respects_target_changes_and_discards_errors() {
     check_target_and_error_isolation();
 }
+
+fn check_expanded_ir() {
+    let mut cache = Generator::default();
+    let small = raw(X86_64_LINUX, true);
+    let expected = compare_cached(&mut cache, small.clone(), options());
+    let mut input = multiline_raw(X86_64_LINUX, "wide_ir", 1);
+    let BodyKind::Function(code) = &mut input.body.kind else {
+        panic!("expected a function");
+    };
+    let statements = &mut code.blocks[0].statements;
+    let repeat = statements[0].clone();
+    statements.resize(4096, repeat);
+    compare_cached(&mut cache, input, options());
+    assert_eq!(cache.retained(), (true, 0));
+    assert_eq!(compare_cached(&mut cache, small, options()), expected);
+    assert!(cache.retained().1 > 0);
+}
+
+#[test]
+fn bounded_reuse_evicts_an_expanded_single_block() {
+    check_expanded_ir();
+}
