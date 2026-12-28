@@ -83,6 +83,66 @@ fn check_run_program_arguments_do_not_change_cargo_option_classification() {
     );
 }
 
+fn check_both_message_format_argument_forms_rewrite_via_adapter() {
+    let (eq_short, eq_stream, eq_json) = build_cargo_args(
+        "build",
+        &os_args(&["--no-store", "--message-format=short", "--offline"]),
+        &[],
+    );
+    assert!(eq_stream);
+    assert!(!eq_json);
+    assert_eq!(
+        eq_short,
+        os_args(&[
+            "build",
+            "--message-format=json-diagnostic-short,json-render-diagnostics",
+            "--offline",
+        ])
+    );
+
+    let (sep_short, sep_stream, sep_json) = build_cargo_args(
+        "build",
+        &os_args(&["--message-format", "short", "--no-store", "--offline"]),
+        &[],
+    );
+    assert!(sep_stream);
+    assert!(!sep_json);
+    assert_eq!(sep_short, eq_short);
+
+    let (sep_user_json, json_stream_a, wants_json_a) = build_cargo_args(
+        "check",
+        &os_args(&["--message-format", "json", "--offline"]),
+        &[],
+    );
+    assert!(json_stream_a);
+    assert!(wants_json_a);
+    assert_eq!(
+        sep_user_json,
+        os_args(&["check", "--message-format=json", "--offline"])
+    );
+
+    let (eq_user_json, json_stream_b, wants_json_b) = build_cargo_args(
+        "check",
+        &os_args(&["--message-format=json-diagnostic-short", "--offline"]),
+        &[],
+    );
+    assert!(json_stream_b);
+    assert!(wants_json_b);
+    assert_eq!(
+        eq_user_json,
+        os_args(&[
+            "check",
+            "--message-format=json-diagnostic-short",
+            "--offline",
+        ])
+    );
+}
+
+#[test]
+fn both_message_format_argument_forms_rewrite_via_adapter() {
+    check_both_message_format_argument_forms_rewrite_via_adapter();
+}
+
 #[test]
 fn run_double_dash_before_a_program_argument_still_separates_cargo_options() {
     check_run_double_dash_before_a_program_argument_still_separates_cargo_options();

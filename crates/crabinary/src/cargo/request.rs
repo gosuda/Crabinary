@@ -11,7 +11,7 @@ use crate::cargo_1_101;
 
 /// Resolved parameters for one `crab` Cargo command request.
 pub struct CargoRequest {
-    /// Arguments passed to the pinned Cargo child (with `--no-store` removed and JSON format injected).
+    /// Arguments passed to the pinned Cargo child (with `--no-store` removed and normalized by the Cargo adapter).
     pub cargo_args: Vec<OsString>,
     /// Resolved compilation target triples for this invocation.
     pub targets: Vec<String>,
@@ -19,7 +19,7 @@ pub struct CargoRequest {
     pub execution: cargo_1_101::ExecutionKind,
     /// Whether `--no-store` was requested before `--`.
     pub no_store: bool,
-    /// Whether `--message-format=json...` is active on Cargo's stdout.
+    /// Whether structured build messages are active on Cargo's stdout.
     pub json_stream: bool,
     /// Whether the caller explicitly asked for JSON on stdout.
     pub user_wants_json_stdout: bool,
@@ -48,9 +48,9 @@ impl CargoRequest {
             .map_or_else(String::new, |word| word.to_string_lossy().into_owned());
         let after_cmd = args.get(1..).unwrap_or(&[]);
         let (before_dash, dash_tail) = split_at_double_dash(&command, after_cmd);
-        let scan_len = cargo_option_len(&command, before_dash);
-        let scan = &before_dash[..scan_len];
-        let no_store = scan.iter().any(|arg| arg.to_str() == Some("--no-store"));
+        let (cargo_before_dash, no_store) = strip_no_store_option(&command, before_dash);
+        let scan_len = cargo_option_len(&command, &cargo_before_dash);
+        let scan = &cargo_before_dash[..scan_len];
         let profile = cargo_1_101::selected_profile(&command, scan);
         let execution = cargo_1_101::execution_kind(&command, scan);
         let (cargo_args, json_stream, user_wants_json_stdout) =
@@ -107,51 +107,26 @@ fn cargo_option_len(command: &str, before_dash: &[OsString]) -> usize {
     }
 }
 
-struct FilteredBeforeDash {
-    args: Vec<OsString>,
-    help_or_version: bool,
-    user_format: Option<String>,
-}
-
-fn filter_before_dash(command: &str, before_dash: &[OsString]) -> FilteredBeforeDash {
+fn strip_no_store_option(command: &str, before_dash: &[OsString]) -> (Vec<OsString>, bool) {
     let cargo_end = cargo_option_len(command, before_dash);
-    let mut out = FilteredBeforeDash {
-        args: Vec::with_capacity(before_dash.len()),
-        help_or_version: cargo_1_101::has_help_or_version(&before_dash[..cargo_end]),
-        user_format: None,
-    };
+    let mut out = Vec::with_capacity(before_dash.len());
+    let mut no_store = false;
     let mut idx = 0;
-    while idx < before_dash.len() {
-        if idx >= cargo_end {
-            out.args.extend_from_slice(&before_dash[idx..]);
-            break;
+    while idx < cargo_end {
+        if before_dash[idx].to_str() == Some("--no-store") {
+            no_store = true;
+            idx += 1;
+            continue;
         }
-        idx += consume_one_before_dash(before_dash, idx, &mut out);
+        let step = cargo_1_101::cargo_option_step(&before_dash[..cargo_end], idx);
+        let end = (idx + step).min(cargo_end);
+        out.extend_from_slice(&before_dash[idx..end]);
+        idx = end;
     }
-    out
-}
-
-fn consume_one_before_dash(
-    before_dash: &[OsString],
-    idx: usize,
-    out: &mut FilteredBeforeDash,
-) -> usize {
-    let text = before_dash[idx].to_str();
-    if text == Some("--no-store") {
-        return 1;
+    if cargo_end < before_dash.len() {
+        out.extend_from_slice(&before_dash[cargo_end..]);
     }
-    if text == Some("--message-format")
-        && let Some(val) = before_dash.get(idx + 1).and_then(|v| v.to_str())
-    {
-        out.user_format = Some(val.to_owned());
-        return 2;
-    }
-    if let Some(val) = text.and_then(|word| word.strip_prefix("--message-format=")) {
-        out.user_format = Some(val.to_owned());
-        return 1;
-    }
-    out.args.push(before_dash[idx].clone());
-    1
+    (out, no_store)
 }
 
 fn build_cargo_args(
@@ -159,20 +134,13 @@ fn build_cargo_args(
     before_dash: &[OsString],
     dash_tail: &[OsString],
 ) -> (Vec<OsString>, bool, bool) {
-    let filtered = filter_before_dash(command, before_dash);
-    let mut out = Vec::with_capacity(filtered.args.len() + dash_tail.len() + 2);
-    out.push(OsString::from(command));
-    if filtered.help_or_version {
-        out.extend(filtered.args);
-        out.extend_from_slice(dash_tail);
-        return (out, false, false);
-    }
-    let (format_flag, user_json) =
-        cargo_1_101::effective_message_format(filtered.user_format.as_deref());
-    out.push(OsString::from(format_flag));
-    out.extend(filtered.args);
-    out.extend_from_slice(dash_tail);
-    (out, true, user_json)
+    let (cargo_before_dash, _) = strip_no_store_option(command, before_dash);
+    let rewritten = cargo_1_101::rewrite_command_args(command, &cargo_before_dash, dash_tail);
+    (
+        rewritten.cargo_args,
+        rewritten.json_stream,
+        rewritten.user_wants_json_stdout,
+    )
 }
 
 fn resolve_workspace_and_target_dir(
@@ -215,7 +183,7 @@ fn fallback_workspace_dir(before_dash: &[OsString], cwd: &Path) -> PathBuf {
     .unwrap_or_else(|| cwd.to_path_buf())
 }
 
-fn resolve_path(cwd: &Path, path: &Path) -> PathBuf {
+pub(super) fn resolve_path(cwd: &Path, path: &Path) -> PathBuf {
     if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -223,7 +191,7 @@ fn resolve_path(cwd: &Path, path: &Path) -> PathBuf {
     }
 }
 
-fn normalize_absolute(path: &Path) -> PathBuf {
+pub(super) fn normalize_absolute(path: &Path) -> PathBuf {
     let comps: Vec<Component<'_>> = path.components().collect();
     for split in (1..=comps.len()).rev() {
         let prefix: PathBuf = comps[..split].iter().collect();

@@ -43,7 +43,29 @@ fn check_root_and_child_symlinks_rejected(root: &Path, victim: &Path) -> io::Res
     symlink(victim, &safe_root.join("evil-child"))?;
     assert!(dir.open_child("evil-child").is_err());
     assert!(dir.ensure_child("evil-child").is_err());
+    assert!(dir.ensure_shared_child("evil-child").is_err());
     Ok(safe_root)
+}
+
+#[cfg(unix)]
+fn check_shared_child_preserves_0755_and_strips_0022(root: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let parent_path = root.join("shared-parent");
+    let parent = ContainedDirectory::open_root(&parent_path)?;
+    let shared_path = parent_path.join("crabinary");
+    fs::create_dir_all(&shared_path)?;
+    fs::set_permissions(&shared_path, fs::Permissions::from_mode(0o755))?;
+    let _shared = parent.ensure_shared_child("crabinary")?;
+    assert_eq!(shared_path.metadata()?.permissions().mode() & 0o777, 0o755);
+    let _reopened = ContainedDirectory::open_existing_owner_only_writable(&shared_path)?;
+    assert!(ContainedDirectory::open_existing_private(&shared_path).is_err());
+
+    fs::set_permissions(&shared_path, fs::Permissions::from_mode(0o775))?;
+    assert!(ContainedDirectory::open_existing_owner_only_writable(&shared_path).is_err());
+    let _migrated = parent.ensure_shared_child("crabinary")?;
+    assert_eq!(shared_path.metadata()?.permissions().mode() & 0o777, 0o755);
+    Ok(())
 }
 
 #[cfg(unix)]
@@ -99,6 +121,7 @@ fn run_containment_suite() -> io::Result<()> {
         let victim = prepare_victim(&root)?;
         let safe_root = check_root_and_child_symlinks_rejected(&root, &victim)?;
         check_sweep_unlinks_inner_symlinks_without_following(&safe_root, &victim)?;
+        check_shared_child_preserves_0755_and_strips_0022(&root)?;
     }
     let _ = fs::remove_dir_all(&root);
     Ok(())

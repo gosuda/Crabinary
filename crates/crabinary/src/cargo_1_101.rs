@@ -2,6 +2,7 @@
 
 mod cli_flags;
 mod config;
+mod message_format;
 mod run_scan;
 mod unit_profile;
 
@@ -14,7 +15,7 @@ use serde::Deserialize;
 use crate::policy::REMOVED_VARIABLES;
 
 pub(crate) use cli_flags::{
-    ExecutionKind, execution_kind, explicit_flag_path, has_help_or_version, selected_profile,
+    ExecutionKind, cargo_option_step, execution_kind, explicit_flag_path, selected_profile,
 };
 #[cfg(test)]
 pub(crate) use config::configured_runner_for_target;
@@ -22,6 +23,7 @@ pub(crate) use config::{
     CaptureRunnerRequest, ResolvedRunner, SynthesizedCaptureArgs, configured_rustdoc,
     configured_target_dir, configured_targets, synthesize_capture_runner_args,
 };
+pub(crate) use message_format::rewrite_command_args;
 pub(crate) use run_scan::{cargo_option_scan_len, run_cargo_option_len, run_double_dash_position};
 pub(crate) use unit_profile::extract_unit_profile;
 
@@ -55,7 +57,6 @@ pub(crate) enum DecodedCargoLine {
     /// Another Cargo JSON message (`compiler-message`, `build-script-executed`, ...).
     OtherJson,
     /// Non-JSON text output.
-    PlainText,
 }
 
 #[derive(Deserialize)]
@@ -105,28 +106,6 @@ impl WireDebugInfo {
 struct WireMetadataPaths {
     workspace_root: String,
     target_directory: String,
-}
-
-/// Synthesizes pinned Cargo 1.101.0's `--message-format` flag and reports whether the caller asked for JSON stdout.
-#[must_use]
-pub(crate) fn effective_message_format(user_format: Option<&str>) -> (String, bool) {
-    match user_format {
-        None | Some("human") => (
-            String::from("--message-format=json-render-diagnostics"),
-            false,
-        ),
-        Some("short") => (
-            String::from("--message-format=json-diagnostic-short,json-render-diagnostics"),
-            false,
-        ),
-        Some(other) if other.split(',').any(|part| part.starts_with("json")) => {
-            (format!("--message-format={other}"), true)
-        }
-        Some(other) => (
-            format!("--message-format=json-render-diagnostics,{other}"),
-            false,
-        ),
-    }
 }
 
 /// Decodes one line of pinned Cargo 1.101.0 stdout into version-independent coordinator facts.
