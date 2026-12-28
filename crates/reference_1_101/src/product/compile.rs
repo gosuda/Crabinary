@@ -3,8 +3,8 @@
 use std::collections::BTreeSet;
 
 use instance::callback::{
-    GenerateRequest, PublishInstanceRequest, ReadInstanceRequest, ReportMissRequest, VerifyReply,
-    VerifyRequest,
+    GenerateRequest, PacketBuffer, PublishInstanceRequest, ReadInstanceRequest, ReportMissRequest,
+    VerifyReply, VerifyRequest,
 };
 use instance::key::{OptLevel as KeyOptLevel, Options as GenOptions};
 use instance::record::{RawInstance, decode as decode_verified};
@@ -67,10 +67,11 @@ pub(crate) fn prepare_unit(
     let mut required = unit.required;
     session_capabilities(&session_options, &mut required);
     let lower = kind == BackendKind::Product && unit.refusal.is_none();
+    let mut buffer = PacketBuffer::default();
     let mut verify = |items: Vec<RawInstance>| {
         let mut verified = Vec::with_capacity(if lower { items.len() } else { 0 });
         for raw in items {
-            let item = verify_one_item(session.host, raw, options, &mut required)?;
+            let item = verify_one_item(session.host, raw, options, &mut required, &mut buffer)?;
             verified.extend(lower.then_some(item));
         }
         Ok::<_, ProductAbort>(verified)
@@ -85,8 +86,10 @@ pub(crate) fn prepare_unit(
         send_miss(session, refusal.capability());
         return Err(ProductAbort);
     }
-    let regular_objects = generate_regular_objects(session, regular_items, options, &primary)?;
-    let allocator_object = generate_allocator_object(session, alloc_items, options, &primary)?;
+    let regular_objects =
+        generate_regular_objects(session, regular_items, options, &primary, &mut buffer)?;
+    let allocator_object =
+        generate_allocator_object(session, alloc_items, options, &primary, &mut buffer)?;
     Ok(Some(PreparedUnit {
         regular_objects,
         allocator_object,
@@ -120,13 +123,14 @@ fn verify_one_item(
     raw: RawInstance,
     options: GenOptions,
     required: &mut BTreeSet<Capability>,
+    buffer: &mut PacketBuffer,
 ) -> Result<VerifiedItem, ProductAbort> {
     let req = VerifyRequest::Instance {
         body: Box::new(raw.body),
         abis: raw.abis,
         options,
     };
-    let CallbackReply::Ok(bytes) = host.verify(&req.encode_bytes()) else {
+    let CallbackReply::Ok(bytes) = req.with_bytes(buffer, |bytes| host.verify(bytes)) else {
         return Err(ProductAbort);
     };
     let Ok(VerifyReply::Verified {
@@ -182,6 +186,7 @@ fn generate_regular_objects(
     items: Vec<VerifiedItem>,
     options: GenOptions,
     capability: &str,
+    buffer: &mut PacketBuffer,
 ) -> Result<Vec<Vec<u8>>, ProductAbort> {
     if items.is_empty() {
         let triple = target_descriptor(session.tcx.sess).triple;
@@ -189,11 +194,12 @@ fn generate_regular_objects(
             triple,
             capability: capability.to_owned(),
         };
-        return run_generate(session, &req).map(|bytes| vec![bytes]);
+        return run_generate(session, &req, buffer).map(|bytes| vec![bytes]);
     }
     let mut objects = Vec::with_capacity(items.len());
     for item in items {
-        objects.push(generate_or_read_item(session, item, options, capability)?);
+        let object = generate_or_read_item(session, item, options, capability, buffer)?;
+        objects.push(object);
     }
     Ok(objects)
 }
@@ -203,11 +209,13 @@ fn generate_or_read_item(
     item: VerifiedItem,
     options: GenOptions,
     capability: &str,
+    buffer: &mut PacketBuffer,
 ) -> Result<Vec<u8>, ProductAbort> {
     let read_req = ReadInstanceRequest {
         instance_key: item.instance_key,
     };
-    if let CallbackReply::Ok(cached) = session.host.read_instance(&read_req.encode_bytes()) {
+    let read = read_req.with_bytes(buffer, |bytes| session.host.read_instance(bytes));
+    if let CallbackReply::Ok(cached) = read {
         return Ok(cached);
     }
     let gen_req = GenerateRequest::Single {
@@ -215,8 +223,8 @@ fn generate_or_read_item(
         options,
         capability: capability.to_owned(),
     };
-    let bytes = run_generate(session, &gen_req)?;
-    publish_cached_object(session.host, read_req.instance_key, bytes)
+    let bytes = run_generate(session, &gen_req, buffer)?;
+    publish_cached_object(session.host, read_req.instance_key, bytes, buffer)
 }
 
 fn generate_allocator_object(
@@ -224,6 +232,7 @@ fn generate_allocator_object(
     items: Vec<VerifiedItem>,
     options: GenOptions,
     capability: &str,
+    buffer: &mut PacketBuffer,
 ) -> Result<Option<Vec<u8>>, ProductAbort> {
     if items.is_empty() {
         return Ok(None);
@@ -231,7 +240,8 @@ fn generate_allocator_object(
     let read_req = ReadInstanceRequest {
         instance_key: allocator_group_key(&items),
     };
-    if let CallbackReply::Ok(cached) = session.host.read_instance(&read_req.encode_bytes()) {
+    let read = read_req.with_bytes(buffer, |bytes| session.host.read_instance(bytes));
+    if let CallbackReply::Ok(cached) = read {
         return Ok(Some(cached));
     }
     let gen_req = GenerateRequest::Merged {
@@ -239,8 +249,8 @@ fn generate_allocator_object(
         options,
         capability: capability.to_owned(),
     };
-    let bytes = run_generate(session, &gen_req)?;
-    publish_cached_object(session.host, read_req.instance_key, bytes).map(Some)
+    let bytes = run_generate(session, &gen_req, buffer)?;
+    publish_cached_object(session.host, read_req.instance_key, bytes, buffer).map(Some)
 }
 
 fn allocator_group_key(items: &[VerifiedItem]) -> String {
@@ -256,12 +266,13 @@ fn publish_cached_object(
     host: HostCallbacks,
     instance_key: String,
     object_bytes: Vec<u8>,
+    buffer: &mut PacketBuffer,
 ) -> Result<Vec<u8>, ProductAbort> {
     let pub_req = PublishInstanceRequest {
         instance_key,
         object_bytes,
     };
-    match host.publish_instance(&pub_req.encode_bytes()) {
+    match pub_req.with_bytes(buffer, |bytes| host.publish_instance(bytes)) {
         CallbackReply::Error => Err(ProductAbort),
         CallbackReply::Ok(_) | CallbackReply::Refuse(_) => Ok(pub_req.object_bytes),
     }
@@ -270,8 +281,9 @@ fn publish_cached_object(
 fn run_generate(
     session: UnitSession<'_, '_>,
     req: &GenerateRequest,
+    buffer: &mut PacketBuffer,
 ) -> Result<Vec<u8>, ProductAbort> {
-    match session.host.generate(&req.encode_bytes()) {
+    match req.with_bytes(buffer, |bytes| session.host.generate(bytes)) {
         CallbackReply::Ok(bytes) => Ok(bytes),
         CallbackReply::Refuse(missed) => {
             report_refused_capability(session, &missed);
