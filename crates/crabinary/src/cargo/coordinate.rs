@@ -10,7 +10,6 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, ExitStatus, Stdio};
 use std::time::{Instant, SystemTime};
 
-use platform::fs::ContainedDirectory;
 use receipt::capability::Uses;
 use receipt::grant::Grant;
 use receipt::keys::Pin;
@@ -24,6 +23,7 @@ use crate::authority_host::PLATFORM_AUTHORITY_HOST;
 use crate::cargo_1_101::ExecutionKind;
 use crate::policy::{self, REMOVED_VARIABLES};
 use crate::receipt_auth::{ReceiptAuthKey, ensure_private_receipts_tree};
+use crate::receipt_io::write_atomic_bytes;
 use capture::terminate_descendants_of;
 use outcome::{
     AttemptOutcome, CoordinatorFailure, build_command_receipt, finish_with_error,
@@ -49,12 +49,11 @@ pub fn execute(
     args: &[OsString],
 ) -> io::Result<u8> {
     let started = Instant::now();
-    let cwd = platform::process::working_directory()?;
     let req = CargoRequest::resolve(pin, targets, args)?;
     if !req.json_stream {
         return run_informational(&req);
     }
-    let store_dir = resolve_absolute_store_dir(&cwd);
+    let store_dir = resolve_coordinator_store_dir();
     if !req.no_store && store_dir.is_none() {
         return finish_with_error(&req, grants, started, &CoordinatorFailure::StoreMissing);
     }
@@ -85,14 +84,12 @@ pub fn execute(
     )
 }
 
-fn resolve_absolute_store_dir(cwd: &Path) -> Option<PathBuf> {
-    platform::fs::store_directory().map(|dir| {
-        if dir.is_absolute() {
-            dir
-        } else {
-            cwd.join(dir)
-        }
-    })
+fn resolve_coordinator_store_dir() -> Option<PathBuf> {
+    let dir = platform::fs::store_directory()?;
+    if dir.is_absolute() {
+        return Some(dir);
+    }
+    Some(platform::process::working_directory().map_or(dir.clone(), |cwd| cwd.join(dir)))
 }
 
 fn run_informational(req: &CargoRequest) -> io::Result<u8> {
@@ -190,13 +187,8 @@ fn run_single_attempt(
 
 fn sync_policy_file(target_dir: &Path, policy_hex: &str) -> Result<(), CoordinatorFailure> {
     let policy_path = target_dir.join("crabinary").join("policy");
-    let crab_dir = ContainedDirectory::open_root(target_dir)
-        .and_then(|root| root.ensure_shared_child("crabinary"))
-        .map_err(|_| CoordinatorFailure::StoreWriteFailed(policy_path.clone()))?;
-    let _ = crab_dir
-        .write_atomic_file("policy", policy_hex.as_bytes())
-        .map_err(|_| CoordinatorFailure::StoreWriteFailed(policy_path))?;
-    Ok(())
+    write_atomic_bytes(&policy_path, policy_hex.as_bytes())
+        .map_err(CoordinatorFailure::StoreWriteFailed)
 }
 
 fn resolve_cargo_executable() -> OsString {
@@ -230,7 +222,7 @@ fn build_cargo_command(
         .env("CRABINARY_REQUEST_POLICY", env.policy_hex)
         .env("CRABINARY_RECEIPTS", &req.receipts_dir)
         .env("CRABINARY_RECEIPT_KEY_FILE", env.auth_key.key_file())
-        .env("CRABINARY_RECEIPT_AUTH_ID", env.auth_key.context_id())
+        .env("CRABINARY_RECEIPT_KEY_ID", env.auth_key.key_id())
         .env("CRABINARY_PROFILE", &req.profile);
     match env.store_dir {
         Some(dir) => cmd.env("CRABINARY_STORE", dir),

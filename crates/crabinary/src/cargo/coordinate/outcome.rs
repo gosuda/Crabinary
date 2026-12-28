@@ -14,8 +14,7 @@ use receipt::snapshot::Saved;
 use super::super::request::CargoRequest;
 use super::super::verify::VerifiedUnits;
 use crate::policy;
-use crate::receipt_auth::ensure_private_receipts_tree;
-use crate::receipt_io::write_canonical_json_in;
+use crate::receipt_io::write_canonical_json;
 
 pub(super) struct AttemptOutcome {
     pub(super) exit_status: u8,
@@ -87,23 +86,15 @@ pub(super) fn build_command_receipt(
     .with_exit_status(outcome.exit_status)
 }
 
-fn write_contained_command_receipt(
-    req: &CargoRequest,
-    receipt: &Receipt<Saved>,
-) -> Result<(), PathBuf> {
-    let file_name = format!("{}.json", req.request_digest.digest().to_hex());
-    let destination = req.receipts_dir.join(&file_name);
-    let receipts = ensure_private_receipts_tree(&req.target_dir, &req.receipts_dir)
-        .map_err(|_| destination.clone())?;
-    write_canonical_json_in(&receipts, &file_name, &destination, receipt)
-}
-
 pub(super) fn persist_command_receipt(
     req: &CargoRequest,
     receipt: Receipt<Saved>,
     status: u8,
 ) -> io::Result<u8> {
-    match write_contained_command_receipt(req, &receipt) {
+    let destination = req
+        .receipts_dir
+        .join(format!("{}.json", req.request_digest.digest().to_hex()));
+    match write_canonical_json(&destination, &receipt) {
         Ok(()) => Ok(status),
         Err(failed_path) => emit_receipt_write_failure(&failed_path, receipt),
     }
@@ -144,7 +135,11 @@ pub(super) fn finish_with_error(
     failure: &CoordinatorFailure,
 ) -> io::Result<u8> {
     let receipt = build_error_receipt(req, grants, started);
-    match write_contained_command_receipt(req, &receipt) {
+    let _ = crate::receipt_auth::ensure_private_receipts_tree(&req.target_dir, &req.receipts_dir);
+    let destination = req
+        .receipts_dir
+        .join(format!("{}.json", req.request_digest.digest().to_hex()));
+    match write_canonical_json(&destination, &receipt) {
         Ok(()) => {
             eprintln!("{}", failure.diagnostic());
             Ok(101)

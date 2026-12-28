@@ -2,9 +2,10 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 
 use platform::fs::ContainedDirectory;
+use receipt::mac::KEY_LEN;
 
 use super::CaptureControl;
-use super::stage::ProfileStager;
+use super::stage::{MAX_MIRROR_DEPTH, StageAuth, StagedProfiles, stage_verified_copy};
 use crate::cargo::verify::VerifiedArtifactFile;
 
 fn unique_dir(tag: &str) -> PathBuf {
@@ -18,85 +19,30 @@ fn unique_dir(tag: &str) -> PathBuf {
     dir
 }
 
-fn dir_total_bytes(dir: &Path) -> u64 {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return 0;
-    };
-    let mut total = 0_u64;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Ok(meta) = fs::symlink_metadata(&path) else {
-            continue;
-        };
-        if meta.is_dir() {
-            total += dir_total_bytes(&path);
-        } else if meta.is_file() {
-            total += meta.len();
-        }
-    }
-    total
-}
-
-fn chmod_unix(path: &Path, octal_mode: &str) {
-    #[cfg(unix)]
-    {
-        let status = std::process::Command::new("chmod")
-            .args([octal_mode, &path.to_string_lossy()])
-            .status()
-            .unwrap();
-        assert!(status.success());
-    }
-    #[cfg(not(unix))]
-    let _ = (path, octal_mode);
-}
-
-fn populate_stage_layout_fixture(profile: &Path) {
+fn populate_fixture_profile(profile: &Path) {
     fs::create_dir_all(profile.join("deps")).unwrap();
-    fs::create_dir_all(profile.join("assets/nested/deep")).unwrap();
     fs::create_dir_all(profile.join("incremental/junk")).unwrap();
-    chmod_unix(profile.parent().unwrap(), "0755");
-    chmod_unix(profile, "0755");
-    chmod_unix(&profile.join("deps"), "0755");
-    chmod_unix(&profile.join("assets"), "0755");
-    chmod_unix(&profile.join("assets/nested"), "0755");
-    chmod_unix(&profile.join("assets/nested/deep"), "0755");
+    fs::create_dir_all(profile.join("assets/nested/deeper")).unwrap();
     fs::write(profile.join("incremental/junk/blob.bin"), b"cache").unwrap();
     fs::write(profile.join("libnative.so"), b"shared-lib").unwrap();
-    chmod_unix(&profile.join("libnative.so"), "0644");
     fs::write(profile.join("deps/libdep.so"), b"dep-shared").unwrap();
-    chmod_unix(&profile.join("deps/libdep.so"), "0644");
-    fs::write(profile.join("deps/libuntrusted.so"), b"evil-shared").unwrap();
-    chmod_unix(&profile.join("deps/libuntrusted.so"), "0664");
-    fs::write(profile.join("assets/nested/data.txt"), b"nested-asset").unwrap();
-    chmod_unix(&profile.join("assets/nested/data.txt"), "0644");
-    fs::write(profile.join("assets/nested/deep/leaf.txt"), b"deep-leaf").unwrap();
-    chmod_unix(&profile.join("assets/nested/deep/leaf.txt"), "0644");
-    fs::write(
-        profile.join("helper-tool"),
-        b"#!/bin/sh\nprintf helper-ok\n",
-    )
-    .unwrap();
-    chmod_unix(&profile.join("helper-tool"), "0755");
     fs::write(profile.join("deps/libskip.rlib"), b"rlib").unwrap();
-}
-
-fn build_multi_exe_items(profile: &Path) -> Vec<VerifiedArtifactFile> {
-    let payload = vec![b'X'; 64 * 1024];
-    let mut items = Vec::new();
-    for idx in 0..6 {
-        let exe_path = profile.join("deps").join(format!("test_bin_{idx}"));
-        fs::write(&exe_path, b"disk-placeholder").unwrap();
-        chmod_unix(&exe_path, "0755");
-        items.push(VerifiedArtifactFile {
-            file: File::open(&exe_path).unwrap(),
-            path: exe_path,
-            bytes: payload.clone(),
-        });
+    fs::write(profile.join("assets/top.txt"), b"top-asset").unwrap();
+    fs::write(profile.join("assets/nested/data.txt"), b"mid-asset").unwrap();
+    fs::write(profile.join("assets/nested/deeper/leaf.txt"), b"leaf-asset").unwrap();
+    let helper = profile.join("helper-tool");
+    fs::write(&helper, b"#!/bin/sh\nexit 0\n").unwrap();
+    platform::fs::mark_executable(&helper).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let untrusted = profile.join("libgroupwritable.so");
+        fs::write(&untrusted, b"untrusted-so").unwrap();
+        fs::set_permissions(&untrusted, fs::Permissions::from_mode(0o775)).unwrap();
     }
-    items
 }
 
-fn assert_staged_neighbors_and_helper(slot_dir: &Path) {
+fn verify_staged_slot_contents(slot_dir: &Path) {
     assert_eq!(
         fs::read(slot_dir.join("libnative.so")).unwrap(),
         b"shared-lib"
@@ -106,66 +52,169 @@ fn assert_staged_neighbors_and_helper(slot_dir: &Path) {
         b"dep-shared"
     );
     assert_eq!(
-        fs::read(slot_dir.join("assets/nested/data.txt")).unwrap(),
-        b"nested-asset"
+        fs::read(slot_dir.join("assets/top.txt")).unwrap(),
+        b"top-asset"
     );
     assert_eq!(
-        fs::read(slot_dir.join("assets/nested/deep/leaf.txt")).unwrap(),
-        b"deep-leaf"
+        fs::read(slot_dir.join("assets/nested/data.txt")).unwrap(),
+        b"mid-asset"
     );
+    assert_eq!(
+        fs::read(slot_dir.join("assets/nested/deeper/leaf.txt")).unwrap(),
+        b"leaf-asset"
+    );
+    let helper_meta = fs::metadata(slot_dir.join("helper-tool")).unwrap();
+    assert!(platform::artifact::is_executable(&helper_meta));
+    #[cfg(unix)]
+    assert!(!slot_dir.join("libgroupwritable.so").exists());
     assert!(!slot_dir.join("deps/libskip.rlib").exists());
     assert!(!slot_dir.join("incremental").exists());
-    #[cfg(unix)]
-    {
-        assert!(!slot_dir.join("deps/libuntrusted.so").exists());
-        let out = std::process::Command::new(slot_dir.join("helper-tool"))
-            .output()
-            .unwrap();
-        assert!(out.status.success());
-        assert_eq!(out.stdout, b"helper-ok");
-    }
+}
+
+fn build_fixture_verified_pair(profile: &Path) -> Vec<VerifiedArtifactFile> {
+    let exe_a = profile.join("deps/test_a");
+    let exe_b = profile.join("deps/test_b");
+    fs::write(&exe_a, b"disk-a").unwrap();
+    fs::write(&exe_b, b"disk-b").unwrap();
+    vec![
+        VerifiedArtifactFile {
+            path: exe_a.clone(),
+            file: File::open(&exe_a).unwrap(),
+            bytes: Vec::from(b"verified-a"),
+        },
+        VerifiedArtifactFile {
+            path: exe_b.clone(),
+            file: File::open(&exe_b).unwrap(),
+            bytes: Vec::from(b"verified-b"),
+        },
+    ]
 }
 
 fn check_staged_copy_mirrors_neighbor_libraries_and_skips_build_caches() {
     let root = unique_dir("stage-layout");
     let profile = root.join("target/debug");
-    populate_stage_layout_fixture(&profile);
-    let items = build_multi_exe_items(&profile);
-
+    populate_fixture_profile(&profile);
+    let all = build_fixture_verified_pair(&profile);
     let stage_dir_path = root.join("stage");
     let stage_handle = ContainedDirectory::open_root(&stage_dir_path).unwrap();
     let _ = platform::fs::make_directory_private(&stage_dir_path);
+    let dummy_key = [7_u8; KEY_LEN];
+    let auth = StageAuth {
+        receipts_dir: &root.join("target/crabinary/receipts"),
+        key: &dummy_key,
+    };
+    let mut profiles = StagedProfiles::default();
     let mut locks = Vec::new();
-    let mut stager = ProfileStager::new(&stage_handle, &stage_dir_path, &items);
-    let mut staged_paths = Vec::new();
-    for (slot, item) in items.iter().enumerate() {
-        staged_paths.push(stager.stage_verified_copy(slot, item, &mut locks).unwrap());
-    }
-    let slot_dir = staged_paths[0].parent().unwrap().parent().unwrap();
-    for staged in &staged_paths {
-        assert_eq!(staged.parent().unwrap().parent().unwrap(), slot_dir);
-        assert_eq!(fs::read(staged).unwrap().len(), 64 * 1024);
-    }
-    let total_staged = dir_total_bytes(&stage_dir_path);
-    assert!(
-        total_staged < 512 * 1024,
-        "expected O(N) staged bytes (<512 KiB), got {total_staged}"
-    );
-    assert_staged_neighbors_and_helper(slot_dir);
+    let (staged_a, _) = stage_verified_copy(
+        &stage_handle,
+        &stage_dir_path,
+        &all[0],
+        &all,
+        auth,
+        (&mut profiles, &mut locks),
+    )
+    .unwrap();
+    let (staged_b, _) = stage_verified_copy(
+        &stage_handle,
+        &stage_dir_path,
+        &all[1],
+        &all,
+        auth,
+        (&mut profiles, &mut locks),
+    )
+    .unwrap();
+    assert_eq!(staged_a.parent(), staged_b.parent());
+    assert_eq!(stage_handle.child_directory_names().unwrap().len(), 1);
+    assert_eq!(fs::read(&staged_a).unwrap(), b"verified-a");
+    assert_eq!(fs::read(&staged_b).unwrap(), b"verified-b");
+    verify_staged_slot_contents(staged_a.parent().unwrap().parent().unwrap());
+    drop(locks);
+    let _ = fs::remove_dir_all(&root);
+}
 
+fn build_deep_relative_path(prefix: &str, levels: usize) -> PathBuf {
+    let mut rel = PathBuf::new();
+    for idx in 0..levels {
+        rel.push(format!("{prefix}{idx:02}"));
+    }
+    rel
+}
+
+fn mark_force_staging(exe_path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        fs::set_permissions(exe_path, fs::Permissions::from_mode(0o775)).unwrap();
+    }
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("icacls.exe")
+            .arg(exe_path)
+            .args(["/grant", "*S-1-1-0:(W)"])
+            .status()
+            .unwrap();
+        assert!(status.success());
+    }
+}
+
+fn setup_deep_staged_fixture(root: &Path) -> (PathBuf, PathBuf, Vec<VerifiedArtifactFile>) {
+    let profile = root.join("target/debug");
+    fs::create_dir_all(profile.join("deps")).unwrap();
+    let rel_mid = build_deep_relative_path("n", 24);
+    let rel_max = build_deep_relative_path("m", MAX_MIRROR_DEPTH);
+    fs::create_dir_all(profile.join(&rel_mid)).unwrap();
+    fs::create_dir_all(profile.join(&rel_max)).unwrap();
+    fs::write(profile.join(&rel_mid).join("leaf24.txt"), b"resource-24").unwrap();
+    fs::write(profile.join(&rel_max).join("leaf32.txt"), b"resource-32").unwrap();
+    let exe_path = profile.join("deps/deep_test");
+    fs::write(&exe_path, b"verified-deep-exe").unwrap();
+    mark_force_staging(&exe_path);
+    let files = vec![VerifiedArtifactFile {
+        path: exe_path.clone(),
+        file: File::open(&exe_path).unwrap(),
+        bytes: Vec::from(b"verified-deep-exe"),
+    }];
+    (rel_mid, rel_max, files)
+}
+
+fn check_capture_control_drop_removes_deep_staged_resource_trees() {
+    const {
+        assert!(MAX_MIRROR_DEPTH < ContainedDirectory::MAX_SWEEP_DEPTH);
+    }
+    let root = unique_dir("deep-stage-cleanup");
+    let (rel_mid, rel_max, files) = setup_deep_staged_fixture(&root);
     let mut ctrl =
         CaptureControl::start(Some(&root.join("store")), &root.join("target"), false).unwrap();
     let ctrl_path = ctrl.dir_path().to_path_buf();
     let stg_path = ctrl.stage_dir_path().to_path_buf();
+    let dummy_key = [9_u8; KEY_LEN];
+    ctrl.write_verified_executables(
+        &files,
+        (&root.join("target/crabinary/receipts"), &dummy_key),
+    )
+    .unwrap();
+    let slot_dir = stg_path.join("profile-0");
+    assert_eq!(
+        fs::read(slot_dir.join(&rel_mid).join("leaf24.txt")).unwrap(),
+        b"resource-24"
+    );
+    assert_eq!(
+        fs::read(slot_dir.join(&rel_max).join("leaf32.txt")).unwrap(),
+        b"resource-32"
+    );
     ctrl.release().unwrap();
     drop(ctrl);
     assert!(!ctrl_path.exists());
     assert!(!stg_path.exists());
-    drop(locks);
     let _ = fs::remove_dir_all(&root);
 }
 
 #[test]
 fn staged_copy_mirrors_neighbor_libraries_and_skips_build_caches() {
     check_staged_copy_mirrors_neighbor_libraries_and_skips_build_caches();
+}
+
+#[test]
+fn capture_control_drop_removes_deep_staged_resource_trees() {
+    check_capture_control_drop_removes_deep_staged_resource_trees();
 }

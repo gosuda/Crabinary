@@ -17,9 +17,9 @@ pub struct CargoRequest {
     pub targets: Vec<String>,
     /// Whether this command only builds artifacts or executes compiled runtime code.
     pub execution: cargo_1_101::ExecutionKind,
-    /// Whether `--no-store` was requested before `--`.
+    /// Whether `--no-store` was requested inside the Cargo option prefix.
     pub no_store: bool,
-    /// Whether `--message-format=json...` is active on Cargo's stdout.
+    /// Whether Cargo's stdout emits structured JSON messages.
     pub json_stream: bool,
     /// Whether the caller explicitly asked for JSON on stdout.
     pub user_wants_json_stdout: bool,
@@ -47,19 +47,21 @@ impl CargoRequest {
             .first()
             .map_or_else(String::new, |word| word.to_string_lossy().into_owned());
         let after_cmd = args.get(1..).unwrap_or(&[]);
-        let (before_dash, dash_tail) = split_at_double_dash(&command, after_cmd);
-        let (stripped_before, cargo_end, no_store) = strip_no_store(&command, before_dash);
-        let scan = &stripped_before[..cargo_end];
-        let profile = cargo_1_101::selected_profile(&command, scan);
-        let execution = cargo_1_101::execution_kind(&command, scan);
-        let normalized = cargo_1_101::normalize_cargo_invocation(
-            &command,
-            &stripped_before,
-            cargo_end,
-            dash_tail,
-        );
+        let (before_dash, scan, dash_tail) = cargo_1_101::split_command_args(&command, after_cmd);
+        let no_store = scan.iter().any(|arg| arg.to_str() == Some("--no-store"));
+        let stripped_before_dash = strip_crabinary_no_store(before_dash, scan.len());
+        let stripped_scan_len = scan.len()
+            - scan
+                .iter()
+                .filter(|arg| arg.to_str() == Some("--no-store"))
+                .count();
+        let stripped_scan = &stripped_before_dash[..stripped_scan_len];
+        let profile = cargo_1_101::selected_profile(&command, stripped_scan);
+        let execution = cargo_1_101::execution_kind(&command, stripped_scan);
+        let normalized =
+            cargo_1_101::normalize_cargo_invocation(&command, &stripped_before_dash, dash_tail);
         let (workspace, target_dir) =
-            resolve_workspace_and_target_dir(scan, &cwd, normalized.json_stream);
+            resolve_workspace_and_target_dir(stripped_scan, &cwd, normalized.json_stream);
         let request_digest = RequestDigest::of(&CommandRequest {
             command: &command,
             args: after_cmd,
@@ -86,60 +88,15 @@ impl CargoRequest {
     }
 }
 
-fn split_at_double_dash<'a>(
-    command: &str,
-    args: &'a [OsString],
-) -> (&'a [OsString], &'a [OsString]) {
-    if command == "run" {
-        return match cargo_1_101::run_double_dash_position(args) {
-            Some(pos) => (&args[..pos], &args[pos..]),
-            None => (args, &[]),
-        };
-    }
-    if let Some(pos) = args.iter().position(|arg| arg.to_str() == Some("--")) {
-        (&args[..pos], &args[pos..])
-    } else {
-        (args, &[])
-    }
-}
-
-fn cargo_option_len(command: &str, before_dash: &[OsString]) -> usize {
-    if command == "run" {
-        cargo_1_101::run_cargo_option_len(before_dash)
-    } else {
-        before_dash.len()
-    }
-}
-
-fn strip_no_store(command: &str, before_dash: &[OsString]) -> (Vec<OsString>, usize, bool) {
-    let raw_cargo_end = cargo_option_len(command, before_dash);
-    let mut stripped = Vec::with_capacity(before_dash.len());
-    let mut no_store = false;
-    for arg in &before_dash[..raw_cargo_end] {
-        if arg.to_str() == Some("--no-store") {
-            no_store = true;
-        } else {
-            stripped.push(arg.clone());
+fn strip_crabinary_no_store(before_dash: &[OsString], option_len: usize) -> Vec<OsString> {
+    let mut out = Vec::with_capacity(before_dash.len());
+    for (idx, arg) in before_dash.iter().enumerate() {
+        if idx < option_len && arg.to_str() == Some("--no-store") {
+            continue;
         }
+        out.push(arg.clone());
     }
-    let cargo_end = stripped.len();
-    stripped.extend_from_slice(&before_dash[raw_cargo_end..]);
-    (stripped, cargo_end, no_store)
-}
-
-#[cfg(test)]
-fn build_cargo_args(
-    command: &str,
-    before_dash: &[OsString],
-    dash_tail: &[OsString],
-) -> (Vec<OsString>, bool, bool) {
-    let (stripped, cargo_end, _) = strip_no_store(command, before_dash);
-    let norm = cargo_1_101::normalize_cargo_invocation(command, &stripped, cargo_end, dash_tail);
-    (
-        norm.cargo_args,
-        norm.json_stream,
-        norm.user_wants_json_stdout,
-    )
+    out
 }
 
 fn resolve_workspace_and_target_dir(
