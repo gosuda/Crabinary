@@ -1,3 +1,5 @@
+mod aarch64;
+
 use instance::abi::{AbiId, AbiRecord, AbiRecords, ArgAbi, Convention, Extension, PassMode};
 use instance::body::{BodyKind, Symbol, SymbolId, SymbolKind};
 use instance::constant::{
@@ -298,7 +300,7 @@ fn expect_tls_refusal(result: Result<CodeRecord, Capability>, context: &str) {
 }
 
 fn check_tls_target_and_shape_boundaries_are_typed_refusals() {
-    for triple in [AARCH64_LINUX, X86_64_MACOS, X86_64_WINDOWS] {
+    for triple in [X86_64_MACOS, X86_64_WINDOWS] {
         expect_tls_refusal(
             tls_function_record(triple, SymbolKind::ThreadLocal, false),
             &format!("{triple} TLS address"),
