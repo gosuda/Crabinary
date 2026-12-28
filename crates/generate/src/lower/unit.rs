@@ -222,17 +222,11 @@ fn referenced_symbol_index(
     sections: &mut Vec<SectionRecord>,
     symbols: &mut Vec<SymbolRecord>,
 ) -> Lowered<(usize, Vec<RelocationRecord>)> {
-    if reloc.target
-        == RelocTarget::ExternalName(ExternalName::KnownSymbol(KnownSymbol::CoffTlsIndex))
-    {
-        return data_symbol_index(symbols, "_tls_index").map(|index| (index, Vec::new()));
+    if let Some(index) = special_symbol_index(reloc, symbols)? {
+        return Ok((index, Vec::new()));
     }
-    let reference = match &reloc.target {
-        RelocTarget::ExternalName(ExternalName::LibCall(call)) => {
-            return Ok((symbol_index(symbols, libcall_name(*call)?)?, Vec::new()));
-        }
-        RelocTarget::ExternalName(ExternalName::User(reference)) => reference,
-        _ => return Err(unsupported()),
+    let RelocTarget::ExternalName(ExternalName::User(reference)) = &reloc.target else {
+        return Err(unsupported());
     };
     let name = refs
         .func
@@ -281,6 +275,21 @@ fn named_symbol(
             imported_symbol_index(refs.body, symbols, symbol)
         }
         _ => Err(unsupported()),
+    }
+}
+
+fn special_symbol_index(
+    reloc: &MachReloc,
+    symbols: &mut Vec<SymbolRecord>,
+) -> Lowered<Option<usize>> {
+    match &reloc.target {
+        RelocTarget::ExternalName(ExternalName::LibCall(call)) => {
+            symbol_index(symbols, libcall_name(*call)?).map(Some)
+        }
+        RelocTarget::ExternalName(ExternalName::KnownSymbol(KnownSymbol::CoffTlsIndex)) => {
+            data_symbol_index(symbols, "_tls_index").map(Some)
+        }
+        _ => Ok(None),
     }
 }
 
