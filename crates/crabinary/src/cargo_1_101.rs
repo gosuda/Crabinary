@@ -57,6 +57,7 @@ pub(crate) enum DecodedCargoLine {
     /// Another Cargo JSON message (`compiler-message`, `build-script-executed`, ...).
     OtherJson,
     /// Non-JSON text output.
+    PlainText,
 }
 
 #[derive(Deserialize)]
