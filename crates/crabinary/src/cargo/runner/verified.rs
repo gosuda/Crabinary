@@ -185,7 +185,7 @@ fn read_length_prefixed_path(bytes: &[u8]) -> Option<(PathBuf, &[u8])> {
     Some((platform::fs::decode_path(raw_path)?, rest))
 }
 
-fn read_optional_identity(bytes: &[u8]) -> Option<(Option<RawIdentity>, &[u8])>> {
+fn read_optional_identity(bytes: &[u8]) -> Option<(Option<RawIdentity>, &[u8])> {
     let (chunk, rest) = bytes.split_first_chunk::<17>()?;
     if chunk[0] == 0 {
         return Some((None, rest));
