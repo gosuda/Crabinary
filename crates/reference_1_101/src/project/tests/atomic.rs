@@ -368,7 +368,7 @@ pub(super) fn check_atomic_seqcst_intrinsic_projection() {
         ("smax_atomic", "atomic_max"),
         ("smin_atomic", "atomic_min"),
     ] {
-        assert_projected_orderings_in_body(&found, symbol, name, &rmw_orderings);
+        assert_projected_orderings_in_body(&found, symbol, name, &rmw_orderings, &[]);
     }
     assert_projected_cas_orderings(&found, "atomic_cxchg");
     assert_projected_cas_orderings(&found, "atomic_cxchgweak");

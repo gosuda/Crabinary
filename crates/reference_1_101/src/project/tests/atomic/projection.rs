@@ -56,8 +56,12 @@ pub(super) fn assert_projected_orderings_in_body(
     symbol: &str,
     name: &str,
     orderings: &[u128],
+    trailing: &[u128],
 ) {
-    let expected: Vec<Vec<u128>> = orderings.iter().map(|ordering| vec![*ordering]).collect();
+    let expected: Vec<Vec<u128>> = orderings
+        .iter()
+        .map(|ordering| [vec![*ordering], trailing.to_vec()].concat())
+        .collect();
     let actual: Vec<Vec<u128>> = found
         .iter()
         .filter(|(found_symbol, found_name, _)| *found_symbol == symbol && *found_name == name)

@@ -4,28 +4,28 @@ use instance::terminator::{
 };
 
 use super::super::compile_and_project;
-use super::projection::{assert_projected_orderings, body_intrinsics};
+use super::projection::{assert_projected_orderings_in_body, body_intrinsics};
 
 pub(super) fn check_atomic_volatile_projection() {
     let source = r"
-        #![feature(atomic_volatile)]
-        use std::sync::atomic::{AtomicU64, Ordering};
+        #![feature(core_intrinsics)]
+        use core::intrinsics::{AtomicOrdering, atomic_load, atomic_store};
 
         #[unsafe(no_mangle)]
-        pub unsafe fn load_volatile_atomic(value: *const AtomicU64) -> u64 {
+        pub unsafe fn load_volatile_atomic(value: *const u64) -> u64 {
             unsafe {
-                value.load_volatile(Ordering::SeqCst)
-                    ^ value.load_volatile(Ordering::Acquire)
-                    ^ value.load_volatile(Ordering::Relaxed)
+                atomic_load::<u64, { AtomicOrdering::SeqCst }, true>(value)
+                    ^ atomic_load::<u64, { AtomicOrdering::Acquire }, true>(value)
+                    ^ atomic_load::<u64, { AtomicOrdering::Relaxed }, true>(value)
             }
         }
 
         #[unsafe(no_mangle)]
-        pub unsafe fn store_volatile_atomic(value: *mut AtomicU64, next: u64) {
+        pub unsafe fn store_volatile_atomic(value: *mut u64, next: u64) {
             unsafe {
-                value.store_volatile(next, Ordering::SeqCst);
-                value.store_volatile(next, Ordering::Release);
-                value.store_volatile(next, Ordering::Relaxed);
+                atomic_store::<u64, { AtomicOrdering::SeqCst }, true>(value, next);
+                atomic_store::<u64, { AtomicOrdering::Release }, true>(value, next);
+                atomic_store::<u64, { AtomicOrdering::Relaxed }, true>(value, next);
             }
         }
     ";
@@ -35,8 +35,9 @@ pub(super) fn check_atomic_volatile_projection() {
     )
     .expect("atomic volatile projection succeeds");
     let found: Vec<_> = projected.iter().flat_map(body_intrinsics).collect();
-    assert_projected_orderings(
+    assert_projected_orderings_in_body(
         &found,
+        "load_volatile_atomic",
         "atomic_load",
         &[
             ATOMIC_ORDERING_SEQ_CST,
@@ -45,8 +46,9 @@ pub(super) fn check_atomic_volatile_projection() {
         ],
         &[1],
     );
-    assert_projected_orderings(
+    assert_projected_orderings_in_body(
         &found,
+        "store_volatile_atomic",
         "atomic_store",
         &[
             ATOMIC_ORDERING_SEQ_CST,
