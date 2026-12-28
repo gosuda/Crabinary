@@ -3,7 +3,10 @@ use instance::body::{Body, BodyKind, Code, Linkage, Symbol, TargetDescriptor, Vi
 use instance::layout::{Fields, Layout, LayoutId, LayoutTable, Repr, Scalar, Tail, Variants};
 use instance::mir::{BlockId, Operand};
 use instance::record::RawInstance;
-use instance::terminator::{ATOMIC_ORDERING_SEQ_CST, Callee, TerminatorKind, UnwindAction};
+use instance::terminator::{
+    ATOMIC_ORDERING_ACQ_REL, ATOMIC_ORDERING_ACQUIRE, ATOMIC_ORDERING_RELAXED,
+    ATOMIC_ORDERING_RELEASE, ATOMIC_ORDERING_SEQ_CST, Callee, TerminatorKind, UnwindAction,
+};
 use instance::verify::verify;
 use object::Object;
 use object::read::ObjectSection;

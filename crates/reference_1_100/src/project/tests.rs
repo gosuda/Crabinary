@@ -3,7 +3,10 @@
 use instance::abi::AbiRecords;
 use instance::body::BodyKind;
 use instance::record::{InstanceBody, RawInstance, decode, encode};
-use instance::terminator::{ATOMIC_ORDERING_SEQ_CST, Callee, TerminatorKind};
+use instance::terminator::{
+    ATOMIC_ORDERING_ACQ_REL, ATOMIC_ORDERING_ACQUIRE, ATOMIC_ORDERING_RELAXED,
+    ATOMIC_ORDERING_RELEASE, ATOMIC_ORDERING_SEQ_CST, Callee, TerminatorKind,
+};
 use receipt::capability::Owner;
 use receipt::digest::Digest;
 use receipt::keys::Pin;

@@ -51,6 +51,28 @@ fn check_exact_pointer_add_matches_integer_object_oracle() {
     }
 }
 
+fn check_exact_pointer_xadd_orderings_match_integer_object_oracle() {
+    for triple in [X86_64_LINUX, AARCH64_LINUX] {
+        for ordering in [
+            ATOMIC_ORDERING_RELAXED,
+            ATOMIC_ORDERING_ACQUIRE,
+            ATOMIC_ORDERING_RELEASE,
+            ATOMIC_ORDERING_ACQ_REL,
+        ] {
+            let pointer = generate_raw(pointer_rmw_raw("atomic_xadd", triple, vec![ordering]))
+                .expect("pointer atomic xadd ordering generation succeeds");
+            let integer =
+                super::integer::integer_rmw_record("atomic_xadd", triple, U64, vec![ordering])
+                    .expect("integer atomic xadd ordering generation succeeds");
+            assert_eq!(
+                text(&pointer),
+                text(&integer),
+                "pointer xadd ordering {ordering} does not use the proven integer refinement"
+            );
+        }
+    }
+}
+
 fn check_exact_pointer_sub_matches_integer_object_oracle() {
     for triple in [X86_64_LINUX, AARCH64_LINUX] {
         let pointer = generate_raw(exact_pointer_rmw("atomic_xsub", triple))
@@ -62,6 +84,22 @@ fn check_exact_pointer_sub_matches_integer_object_oracle() {
             text(&integer),
             "pointer xsub does not use the proven 64-bit integer sub refinement"
         );
+    }
+}
+
+fn check_exact_pointer_bitwise_matches_integer_object_oracle() {
+    for intrinsic in ["atomic_and", "atomic_or", "atomic_xor"] {
+        for triple in [X86_64_LINUX, AARCH64_LINUX] {
+            let pointer = generate_raw(exact_pointer_rmw(intrinsic, triple))
+                .expect("pointer SeqCst bitwise generation succeeds");
+            let integer = super::integer::exact_integer_rmw(intrinsic, triple, U64)
+                .expect("integer SeqCst bitwise generation succeeds");
+            assert_eq!(
+                text(&pointer),
+                text(&integer),
+                "pointer {intrinsic} does not use the proven 64-bit integer refinement"
+            );
+        }
     }
 }
 
@@ -154,7 +192,13 @@ fn malformed_pointer_error(raw: RawInstance, index: usize) -> String {
 }
 
 fn check_malformed_pointer_rmw_shapes_are_typed_refusals() {
-    for intrinsic in ["atomic_xadd", "atomic_xsub"] {
+    for intrinsic in [
+        "atomic_xadd",
+        "atomic_xsub",
+        "atomic_and",
+        "atomic_or",
+        "atomic_xor",
+    ] {
         for (index, raw) in malformed_pointer_rmw_shapes(intrinsic)
             .into_iter()
             .enumerate()
@@ -164,11 +208,8 @@ fn check_malformed_pointer_rmw_shapes_are_typed_refusals() {
     }
 }
 
-fn check_non_add_pointer_rmw_shapes_are_typed_refusals() {
+fn check_unsupported_pointer_rmw_shapes_are_typed_refusals() {
     for intrinsic in [
-        "atomic_and",
-        "atomic_or",
-        "atomic_xor",
         "atomic_nand",
         "atomic_umax",
         "atomic_umin",
@@ -177,7 +218,7 @@ fn check_non_add_pointer_rmw_shapes_are_typed_refusals() {
     ] {
         assert_eq!(
             generate_raw(exact_pointer_rmw(intrinsic, X86_64_LINUX))
-                .expect_err("a non-add/sub pointer atomic RMW shape is refused")
+                .expect_err("an unsupported pointer atomic RMW shape is refused")
                 .name(),
             "atomics"
         );
@@ -185,18 +226,19 @@ fn check_non_add_pointer_rmw_shapes_are_typed_refusals() {
 }
 
 fn check_non_exact_pointer_rmw_orderings_are_typed_refusals() {
-    for intrinsic in ["atomic_xadd", "atomic_xsub"] {
-        for const_args in [
-            vec![0],
-            vec![1],
-            vec![2],
-            vec![3],
-            vec![4],
-            vec![5],
-            vec![6],
-            vec![],
-            vec![ATOMIC_ORDERING_SEQ_CST, 0],
-        ] {
+    for intrinsic in [
+        "atomic_xadd",
+        "atomic_xsub",
+        "atomic_and",
+        "atomic_or",
+        "atomic_xor",
+    ] {
+        let mut orderings = vec![vec![4], vec![5], vec![6]];
+        if intrinsic != "atomic_xadd" {
+            orderings.splice(0..0, [vec![0], vec![1], vec![2], vec![3]]);
+        }
+        orderings.extend([vec![], vec![ATOMIC_ORDERING_SEQ_CST, 0]]);
+        for const_args in orderings {
             let raw = pointer_rmw_raw(intrinsic, X86_64_LINUX, const_args);
             assert_eq!(
                 generate_raw(raw)
@@ -214,8 +256,18 @@ fn exact_pointer_xadd_matches_integer_object_oracle() {
 }
 
 #[test]
+fn exact_pointer_xadd_orderings_match_integer_object_oracle() {
+    check_exact_pointer_xadd_orderings_match_integer_object_oracle();
+}
+
+#[test]
 fn exact_pointer_xsub_matches_integer_object_oracle() {
     check_exact_pointer_sub_matches_integer_object_oracle();
+}
+
+#[test]
+fn exact_pointer_bitwise_matches_integer_object_oracle() {
+    check_exact_pointer_bitwise_matches_integer_object_oracle();
 }
 
 #[test]
@@ -224,8 +276,8 @@ fn malformed_pointer_rmw_shapes_are_typed_refusals() {
 }
 
 #[test]
-fn non_add_pointer_rmw_shapes_are_typed_refusals() {
-    check_non_add_pointer_rmw_shapes_are_typed_refusals();
+fn unsupported_pointer_rmw_shapes_are_typed_refusals() {
+    check_unsupported_pointer_rmw_shapes_are_typed_refusals();
 }
 
 #[test]
