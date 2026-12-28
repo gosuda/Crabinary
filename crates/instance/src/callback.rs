@@ -170,6 +170,13 @@ wire_enum!(GenerateRequest {
     2 => Empty { triple, capability },
 });
 
+const MAX_PACKET_CAPACITY: usize = 64 * 1024;
+
+/// One serial callback stream retains at most 64 KiB between calls.
+/// The callback may borrow the encoded bytes only until it returns.
+#[derive(Default)]
+pub struct PacketBuffer(Vec<u8>);
+
 /// Encodes a callback wire message into canonical bytes.
 macro_rules! impl_packet {
     ($($ty:ty),+ $(,)?) => {$(
@@ -180,6 +187,22 @@ macro_rules! impl_packet {
                 let mut out = Vec::new();
                 Wire::encode(self, &mut out);
                 out
+            }
+
+            /// Calls `send` with the canonical encoding and recycles small allocations.
+            pub fn with_bytes<T>(
+                &self,
+                buffer: &mut PacketBuffer,
+                send: impl FnOnce(&[u8]) -> T,
+            ) -> T {
+                let mut out = std::mem::take(&mut buffer.0);
+                Wire::encode(self, &mut out);
+                let reply = send(&out);
+                if out.capacity() <= MAX_PACKET_CAPACITY {
+                    out.clear();
+                    buffer.0 = out;
+                }
+                reply
             }
 
             /// Deserializes `Self` from complete wire bytes.
@@ -210,8 +233,8 @@ impl_packet!(
 #[cfg(test)]
 mod tests {
     use super::{
-        GenerateRequest, PublishInstanceRequest, ReadInstanceRequest, ReportMissRequest,
-        SourceDigest, VerifyReply, VerifyRequest,
+        GenerateRequest, MAX_PACKET_CAPACITY, PacketBuffer, PublishInstanceRequest,
+        ReadInstanceRequest, ReportMissRequest, SourceDigest, VerifyReply, VerifyRequest,
     };
     use crate::key::{OptLevel, Options};
 
@@ -282,6 +305,77 @@ mod tests {
             ReportMissRequest::decode_bytes(&miss_req.encode_bytes()),
             Ok(miss_req)
         );
+    }
+
+    fn check_reused_packet_bytes() {
+        let mut buffer = PacketBuffer::default();
+        let request = GenerateRequest::Empty {
+            triple: "x86_64-unknown-linux-gnu".to_owned(),
+            capability: "generate.core".to_owned(),
+        };
+        let expected = request.encode_bytes();
+        let stored = request.with_bytes(&mut buffer, |bytes| {
+            assert_eq!(bytes, expected);
+            bytes.as_ptr()
+        });
+        assert!(buffer.0.is_empty());
+        assert_eq!(buffer.0.as_ptr(), stored);
+        let probe = VerifyRequest::PreclassifyUnwind;
+        probe.with_bytes(&mut buffer, |bytes| {
+            assert_eq!(bytes, &[2]);
+            assert_eq!(bytes.as_ptr(), stored);
+        });
+    }
+
+    #[test]
+    fn callbacks_share_capacity_without_a_stale_suffix() {
+        check_reused_packet_bytes();
+    }
+
+    fn check_large_packet() {
+        let mut buffer = PacketBuffer::default();
+        let large = PublishInstanceRequest {
+            instance_key: "ab".repeat(32),
+            object_bytes: vec![7; MAX_PACKET_CAPACITY + 1],
+        };
+        assert_eq!(
+            large.with_bytes(&mut buffer, PublishInstanceRequest::decode_bytes),
+            Ok(large)
+        );
+        assert_eq!(buffer.0.capacity(), 0);
+        let next = ReadInstanceRequest {
+            instance_key: "cd".repeat(32),
+        };
+        assert_eq!(
+            next.with_bytes(&mut buffer, ReadInstanceRequest::decode_bytes),
+            Ok(next)
+        );
+        assert!(buffer.0.capacity() > 0);
+    }
+
+    #[test]
+    fn oversized_packets_are_sent_and_then_released() {
+        check_large_packet();
+    }
+
+    #[test]
+    fn an_unwinding_callback_discards_its_workspace() {
+        check_unwinding_callback();
+    }
+
+    fn check_unwinding_callback() {
+        use std::panic::{AssertUnwindSafe, catch_unwind};
+
+        let mut buffer = PacketBuffer::default();
+        let request = VerifyRequest::PreclassifyUnwind;
+        request.with_bytes(&mut buffer, |_| ());
+        assert!(buffer.0.capacity() > 0);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            request.with_bytes(&mut buffer, |_| std::panic::resume_unwind(Box::new(())));
+        }));
+        assert!(result.is_err());
+        assert_eq!(buffer.0.capacity(), 0);
+        request.with_bytes(&mut buffer, |bytes| assert_eq!(bytes, &[2]));
     }
 
     #[test]
