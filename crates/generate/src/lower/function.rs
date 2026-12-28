@@ -181,6 +181,13 @@ impl Attempt {
         Ok(record)
     }
 
+    /// Slots in the layout block map after clearing, excluding all other buffers.
+    pub(crate) fn block_capacity(&self) -> usize {
+        self.context
+            .as_ref()
+            .map_or(0, |ctx| ctx.func.layout.block_capacity())
+    }
+
     pub(crate) fn retained(&self) -> (bool, bool) {
         (self.frontend.is_some(), self.context.is_some())
     }

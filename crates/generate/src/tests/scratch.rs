@@ -94,6 +94,32 @@ fn check_mixed_inputs() {
     }
 }
 
+fn check_block_capacity() {
+    let mut attempt = Attempt::new(Both);
+    let small = raw(X86_64_LINUX, true);
+    compare(&mut attempt, small.clone(), options());
+    let before = attempt.block_capacity();
+    compare(&mut attempt, chain(64), options());
+    let large = attempt.block_capacity();
+    for _ in 0..15 {
+        compare(&mut attempt, small.clone(), options());
+    }
+    let after = attempt.block_capacity();
+    assert!(before > 0);
+    assert!(large >= 64);
+    assert!(after > 0);
+    let mut invalid = small;
+    invalid.body.symbols[0].weak = true;
+    let (body, abis) = verified(invalid);
+    assert!(attempt.run(body.body(), abis, options()).is_err());
+    assert_eq!(attempt.block_capacity(), 0);
+    writeln!(
+        std::io::stdout().lock(),
+        "scratch-layout-slots small={before} large={large} after-15={after} refused=0"
+    )
+    .expect("write layout capacity");
+}
+
 fn check_refusals() {
     let mut early = raw(X86_64_LINUX, true);
     early.body.symbols[0].weak = true;
@@ -143,6 +169,9 @@ fn measure(label: &str, inputs: &[Input], opts: Options) {
     for mode in modes {
         sample(inputs, &expected, mode, opts);
     }
+    if cfg!(debug_assertions) {
+        return;
+    }
     let mut samples = Vec::new();
     for order in ORDERS.into_iter().cycle().take(12) {
         let mut row = [0; 3];
@@ -152,11 +181,7 @@ fn measure(label: &str, inputs: &[Input], opts: Options) {
         samples.push(row);
     }
     let level = opts.opt_level.name();
-    writeln!(
-        std::io::stdout().lock(),
-        "scratch-ns {label} {level} {samples:?}"
-    )
-    .expect("write the paired observations");
+    println!("scratch-ns {label} {level} {samples:?}");
 }
 
 const ORDERS: [[usize; 3]; 6] = [
@@ -190,6 +215,11 @@ fn check_paired_batches() {
 #[test]
 fn scratch_preserves_records_across_targets_and_options() {
     check_mixed_inputs();
+}
+
+#[test]
+fn scratch_releases_retained_block_storage_on_refusal() {
+    check_block_capacity();
 }
 
 #[test]
