@@ -5,8 +5,6 @@ use std::io::{self, BufReader, IsTerminal as _};
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command};
 
-use receipt::mac::KEY_LEN;
-
 use super::super::request::CargoRequest;
 use super::super::verify::{VerifiedArtifactFile, VerifiedUnits};
 use super::AttemptEnv;
@@ -16,6 +14,7 @@ use crate::cargo_1_101::{
     self, CaptureRunnerRequest, ExecutionKind, SynthesizedCaptureArgs,
     synthesize_capture_runner_args,
 };
+use crate::receipt_auth::ReceiptAuthKey;
 
 struct PreparedCapture {
     command: Command,
@@ -69,7 +68,7 @@ pub(super) fn spawn_capture_runtime(
     let mut reader = BufReader::new(stdout);
     run_capture(
         req,
-        (env.policy_hex, env.auth_key.key()),
+        (env.policy_hex, env.auth_key),
         &mut child,
         &mut reader,
         &mut control,
@@ -210,7 +209,7 @@ fn isolate_unless_terminal(command: &mut Command) -> bool {
 
 fn run_capture(
     req: &CargoRequest,
-    policy_and_key: (&str, &[u8; KEY_LEN]),
+    policy_and_key: (&str, &ReceiptAuthKey),
     child: &mut Child,
     reader: &mut BufReader<ChildStdout>,
     control: &mut CaptureControl,
