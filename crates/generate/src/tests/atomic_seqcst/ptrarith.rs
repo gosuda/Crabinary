@@ -51,26 +51,29 @@ fn check_exact_pointer_add_matches_integer_object_oracle() {
     }
 }
 
+fn assert_pointer_arithmetic_orderings_match_integer(intrinsic: &str, triple: &str) {
+    for ordering in [
+        ATOMIC_ORDERING_RELAXED,
+        ATOMIC_ORDERING_ACQUIRE,
+        ATOMIC_ORDERING_RELEASE,
+        ATOMIC_ORDERING_ACQ_REL,
+    ] {
+        let pointer = generate_raw(pointer_rmw_raw(intrinsic, triple, vec![ordering]))
+            .expect("pointer atomic arithmetic ordering generation succeeds");
+        let integer = super::integer::integer_rmw_record(intrinsic, triple, U64, vec![ordering])
+            .expect("integer atomic arithmetic ordering generation succeeds");
+        assert_eq!(
+            text(&pointer),
+            text(&integer),
+            "pointer {intrinsic} ordering {ordering} does not use the proven integer refinement"
+        );
+    }
+}
+
 fn check_exact_pointer_arithmetic_orderings_match_integer_object_oracle() {
     for intrinsic in ["atomic_xadd", "atomic_xsub"] {
         for triple in [X86_64_LINUX, AARCH64_LINUX] {
-            for ordering in [
-                ATOMIC_ORDERING_RELAXED,
-                ATOMIC_ORDERING_ACQUIRE,
-                ATOMIC_ORDERING_RELEASE,
-                ATOMIC_ORDERING_ACQ_REL,
-            ] {
-                let pointer = generate_raw(pointer_rmw_raw(intrinsic, triple, vec![ordering]))
-                    .expect("pointer atomic arithmetic ordering generation succeeds");
-                let integer =
-                    super::integer::integer_rmw_record(intrinsic, triple, U64, vec![ordering])
-                        .expect("integer atomic arithmetic ordering generation succeeds");
-                assert_eq!(
-                    text(&pointer),
-                    text(&integer),
-                    "pointer {intrinsic} ordering {ordering} does not use the proven integer refinement"
-                );
-            }
+            assert_pointer_arithmetic_orderings_match_integer(intrinsic, triple);
         }
     }
 }
