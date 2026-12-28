@@ -75,7 +75,7 @@ build_crab() {
 row_format() {
     need_jq
     run_cargo cargo metadata --locked --offline --format-version 1 --no-deps >"$CHECK_WORK/metadata"
-    members=$(jq -r '.packages[].name | select(. != "reference_1_100")' "$CHECK_WORK/metadata") &&
+    members=$(jq -r '.packages[].name | select(. != "reference_1_101")' "$CHECK_WORK/metadata") &&
         [ -n "$members" ] || die 2 infrastructure 'no workspace member to format'
     set --
     for member in $members; do
@@ -97,7 +97,7 @@ row_floor() {
 }
 
 row_lint() {
-    run_cargo env CARGO_TARGET_DIR="$PWD/target/clippy" cargo clippy --workspace --exclude reference_1_100 --all-targets \
+    run_cargo env CARGO_TARGET_DIR="$PWD/target/clippy" cargo clippy --workspace --exclude reference_1_101 --all-targets \
         --all-features --locked --offline -- -D warnings
 }
 
@@ -121,7 +121,7 @@ row_sloplint() {
 
 # Doc tests, rerun once unchanged for classification only (D39).
 doc_tests() {
-    set -- cargo test --workspace --exclude reference_1_100 --all-features --locked --offline --doc
+    set -- cargo test --workspace --exclude reference_1_101 --all-features --locked --offline --doc
     try_cargo "$@"
     case $? in
         0) return 0 ;;
@@ -137,7 +137,7 @@ doc_tests() {
 
 row_test() {
     need_strace
-    run_cargo cargo test --workspace --exclude reference_1_100 --all-features --locked \
+    run_cargo cargo test --workspace --exclude reference_1_101 --all-features --locked \
         --offline --no-run --message-format=json >"$CHECK_WORK/tests.json"
     (
         try_path=$CHECK_WORK/doc-stderr
@@ -612,7 +612,7 @@ done
 CHECK_WORK=$(mktemp -d "${TMPDIR:-/tmp}/crabinary-check.XXXXXX") || abort 'mktemp failed'
 export CHECK_WORK
 if [ "$CHECK_STAGE" -ge 1 ] && [ ! -x scripts/build_adapter ]; then
-    run_cargo cargo build -p reference_1_100 --locked --offline
+    run_cargo cargo build -p reference_1_101 --locked --offline
 fi
 row_pid=
 watch_pid=

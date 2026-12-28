@@ -28,7 +28,7 @@ fn check_extern_weak_imports_are_the_only_weak_references() {
             }
         }
     "#;
-    let projected = compile_and_project(source, &["--crate-name", "reference_1_100"])
+    let projected = compile_and_project(source, &["--crate-name", "reference_1_101"])
         .expect("weak-linkage projection succeeds");
     let (bodies, _) = verify_all(projected);
     for (name, weak) in [
@@ -86,7 +86,7 @@ fn check_extern_static_linkage_uses_indirect_slots() {
         #[unsafe(no_mangle)]
         pub static SECOND: Indirect = Indirect(unsafe { &extern_weak_import });
     "#;
-    let projected = compile_and_project(source, &["--crate-name", "reference_1_100"])
+    let projected = compile_and_project(source, &["--crate-name", "reference_1_101"])
         .expect("extern-static slot projection succeeds");
     let (bodies, _) = verify_all(projected);
     let mut owners = bodies

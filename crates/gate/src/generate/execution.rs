@@ -132,6 +132,18 @@ impl Tools {
     }
 }
 
+impl Build {
+    /// The reference-code build, which needs no candidate executable.
+    pub(super) fn reference(root: &Path) -> Result<Build, Failure> {
+        Ok(Build {
+            compiler: platform::artifact::toolchain_executable(&pin::toolchain()?, "rustc"),
+            lane: Lane::ReferenceCode,
+            candidate: None,
+            root: root.to_path_buf(),
+        })
+    }
+}
+
 #[derive(Serialize)]
 struct Descriptor<'a> {
     capabilities: &'a [Capability],

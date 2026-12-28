@@ -205,6 +205,8 @@ pub fn run(args: &[OsString]) -> u8 {
     if let Some(status) = version_status(args) {
         return status;
     }
+    let expanded = staging::expand(args);
+    let args = expanded.as_ref();
     if let Some(status) = query_status(args) {
         return status;
     }
@@ -234,6 +236,7 @@ pub fn run(args: &[OsString]) -> u8 {
         resolve_authority_and_lane(args, pin, unit_key, launch, store_root.as_deref());
     let mut state = RoleState::new(pin, unit_key, authority, store_root.clone());
     let staged = match (forced, lane, report_fd) {
+        _ if staging::stdout_query(args) => Ok(None),
         (true, _, _) => staging::Staging::forced(args).map(Some),
         (false, 0, ..0) if crate::compiler_1_101::needs_codegen(args) => {
             staging::Staging::new(args).map(Some)

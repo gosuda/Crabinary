@@ -82,8 +82,8 @@ repository root, build the adapter and executable, then run the product tests.
 
 ```sh
 ./scripts/check linkage
-export CRABINARY_ADAPTER_PATH="$PWD/target/adapter/reference_1_100.dylib"
-cargo test --workspace --exclude reference_1_100 --exclude gate --all-features --locked --offline
+export CRABINARY_ADAPTER_PATH="$PWD/target/adapter/reference_1_101.dylib"
+cargo test --workspace --exclude reference_1_101 --exclude gate --all-features --locked --offline
 target/debug/crab doctor
 ```
 

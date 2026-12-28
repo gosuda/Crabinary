@@ -13,29 +13,29 @@ case "$#" in
     *) exit 2 ;;
 esac
 
-RUSTC_BOOTSTRAP=reference_1_100 cargo build -p reference_1_100 --features reference --locked --offline "$@"
-RUSTC_BOOTSTRAP=reference_1_100 cargo clippy -p reference_1_100 --features reference --all-targets --locked --offline -- -D warnings
-RUSTC_BOOTSTRAP=reference_1_100 cargo test -p reference_1_100 --features reference --locked --offline
-cargo --offline fmt --check -p reference_1_100
+RUSTC_BOOTSTRAP=reference_1_101 cargo build -p reference_1_101 --features reference --locked --offline "$@"
+RUSTC_BOOTSTRAP=reference_1_101 cargo clippy -p reference_1_101 --features reference --all-targets --locked --offline -- -D warnings
+RUSTC_BOOTSTRAP=reference_1_101 cargo test -p reference_1_101 --features reference --locked --offline
+cargo --offline fmt --check -p reference_1_101
 
 host=$(rustc --print host-tuple)
 expected=crabinary_adapter_v1
 case "$host" in
     *-windows-msvc)
-        filename=reference_1_100.dll
+        filename=reference_1_101.dll
         staged=$CARGO_TARGET_DIR/$profile/$filename
         sysroot=$(rustc --print sysroot)
         exports=$("$sysroot/lib/rustlib/$host/bin/llvm-readobj.exe" --coff-exports "$staged")
         symbols=$(printf '%s\n' "$exports" | tr -d '\r' | awk '$1 == "Name:" {print $2}')
         ;;
     *-apple-darwin)
-        filename=reference_1_100.dylib
+        filename=reference_1_101.dylib
         staged=$CARGO_TARGET_DIR/$profile/lib$filename
         symbols=$(nm -gUj "$staged")
         expected=_crabinary_adapter_v1
         ;;
     *)
-        filename=reference_1_100.so
+        filename=reference_1_101.so
         staged=$CARGO_TARGET_DIR/$profile/lib$filename
         symbols=$(nm -D --defined-only --extern-only --format=just-symbols "$staged")
         ;;

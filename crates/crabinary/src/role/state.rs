@@ -343,6 +343,19 @@ fn decode_source_digests(entries: &[SourceDigest]) -> Vec<(PathBuf, Digest)> {
         .collect()
 }
 
+fn grant_order(capabilities: &[String]) -> impl Iterator<Item = &String> {
+    let split = capabilities
+        .iter()
+        .position(|name| name == "generate.core")
+        .unwrap_or(capabilities.len());
+    let (before, rest) = capabilities.split_at(split);
+    let session = |name: &str| matches!(name, "generate.coverage" | "generate.lto");
+    before
+        .iter()
+        .chain(rest.iter().filter(move |name| session(name)))
+        .chain(rest.iter().filter(move |name| !session(name)))
+}
+
 fn check_caps(
     state: &mut RoleState,
     capabilities: &[String],
@@ -354,7 +367,7 @@ fn check_caps(
     state.aborted_outputs = decode_paths(output_sets.1);
     state.standard_library = standard_library;
     state.observed_sources = decode_source_digests(sources);
-    for text in capabilities {
+    for text in grant_order(capabilities) {
         let cap = parse_capability_or_unknown(text);
         if let Err(missed) = state.check_grant(&cap) {
             return CallbackOutcome::Refuse(String::from(missed).into_bytes());

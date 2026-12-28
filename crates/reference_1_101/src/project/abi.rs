@@ -3,7 +3,9 @@
 use instance::abi::{
     AbiId, AbiRecord, ArgAbi, CastTarget, Convention, Extension, PassMode, Reg, RegKind, promotions,
 };
-use rustc_abi::{Align, CanonAbi, Reg as AbiReg, RegKind as AbiRegKind, Size, X86Call};
+use rustc_abi::{
+    AddressSpace, Align, CanonAbi, Reg as AbiReg, RegKind as AbiRegKind, Size, X86Call,
+};
 use rustc_middle::ty::{self, Instance, Ty};
 use rustc_target::callconv::{
     ArgAbi as TargetArgAbi, ArgExtension, CastTarget as TargetCastTarget, FnAbi, IndirectMode,
@@ -123,6 +125,12 @@ fn project_pass_mode(mode: &TargetPassMode, abi_align: u64) -> Result<PassMode, 
                 pad_i32: *pad_i32_count == 1,
                 cast: project_cast_target(cast)?,
             })
+        }
+        TargetPassMode::Indirect {
+            address_space: Some(space),
+            ..
+        } if *space != AddressSpace::ZERO => {
+            Err(ProjectionError::unknown("non-default address space"))
         }
         TargetPassMode::Indirect {
             attrs,

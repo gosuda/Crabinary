@@ -86,7 +86,7 @@ pub(super) const CRATES: [Row; 22] = [
     },
     row("platform", 1, &[], &[]),
     row(
-        "reference_1_100",
+        "reference_1_101",
         1,
         &[
             "instance", "platform", "syntax", "resolve", "typing", "body",

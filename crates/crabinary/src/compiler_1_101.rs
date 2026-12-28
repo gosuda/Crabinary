@@ -13,7 +13,8 @@ use serde::Deserialize;
 
 pub(crate) use cli::{is_query_invocation, is_rustdoc_invocation, rewrite_rustdoc_args};
 pub(crate) use unit_args::{
-    needs_codegen, preclassified_emit_kind, step_codegen_arg, target_triple, unit_debuginfo,
+    needs_codegen, preclassified_emit_kind, step_codegen_arg, takes_separate_value, target_triple,
+    unit_debuginfo,
 };
 
 /// Version-independent unit facts decoded from compiler arguments, stderr messages, and dep-info outputs.

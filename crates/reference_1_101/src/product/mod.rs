@@ -17,7 +17,7 @@ use rustc_hir::def_id::LOCAL_CRATE;
 use rustc_metadata::EncodedMetadata;
 use rustc_middle::dep_graph::WorkProductMap;
 use rustc_middle::ty::TyCtxt;
-use rustc_session::config::{OutputFilenames, OutputType};
+use rustc_session::config::{OutputFilenames, OutputType, PrintKind, PrintRequest};
 use rustc_session::{CodegenBackendInit, EarlySession, IncrCompSession, Session};
 use rustc_span::fatal_error::FatalError;
 use rustc_span::sym;
@@ -68,6 +68,12 @@ impl CodegenBackend for ProductCodegenBackend {
             replaced_intrinsics: Vec::new(),
             fallback_intrinsics: vec![sym::type_id_eq],
             thin_lto_supported: false,
+        }
+    }
+
+    fn print(&self, req: &PrintRequest, out: &mut String, sess: &Session) {
+        if matches!(req.kind, PrintKind::TargetCPUs | PrintKind::TargetFeatures) {
+            self.reference.print(req, out, sess);
         }
     }
 

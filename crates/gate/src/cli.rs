@@ -14,7 +14,7 @@ const USAGE: &str = "usage: gate run [--no-promote | --verify-authority] [--resu
 | gate measure compare|record <stage>|rebaseline <stage> ... \
 | gate measure instance-bytes <snapshot> \
 | gate corpus reference <manifest> <set> | gate corpus detect [--write] <manifest> \
-| gate docs \
+| gate corpus pin-identity <manifest> | gate docs \
 | gate fault <case-slug> [<state>] | gate test-row";
 
 pub(crate) fn dispatch(args: &[String]) -> Result<(), Failure> {
@@ -36,13 +36,25 @@ fn corpus_command(args: &[String]) -> Result<(), Failure> {
         [action, manifest, set] if action == "reference" => {
             corpus::reference(Path::new(manifest), set)
         }
-        [action, manifest] if action == "detect" && !manifest.starts_with('-') => {
-            corpus::verify_capabilities(Path::new(manifest))
+        [action, manifest] if !manifest.starts_with('-') => {
+            corpus_manifest_command(action, manifest)
         }
         [action, flag, manifest]
             if action == "detect" && flag == "--write" && !manifest.starts_with('-') =>
         {
             corpus::update_capabilities(Path::new(manifest))
+        }
+        _ => Err(Failure::tool(USAGE)),
+    }
+}
+
+fn corpus_manifest_command(action: &str, manifest: &str) -> Result<(), Failure> {
+    match action {
+        "detect" => corpus::verify_capabilities(Path::new(manifest)),
+        "pin-identity" => {
+            let pin = pin::identity::check(Path::new(manifest))?;
+            println!("pin-identity ok {}", pin.digest().to_hex());
+            Ok(())
         }
         _ => Err(Failure::tool(USAGE)),
     }

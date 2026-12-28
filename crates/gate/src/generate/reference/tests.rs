@@ -11,8 +11,7 @@ use crate::generate::execution::Build;
 use crate::generate::generated;
 use crate::generate::spool::Spool;
 use crate::manifest::{Case, Document, Exclusion, Kind, Population};
-use crate::pin;
-use crate::run::{Lane, OutcomeKind};
+use crate::run::OutcomeKind;
 
 /// Four programs of four probes, listed far from sorted.
 const SEEDS: [u64; 4] = [7, 0, 5, 1];
@@ -72,12 +71,7 @@ fn check_each_case_keeps_the_outcome_of_its_own_program() {
     let mut cases = generated::write_programs(&directory).unwrap();
     cases.reverse();
     let root = root(&directory);
-    let build = Build {
-        compiler: platform::artifact::toolchain_executable(&pin::toolchain().unwrap(), "rustc"),
-        lane: Lane::ReferenceCode,
-        candidate: None,
-        root: root.clone(),
-    };
+    let build = Build::reference(&root).unwrap();
     let spool = Spool::new(&root, Digest::of(b"compiler"));
 
     let journal = journal(&build, &spool, &document(cases)).unwrap();

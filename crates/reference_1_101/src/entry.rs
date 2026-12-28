@@ -168,17 +168,6 @@ fn parse_context(text: &str) -> Option<usize> {
     Some(address)
 }
 
-fn append_sysroot(args: &mut Vec<String>) {
-    if !args
-        .iter()
-        .any(|arg| arg == "--sysroot" || arg.starts_with("--sysroot="))
-    {
-        let sysroot = platform::host::pin_directory();
-        args.push("--sysroot".to_owned());
-        args.push(sysroot.to_string_lossy().into_owned());
-    }
-}
-
 fn collect_argv(argc: c_int, arguments: *const *const c_char) -> Option<Vec<String>> {
     if argc < 2 || arguments.is_null() {
         return None;
@@ -232,7 +221,6 @@ pub unsafe extern "C" fn crabinary_adapter_v1(
     };
     let forced = std::env::var_os("CRABINARY_FORCE_LANE").is_some_and(|val| !val.is_empty());
     strings.remove(1);
-    append_sysroot(&mut strings);
     run_driver(kind, host, &strings, forced)
 }
 

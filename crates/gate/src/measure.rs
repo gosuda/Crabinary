@@ -11,7 +11,7 @@ use serde::Deserialize;
 
 use crate::failure::Failure;
 
-const COMMAND: &str = "cargo check --workspace --exclude reference_1_100 --locked --offline";
+const COMMAND: &str = "cargo check --workspace --exclude reference_1_101 --locked --offline";
 const FAILED: &str = "failed";
 const MEASUREMENT_FAILED: &str = "measurement failed";
 

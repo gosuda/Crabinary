@@ -58,11 +58,11 @@ const CASES: &[Case] = &[
             "adapter-stays-alone",
             1,
             "manifests",
-            &["crates/crabinary/Cargo.toml:{line}:", "`reference_1_100`"],
+            &["crates/crabinary/Cargo.toml:{line}:", "`reference_1_101`"],
             &[After(
                 CRABINARY,
                 "[dependencies]",
-                "reference_1_100 = { path = \"../reference_1_100\" }",
+                "reference_1_101 = { path = \"../reference_1_101\" }",
             )],
         )
     },
@@ -150,7 +150,7 @@ const CASES: &[Case] = &[
             &[After(
                 CRABINARY,
                 "[dependencies]",
-                "rustc_driver = { package = \"reference_1_100\", path = \"../reference_1_100\" }",
+                "rustc_driver = { package = \"reference_1_101\", path = \"../reference_1_101\" }",
             )],
         )
     },

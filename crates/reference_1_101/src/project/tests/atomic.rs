@@ -96,7 +96,7 @@ fn check_direct_atomic_pointer_cas_projection() {
     ";
     let projected = compile_and_project(
         source,
-        &["-Copt-level=3", "--crate-name", "reference_1_100"],
+        &["-Copt-level=3", "--crate-name", "reference_1_101"],
     )
     .expect("direct atomic pointer projection succeeds");
     let body = projected
@@ -155,7 +155,7 @@ fn check_direct_atomic_weak_pointer_cas_projection() {
     ";
     let projected = compile_and_project(
         source,
-        &["-Copt-level=3", "--crate-name", "reference_1_100"],
+        &["-Copt-level=3", "--crate-name", "reference_1_101"],
     )
     .expect("direct atomic weak pointer projection succeeds");
     let body = projected

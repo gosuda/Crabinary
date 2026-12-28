@@ -1,11 +1,11 @@
 //! The reference-only run of the generated set, before any candidate run
 //! (S1 task 17, D38, D39).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use receipt::canonical;
-use receipt::capability::{Capability, Owner};
+use receipt::capability::Capability;
 use receipt::digest::Digest;
 use serde::Serialize;
 
@@ -14,7 +14,7 @@ use crate::generate::execution::{Build, observe, seed};
 use crate::generate::generated;
 use crate::generate::process::bounded;
 use crate::generate::spool::Spool;
-use crate::manifest::{Case, Document, Exclusion, Kind, Member};
+use crate::manifest::{Case, Document, Exclusion, Kind, Member, s1_populations};
 use crate::pin;
 use crate::run::{Lane, Outcome, OutcomeKind};
 
@@ -22,13 +22,6 @@ use crate::run::{Lane, Outcome, OutcomeKind};
 mod tests;
 
 const JOURNAL: &str = "journal/generated.json";
-/// The population files of these capabilities are written by S3 task 26.
-const LATER: [&str; 4] = [
-    "debug-vars",
-    "debug-vars-optimized",
-    "inline-asm",
-    "global-asm",
-];
 
 #[derive(Serialize)]
 struct PopulationDocument<'a> {
@@ -120,23 +113,11 @@ fn save(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
     Ok(())
 }
 
-/// The `generate.*` capabilities of `document` that get a population file
-/// here: each that a case names, except the four whose files S3 task 26 owns.
-fn named(document: &Document) -> BTreeSet<Capability> {
-    document
-        .cases
-        .iter()
-        .flat_map(|case| &case.capabilities)
-        .filter(|capability| capability.owner() == Owner::Generate)
-        .filter(|capability| !LATER.contains(&capability.name()))
-        .cloned()
-        .collect()
-}
-
-/// Writes one population file per capability of `named`, with its cases in
-/// the byte order of their id and each exclusion of the reference-only run.
+/// Writes one population file per capability of the shared helper
+/// `s1_populations`, with its cases in the byte order of their id and each
+/// exclusion of the reference-only run.
 fn populations(directory: &Path, document: &Document) -> Result<(), Failure> {
-    for capability in named(document) {
+    for capability in s1_populations(&document.cases) {
         let cases = document
             .cases
             .iter()
@@ -214,13 +195,8 @@ fn record(
 pub(crate) fn reference(manifest: &Path) -> Result<(), Failure> {
     let (path, directory, mut document) = load_document(manifest)?;
     let root = root(&directory);
+    let build = Build::reference(&root)?;
     let spool = Spool::new(&root, pin::current()?.digest());
-    let build = Build {
-        compiler: platform::artifact::toolchain_executable(&pin::toolchain()?, "rustc"),
-        lane: Lane::ReferenceCode,
-        candidate: None,
-        root,
-    };
     merge_generated_cases(&mut document, &directory)?;
     let bytes = record(&build, &spool, &mut document, &directory)?;
     document

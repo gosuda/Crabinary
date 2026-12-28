@@ -1,17 +1,24 @@
 //! Private output directories of a `ProductCode` attempt, and the staged
 //! output list of a `done` line (S1 task 13, D51).
 
+mod arguments;
 mod artifacts;
 mod dep_info;
 mod publish;
+mod query;
+mod response;
 
 pub(super) use artifacts::discard_artifacts;
+pub(super) use query::stdout_query;
+pub(super) use response::expand;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
+
+use crate::compiler_1_101::takes_separate_value;
 
 #[cfg(test)]
 use receipt::digest::Digest;
@@ -62,7 +69,9 @@ impl Staging {
         while let Some(arg) = rest.next() {
             staging.push(arg, &mut rest)?;
         }
-        if flag_text(flags, "-o").is_none() && flag_text(flags, "--out-dir").is_none() {
+        if arguments::flag_values(flags, "-o").next().is_none()
+            && arguments::flag_values(flags, "--out-dir").next().is_none()
+        {
             let private = staging.private(Path::new(""), Target::Directory)?;
             staging.args.push(OsString::from("--out-dir"));
             staging.args.push(private);
@@ -80,7 +89,7 @@ impl Staging {
         rest: &mut impl Iterator<Item = &'a OsString>,
     ) -> io::Result<()> {
         let text = arg.to_str().unwrap_or_default();
-        if !matches!(text, "--out-dir" | "-o" | "--emit") {
+        if !takes_separate_value(text) {
             let rewritten = self.attached(text)?;
             self.args.push(rewritten.unwrap_or_else(|| arg.clone()));
             return Ok(());
@@ -89,7 +98,10 @@ impl Staging {
         let Some(value) = rest.next() else {
             return Ok(());
         };
-        let value = self.redirect(text, value)?;
+        let value = match text {
+            "--out-dir" | "-o" | "--emit" => self.redirect(text, value)?,
+            _ => value.clone(),
+        };
         self.args.push(value);
         Ok(())
     }
@@ -206,24 +218,22 @@ fn remove_private(private: &Path) {
 }
 
 fn options(args: &[OsString]) -> &[OsString] {
-    let end = args
-        .iter()
-        .position(|arg| arg == "--")
-        .unwrap_or(args.len());
-    &args[..end]
-}
-
-fn flag_text<'a>(args: &'a [OsString], flag: &str) -> Option<&'a str> {
-    let mut rest = args.iter().filter_map(|arg| arg.to_str());
-    while let Some(text) = rest.next() {
-        if text == flag {
-            return rest.next();
+    let mut flags = args.iter().enumerate();
+    while let Some((index, arg)) = flags.next() {
+        if arg == "--" {
+            return &args[..index];
         }
-        if let Some(value) = text.strip_prefix(flag) {
-            return Some(value.strip_prefix('=').unwrap_or(value));
+        if arg.to_str().is_some_and(takes_separate_value) {
+            flags.next();
         }
     }
-    None
+    args
+}
+
+fn flag_text<'a>(args: &'a [OsString], flag: &'a str) -> Option<&'a str> {
+    arguments::flag_values(args, flag)
+        .next()
+        .and_then(OsStr::to_str)
 }
 
 fn extra_filename(args: &[OsString]) -> &str {
@@ -232,16 +242,7 @@ fn extra_filename(args: &[OsString]) -> &str {
 
 fn emissions(args: &[OsString]) -> BTreeMap<&str, Option<&str>> {
     let mut outputs = BTreeMap::new();
-    let mut rest = args.iter().filter_map(|arg| arg.to_str());
-    while let Some(arg) = rest.next() {
-        let value = if arg == "--emit" {
-            rest.next()
-        } else {
-            arg.strip_prefix("--emit=")
-        };
-        let Some(value) = value else {
-            continue;
-        };
+    for value in arguments::flag_values(args, "--emit").filter_map(OsStr::to_str) {
         for entry in value.split(',') {
             let (kind, path) = entry
                 .split_once('=')

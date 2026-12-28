@@ -1,8 +1,19 @@
-//! Integration tests for the `crab` adapter entry point.
-//!
-//! Verifies that invoking `crab` in the `compiler` role reports the same
-//! version as the pinned toolchain `rustc`, and that it encodes the same
-//! metadata bytes for one source file.
+//! Compiler-role compatibility with the pinned compiler (D8, D22).
+
+#[path = "adapter_entry/dependency.rs"]
+mod dependency;
+#[path = "adapter_entry/features.rs"]
+mod features;
+#[path = "adapter_entry/options.rs"]
+mod options;
+#[cfg(unix)]
+#[path = "adapter_entry/queries.rs"]
+mod queries;
+#[path = "adapter_entry/response_outputs.rs"]
+mod response_outputs;
+mod scratch;
+#[path = "adapter_entry/terminator.rs"]
+mod terminator;
 
 use std::ffi::OsString;
 use std::io;
@@ -11,6 +22,23 @@ use std::process::Command;
 
 fn toolchain_rustc() -> PathBuf {
     platform::artifact::toolchain_executable(&platform::host::pin_directory(), "rustc")
+}
+
+fn role(root: &Path) -> Command {
+    let mut command = Command::new(env!("CARGO_BIN_EXE_crab"));
+    command
+        .current_dir(root)
+        .env("CRABINARY_ROLE", "compiler")
+        .env("CRABINARY_STORE", root.join("store"))
+        .env("XDG_STATE_HOME", root.join("state"))
+        .env_remove("CRABINARY_FORCE_LANE")
+        .env_remove("CRABINARY_CANDIDATE_FD")
+        .env_remove("CRABINARY_REPORT_FD")
+        .env_remove("CRABINARY_RESTART")
+        .env_remove("CRABINARY_ADAPTER_COPY")
+        .env_remove("CRABINARY_REQUEST_POLICY")
+        .env_remove("CRABINARY_RECEIPTS");
+    command
 }
 
 fn store_dir() -> io::Result<PathBuf> {

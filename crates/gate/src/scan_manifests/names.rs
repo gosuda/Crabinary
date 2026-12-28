@@ -105,7 +105,7 @@ fn check_keys(manifest: &Manifest, table: &Table, findings: &mut Vec<Finding>) {
 
 fn compiler_key(manifest: &Manifest, name: &str) -> Finding {
     let line = manifest.line_of(name);
-    let detail = format!("`{name}` is outside `crates/reference_1_100`");
+    let detail = format!("`{name}` is outside `crates/reference_1_101`");
     Finding::new(&manifest.path, line, COMPILER, detail)
 }
 
@@ -123,7 +123,7 @@ fn check_nested(manifest: &Manifest, value: &Value, findings: &mut Vec<Finding>)
 
 fn compiler_name(name: &str, path: &Path) -> bool {
     let escaper = name == LITERAL_ESCAPER && path.starts_with("crates/syntax");
-    name.starts_with(COMPILER_PREFIX) && !escaper && !path.starts_with("crates/reference_1_100")
+    name.starts_with(COMPILER_PREFIX) && !escaper && !path.starts_with("crates/reference_1_101")
 }
 
 fn kernel_crate(path: &Path) -> bool {
@@ -295,12 +295,12 @@ pub(super) mod planted {
         ),
         (
             "crates/gate/Cargo.toml",
-            "reference_1_100 = { path = \"../reference_1_100\" }\n",
+            "reference_1_101 = { path = \"../reference_1_101\" }\n",
             "adapter dependency",
         ),
         (
             "crates/gate/Cargo.toml",
-            "rustc_driver = { package = \"reference_1_100\", path = \"../reference_1_100\" }\n",
+            "rustc_driver = { package = \"reference_1_101\", path = \"../reference_1_101\" }\n",
             "rustc_* confinement",
         ),
         (

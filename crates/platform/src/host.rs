@@ -5,6 +5,10 @@ use std::path::{Path, PathBuf};
 
 /// The pinned Rust release of the product.
 pub const PIN_VERSION: &str = "1.101.0";
+/// The first line of the pinned compiler's verbose version.
+pub const RUSTC_HEADER: &str = "rustc 1.101.0 (4fe83d837 2026-12-22)";
+/// Full source revision of the pinned compiler.
+pub const RUSTC_COMMIT: &str = "4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25";
 
 #[cfg(all(target_os = "linux", target_env = "gnu", target_arch = "x86_64"))]
 /// The host triple of this `crab` executable.

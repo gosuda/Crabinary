@@ -9,50 +9,13 @@ use std::path::{Path, PathBuf};
 use receipt::digest::Digest;
 
 use super::dep_info::Dependencies;
-use super::{Staging, dep_info, named_outputs, options};
+use super::{Staging, dep_info, named_outputs, options, takes_separate_value};
 
 struct Output {
     staged: PathBuf,
     destination: PathBuf,
     backup: Option<PathBuf>,
     kind: fs::FileType,
-}
-
-fn takes_separate_value(arg: &str) -> bool {
-    matches!(
-        arg,
-        "-o" | "--out-dir"
-            | "--emit"
-            | "--crate-name"
-            | "--crate-type"
-            | "--edition"
-            | "--target"
-            | "--sysroot"
-            | "--cfg"
-            | "--check-cfg"
-            | "--extern"
-            | "--print"
-            | "--error-format"
-            | "--json"
-            | "--color"
-            | "--diagnostic-width"
-            | "--remap-path-prefix"
-            | "--explain"
-            | "--cap-lints"
-            | "--force-warn"
-            | "-L"
-            | "-l"
-            | "-C"
-            | "--codegen"
-            | "-A"
-            | "--allow"
-            | "-W"
-            | "--warn"
-            | "-D"
-            | "--deny"
-            | "-F"
-            | "--forbid"
-    )
 }
 
 fn inputs(args: &[OsString]) -> impl Iterator<Item = &Path> {

@@ -1,5 +1,16 @@
 # S1 preflight
 
+## Reference candidate checked 2026-12-28
+
+The reference follows stable Rust, not nightly. Rust has no separate LTS channel. The [support policy](https://rust-lang.org/policies/security/) covers the current stable release. Neither product has a confirmed support end date for this release. The [Rust record](https://endoflife.date/api/v1/products/rust/) still listed 1.100.1. The [Cargo lookup](https://endoflife.date/api/v1/products/cargo/) returned 404.
+
+| Component and disposition | Stable release | Maintenance and use | Interface checked | Security check for 1.101.0 |
+|---|---|---|---|---|
+| Rust: raise the exact pin and workspace floor from 1.100.1 to 1.101.0. Keep edition 2024 and the Linux x86-64 bootstrap host. | [1.101.0, 2026-12-24](https://blog.rust-lang.org/2026/12/24/Rust-1.101.0/), [4fe83d837](https://github.com/rust-lang/rust/commit/4fe83d837d4fb63f0c49e9bf5c74ea07cb8ced25) | [Active, not archived](https://api.github.com/repos/rust-lang/rust). CI uses the [rustup components](https://rust-lang.github.io/rustup/concepts/components.html). | [Target CPU and feature overrides](https://doc.rust-lang.org/1.101.0/rustc/codegen-options/index.html#target-cpu), [release notes](https://doc.rust-lang.org/1.101.0/releases.html#version-11010-2026-12-24) | No applicable critical entry found in the [published Rust advisories](https://github.com/rust-lang/rust/security/advisories). |
+| Cargo: move the bundled tool with stable Rust from 1.100.1 to 1.101.0. Keep resolver 3. | [1.101.0, 2026-12-24](https://doc.rust-lang.org/1.101.0/cargo/CHANGELOG.html#cargo-1101-2026-12-24), [6b5fa4792](https://github.com/rust-lang/cargo/commit/6b5fa4792519f6f5da5af5cc67d7f00ae8170532) | [Active, not archived](https://api.github.com/repos/rust-lang/cargo). The [Rust distribution](https://rust-lang.org/tools/install/) includes Cargo. | [Profile selection, path trimming and the `OUT_DIR` change](https://doc.rust-lang.org/1.101.0/cargo/CHANGELOG.html#cargo-1101-2026-12-24) | No applicable critical entry found in the [published Cargo advisories](https://github.com/rust-lang/cargo/security/advisories). |
+
+## Original S1 preflight
+
 Grounding date: 2026-12-23. [Richard Feynman]
 Plan: `local://crabinary-integrated-toolchain-plan.md`. [Tony Hoare]
 Advisory lookup date: 2026-12-23. Advisory database: local copy of `https://github.com/RustSec/advisory-db` at `6fe4086` (2026-12-20). [Herbert Simon]

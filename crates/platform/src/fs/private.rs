@@ -13,6 +13,27 @@ pub use artifact::{
     is_owned_by_effective_user, is_owner_only_writable,
 };
 
+/// Opens an input for reading without waiting on a Unix FIFO.
+///
+/// # Errors
+///
+/// Returns the host error when opening the path fails.
+pub fn open_nonblocking_input(path: &Path) -> io::Result<File> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        const O_NONBLOCK: i32 = if cfg!(target_os = "linux") {
+            0x800
+        } else {
+            0x4
+        };
+        options.custom_flags(O_NONBLOCK);
+    }
+    options.open(path)
+}
+
 /// Creates `path` recursively as a private directory of its current effective user.
 ///
 /// On the qualified Linux bootstrap host newly created directories receive mode

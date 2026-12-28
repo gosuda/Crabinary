@@ -54,7 +54,7 @@ fn project_all_items(tcx: TyCtxt<'_>, pin: &Pin) -> Result<Vec<RawInstance>, Pro
 }
 
 fn test_pin() -> Pin {
-    Pin::new(Digest::of(b"crabinary reference_1_100 b5 test pin"))
+    Pin::new(Digest::of(b"crabinary reference_1_101 b5 test pin"))
 }
 
 fn compile_and_project(

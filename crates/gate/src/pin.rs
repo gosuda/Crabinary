@@ -1,4 +1,6 @@
-use std::path::PathBuf;
+pub(crate) mod identity;
+
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use receipt::digest::Digest;
@@ -13,15 +15,20 @@ pub(crate) fn toolchain() -> Result<PathBuf, Failure> {
     Ok(platform::host::pin_in(home))
 }
 
+/// The raw stdout of `<binary> -vV`.
+pub(crate) fn version_output(binary: &Path) -> Result<Vec<u8>, Failure> {
+    let output = Command::new(binary)
+        .arg("-vV")
+        .output()
+        .map_err(|error| Failure::at(binary, error))?;
+    if !output.status.success() {
+        return Err(Failure::at(binary, output.status));
+    }
+    Ok(output.stdout)
+}
+
 /// The pin digest of D38: SHA-256 of the output of `PIN/bin/rustc -vV`.
 pub(crate) fn current() -> Result<Pin, Failure> {
     let rustc = platform::artifact::toolchain_executable(&toolchain()?, "rustc");
-    let output = Command::new(&rustc)
-        .arg("-vV")
-        .output()
-        .map_err(|error| Failure::at(&rustc, error))?;
-    if !output.status.success() {
-        return Err(Failure::at(&rustc, output.status));
-    }
-    Ok(Pin::new(Digest::of(&output.stdout)))
+    Ok(Pin::new(Digest::of(&version_output(&rustc)?)))
 }
