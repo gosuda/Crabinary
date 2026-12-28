@@ -5,7 +5,7 @@ use instance::mir::{BlockId, Operand, Place};
 
 use super::super::{Lowered, Lowerer, memory, scalar_value_type};
 use super::shape::{constant_address_compatible, scalar_width};
-use super::{atomic, exact_seqcst_cas};
+use super::{atomic, valid_cas_ordering};
 
 fn cas_type(lowerer: &Lowerer<'_>, type_args: &[LayoutId]) -> Lowered<(Type, LayoutId, Scalar)> {
     let [layout_id] = type_args else {
@@ -142,7 +142,7 @@ fn cas_shapes_compatible(
 }
 
 fn cas_shape(const_args: &[u128], args: &[Operand]) -> bool {
-    exact_seqcst_cas(const_args) && args.len() == 3
+    valid_cas_ordering(const_args) && args.len() == 3
 }
 
 pub(super) fn atomic_cxchg(

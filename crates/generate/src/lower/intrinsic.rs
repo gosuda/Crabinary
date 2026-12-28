@@ -122,8 +122,25 @@ fn valid_fence_ordering(const_args: &[u128]) -> bool {
     )
 }
 
-fn exact_seqcst_cas(const_args: &[u128]) -> bool {
-    const_args == [ATOMIC_ORDERING_SEQ_CST, ATOMIC_ORDERING_SEQ_CST]
+fn valid_cas_ordering(const_args: &[u128]) -> bool {
+    matches!(
+        const_args,
+        [success, failure]
+            if [
+                ATOMIC_ORDERING_RELAXED,
+                ATOMIC_ORDERING_ACQUIRE,
+                ATOMIC_ORDERING_RELEASE,
+                ATOMIC_ORDERING_ACQ_REL,
+                ATOMIC_ORDERING_SEQ_CST,
+            ]
+            .contains(success)
+            && [
+                ATOMIC_ORDERING_RELAXED,
+                ATOMIC_ORDERING_ACQUIRE,
+                ATOMIC_ORDERING_SEQ_CST,
+            ]
+            .contains(failure)
+    )
 }
 
 fn atomic_address_compatible(
