@@ -1,7 +1,9 @@
 mod aarch64;
 mod aarch64_macho;
 mod cross_target;
+mod initializer;
 mod macho_evidence;
+mod rows;
 mod x86_coff;
 mod x86_macho;
 

@@ -1,41 +1,6 @@
 use object::{Architecture, BinaryFormat, Object, elf, macho, pe};
 
-use super::*;
-
-fn target_rows() -> [(&'static str, BinaryFormat, Architecture); 10] {
-    [
-        (X86_64_LINUX, BinaryFormat::Elf, Architecture::X86_64),
-        (AARCH64_LINUX, BinaryFormat::Elf, Architecture::Aarch64),
-        (
-            "x86_64-linux-android",
-            BinaryFormat::Elf,
-            Architecture::X86_64,
-        ),
-        (
-            "aarch64-linux-android",
-            BinaryFormat::Elf,
-            Architecture::Aarch64,
-        ),
-        (X86_64_WINDOWS, BinaryFormat::Coff, Architecture::X86_64),
-        (X86_64_MACOS, BinaryFormat::MachO, Architecture::X86_64),
-        (AARCH64_MACOS, BinaryFormat::MachO, Architecture::Aarch64),
-        (
-            "x86_64-apple-ios",
-            BinaryFormat::MachO,
-            Architecture::X86_64,
-        ),
-        (
-            "aarch64-apple-ios",
-            BinaryFormat::MachO,
-            Architecture::Aarch64,
-        ),
-        (
-            "aarch64-apple-ios-sim",
-            BinaryFormat::MachO,
-            Architecture::Aarch64,
-        ),
-    ]
-}
+use super::{rows::target_rows, *};
 
 fn relocation_offset(
     relocations: &[RelocationEvidence],
