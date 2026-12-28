@@ -1,10 +1,12 @@
 //! Verified executable table lookup, doctest staging, and owner-exclusive runner pathname pinning.
 
 use std::ffi::OsStr;
-use std::fs::{self, File};
-use std::io::{self, Read as _, Write as _};
+use std::fs::File;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use platform::fs::{ContainedDirectory, directory_allows_execution, ensure_trusted_temp_parent};
 
 use super::normalize_lexical_path;
 
@@ -25,10 +27,12 @@ struct VerifiedRecord {
 }
 
 pub(super) fn lookup_verified_target(
-    control_dir: &Path,
+    control: &ContainedDirectory,
     artifact_path: &Path,
 ) -> Result<VerifiedTarget, ()> {
-    let bytes = fs::read(control_dir.join("verified-execs")).map_err(|_| ())?;
+    let bytes = control
+        .read_private_file("verified-execs")
+        .map_err(|_| ())?;
     let records = parse_verified_table(&bytes).ok_or(())?;
     if let Some((exec_path, identity)) = resolve_verified_entry(&records, artifact_path) {
         return Ok(VerifiedTarget {
@@ -38,15 +42,12 @@ pub(super) fn lookup_verified_target(
         });
     }
     if std::env::var_os("CRABINARY_RUSTDOC_DOCTEST").as_deref() == Some(OsStr::new("1")) {
-        return open_pinned_doctest_target(control_dir, artifact_path);
+        return open_pinned_doctest_target(artifact_path);
     }
     Err(())
 }
 
-pub(super) fn open_pinned_doctest_target(
-    control_dir: &Path,
-    artifact_path: &Path,
-) -> Result<VerifiedTarget, ()> {
+pub(super) fn open_pinned_doctest_target(artifact_path: &Path) -> Result<VerifiedTarget, ()> {
     if std::env::var_os("CRABINARY_RUSTDOC_DOCTEST").as_deref() != Some(OsStr::new("1")) {
         return Err(());
     }
@@ -64,64 +65,61 @@ pub(super) fn open_pinned_doctest_target(
             pinned_file: Some(file),
         }),
         Err(err) if err.kind() == io::ErrorKind::Unsupported => {
-            stage_doctest_copy(control_dir, artifact_path, &mut file, identity)
+            stage_doctest_copy(artifact_path, &mut file, identity)
         }
         Err(_) => Err(()),
     }
 }
 
+fn open_trusted_doctest_stage_dir() -> Result<(PathBuf, ContainedDirectory), ()> {
+    let stage_root = PathBuf::from(std::env::var_os("CRABINARY_CAPTURE_STAGE_DIR").ok_or(())?);
+    let parent = stage_root
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .ok_or(())?;
+    if !directory_allows_execution(&stage_root) || ensure_trusted_temp_parent(parent).is_err() {
+        return Err(());
+    }
+    let stage_dir = ContainedDirectory::open_existing_private(&stage_root).map_err(|_| ())?;
+    Ok((stage_root, stage_dir))
+}
+
+fn write_doctest_slot_file(
+    stage_root: &Path,
+    stage_dir: &ContainedDirectory,
+    artifact_path: &Path,
+    bytes: &[u8],
+) -> Result<PathBuf, ()> {
+    let seq = DOCTEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let pid = platform::process::current_process_id();
+    let slot_name = format!("doctest-{pid}-{seq}");
+    let slot_contained = stage_dir.ensure_child(&slot_name).map_err(|_| ())?;
+    let name = artifact_path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("doctest");
+    let _ = slot_contained
+        .write_atomic_file(name, bytes)
+        .map_err(|_| ())?;
+    Ok(stage_root.join(slot_name).join(name))
+}
+
 fn stage_doctest_copy(
-    control_dir: &Path,
     artifact_path: &Path,
     source: &mut File,
     identity: Option<RawIdentity>,
 ) -> Result<VerifiedTarget, ()> {
+    let (stage_root, stage_dir) = open_trusted_doctest_stage_dir()?;
     let mut bytes = Vec::new();
     source.read_to_end(&mut bytes).map_err(|_| ())?;
-    let seq = DOCTEST_SEQUENCE.fetch_add(1, Ordering::Relaxed);
-    let pid = platform::process::current_process_id();
-    let dir = control_dir.join(format!("doctest-{pid}-{seq}"));
-    create_private_stage_dir(&dir).map_err(|_| ())?;
-    let name = artifact_path
-        .file_name()
-        .unwrap_or_else(|| OsStr::new("doctest"));
-    let staged = dir.join(name);
-    write_private_executable(&staged, &bytes).map_err(|_| ())?;
+    let staged = write_doctest_slot_file(&stage_root, &stage_dir, artifact_path, &bytes)?;
+    platform::fs::mark_executable(&staged).map_err(|_| ())?;
     let lock = platform::fs::open_library(&staged).map_err(|_| ())?;
     Ok(VerifiedTarget {
         exec_path: staged,
         identity,
         pinned_file: Some(lock),
     })
-}
-
-fn create_private_stage_dir(dir: &Path) -> io::Result<()> {
-    match platform::fs::ensure_owned_private_directory(dir) {
-        Ok(()) => Ok(()),
-        Err(err) if err.kind() == io::ErrorKind::Unsupported => {
-            fs::create_dir(dir)?;
-            let _ = platform::fs::make_directory_private(dir);
-            Ok(())
-        }
-        Err(err) => Err(err),
-    }
-}
-
-fn write_private_executable(path: &Path, bytes: &[u8]) -> io::Result<()> {
-    let mut out = match platform::fs::open_private_update_file(path) {
-        Ok(file) => file,
-        Err(err) if err.kind() == io::ErrorKind::Unsupported => File::options()
-            .create(true)
-            .truncate(true)
-            .read(true)
-            .write(true)
-            .open(path)?,
-        Err(err) => return Err(err),
-    };
-    out.write_all(bytes)?;
-    out.flush()?;
-    drop(out);
-    platform::fs::mark_executable(path)
 }
 
 pub(super) fn pin_verified_pathname(

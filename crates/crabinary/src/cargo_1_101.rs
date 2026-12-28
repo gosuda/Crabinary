@@ -16,9 +16,11 @@ use crate::policy::REMOVED_VARIABLES;
 pub(crate) use cli_flags::{
     ExecutionKind, execution_kind, explicit_flag_path, has_help_or_version, selected_profile,
 };
+#[cfg(test)]
+pub(crate) use config::configured_runner_for_target;
 pub(crate) use config::{
-    ResolvedRunner, configured_runner_for_target, configured_rustdoc, configured_target_dir,
-    configured_targets,
+    CaptureRunnerRequest, ResolvedRunner, SynthesizedCaptureArgs, configured_rustdoc,
+    configured_target_dir, configured_targets, synthesize_capture_runner_args,
 };
 pub(crate) use run_scan::{cargo_option_scan_len, run_cargo_option_len, run_double_dash_position};
 pub(crate) use unit_profile::extract_unit_profile;

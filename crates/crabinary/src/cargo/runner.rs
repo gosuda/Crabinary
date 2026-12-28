@@ -3,10 +3,12 @@
 mod verified;
 
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File};
-use std::io::{self, Write as _};
+use std::fs::File;
+use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
+
+use platform::fs::{ContainedDirectory, ensure_trusted_temp_parent};
 
 use crate::policy::REMOVED_VARIABLES;
 use verified::{lookup_verified_target, open_pinned_doctest_target, pin_verified_pathname};
@@ -35,14 +37,14 @@ pub(crate) fn capture_runner(args: &[OsString]) -> io::Result<u8> {
     if args.len() < 3 {
         return Ok(101);
     }
-    let Some(control_dir) = resolve_control_dir(&args[0]) else {
+    let Some(control) = open_trusted_control_dir(&args[0]) else {
         return Ok(101);
     };
-    if !wait_for_release(&control_dir) {
+    if !wait_for_release(&control) {
         return Ok(101);
     }
     let terminal_stdout = args[1].to_str() == Some("terminal");
-    let prepared = match expand_chained_argv(&control_dir, &args[2..]) {
+    let prepared = match expand_chained_argv(&control, &args[2..]) {
         ChainOutcome::Ready(cmd) => cmd,
         ChainOutcome::Failed => return Ok(101),
         ChainOutcome::Ambiguous => {
@@ -52,18 +54,17 @@ pub(crate) fn capture_runner(args: &[OsString]) -> io::Result<u8> {
             return Ok(101);
         }
     };
-    execute_captured(&control_dir, &prepared, terminal_stdout)
+    execute_captured(&control, &prepared, terminal_stdout)
 }
 
-fn expand_chained_argv(control_dir: &Path, tail: &[OsString]) -> ChainOutcome {
+fn expand_chained_argv(control: &ContainedDirectory, tail: &[OsString]) -> ChainOutcome {
     let Some(head_str) = tail.first().and_then(|val| val.to_str()) else {
-        return direct_tail_command(control_dir, tail);
+        return direct_tail_command(tail);
     };
     if !head_str.starts_with("chain-") {
-        return direct_tail_command(control_dir, tail);
+        return direct_tail_command(tail);
     }
-    let (Some(artifact_arg), Ok(bytes)) = (tail.get(1), fs::read(control_dir.join(head_str)))
-    else {
+    let (Some(artifact_arg), Ok(bytes)) = (tail.get(1), control.read_private_file(head_str)) else {
         return ChainOutcome::Failed;
     };
     if bytes.starts_with(b"AMBIGUOUS\0") {
@@ -72,19 +73,14 @@ fn expand_chained_argv(control_dir: &Path, tail: &[OsString]) -> ChainOutcome {
     let Some(payload) = bytes.strip_prefix(b"OK\0") else {
         return ChainOutcome::Failed;
     };
-    build_chained_command(
-        control_dir,
-        decode_nul_words(payload),
-        artifact_arg,
-        &tail[2..],
-    )
+    build_chained_command(control, decode_nul_words(payload), artifact_arg, &tail[2..])
 }
 
-fn direct_tail_command(control_dir: &Path, tail: &[OsString]) -> ChainOutcome {
+fn direct_tail_command(tail: &[OsString]) -> ChainOutcome {
     let Some((first, rest)) = tail.split_first() else {
         return ChainOutcome::Failed;
     };
-    let Ok(target) = open_pinned_doctest_target(control_dir, Path::new(first)) else {
+    let Ok(target) = open_pinned_doctest_target(Path::new(first)) else {
         return ChainOutcome::Failed;
     };
     ChainOutcome::Ready(PreparedCommand {
@@ -96,13 +92,13 @@ fn direct_tail_command(control_dir: &Path, tail: &[OsString]) -> ChainOutcome {
 }
 
 fn build_chained_command(
-    control_dir: &Path,
+    control: &ContainedDirectory,
     mut runner_words: Vec<OsString>,
     artifact_arg: &OsString,
     program_args: &[OsString],
 ) -> ChainOutcome {
     let artifact_path = Path::new(artifact_arg);
-    let Ok(target) = lookup_verified_target(control_dir, artifact_path) else {
+    let Ok(target) = lookup_verified_target(control, artifact_path) else {
         return ChainOutcome::Failed;
     };
     if runner_words.is_empty() {
@@ -159,31 +155,40 @@ fn decode_nul_words(payload: &[u8]) -> Vec<OsString> {
         .collect()
 }
 
-fn resolve_control_dir(arg: &OsString) -> Option<PathBuf> {
-    if arg.to_str() == Some("__crabinary_env_dir") {
-        return std::env::var_os("CRABINARY_CAPTURE_DIR").map(PathBuf::from);
-    }
-    Some(PathBuf::from(arg))
+fn open_trusted_control_dir(arg: &OsString) -> Option<ContainedDirectory> {
+    let raw_path = if arg.to_str() == Some("__crabinary_env_dir") {
+        PathBuf::from(std::env::var_os("CRABINARY_CAPTURE_DIR")?)
+    } else {
+        PathBuf::from(arg)
+    };
+    let parent = raw_path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())?;
+    ensure_trusted_temp_parent(parent).ok()?;
+    ContainedDirectory::open_existing_private(&raw_path).ok()
 }
 
-fn wait_for_release(control_dir: &Path) -> bool {
-    let Ok(hold) = File::open(control_dir.join("hold")) else {
+fn wait_for_release(control: &ContainedDirectory) -> bool {
+    let Ok(hold) = control.open_readonly_file("hold") else {
         return false;
     };
     if hold.lock_shared().is_err() {
         return false;
     }
     drop(hold);
-    control_dir.join("allow").is_file()
+    control
+        .read_private_file("allow")
+        .is_ok_and(|bytes| bytes == b"1")
 }
 
 fn execute_captured(
-    control_dir: &Path,
+    control: &ContainedDirectory,
     prepared: &PreparedCommand,
     terminal_stdout: bool,
 ) -> io::Result<u8> {
     let orig_rustc = std::env::var_os("CRABINARY_ORIG_RUSTC");
     let orig_rustdoc = std::env::var_os("CRABINARY_ORIG_RUSTDOC");
+    let orig_store = std::env::var_os("CRABINARY_ORIG_STORE");
     let added_path = std::env::var_os("CRABINARY_CAPTURE_PATH_ENTRY");
     let tty_path = std::env::var_os("CRABINARY_CAPTURE_TTY");
     let mut command = Command::new(&prepared.executable);
@@ -199,11 +204,12 @@ fn execute_captured(
     }
     restore_tool_variable(&mut command, "RUSTC", orig_rustc);
     restore_tool_variable(&mut command, "RUSTDOC", orig_rustdoc);
+    restore_tool_variable(&mut command, "CRABINARY_STORE", orig_store);
     if let Some(entry) = added_path.as_deref() {
         strip_added_path_entry(&mut command, Path::new(entry));
     }
     let mut child = command.spawn()?;
-    record_spawned_child(control_dir, child.id());
+    record_spawned_child(control, child.id());
     let status = child.wait()?;
     Ok(u8::try_from(platform::process::exit_code(status)).unwrap_or(101))
 }
@@ -259,17 +265,12 @@ fn open_terminal_stdout_stdio(tty_hint: Option<&OsStr>) -> Option<Stdio> {
     }
 }
 
-fn record_spawned_child(control_dir: &Path, pid: u32) {
+fn record_spawned_child(control: &ContainedDirectory, pid: u32) {
     let Ok(Some(start)) = platform::process::start_token(pid) else {
         return;
     };
-    if let Ok(mut file) = File::options()
-        .create(true)
-        .append(true)
-        .open(control_dir.join("children"))
-    {
-        let _ = writeln!(file, "{pid} {start}");
-    }
+    let line = format!("{pid} {start}\n");
+    let _ = control.append_private_file("children", line.as_bytes());
 }
 
 #[cfg(test)]

@@ -39,7 +39,7 @@ pub(crate) fn rustdoc_proxy(args: &[OsString]) -> io::Result<u8> {
     Ok(u8::try_from(platform::process::exit_code(status)).unwrap_or(101))
 }
 
-fn preserved_capture_env() -> [(&'static str, Option<OsString>); 6] {
+fn preserved_capture_env() -> [(&'static str, Option<OsString>); 8] {
     [
         (
             "CRABINARY_CAPTURE_BIN",
@@ -54,6 +54,10 @@ fn preserved_capture_env() -> [(&'static str, Option<OsString>); 6] {
             std::env::var_os("CRABINARY_CAPTURE_PATH_ENTRY"),
         ),
         (
+            "CRABINARY_CAPTURE_STAGE_DIR",
+            std::env::var_os("CRABINARY_CAPTURE_STAGE_DIR"),
+        ),
+        (
             "CRABINARY_CAPTURE_TTY",
             std::env::var_os("CRABINARY_CAPTURE_TTY"),
         ),
@@ -64,6 +68,10 @@ fn preserved_capture_env() -> [(&'static str, Option<OsString>); 6] {
         (
             "CRABINARY_ORIG_RUSTDOC",
             std::env::var_os("CRABINARY_ORIG_RUSTDOC"),
+        ),
+        (
+            "CRABINARY_ORIG_STORE",
+            std::env::var_os("CRABINARY_ORIG_STORE"),
         ),
     ]
 }

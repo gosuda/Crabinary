@@ -1,11 +1,13 @@
 use std::ffi::OsString;
 use std::fs;
+use std::path::Path;
 #[cfg(unix)]
 use std::path::PathBuf;
 
 use super::Fixture;
 use crate::cargo_1_101::{
-    ResolvedRunner, configured_runner_for_target, configured_rustdoc, configured_target_dir,
+    CaptureRunnerRequest, ResolvedRunner, configured_runner_for_target, configured_rustdoc,
+    configured_target_dir, synthesize_capture_runner_args,
 };
 
 fn args(words: &[&str]) -> Vec<OsString> {
@@ -220,5 +222,43 @@ fn check_two_step_conditional_rustflags_and_alphabetical_cfg_order() {
             words: Vec::new(),
             exact_string_toml: false,
         },
+    );
+}
+
+#[test]
+fn adapter_synthesizes_array_and_string_runner_overrides_before_program_tail() {
+    check_adapter_synthesizes_array_and_string_runner_overrides();
+}
+
+fn check_adapter_synthesizes_array_and_string_runner_overrides() {
+    let fixture = Fixture::new();
+    let targets = [String::from("x86_64-unknown-linux-gnu")];
+    let cargo_args = args(&["run", "--offline", "prog_arg"]);
+    let array_out = synthesize_capture_runner_args(&CaptureRunnerRequest {
+        cargo_args: &cargo_args,
+        targets: &targets,
+        crab_executable: Path::new("/opt/Crab Tools/crab"),
+        capture_invocation: "__crabinary_capture_runner",
+        env_dir_sentinel: "__crabinary_env_dir",
+        terminal_stdout: false,
+        launcher_stage_dir: &fixture.root,
+        cwd: Some(&fixture.project),
+        cargo_home: Some(&fixture.home),
+    })
+    .unwrap();
+    assert!(!array_out.has_user_runner);
+    assert_eq!(
+        array_out.cargo_args.last(),
+        Some(&OsString::from("prog_arg"))
+    );
+    assert!(
+        array_out.cargo_args[2]
+            .to_string_lossy()
+            .contains("--config")
+    );
+    assert!(
+        array_out.cargo_args[3]
+            .to_string_lossy()
+            .starts_with("target.x86_64-unknown-linux-gnu.runner=[")
     );
 }

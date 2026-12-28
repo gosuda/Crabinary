@@ -5,12 +5,17 @@ use std::io::{self, BufReader, IsTerminal as _};
 use std::path::Path;
 use std::process::{Child, ChildStdout, Command};
 
+use receipt::mac::KEY_LEN;
+
 use super::super::request::CargoRequest;
 use super::super::verify::{VerifiedArtifactFile, VerifiedUnits};
-use super::capture::{CaptureControl, RunnerEnvPatch, terminate_descendants_of};
+use super::AttemptEnv;
+use super::capture::{CaptureControl, terminate_descendants_of};
 use super::outcome::CoordinatorFailure;
-use super::runner_cfg::capture_cargo_args;
-use crate::cargo_1_101::{self, ExecutionKind};
+use crate::cargo_1_101::{
+    self, CaptureRunnerRequest, ExecutionKind, SynthesizedCaptureArgs,
+    synthesize_capture_runner_args,
+};
 
 struct PreparedCapture {
     command: Command,
@@ -44,16 +49,13 @@ fn resolve_rustdoc_executable(req: &CargoRequest, orig_rustdoc: Option<&OsString
 
 pub(super) fn spawn_capture_runtime(
     req: &CargoRequest,
-    policy_hex: &str,
-    store_dir: Option<&Path>,
-    adapter_copy: Option<&Path>,
+    env: &AttemptEnv<'_>,
 ) -> Result<Option<(u8, VerifiedUnits)>, CoordinatorFailure> {
     let crab = platform::process::current_executable()
         .map_err(|err| CoordinatorFailure::StdoutForwardFailed(err.to_string()))?;
-    let mut control = CaptureControl::start()
+    let mut control = CaptureControl::start(env.store_dir, &req.target_dir, req.no_store)
         .map_err(|err| CoordinatorFailure::StdoutForwardFailed(err.to_string()))?;
-    let mut prepared =
-        prepare_capture_command(req, &crab, &control, policy_hex, store_dir, adapter_copy)?;
+    let mut prepared = prepare_capture_command(req, &crab, &control, env)?;
     let mut child = prepared
         .command
         .spawn()
@@ -67,7 +69,7 @@ pub(super) fn spawn_capture_runtime(
     let mut reader = BufReader::new(stdout);
     run_capture(
         req,
-        policy_hex,
+        (env.policy_hex, env.auth_key.key()),
         &mut child,
         &mut reader,
         &mut control,
@@ -79,28 +81,45 @@ fn prepare_capture_command(
     req: &CargoRequest,
     crab: &Path,
     control: &CaptureControl,
-    policy_hex: &str,
-    store_dir: Option<&Path>,
-    adapter_copy: Option<&Path>,
+    env: &AttemptEnv<'_>,
 ) -> Result<PreparedCapture, CoordinatorFailure> {
     let terminal_mode = io::stdout().is_terminal() && !req.user_wants_json_stdout;
-    let (capture_args, env_patch) = capture_cargo_args(req, crab, control, terminal_mode)
+    let synthesized = build_synthesized_capture_args(req, crab, control, terminal_mode)
         .map_err(|err| CoordinatorFailure::StdoutForwardFailed(err.to_string()))?;
-    let has_user_runner = env_patch.has_user_runner;
-    let mut command = super::build_cargo_command(
-        req,
-        &capture_args,
-        crab,
-        policy_hex,
-        store_dir,
-        adapter_copy,
-    );
-    apply_capture_env(&mut command, req, crab, control, terminal_mode, env_patch);
+    for (slot, runner) in &synthesized.chains {
+        control
+            .write_chain_spec(*slot, runner)
+            .map_err(|err| CoordinatorFailure::StdoutForwardFailed(err.to_string()))?;
+    }
+    let has_user_runner = synthesized.has_user_runner;
+    let mut command = super::build_cargo_command(req, &synthesized.cargo_args, crab, env);
+    apply_capture_env(&mut command, req, crab, control, terminal_mode, synthesized);
     let isolated = isolate_unless_terminal(&mut command);
     Ok(PreparedCapture {
         command,
         isolated,
         has_user_runner,
+    })
+}
+
+fn build_synthesized_capture_args(
+    req: &CargoRequest,
+    crab: &Path,
+    control: &CaptureControl,
+    terminal_mode: bool,
+) -> io::Result<SynthesizedCaptureArgs> {
+    let cwd = platform::process::working_directory().ok();
+    let cargo_home = platform::artifact::cargo_home().ok();
+    synthesize_capture_runner_args(&CaptureRunnerRequest {
+        cargo_args: &req.cargo_args,
+        targets: &req.targets,
+        crab_executable: crab,
+        capture_invocation: crate::cargo::CAPTURE_INVOCATION,
+        env_dir_sentinel: "__crabinary_env_dir",
+        terminal_stdout: terminal_mode,
+        launcher_stage_dir: control.stage_dir_path(),
+        cwd: cwd.as_deref(),
+        cargo_home: cargo_home.as_deref(),
     })
 }
 
@@ -110,18 +129,21 @@ fn apply_capture_env(
     crab: &Path,
     control: &CaptureControl,
     terminal_mode: bool,
-    env_patch: RunnerEnvPatch,
+    synthesized: SynthesizedCaptureArgs,
 ) {
     let orig_rustc = std::env::var_os("RUSTC");
     let orig_rustdoc = std::env::var_os("RUSTDOC");
+    let orig_store = platform::fs::raw_store_environment();
     let real_rustdoc = resolve_rustdoc_executable(req, orig_rustdoc.as_ref());
     set_or_remove_env(command, "CRABINARY_ORIG_RUSTC", orig_rustc);
     set_or_remove_env(command, "CRABINARY_ORIG_RUSTDOC", orig_rustdoc);
-    apply_runner_env_patch(command, env_patch);
+    set_or_remove_env(command, "CRABINARY_ORIG_STORE", orig_store);
+    apply_runner_env_patch(command, synthesized);
     command
         .env("RUSTDOC", crab)
         .env("CRABINARY_RUSTDOC_REAL", real_rustdoc)
-        .env("CRABINARY_CAPTURE_DIR", control.dir_path());
+        .env("CRABINARY_CAPTURE_DIR", control.dir_path())
+        .env("CRABINARY_CAPTURE_STAGE_DIR", control.stage_dir_path());
     if terminal_mode {
         let tty = coordinator_tty_stdout_path();
         if !tty.is_empty() {
@@ -130,11 +152,11 @@ fn apply_capture_env(
     }
 }
 
-fn apply_runner_env_patch(command: &mut Command, env_patch: RunnerEnvPatch) {
-    if let Some(bin_spec) = env_patch.capture_bin {
+fn apply_runner_env_patch(command: &mut Command, synthesized: SynthesizedCaptureArgs) {
+    if let Some(bin_spec) = synthesized.capture_bin_env {
         command.env("CRABINARY_CAPTURE_BIN", bin_spec);
     }
-    if let Some(added_dir) = env_patch.prepended_path_dir
+    if let Some(added_dir) = synthesized.prepended_path_dir
         && let Some(joined_path) = prepend_path_dir(&added_dir, std::env::var_os("PATH").as_deref())
     {
         command.env("PATH", joined_path);
@@ -188,15 +210,16 @@ fn isolate_unless_terminal(command: &mut Command) -> bool {
 
 fn run_capture(
     req: &CargoRequest,
-    policy_hex: &str,
+    policy_and_key: (&str, &[u8; KEY_LEN]),
     child: &mut Child,
     reader: &mut BufReader<ChildStdout>,
     control: &mut CaptureControl,
     flags: (bool, bool),
 ) -> Result<Option<(u8, VerifiedUnits)>, CoordinatorFailure> {
+    let (policy_hex, auth_key) = policy_and_key;
     let (isolated, has_user_runner) = flags;
     let (buffered_stdout, verified, build_succeeded) =
-        match super::read_and_verify_build(req, policy_hex, child, reader) {
+        match super::read_and_verify_build(req, policy_hex, auth_key, child, reader) {
             Ok(tuple) => tuple,
             Err(err) => {
                 stop_capture(child, control, isolated);

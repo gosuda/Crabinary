@@ -8,16 +8,19 @@ use receipt::digest::Digest;
 use receipt::grant::Grant;
 
 /// Internal `CRABINARY_*` environment variables scrubbed before launching child processes.
-pub(crate) const REMOVED_VARIABLES: [&str; 23] = [
+pub(crate) const REMOVED_VARIABLES: [&str; 26] = [
     "CRABINARY_CAPTURE_BIN",
     "CRABINARY_CAPTURE_DIR",
     "CRABINARY_CAPTURE_MODE",
     "CRABINARY_CAPTURE_PATH_ENTRY",
     "CRABINARY_CAPTURE_RUNNER",
     "CRABINARY_CAPTURE_SOCKET",
+    "CRABINARY_CAPTURE_STAGE_DIR",
     "CRABINARY_CAPTURE_TTY",
     "CRABINARY_ORIG_RUSTC",
     "CRABINARY_ORIG_RUSTDOC",
+    "CRABINARY_ORIG_STORE",
+    "CRABINARY_RECEIPT_KEY_FILE",
     "CRABINARY_RUSTDOC_DOCTEST",
     "CRABINARY_RUSTDOC_REAL",
     "CRABINARY_FORCE_LANE",

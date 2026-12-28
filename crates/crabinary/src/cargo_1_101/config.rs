@@ -1,4 +1,4 @@
-//! Cargo configuration target resolution for the pre-Cargo gate.
+//! Cargo configuration target resolution and runner override synthesis for pinned Cargo 1.101.0.
 
 use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
@@ -11,13 +11,19 @@ mod cfg_expr;
 mod includes;
 mod paths;
 mod runner;
+mod runner_override;
 mod rustdoc;
 mod rustflags;
 mod target_dir;
 mod toml;
 
 pub(super) use includes::include_paths;
-pub(crate) use runner::{ResolvedRunner, configured_runner_for_target};
+pub(crate) use runner::ResolvedRunner;
+#[cfg(test)]
+pub(crate) use runner::configured_runner_for_target;
+pub(crate) use runner_override::{
+    CaptureRunnerRequest, SynthesizedCaptureArgs, synthesize_capture_runner_args,
+};
 pub(crate) use rustdoc::configured_rustdoc;
 pub(crate) use target_dir::configured_target_dir;
 

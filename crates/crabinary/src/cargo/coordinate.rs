@@ -2,7 +2,6 @@
 
 mod capture;
 mod outcome;
-mod runner_cfg;
 mod terminal;
 
 use std::ffi::OsString;
@@ -14,6 +13,7 @@ use std::time::{Instant, SystemTime};
 use receipt::capability::Uses;
 use receipt::grant::Grant;
 use receipt::keys::Pin;
+use receipt::mac::KEY_LEN;
 
 use super::messages::{read_build_phase, stream_remaining_stdout};
 use super::no_store::{NoStoreError, NoStoreGuard};
@@ -22,12 +22,20 @@ use super::verify::{VerifiedUnits, verify_artifacts};
 use crate::authority_host::PLATFORM_AUTHORITY_HOST;
 use crate::cargo_1_101::ExecutionKind;
 use crate::policy::{self, REMOVED_VARIABLES};
+use crate::receipt_auth::{ReceiptAuthKey, ensure_private_receipts_tree};
 use crate::receipt_io::write_atomic_bytes;
 use capture::terminate_descendants_of;
 use outcome::{
     AttemptOutcome, CoordinatorFailure, build_command_receipt, finish_with_error,
     persist_command_receipt,
 };
+
+struct AttemptEnv<'a> {
+    policy_hex: &'a str,
+    store_dir: Option<&'a Path>,
+    adapter_copy: Option<&'a Path>,
+    auth_key: &'a ReceiptAuthKey,
+}
 
 /// Runs a coordinated S1 Cargo command end-to-end.
 ///
@@ -49,12 +57,31 @@ pub fn execute(
     if !req.no_store && store_dir.is_none() {
         return finish_with_error(&req, grants, started, &CoordinatorFailure::StoreMissing);
     }
+    let Ok(auth_key) = ReceiptAuthKey::prepare(store_dir.as_deref(), &req.target_dir, req.no_store)
+    else {
+        let failed_path = store_dir
+            .clone()
+            .unwrap_or_else(|| req.target_dir.join("crabinary"));
+        return finish_with_error(
+            &req,
+            grants,
+            started,
+            &CoordinatorFailure::StoreWriteFailed(failed_path),
+        );
+    };
     let no_store_guard = match prepare_optional_no_store(&req) {
         Ok(guard) => guard,
         Err(failure) => return finish_with_error(&req, grants, started, &failure),
     };
     let adapter_copy = no_store_guard.as_ref().map(NoStoreGuard::adapter_copy);
-    run_with_single_revocation_retry(&req, grants, store_dir.as_deref(), adapter_copy, started)
+    run_with_single_revocation_retry(
+        &req,
+        grants,
+        store_dir.as_deref(),
+        adapter_copy,
+        &auth_key,
+        started,
+    )
 }
 
 fn run_informational(req: &CargoRequest) -> io::Result<u8> {
@@ -88,10 +115,11 @@ fn run_with_single_revocation_retry(
     grants: &[Grant],
     store_dir: Option<&Path>,
     adapter_copy: Option<&Path>,
+    auth_key: &ReceiptAuthKey,
     started: Instant,
 ) -> io::Result<u8> {
     for _ in 0..2 {
-        match run_single_attempt(req, grants, store_dir, adapter_copy) {
+        match run_single_attempt(req, grants, store_dir, adapter_copy, auth_key) {
             Ok(Some(outcome)) => {
                 let receipt = build_command_receipt(req, &outcome, started);
                 return persist_command_receipt(req, receipt, outcome.exit_status);
@@ -122,16 +150,23 @@ fn run_single_attempt(
     grants: &[Grant],
     store_dir: Option<&Path>,
     adapter_copy: Option<&Path>,
+    auth_key: &ReceiptAuthKey,
 ) -> Result<Option<AttemptOutcome>, CoordinatorFailure> {
     let authority = platform::fs::authority_directory();
     let (policy_hex, revocations_label) =
         policy::compute_with_revocations(authority.as_deref(), grants).map_err(|_| {
             CoordinatorFailure::StoreWriteFailed(req.target_dir.join("crabinary/policy"))
         })?;
+    ensure_private_receipts_tree(&req.target_dir, &req.receipts_dir)
+        .map_err(|_| CoordinatorFailure::StoreWriteFailed(req.receipts_dir.clone()))?;
     sync_policy_file(&req.target_dir, &policy_hex)?;
-    let Some((exit_status, verified)) =
-        spawn_verify_and_stream(req, &policy_hex, store_dir, adapter_copy)?
-    else {
+    let env = AttemptEnv {
+        policy_hex: &policy_hex,
+        store_dir,
+        adapter_copy,
+        auth_key,
+    };
+    let Some((exit_status, verified)) = spawn_verify_and_stream(req, &env)? else {
         return Ok(None);
     };
     Ok(Some(AttemptOutcome {
@@ -164,9 +199,7 @@ fn build_cargo_command(
     req: &CargoRequest,
     cargo_args: &[OsString],
     crab: &Path,
-    policy_hex: &str,
-    store_dir: Option<&Path>,
-    adapter_copy: Option<&Path>,
+    env: &AttemptEnv<'_>,
 ) -> Command {
     let mut cmd = Command::new(resolve_cargo_executable());
     cmd.args(cargo_args)
@@ -178,14 +211,15 @@ fn build_cargo_command(
     cmd.env("RUSTC", crab)
         .env("CRABINARY_ROLE", "compiler")
         .env("CARGO_CACHE_RUSTC_INFO", "0")
-        .env("CRABINARY_REQUEST_POLICY", policy_hex)
+        .env("CRABINARY_REQUEST_POLICY", env.policy_hex)
         .env("CRABINARY_RECEIPTS", &req.receipts_dir)
+        .env("CRABINARY_RECEIPT_KEY_FILE", env.auth_key.key_file())
         .env("CRABINARY_PROFILE", &req.profile);
-    match store_dir {
+    match env.store_dir {
         Some(dir) => cmd.env("CRABINARY_STORE", dir),
         None => cmd.env_remove("CRABINARY_STORE"),
     };
-    if let Some(copy) = adapter_copy {
+    if let Some(copy) = env.adapter_copy {
         cmd.env("CRABINARY_ADAPTER_COPY", copy);
         cmd.env("CRABINARY_NO_STORE_RUN", no_store_run_nonce());
     }
@@ -206,20 +240,11 @@ fn no_store_run_nonce() -> &'static str {
 
 fn spawn_cargo_with_stdout(
     req: &CargoRequest,
-    policy_hex: &str,
-    store_dir: Option<&Path>,
-    adapter_copy: Option<&Path>,
+    env: &AttemptEnv<'_>,
 ) -> Result<(Child, BufReader<ChildStdout>, bool), CoordinatorFailure> {
     let crab = platform::process::current_executable()
         .map_err(|err| CoordinatorFailure::StdoutForwardFailed(err.to_string()))?;
-    let mut cmd = build_cargo_command(
-        req,
-        &req.cargo_args,
-        &crab,
-        policy_hex,
-        store_dir,
-        adapter_copy,
-    );
+    let mut cmd = build_cargo_command(req, &req.cargo_args, &crab, env);
     let isolated =
         !(io::stdin().is_terminal() || io::stdout().is_terminal() || io::stderr().is_terminal())
             && platform::process::isolate_child(&mut cmd).is_ok();
@@ -238,6 +263,7 @@ fn spawn_cargo_with_stdout(
 fn read_and_verify_build(
     req: &CargoRequest,
     policy_hex: &str,
+    auth_key: &[u8; KEY_LEN],
     child: &mut Child,
     reader: &mut BufReader<ChildStdout>,
 ) -> Result<(Vec<u8>, VerifiedUnits, bool), CoordinatorFailure> {
@@ -250,6 +276,7 @@ fn read_and_verify_build(
     match verify_artifacts(
         &build.artifacts,
         &req.receipts_dir,
+        auth_key,
         policy_hex,
         &req.profile,
     ) {
@@ -263,17 +290,19 @@ fn read_and_verify_build(
 
 fn spawn_verify_and_stream(
     req: &CargoRequest,
-    policy_hex: &str,
-    store_dir: Option<&Path>,
-    adapter_copy: Option<&Path>,
+    env: &AttemptEnv<'_>,
 ) -> Result<Option<(u8, VerifiedUnits)>, CoordinatorFailure> {
     if terminal::use_capture_runtime(req) {
-        return terminal::spawn_capture_runtime(req, policy_hex, store_dir, adapter_copy);
+        return terminal::spawn_capture_runtime(req, env);
     }
-    let (mut child, mut reader, isolated) =
-        spawn_cargo_with_stdout(req, policy_hex, store_dir, adapter_copy)?;
-    let (buffered_stdout, verified, _) =
-        read_and_verify_build(req, policy_hex, &mut child, &mut reader)?;
+    let (mut child, mut reader, isolated) = spawn_cargo_with_stdout(req, env)?;
+    let (buffered_stdout, verified, _) = read_and_verify_build(
+        req,
+        env.policy_hex,
+        env.auth_key.key(),
+        &mut child,
+        &mut reader,
+    )?;
     if used_grants_revoked(&verified.grants) {
         drop(reader);
         stop_child(&mut child, isolated);

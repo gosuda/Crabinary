@@ -9,6 +9,7 @@ mod cargo_1_101;
 mod cli;
 mod compiler_1_101;
 mod policy;
+mod receipt_auth;
 mod receipt_io;
 mod role;
 mod command {
