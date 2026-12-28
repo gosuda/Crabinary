@@ -1,9 +1,6 @@
-//! Protected owner-only Windows DACL enforcement and validation for [`ContainedDirectory`].
+//! Windows owner-only protected DACL creation, file tightening, and ACL verification.
 
-#[cfg(test)]
-mod tests;
-
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 use std::io;
 #[cfg(windows)]
 use std::path::{Path, PathBuf};
@@ -11,354 +8,322 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 #[cfg(windows)]
 use std::sync::OnceLock;
+#[cfg(windows)]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(windows)]
-use super::super::permission_denied;
-
+use super::super::{ChildMode, OpenDirPolicy, invalid_input};
 #[cfg(any(windows, test))]
-const SYSTEM_SID: &str = "S-1-5-18";
+use super::permission_denied;
 
-#[cfg(any(windows, test))]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct WindowsIdentity {
-    pub(super) account_name: String,
-    pub(super) user_sid: String,
+#[cfg(windows)]
+static ACL_STAGE_NONCE: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(windows)]
+const PS_CREATE_PRIVATE_NEW: &str = r#"
+$ErrorActionPreference = 'Stop'
+$dest = $env:CRAB_ACL_PATH
+$stage = $env:CRAB_ACL_STAGE
+if (Test-Path -LiteralPath $dest) { exit 17 }
+$sid = New-Object System.Security.Principal.SecurityIdentifier($env:CRAB_ACL_USER_SID)
+$null = [System.IO.Directory]::CreateDirectory($stage)
+try {
+  $flags = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'
+  $prop = [System.Security.AccessControl.PropagationFlags]::None
+  $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', $flags, $prop, 'Allow')
+  $stageAcl = New-Object System.Security.AccessControl.DirectorySecurity
+  $stageAcl.SetOwner($sid)
+  $stageAcl.SetAccessRuleProtection($true, $false)
+  $stageAcl.AddAccessRule($rule)
+  Set-Acl -LiteralPath $stage -AclObject $stageAcl
+  $inner = [System.IO.Path]::Combine($stage, 'inner')
+  $null = [System.IO.Directory]::CreateDirectory($inner)
+  $innerAcl = New-Object System.Security.AccessControl.DirectorySecurity
+  $innerAcl.SetOwner($sid)
+  $innerAcl.SetAccessRuleProtection($true, $false)
+  $innerAcl.AddAccessRule($rule)
+  Set-Acl -LiteralPath $inner -AclObject $innerAcl
+  if (Test-Path -LiteralPath $dest) { exit 17 }
+  [System.IO.Directory]::Move($inner, $dest)
+} finally {
+  if (Test-Path -LiteralPath $stage) {
+    Remove-Item -LiteralPath $stage -Recurse -Force -ErrorAction SilentlyContinue
+  }
 }
+"#;
 
-#[cfg(any(windows, test))]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum AceKind {
-    Allow,
-    Deny,
+#[cfg(windows)]
+const PS_ENSURE_PRIVATE_DIR: &str = r#"
+$ErrorActionPreference = 'Stop'
+$p = $env:CRAB_ACL_PATH
+$sid = New-Object System.Security.Principal.SecurityIdentifier($env:CRAB_ACL_USER_SID)
+if (-not (Test-Path -LiteralPath $p)) {
+  $null = [System.IO.Directory]::CreateDirectory($p)
 }
+$item = Get-Item -LiteralPath $p -Force
+if (-not $item.PSIsContainer -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { exit 22 }
+$flags = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'
+$prop = [System.Security.AccessControl.PropagationFlags]::None
+$rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', $flags, $prop, 'Allow')
+$acl = New-Object System.Security.AccessControl.DirectorySecurity
+$acl.SetOwner($sid)
+$acl.SetAccessRuleProtection($true, $false)
+$acl.AddAccessRule($rule)
+Set-Acl -LiteralPath $p -AclObject $acl
+"#;
 
-#[cfg(any(windows, test))]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(super) struct ParsedAce {
-    pub(super) trustee: String,
-    pub(super) kind: AceKind,
-    pub(super) inherited: bool,
-    pub(super) full_control: bool,
-    pub(super) grants_write: bool,
+#[cfg(windows)]
+const PS_ENSURE_OWNER_WRITABLE_DIR: &str = r#"
+$ErrorActionPreference = 'Stop'
+$p = $env:CRAB_ACL_PATH
+if (-not (Test-Path -LiteralPath $p)) {
+  $sid = New-Object System.Security.Principal.SecurityIdentifier($env:CRAB_ACL_USER_SID)
+  $null = [System.IO.Directory]::CreateDirectory($p)
+  $flags = [System.Security.AccessControl.InheritanceFlags]'ContainerInherit,ObjectInherit'
+  $prop = [System.Security.AccessControl.PropagationFlags]::None
+  $rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', $flags, $prop, 'Allow')
+  $acl = New-Object System.Security.AccessControl.DirectorySecurity
+  $acl.SetOwner($sid)
+  $acl.SetAccessRuleProtection($true, $false)
+  $acl.AddAccessRule($rule)
+  Set-Acl -LiteralPath $p -AclObject $acl
+  exit 0
+}
+$item = Get-Item -LiteralPath $p -Force
+if (-not $item.PSIsContainer -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { exit 22 }
+"#;
+
+#[cfg(windows)]
+const PS_TIGHTEN_FILE_0600: &str = r#"
+$ErrorActionPreference = 'Stop'
+$p = $env:CRAB_ACL_PATH
+$item = Get-Item -LiteralPath $p -Force
+if ($item.PSIsContainer -or ($item.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) { exit 22 }
+$sid = New-Object System.Security.Principal.SecurityIdentifier($env:CRAB_ACL_USER_SID)
+$rule = New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'None', 'None', 'Allow')
+$acl = New-Object System.Security.AccessControl.FileSecurity
+$acl.SetOwner($sid)
+$acl.SetAccessRuleProtection($true, $false)
+$acl.AddAccessRule($rule)
+Set-Acl -LiteralPath $p -AclObject $acl
+"#;
+
+#[cfg(windows)]
+const PS_VERIFY_PRIVATE: &str = r#"
+$ErrorActionPreference = 'Stop'
+$p = $env:CRAB_ACL_PATH
+$userSid = $env:CRAB_ACL_USER_SID
+$allowed = @($userSid, 'S-1-5-18', 'S-1-5-32-544')
+$acl = Get-Acl -LiteralPath $p
+$ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+if ($allowed -notcontains $ownerSid) { exit 13 }
+if (-not $acl.AreAccessRulesProtected) { exit 13 }
+foreach ($ace in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+  if ($ace.AccessControlType -eq 'Allow' -and ($allowed -notcontains $ace.IdentityReference.Value)) {
+    exit 13
+  }
+}
+"#;
+
+#[cfg(windows)]
+const PS_VERIFY_OWNER_WRITABLE: &str = r#"
+$ErrorActionPreference = 'Stop'
+$p = $env:CRAB_ACL_PATH
+$userSid = $env:CRAB_ACL_USER_SID
+$allowed = @($userSid, 'S-1-5-18', 'S-1-5-32-544')
+$acl = Get-Acl -LiteralPath $p
+$ownerSid = $acl.GetOwner([System.Security.Principal.SecurityIdentifier]).Value
+if ($allowed -notcontains $ownerSid) { exit 13 }
+$writeMask = 0x500D0156
+foreach ($ace in $acl.GetAccessRules($true, $true, [System.Security.Principal.SecurityIdentifier])) {
+  if ($ace.AccessControlType -eq 'Allow' -and ($allowed -notcontains $ace.IdentityReference.Value)) {
+    if (([int]$ace.FileSystemRights -band $writeMask) -ne 0) {
+      exit 13
+    }
+  }
+}
+"#;
+
+#[cfg(windows)]
+pub(super) fn create_private_dir_windows(path: &Path, allow_existing: bool) -> io::Result<()> {
+    if allow_existing {
+        return run_powershell_acl(PS_ENSURE_PRIVATE_DIR, path, None);
+    }
+    let parent = path
+        .parent()
+        .filter(|dir| !dir.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let pid = crate::process::current_process_id();
+    let seq = ACL_STAGE_NONCE.fetch_add(1, Ordering::Relaxed);
+    let stage = parent.join(format!(".crab-acl-{pid}-{seq}"));
+    run_powershell_acl(PS_CREATE_PRIVATE_NEW, path, Some(&stage))
 }
 
 #[cfg(windows)]
-pub(in crate::fs) fn current_windows_user_tag() -> String {
-    match cached_windows_identity() {
-        Some(id) => sanitize_sid_tag(&id.user_sid),
-        None => std::env::var("USERNAME")
-            .ok()
-            .filter(|v| !v.is_empty())
-            .map_or_else(|| String::from("win"), |name| sanitize_sid_tag(&name)),
+pub(super) fn ensure_owner_writable_dir_windows(path: &Path) -> io::Result<()> {
+    run_powershell_acl(PS_ENSURE_OWNER_WRITABLE_DIR, path, None)
+}
+
+#[cfg(windows)]
+pub(super) fn apply_child_dir_mode_windows(path: &Path, mode: ChildMode) -> io::Result<()> {
+    match mode {
+        ChildMode::Private0700 => run_powershell_acl(PS_ENSURE_PRIVATE_DIR, path, None),
+        ChildMode::OwnerWritable => run_powershell_acl(PS_VERIFY_OWNER_WRITABLE, path, None),
+        ChildMode::Preserve => Ok(()),
     }
 }
 
 #[cfg(windows)]
-fn cached_windows_identity() -> Option<&'static WindowsIdentity> {
-    static IDENTITY: OnceLock<Option<WindowsIdentity>> = OnceLock::new();
-    IDENTITY.get_or_init(query_windows_identity).as_ref()
+pub(super) fn verify_dir_policy_windows(path: &Path, policy: OpenDirPolicy) -> io::Result<()> {
+    match policy {
+        OpenDirPolicy::AnyOwned => Ok(()),
+        OpenDirPolicy::OwnerWritable => run_powershell_acl(PS_VERIFY_OWNER_WRITABLE, path, None),
+        OpenDirPolicy::Private0700 => run_powershell_acl(PS_VERIFY_PRIVATE, path, None),
+    }
 }
 
 #[cfg(windows)]
-fn query_windows_identity() -> Option<WindowsIdentity> {
-    let whoami = system32_tool("whoami.exe");
-    let out = Command::new(whoami)
+pub(super) fn tighten_file_0600_windows(path: &Path) -> io::Result<()> {
+    run_powershell_acl(PS_TIGHTEN_FILE_0600, path, None)
+}
+
+#[cfg(windows)]
+pub(super) fn verify_file_owner_only_writable_windows(path: &Path) -> io::Result<()> {
+    run_powershell_acl(PS_VERIFY_OWNER_WRITABLE, path, None)
+}
+
+#[cfg(windows)]
+fn run_powershell_acl(script: &str, path: &Path, stage: Option<&Path>) -> io::Result<()> {
+    if path.as_os_str().is_empty() {
+        return Err(invalid_input("ACL target path is empty"));
+    }
+    let sid = current_windows_user_sid()?;
+    let mut cmd = Command::new(system32_executable(
+        r"WindowsPowerShell\v1.0\powershell.exe",
+    ));
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-Command",
+        script,
+    ])
+    .env("CRAB_ACL_PATH", path)
+    .env("CRAB_ACL_USER_SID", sid)
+    .stdin(Stdio::null())
+    .stdout(Stdio::null())
+    .stderr(Stdio::null());
+    if let Some(stage_dir) = stage {
+        cmd.env("CRAB_ACL_STAGE", stage_dir);
+    }
+    let status = cmd.status()?;
+    map_acl_exit_code(status.code())
+}
+
+#[cfg(windows)]
+fn current_windows_user_sid() -> io::Result<&'static str> {
+    static SID: OnceLock<Option<String>> = OnceLock::new();
+    SID.get_or_init(query_windows_user_sid)
+        .as_deref()
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::Unsupported,
+                "Windows user SID is unavailable",
+            )
+        })
+}
+
+#[cfg(windows)]
+fn query_windows_user_sid() -> Option<String> {
+    let out = Command::new(system32_executable("whoami.exe"))
         .args(["/user", "/fo", "csv", "/nh"])
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .output()
         .ok()?;
     if !out.status.success() {
         return None;
     }
-    let text = String::from_utf8_lossy(&out.stdout);
-    parse_whoami_csv(&text)
+    parse_whoami_csv_sid(&String::from_utf8_lossy(&out.stdout))
 }
 
 #[cfg(windows)]
-fn system32_tool(exe_name: &str) -> PathBuf {
-    if let Some(root) = std::env::var_os("SYSTEMROOT")
-        .or_else(|| std::env::var_os("WINDIR"))
+fn system32_executable(relative: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
         .filter(|val| !val.is_empty())
-    {
-        let candidate = PathBuf::from(root).join("System32").join(exe_name);
-        if candidate.is_file() {
-            return candidate;
-        }
-    }
-    PathBuf::from(exe_name)
-}
-
-#[cfg(windows)]
-pub(super) fn apply_private_windows_dacl(path: &Path) -> io::Result<()> {
-    let id = cached_windows_identity().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::Unsupported,
-            "effective Windows user SID is unavailable",
-        )
-    })?;
-    let existing = query_icacls_aces(path).unwrap_or_default();
-    let icacls = system32_tool("icacls.exe");
-    let mut cmd = Command::new(&icacls);
-    cmd.arg(path)
-        .arg("/inheritance:r")
-        .arg("/grant:r")
-        .arg(format!("*{}:(OI)(CI)F", id.user_sid))
-        .arg(format!("*{SYSTEM_SID}:(OI)(CI)F"));
-    for trustee in foreign_explicit_trustees(&existing, id) {
-        cmd.arg("/remove").arg(&trustee);
-    }
-    let out = cmd
-        .arg("/q")
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .output()?;
-    if !out.status.success() {
-        return Err(permission_denied(
-            "failed to apply protected owner-only Windows DACL",
-        ));
-    }
-    verify_windows_private_dacl(path)
-}
-
-#[cfg(windows)]
-pub(super) fn tighten_owner_only_writable_windows_dacl(path: &Path) -> io::Result<()> {
-    if verify_windows_owner_only_writable_dacl(path).is_ok() {
-        return Ok(());
-    }
-    apply_private_windows_dacl(path)
-}
-
-#[cfg(windows)]
-pub(super) fn verify_windows_private_dacl(path: &Path) -> io::Result<()> {
-    let id = cached_windows_identity()
-        .ok_or_else(|| permission_denied("effective Windows user SID is unavailable"))?;
-    let aces = query_icacls_aces(path)?;
-    if !validate_private_aces(&aces, id) {
-        return Err(permission_denied(
-            "Windows directory DACL is not protected and owner-only",
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-pub(super) fn verify_windows_owner_only_writable_dacl(path: &Path) -> io::Result<()> {
-    let id = cached_windows_identity()
-        .ok_or_else(|| permission_denied("effective Windows user SID is unavailable"))?;
-    let aces = query_icacls_aces(path)?;
-    if !validate_owner_only_writable_aces(&aces, id) {
-        return Err(permission_denied(
-            "Windows directory DACL permits non-owner writes",
-        ));
-    }
-    Ok(())
-}
-
-#[cfg(windows)]
-fn query_icacls_aces(path: &Path) -> io::Result<Vec<ParsedAce>> {
-    let icacls = system32_tool("icacls.exe");
-    let out = Command::new(icacls)
-        .arg(path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .output()?;
-    if !out.status.success() {
-        return Err(permission_denied(
-            "failed to inspect Windows directory DACL",
-        ));
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    let path_str = path.to_string_lossy();
-    parse_icacls_output(&text, &path_str)
-        .ok_or_else(|| permission_denied("unrecognized Windows icacls output"))
+        .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from);
+    root.join("System32").join(relative)
 }
 
 #[cfg(any(windows, test))]
-fn sanitize_sid_tag(raw: &str) -> String {
-    raw.chars()
-        .map(|ch| {
-            if ch.is_ascii_alphanumeric() || ch == '-' {
-                ch.to_ascii_lowercase()
-            } else {
-                '_'
-            }
-        })
-        .collect()
+fn parse_whoami_csv_sid(csv_output: &str) -> Option<String> {
+    let line = csv_output.lines().find(|row| !row.trim().is_empty())?;
+    let (_, tail) = line.rsplit_once(',')?;
+    let candidate = tail.trim().trim_matches('"').trim();
+    is_valid_sid_syntax(candidate).then(|| candidate.to_owned())
 }
 
 #[cfg(any(windows, test))]
-fn parse_whoami_csv(output: &str) -> Option<WindowsIdentity> {
-    let line = output.lines().find(|row| !row.trim().is_empty())?.trim();
-    let (raw_user, raw_sid) = line.rsplit_once(',')?;
-    let account_name = raw_user.trim().trim_matches('"').trim();
-    let user_sid = raw_sid.trim().trim_matches('"').trim();
-    if account_name.is_empty() || !is_valid_sid(user_sid) {
-        return None;
-    }
-    Some(WindowsIdentity {
-        account_name: account_name.to_owned(),
-        user_sid: user_sid.to_owned(),
-    })
-}
-
-#[cfg(any(windows, test))]
-fn is_valid_sid(sid: &str) -> bool {
-    sid.starts_with("S-1-")
-        && sid.len() >= 6
-        && !sid.ends_with('-')
-        && !sid.contains("--")
-        && sid[4..].bytes().all(|b| b.is_ascii_digit() || b == b'-')
-}
-
-#[cfg(any(windows, test))]
-fn parse_icacls_output(output: &str, path_prefix: &str) -> Option<Vec<ParsedAce>> {
-    let mut aces = Vec::new();
-    for (idx, raw_line) in output.lines().enumerate() {
-        let trimmed = raw_line.trim_end_matches('\r');
-        if trimmed.trim().is_empty() {
-            break;
-        }
-        let spec = extract_ace_spec_line(trimmed, path_prefix, idx == 0)?;
-        if !spec.is_empty() {
-            aces.push(parse_single_ace(spec)?);
-        }
-    }
-    (!aces.is_empty()).then_some(aces)
-}
-
-#[cfg(any(windows, test))]
-fn extract_ace_spec_line<'a>(line: &'a str, path_prefix: &str, is_first: bool) -> Option<&'a str> {
-    if !is_first {
-        return Some(line.trim());
-    }
-    let head = line.get(..path_prefix.len())?;
-    head.eq_ignore_ascii_case(path_prefix)
-        .then(|| line[path_prefix.len()..].trim())
-}
-
-#[cfg(any(windows, test))]
-fn parse_single_ace(spec: &str) -> Option<ParsedAce> {
-    let (trustee_raw, tags) = spec.split_once(":(")?;
-    let trustee = trustee_raw.trim();
-    if trustee.is_empty() {
-        return None;
-    }
-    let full_tags = format!("({tags}");
-    let tokens = collect_paren_tokens(&full_tags);
-    if tokens.is_empty() {
-        return None;
-    }
-    let inherited = tokens.contains(&"I");
-    let is_deny = tokens.contains(&"DENY") || tokens.contains(&"N");
-    let kind = if is_deny {
-        AceKind::Deny
-    } else {
-        AceKind::Allow
+fn is_valid_sid_syntax(sid: &str) -> bool {
+    let Some(rest) = sid.strip_prefix("S-1-") else {
+        return false;
     };
-    let full_control = !is_deny && tokens.contains(&"F");
-    let grants_write = !is_deny && tokens.iter().copied().any(token_grants_write);
-    Some(ParsedAce {
-        trustee: trustee.to_owned(),
-        kind,
-        inherited,
-        full_control,
-        grants_write,
-    })
+    !rest.is_empty()
+        && rest
+            .split('-')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
 }
 
 #[cfg(any(windows, test))]
-fn collect_paren_tokens(tags: &str) -> Vec<&str> {
-    let mut out = Vec::new();
-    let mut rest = tags;
-    while let Some(start) = rest.find('(') {
-        let after = &rest[start + 1..];
-        let Some(end) = after.find(')') else {
-            break;
-        };
-        out.push(after[..end].trim());
-        rest = &after[end + 1..];
+fn map_acl_exit_code(code: Option<i32>) -> io::Result<()> {
+    match code {
+        Some(0) => Ok(()),
+        Some(17) => Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "private directory already exists",
+        )),
+        Some(22) => Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "ACL target is a reparse point or wrong node type",
+        )),
+        _ => Err(permission_denied(
+            "Windows owner-only DACL enforcement or verification failed",
+        )),
     }
-    out
 }
 
-#[cfg(any(windows, test))]
-fn token_grants_write(token: &str) -> bool {
-    token
-        .split(',')
-        .map(str::trim)
-        .any(|part| matches!(part, "F" | "M" | "W" | "D" | "WD" | "AD" | "WDAC" | "WO"))
-}
+#[cfg(test)]
+mod tests {
+    use std::io;
 
-#[cfg(any(windows, test))]
-fn foreign_explicit_trustees(aces: &[ParsedAce], id: &WindowsIdentity) -> Vec<String> {
-    let mut out = Vec::new();
-    for ace in aces {
-        if !ace.inherited
-            && !is_private_allowed_trustee(&ace.trustee, id)
-            && !out
-                .iter()
-                .any(|seen: &String| seen.eq_ignore_ascii_case(&ace.trustee))
-        {
-            out.push(ace.trustee.clone());
-        }
+    use super::{is_valid_sid_syntax, map_acl_exit_code, parse_whoami_csv_sid};
+
+    fn check_whoami_sid_parser_and_acl_exit_mapping() {
+        assert_eq!(
+            parse_whoami_csv_sid("\"DESKTOP\\alice\",\"S-1-5-21-111-222-333-1001\"\r\n"),
+            Some(String::from("S-1-5-21-111-222-333-1001"))
+        );
+        assert_eq!(parse_whoami_csv_sid("\"user\",\"not-a-sid\""), None);
+        assert!(is_valid_sid_syntax("S-1-5-18"));
+        assert!(!is_valid_sid_syntax("S-1-5-18; evil"));
+        assert!(map_acl_exit_code(Some(0)).is_ok());
+        assert_eq!(
+            map_acl_exit_code(Some(17)).unwrap_err().kind(),
+            io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(
+            map_acl_exit_code(Some(22)).unwrap_err().kind(),
+            io::ErrorKind::InvalidInput
+        );
+        assert_eq!(
+            map_acl_exit_code(Some(13)).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
-    out
-}
 
-#[cfg(any(windows, test))]
-fn is_effective_user_trustee(trustee: &str, id: &WindowsIdentity) -> bool {
-    let clean = trustee.strip_prefix('*').unwrap_or(trustee);
-    clean.eq_ignore_ascii_case(&id.account_name) || clean.eq_ignore_ascii_case(&id.user_sid)
-}
-
-#[cfg(any(windows, test))]
-fn is_system_trustee(trustee: &str) -> bool {
-    let clean = trustee.strip_prefix('*').unwrap_or(trustee);
-    clean.eq_ignore_ascii_case(SYSTEM_SID) || clean.eq_ignore_ascii_case("NT AUTHORITY\\SYSTEM")
-}
-
-#[cfg(any(windows, test))]
-fn is_administrators_trustee(trustee: &str) -> bool {
-    let clean = trustee.strip_prefix('*').unwrap_or(trustee);
-    clean.eq_ignore_ascii_case("S-1-5-32-544")
-        || clean.eq_ignore_ascii_case("BUILTIN\\Administrators")
-}
-
-#[cfg(any(windows, test))]
-fn is_private_allowed_trustee(trustee: &str, id: &WindowsIdentity) -> bool {
-    is_effective_user_trustee(trustee, id) || is_system_trustee(trustee)
-}
-
-#[cfg(any(windows, test))]
-fn validate_private_aces(aces: &[ParsedAce], id: &WindowsIdentity) -> bool {
-    if aces.is_empty() || aces.iter().any(|ace| ace.inherited) {
-        return false;
+    #[test]
+    fn whoami_sid_parser_and_acl_exit_mapping_validate_inputs() {
+        check_whoami_sid_parser_and_acl_exit_mapping();
     }
-    let only_allowed = aces
-        .iter()
-        .all(|ace| ace.kind == AceKind::Deny || is_private_allowed_trustee(&ace.trustee, id));
-    let owner_has_full = aces
-        .iter()
-        .any(|ace| is_effective_user_trustee(&ace.trustee, id) && ace.full_control);
-    only_allowed && owner_has_full
-}
-
-#[cfg(any(windows, test))]
-fn validate_owner_only_writable_aces(aces: &[ParsedAce], id: &WindowsIdentity) -> bool {
-    if aces.is_empty() {
-        return false;
-    }
-    let no_foreign_writer = aces.iter().all(|ace| {
-        !ace.grants_write
-            || is_private_allowed_trustee(&ace.trustee, id)
-            || is_administrators_trustee(&ace.trustee)
-    });
-    let owner_has_full = aces
-        .iter()
-        .any(|ace| is_effective_user_trustee(&ace.trustee, id) && ace.full_control);
-    no_foreign_writer && owner_has_full
 }

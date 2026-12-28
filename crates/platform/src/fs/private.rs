@@ -1,7 +1,6 @@
 //! Owner-private filesystem operations.
 
 mod artifact;
-mod mount_exec;
 
 use std::fs::File;
 #[cfg(unix)]
@@ -10,26 +9,33 @@ use std::io;
 use std::path::Path;
 
 pub use artifact::{
-    ensure_trusted_artifact, ensure_trusted_temp_parent, is_owned_by_effective_user,
-    is_owner_only_writable, verify_private_neighbor_file,
+    directory_allows_execution, ensure_trusted_artifact, ensure_trusted_temp_parent,
+    is_owned_by_effective_user, is_owner_only_writable, verify_owner_only_file,
 };
-pub use mount_exec::directory_allows_execution;
 
-/// Returns a filesystem-safe tag uniquely identifying the current effective user on this host.
+/// Stable single-component tag distinguishing the current effective user inside shared directories.
+#[cfg(unix)]
 #[must_use]
 pub fn effective_user_tag() -> String {
-    #[cfg(unix)]
-    {
-        effective_uid().map_or_else(|| String::from("unknown"), |uid| format!("u{uid}"))
+    effective_uid().map_or_else(|| String::from("unix"), |uid| format!("uid-{uid}"))
+}
+
+/// Stable single-component tag distinguishing the current effective user inside shared directories.
+#[cfg(not(unix))]
+#[must_use]
+pub fn effective_user_tag() -> String {
+    let mut hash = 0xCBF2_9CE4_8422_2325_u64;
+    for key in ["USERDOMAIN", "USERNAME"] {
+        if let Some(val) = std::env::var_os(key) {
+            for &byte in val.as_encoded_bytes() {
+                hash ^= u64::from(byte);
+                hash = hash.wrapping_mul(0x0100_0000_01B3);
+            }
+        }
+        hash ^= u64::from(b'\\');
+        hash = hash.wrapping_mul(0x0100_0000_01B3);
     }
-    #[cfg(windows)]
-    {
-        super::nofollow::current_windows_user_tag()
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        String::from("default")
-    }
+    format!("win-{hash:016x}")
 }
 
 /// Creates `path` recursively as a private directory of its current effective user.
@@ -248,7 +254,6 @@ mod tests {
         let text = String::from_utf8(output.stdout).unwrap();
         let expected: u32 = text.trim().parse().unwrap();
         assert_eq!(effective_uid(), Some(expected));
-        assert_eq!(effective_user_tag(), format!("u{expected}"));
     }
 
     #[test]

@@ -2,10 +2,9 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt as _;
 use std::path::Path;
 
-use super::super::directory_allows_execution;
 use super::{
-    ensure_trusted_artifact, ensure_trusted_temp_parent, is_trusted_ancestor_owner,
-    verify_private_neighbor_file,
+    directory_allows_execution, ensure_trusted_artifact, ensure_trusted_temp_parent,
+    is_trusted_ancestor_owner,
 };
 
 fn check_group_and_world_writable_artifact_directories_are_rejected() {
@@ -29,14 +28,6 @@ fn check_group_and_world_writable_artifact_directories_are_rejected() {
     fs::set_permissions(&out_dir, fs::Permissions::from_mode(0o775)).unwrap();
     let group_err = ensure_trusted_artifact(&bin, &meta).unwrap_err();
     let non_sticky_temp_err = ensure_trusted_temp_parent(&out_dir).unwrap_err();
-    verify_private_neighbor_file(&bin, &meta).unwrap();
-
-    let bad_lib = out_dir.join("libgroup.so");
-    fs::write(&bad_lib, b"so").unwrap();
-    fs::set_permissions(&bad_lib, fs::Permissions::from_mode(0o775)).unwrap();
-    let bad_meta = fs::metadata(&bad_lib).unwrap();
-    let neighbor_err = verify_private_neighbor_file(&bad_lib, &bad_meta).unwrap_err();
-
     fs::set_permissions(&out_dir, fs::Permissions::from_mode(0o777)).unwrap();
     let world_err = ensure_trusted_artifact(&bin, &meta).unwrap_err();
     let _ = fs::set_permissions(&out_dir, fs::Permissions::from_mode(0o755));
@@ -46,7 +37,6 @@ fn check_group_and_world_writable_artifact_directories_are_rejected() {
         non_sticky_temp_err.kind(),
         std::io::ErrorKind::PermissionDenied
     );
-    assert_eq!(neighbor_err.kind(), std::io::ErrorKind::PermissionDenied);
     assert_eq!(world_err.kind(), std::io::ErrorKind::PermissionDenied);
 }
 

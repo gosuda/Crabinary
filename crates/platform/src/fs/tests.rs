@@ -2,9 +2,8 @@
 use std::path::{Path, PathBuf};
 
 #[cfg(unix)]
-use super::{
-    is_executable, make_directory_private, mark_executable, set_child_temporary_root, symlink,
-};
+use super::{make_directory_private, mark_executable, set_child_temporary_root, symlink};
+
 use super::{null_device, temporary_root};
 
 #[test]
@@ -168,18 +167,20 @@ fn check_marking_an_executable_preserves_read_and_write_permissions() {
     ));
     std::fs::create_dir_all(&root).unwrap();
     let script = root.join("script");
-    std::fs::write(&script, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::write(
+        &script,
+        "#!/bin/sh
+exit 0
+",
+    )
+    .unwrap();
     std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o600)).unwrap();
-    assert!(!is_executable(&script.metadata().unwrap()));
-    assert!(!is_executable(&root.metadata().unwrap()));
 
     mark_executable(&script).unwrap();
 
-    let meta = script.metadata().unwrap();
-    let mode = meta.permissions().mode();
+    let mode = script.metadata().unwrap().permissions().mode();
     let output = std::process::Command::new(&script).status().unwrap();
     let _ = std::fs::remove_dir_all(&root);
-    assert!(is_executable(&meta));
     assert_eq!(mode & 0o111, 0o111);
     assert_eq!(mode & 0o666, 0o600);
     assert!(output.success());

@@ -5,12 +5,15 @@ use std::fs::{DirEntry, FileType, Metadata};
 use std::io;
 use std::path::Path;
 
-use super::ContainedDirectory;
-use super::portable::{DirModePolicy, is_link_or_reparse, open_child_os_impl, verify_anchor_impl};
+use super::portable::{is_link_or_reparse, open_child_os_impl, verify_anchor_impl};
+use super::{ChildMode, ContainedDirectory};
 
-const MAX_SWEEP_DEPTH: usize = 16;
+const MAX_SWEEP_DEPTH: usize = 64;
 
 impl ContainedDirectory {
+    /// Maximum nested subdirectory depth traversed by [`ContainedDirectory::remove_children_except`].
+    pub const MAX_SWEEP_DEPTH: usize = MAX_SWEEP_DEPTH;
+
     /// Lists non-symlink direct child directory names relative to this open directory handle.
     ///
     /// # Errors
@@ -146,7 +149,7 @@ fn remove_contained_subdir(
         let _ = meta;
         None
     };
-    let Ok(sub) = open_child_os_impl(dir, name, expected_ino, DirModePolicy::Any, false) else {
+    let Ok(sub) = open_child_os_impl(dir, name, expected_ino, ChildMode::Preserve) else {
         return;
     };
     remove_tree_bounded(&sub, None, depth + 1);
