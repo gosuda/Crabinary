@@ -126,8 +126,18 @@ fn exact_memory_ordering(const_args: &[u128], accepted_orderings: &[u128]) -> bo
     matches!(const_args, [ordering, 0] if accepted_orderings.contains(ordering))
 }
 
-fn exact_seqcst_fence(const_args: &[u128]) -> bool {
-    const_args == [ATOMIC_ORDERING_SEQ_CST]
+fn valid_fence_ordering(const_args: &[u128]) -> bool {
+    matches!(
+        const_args,
+        [ordering]
+            if [
+                ATOMIC_ORDERING_ACQUIRE,
+                ATOMIC_ORDERING_RELEASE,
+                ATOMIC_ORDERING_ACQ_REL,
+                ATOMIC_ORDERING_SEQ_CST,
+            ]
+            .contains(ordering)
+    )
 }
 
 fn exact_seqcst_cas(const_args: &[u128]) -> bool {
@@ -231,7 +241,7 @@ fn atomic_fence(
     target: Option<BlockId>,
 ) -> Lowered<()> {
     let target = target.ok_or_else(atomic)?;
-    if !type_args.is_empty() || !exact_seqcst_fence(const_args) || !args.is_empty() {
+    if !type_args.is_empty() || !valid_fence_ordering(const_args) || !args.is_empty() {
         return Err(atomic());
     }
     if lowerer.layout_of(lowerer.place_layout(destination)?)?.size != 0 {
