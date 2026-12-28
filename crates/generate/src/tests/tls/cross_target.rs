@@ -37,83 +37,86 @@ fn target_rows() -> [(&'static str, BinaryFormat, Architecture); 10] {
     ]
 }
 
-fn relocation_present(
+fn relocation_offset(
     relocations: &[RelocationEvidence],
     name: &str,
     flags: RelocationFlags,
     addend: i64,
-) -> bool {
+) -> Option<u64> {
     relocations
         .iter()
-        .any(|(actual_name, actual_flags, actual_addend, _)| {
+        .find(|(actual_name, actual_flags, actual_addend, _)| {
             actual_name == name && *actual_flags == flags && *actual_addend == addend
         })
+        .map(|(_, _, _, offset)| *offset)
 }
 
 type RelocationEvidence = (String, RelocationFlags, i64, u64);
 
 fn x86_elf_function_relocations_match(relocations: &[RelocationEvidence]) -> bool {
-    relocations.len() == 2
-        && relocation_present(
-            relocations,
-            "tls_variable",
-            RelocationFlags::Elf {
-                r_type: elf::R_X86_64_TLSGD,
-            },
-            -4,
-        )
-        && relocation_present(
-            relocations,
-            "__tls_get_addr",
-            RelocationFlags::Elf {
-                r_type: elf::R_X86_64_PLT32,
-            },
-            -4,
-        )
+    let tls = relocation_offset(
+        relocations,
+        "tls_variable",
+        RelocationFlags::Elf {
+            r_type: elf::R_X86_64_TLSGD,
+        },
+        -4,
+    );
+    let plt = relocation_offset(
+        relocations,
+        "__tls_get_addr",
+        RelocationFlags::Elf {
+            r_type: elf::R_X86_64_PLT32,
+        },
+        -4,
+    );
+    relocations.len() == 2 && plt == tls.map(|offset| offset + 8)
 }
 
 fn aarch64_elf_function_relocations_match(relocations: &[RelocationEvidence]) -> bool {
+    let offsets = [
+        elf::R_AARCH64_TLSDESC_ADR_PAGE21,
+        elf::R_AARCH64_TLSDESC_LD64_LO12,
+        elf::R_AARCH64_TLSDESC_ADD_LO12,
+        elf::R_AARCH64_TLSDESC_CALL,
+    ]
+    .into_iter()
+    .map(|r_type| {
+        relocation_offset(
+            relocations,
+            "tls_variable",
+            RelocationFlags::Elf { r_type },
+            0,
+        )
+    })
+    .collect::<Option<Vec<_>>>();
     relocations.len() == 4
-        && [
-            elf::R_AARCH64_TLSDESC_ADR_PAGE21,
-            elf::R_AARCH64_TLSDESC_LD64_LO12,
-            elf::R_AARCH64_TLSDESC_ADD_LO12,
-            elf::R_AARCH64_TLSDESC_CALL,
-        ]
-        .into_iter()
-        .all(|r_type| {
-            relocation_present(
-                relocations,
-                "tls_variable",
-                RelocationFlags::Elf { r_type },
-                0,
-            )
-        })
+        && offsets.is_some_and(|offsets| offsets.windows(2).all(|pair| pair[1] == pair[0] + 4))
 }
 
 fn x86_coff_function_relocations_match(relocations: &[RelocationEvidence]) -> bool {
-    relocations.len() == 2
-        && relocation_present(
-            relocations,
-            "_tls_index",
-            RelocationFlags::Coff {
-                typ: pe::IMAGE_REL_AMD64_REL32,
-            },
-            -4,
-        )
-        && relocation_present(
-            relocations,
-            "tls_variable",
-            RelocationFlags::Coff {
-                typ: pe::IMAGE_REL_AMD64_SECREL,
-            },
-            0,
-        )
+    let index = relocation_offset(
+        relocations,
+        "_tls_index",
+        RelocationFlags::Coff {
+            typ: pe::IMAGE_REL_AMD64_REL32,
+        },
+        -4,
+    );
+    let variable = relocation_offset(
+        relocations,
+        "tls_variable",
+        RelocationFlags::Coff {
+            typ: pe::IMAGE_REL_AMD64_SECREL,
+        },
+        0,
+    );
+    relocations.len() == 2 && variable == index.map(|offset| offset + 20)
 }
 
 fn x86_macho_function_relocations_match(relocations: &[RelocationEvidence]) -> bool {
     relocations.len() == 1
-        && relocation_present(
+        && relocation_offset(
             relocations,
             "_tls_variable",
             RelocationFlags::MachO {
@@ -123,30 +126,31 @@ fn x86_macho_function_relocations_match(relocations: &[RelocationEvidence]) -> b
             },
             -4,
         )
+        .is_some()
 }
 
 fn aarch64_macho_function_relocations_match(relocations: &[RelocationEvidence]) -> bool {
-    relocations.len() == 2
-        && relocation_present(
-            relocations,
-            "_tls_variable",
-            RelocationFlags::MachO {
-                r_type: macho::ARM64_RELOC_TLVP_LOAD_PAGE21,
-                r_pcrel: true,
-                r_length: 2,
-            },
-            0,
-        )
-        && relocation_present(
-            relocations,
-            "_tls_variable",
-            RelocationFlags::MachO {
-                r_type: macho::ARM64_RELOC_TLVP_LOAD_PAGEOFF12,
-                r_pcrel: false,
-                r_length: 2,
-            },
-            0,
-        )
+    let page = relocation_offset(
+        relocations,
+        "_tls_variable",
+        RelocationFlags::MachO {
+            r_type: macho::ARM64_RELOC_TLVP_LOAD_PAGE21,
+            r_pcrel: true,
+            r_length: 2,
+        },
+        0,
+    );
+    let pageoff = relocation_offset(
+        relocations,
+        "_tls_variable",
+        RelocationFlags::MachO {
+            r_type: macho::ARM64_RELOC_TLVP_LOAD_PAGEOFF12,
+            r_pcrel: false,
+            r_length: 2,
+        },
+        0,
+    );
+    relocations.len() == 2 && pageoff == page.map(|offset| offset + 4)
 }
 
 fn function_relocations_match(
