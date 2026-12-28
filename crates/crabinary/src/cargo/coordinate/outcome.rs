@@ -135,6 +135,7 @@ pub(super) fn finish_with_error(
     failure: &CoordinatorFailure,
 ) -> io::Result<u8> {
     let receipt = build_error_receipt(req, grants, started);
+    let _ = crate::receipt_auth::ensure_private_receipts_tree(&req.target_dir, &req.receipts_dir);
     let destination = req
         .receipts_dir
         .join(format!("{}.json", req.request_digest.digest().to_hex()));

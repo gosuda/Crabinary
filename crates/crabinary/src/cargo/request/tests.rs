@@ -1,9 +1,13 @@
 use std::ffi::OsString;
-#[cfg(unix)]
 use std::fs;
 
-use super::{build_cargo_args, normalize_absolute};
-use crate::cargo_1_101::{ExecutionKind, execution_kind, selected_profile};
+use receipt::digest::Digest;
+use receipt::keys::Pin;
+
+use super::{CargoRequest, normalize_absolute, strip_crabinary_no_store};
+use crate::cargo_1_101::{
+    ExecutionKind, execution_kind, normalize_cargo_invocation, selected_profile, split_command_args,
+};
 
 fn os_args(items: &[&str]) -> Vec<OsString> {
     items.iter().map(OsString::from).collect()
@@ -63,15 +67,14 @@ fn run_program_arguments_do_not_change_cargo_option_classification() {
 }
 
 fn check_run_program_arguments_do_not_change_cargo_option_classification() {
-    let (args, json_stream, user_json) = build_cargo_args(
-        "run",
-        &os_args(&["input.txt", "--help", "--message-format=json", "--no-store"]),
-        &[],
-    );
-    assert!(json_stream);
-    assert!(!user_json);
+    let raw = os_args(&["input.txt", "--help", "--message-format=json", "--no-store"]);
+    let (before_dash, scan, dash_tail) = split_command_args("run", &raw);
+    let stripped = strip_crabinary_no_store(before_dash, scan.len());
+    let norm = normalize_cargo_invocation("run", &stripped, dash_tail);
+    assert!(norm.json_stream);
+    assert!(!norm.user_wants_json_stdout);
     assert_eq!(
-        args,
+        norm.cargo_args,
         os_args(&[
             "run",
             "--message-format=json-render-diagnostics",
@@ -89,13 +92,12 @@ fn run_double_dash_before_a_program_argument_still_separates_cargo_options() {
 }
 
 fn check_run_double_dash_before_a_program_argument_still_separates_cargo_options() {
-    let (args, _, _) = build_cargo_args(
-        "run",
-        &os_args(&["--release"]),
-        &os_args(&["--", "input.txt"]),
-    );
+    let raw = os_args(&["--release", "--", "input.txt"]);
+    let (before_dash, scan, dash_tail) = split_command_args("run", &raw);
+    let stripped = strip_crabinary_no_store(before_dash, scan.len());
+    let norm = normalize_cargo_invocation("run", &stripped, dash_tail);
     assert_eq!(
-        args,
+        norm.cargo_args,
         os_args(&[
             "run",
             "--message-format=json-render-diagnostics",
@@ -104,6 +106,89 @@ fn check_run_double_dash_before_a_program_argument_still_separates_cargo_options
             "input.txt",
         ])
     );
+}
+
+fn check_request_resolve_rewrites_both_message_format_argument_forms() {
+    let root = crate::cargo::tests::fixture_root();
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"fmt-req\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    )
+    .unwrap();
+    fs::write(root.join("src/lib.rs"), "").unwrap();
+    let manifest = root.join("Cargo.toml");
+    let m_str = manifest.to_str().unwrap();
+    let pin = Pin::new(Digest::of(b"pin"));
+    let targets = vec![String::from("x86_64-unknown-linux-gnu")];
+
+    let separate = CargoRequest::resolve(
+        pin,
+        &targets,
+        &os_args(&[
+            "check",
+            "--no-store",
+            "--manifest-path",
+            m_str,
+            "--message-format",
+            "short",
+        ]),
+    )
+    .unwrap();
+    assert!(separate.no_store);
+    assert!(separate.json_stream);
+    assert!(!separate.user_wants_json_stdout);
+    assert_eq!(
+        separate.cargo_args,
+        os_args(&[
+            "check",
+            "--message-format=json-diagnostic-short,json-render-diagnostics",
+            "--manifest-path",
+            m_str,
+        ])
+    );
+
+    let attached = CargoRequest::resolve(
+        pin,
+        &targets,
+        &os_args(&["check", "--manifest-path", m_str, "--message-format=short"]),
+    )
+    .unwrap();
+    assert!(!attached.no_store);
+    assert!(!attached.user_wants_json_stdout);
+    assert_eq!(
+        attached.cargo_args,
+        os_args(&[
+            "check",
+            "--message-format=json-diagnostic-short,json-render-diagnostics",
+            "--manifest-path",
+            m_str,
+        ])
+    );
+
+    let json_sep = CargoRequest::resolve(
+        pin,
+        &targets,
+        &os_args(&[
+            "build",
+            "--manifest-path",
+            m_str,
+            "--message-format",
+            "json",
+        ]),
+    )
+    .unwrap();
+    assert!(json_sep.user_wants_json_stdout);
+    assert_eq!(
+        json_sep.cargo_args,
+        os_args(&["build", "--message-format=json", "--manifest-path", m_str])
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+#[test]
+fn request_resolve_rewrites_both_message_format_argument_forms() {
+    check_request_resolve_rewrites_both_message_format_argument_forms();
 }
 
 #[cfg(unix)]

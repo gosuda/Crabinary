@@ -38,12 +38,11 @@ impl RecordingFileLoader {
         }
     }
 
-    fn record_digest(&self, path: &Path, digest: Digest) {
-        let cwd = platform::process::working_directory().unwrap_or_default();
-        let resolved = resolve_against(&cwd, path);
-        if is_secret_or_symlinked_secret(&resolved) {
+    fn record_non_secret_bytes(&self, path: &Path, bytes: &[u8]) {
+        let Some(resolved) = resolve_recordable_path(path) else {
             return;
-        }
+        };
+        let digest = Digest::of(bytes);
         let mut guard = self
             .observed
             .lock()
@@ -59,19 +58,25 @@ impl FileLoader for RecordingFileLoader {
 
     fn read_file(&self, path: &Path) -> io::Result<String> {
         let contents = self.inner.read_file(path)?;
-        self.record_digest(path, Digest::of(contents.as_bytes()));
+        self.record_non_secret_bytes(path, contents.as_bytes());
         Ok(contents)
     }
 
     fn read_binary_file(&self, path: &Path) -> io::Result<Arc<[u8]>> {
         let bytes = self.inner.read_binary_file(path)?;
-        self.record_digest(path, Digest::of(&bytes));
+        self.record_non_secret_bytes(path, &bytes);
         Ok(bytes)
     }
 
     fn current_directory(&self) -> io::Result<PathBuf> {
         self.inner.current_directory()
     }
+}
+
+fn resolve_recordable_path(path: &Path) -> Option<PathBuf> {
+    let cwd = platform::process::working_directory().unwrap_or_default();
+    let resolved = resolve_against(&cwd, path);
+    (!is_secret_or_symlinked_secret(&resolved)).then_some(resolved)
 }
 
 pub(super) fn collect_observed_sources(
@@ -159,11 +164,37 @@ fn is_secret_path(path: &Path) -> bool {
 mod tests {
     use std::fs;
     use std::io;
+    use std::path::Path;
 
     use receipt::digest::Digest;
     use rustc_span::source_map::FileLoader as _;
 
-    use super::{RecordingFileLoader, is_secret_or_symlinked_secret, new_observed_sources};
+    use super::{
+        RecordingFileLoader, SharedObservedSources, is_secret_or_symlinked_secret,
+        new_observed_sources, resolve_recordable_path,
+    };
+
+    fn verify_secret_excluded(
+        dir: &Path,
+        loader: &RecordingFileLoader,
+        observed: &SharedObservedSources,
+    ) -> io::Result<()> {
+        let env_secret = dir.join(".env");
+        let key_secret = dir.join("signing.key");
+        fs::write(&env_secret, b"SECRET=1\n")?;
+        fs::write(&key_secret, b"PRIVATE_KEY")?;
+        assert!(is_secret_or_symlinked_secret(&env_secret));
+        assert_eq!(resolve_recordable_path(&env_secret), None);
+        assert_eq!(resolve_recordable_path(&key_secret), None);
+        let _ = loader.read_file(&env_secret)?;
+        let _ = loader.read_binary_file(&key_secret)?;
+        let guard = observed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert!(!guard.contains_key(&env_secret));
+        assert!(!guard.contains_key(&key_secret));
+        Ok(())
+    }
 
     fn check_recording_loader_retains_first_read_digest_and_filters_secrets() -> io::Result<()> {
         let dir = platform::fs::temporary_root()?.join(format!(
@@ -189,16 +220,7 @@ mod tests {
             .get(&src)
             .copied();
         assert_eq!(recorded, Some(expected));
-
-        let env_secret = dir.join(".env");
-        fs::write(&env_secret, b"SECRET=1\n")?;
-        assert!(is_secret_or_symlinked_secret(&env_secret));
-        let _ = loader.read_file(&env_secret)?;
-        let has_secret = observed
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains_key(&env_secret);
-        assert!(!has_secret);
+        verify_secret_excluded(&dir, &loader, &observed)?;
         let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
