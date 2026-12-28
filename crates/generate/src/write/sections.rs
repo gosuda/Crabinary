@@ -36,6 +36,15 @@ fn apply_macho_custom_section_flags(
     let Some(names) = crate::record::macho_section::parse(&section.name) else {
         return;
     };
+    if !matches!(
+        section.kind,
+        SectionKind::Text
+            | SectionKind::ReadOnlyData
+            | SectionKind::ReadOnlyDataWithRel
+            | SectionKind::Data
+    ) {
+        return;
+    }
     let flags = match (names, section.kind) {
         (("__TEXT", "__text"), SectionKind::Text) => {
             macho::S_REGULAR | macho::S_ATTR_PURE_INSTRUCTIONS | macho::S_ATTR_SOME_INSTRUCTIONS

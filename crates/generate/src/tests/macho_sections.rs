@@ -3,7 +3,7 @@ use object::read::{ObjectSection, ObjectSymbol as _};
 use object::{BinaryFormat, Object, macho};
 
 use super::{object_bytes, options, raw, static_raw};
-use crate::{CodeRecord, generate};
+use crate::{CodeRecord, SectionKind, SectionRecord, generate};
 
 const X86_64_MACOS: &str = "x86_64-apple-darwin";
 const AARCH64_MACOS: &str = "aarch64-apple-darwin";
@@ -123,6 +123,7 @@ fn check_macho_custom_sections_match_target_oracles() {
             macho::S_REGULAR.into(),
         );
         let zero_static = zero_static_record(triple, "__DATA,__crab_zero");
+        assert_eq!(zero_static.sections()[0].kind, SectionKind::Data);
         check_custom_section(
             &zero_static,
             architecture,
@@ -146,6 +147,30 @@ fn check_macho_custom_sections_match_target_oracles() {
     }
 }
 
+fn check_custom_zero_fill_record_keeps_its_zero_fill_type() {
+    let format = zero_static_record(AARCH64_MACOS, "__DATA,__crab_zero").object_format();
+    let section = SectionRecord {
+        name: "__DATA,__crab_zero".to_owned(),
+        kind: SectionKind::UninitializedData,
+        align: 8,
+        bytes: vec![0; 8],
+    };
+    let record = CodeRecord::new(format, vec![section], Vec::new(), Vec::new());
+    let bytes = object_bytes(&record);
+    let object = object::File::parse(bytes.as_slice()).expect("the zero-fill object parses");
+    let section = object
+        .sections()
+        .find(|section| section.name() == Ok("__crab_zero"))
+        .expect("the custom zero-fill section exists");
+    assert_eq!(
+        section.flags(),
+        object::SectionFlags::MachO {
+            flags: macho::S_ZEROFILL.into(),
+            reserved2: 0,
+        }
+    );
+}
+
 fn check_macho_custom_section_boundaries_are_typed_refusals() {
     for section in [
         ".text.custom",
@@ -167,6 +192,11 @@ fn check_macho_custom_section_boundaries_are_typed_refusals() {
 #[test]
 fn macho_custom_sections_match_target_oracles() {
     check_macho_custom_sections_match_target_oracles();
+}
+
+#[test]
+fn custom_zero_fill_records_keep_their_zero_fill_type() {
+    check_custom_zero_fill_record_keeps_its_zero_fill_type();
 }
 
 #[test]
