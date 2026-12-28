@@ -108,17 +108,10 @@ fn integer_rmw_operation(name: &str) -> Option<AtomicRmwOp> {
 }
 
 fn exact_memory_ordering(const_args: &[u128], accepted_orderings: &[u128]) -> bool {
-    let [ordering, 0] = const_args else {
-        return false;
-    };
-    accepted_orderings.contains(ordering)
+    matches!(const_args, [ordering, 0] if accepted_orderings.contains(ordering))
 }
 
 fn exact_seqcst_fence(const_args: &[u128]) -> bool {
-    const_args == [ATOMIC_ORDERING_SEQ_CST]
-}
-
-fn exact_seqcst_rmw(const_args: &[u128]) -> bool {
     const_args == [ATOMIC_ORDERING_SEQ_CST]
 }
 
@@ -234,7 +227,7 @@ fn atomic_fence(
 }
 
 fn exact_binary_rmw_shape(const_args: &[u128], args: &[Operand]) -> bool {
-    exact_seqcst_rmw(const_args) && args.len() == 2
+    exact_seqcst_fence(const_args) && args.len() == 2
 }
 
 fn integer_rmw_type_layouts(
