@@ -1,12 +1,16 @@
 use std::collections::BTreeMap;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use receipt::digest::Digest;
 
+use super::artifacts::{identity, lookup_env};
 use super::output::{Build, listed_tests, outcome};
 use super::package::{Package, library_path};
+use super::record::Invocation;
 use super::reference;
+use super::replay::{Files, redirect};
 
 const MESSAGES: &str = r#"{"reason":"build-script-executed","package_id":"a","linked_paths":["native=/t/debug/build/a/out","native=/usr/lib"],"env":[["KEY","value"],["OUT_DIR","/t/out"]]}
 {"reason":"build-script-executed","package_id":"b","linked_paths":[],"env":[["OTHER","x"]]}
@@ -226,4 +230,110 @@ fn assert_a_failed_case_is_excluded_and_the_journal_digest_recorded() {
         Some(crate::manifest::Exclusion::ReferenceFails)
     );
     assert_eq!(document.journals["crates"], Digest::of(b"journal"));
+}
+
+#[test]
+fn copied_uplifted_executables_and_dylibs_redirect_to_replayed_outputs() {
+    assert_copied_uplifted_executables_and_dylibs_redirect_to_replayed_outputs();
+}
+
+fn unit_invocation(cwd: &Path, crate_name: &str, env: &[(&str, &str)]) -> Invocation {
+    Invocation {
+        args: vec!["--crate-name".into(), crate_name.into()],
+        env: env
+            .iter()
+            .map(|(k, v)| (OsString::from(k), OsString::from(v)))
+            .collect(),
+        cwd: cwd.to_path_buf(),
+    }
+}
+
+fn assert_copied_uplifted_executables_and_dylibs_redirect_to_replayed_outputs() {
+    let scratch = crate::fixture::Scratch::new();
+    let pkg = scratch.path().join("pkg");
+    scratch.write("pkg/Cargo.toml", MANIFEST);
+    scratch.write("target/debug/deps/liba_b-1.so", "ref-dylib");
+    scratch.write("target/debug/deps/tool-2", "ref-tool");
+    scratch.write("target/debug/deps/it-3", "ref-it");
+    scratch.write("replay/0/liba_b-1.so", "product-dylib");
+    scratch.write("replay/1/tool-2", "product-tool");
+    scratch.write("replay/2/it-3", "product-it");
+    let uplifted_dylib = scratch.path().join("target/debug/liba_b.so");
+    let uplifted_tool = scratch.path().join("target/debug/tool");
+    std::fs::copy(
+        scratch.path().join("target/debug/deps/liba_b-1.so"),
+        &uplifted_dylib,
+    )
+    .unwrap();
+    std::fs::copy(
+        scratch.path().join("target/debug/deps/tool-2"),
+        &uplifted_tool,
+    )
+    .unwrap();
+    assert_ne!(
+        identity(&uplifted_tool),
+        identity(&scratch.path().join("target/debug/deps/tool-2"))
+    );
+    let deps = scratch.path().join("target/debug/deps");
+    let dir = pkg.display().to_string();
+    let mut files = Files::default();
+    files
+        .record(
+            &unit_invocation(&pkg, "a_b", &[("CARGO_MANIFEST_DIR", &dir)]),
+            &deps,
+            scratch.path().join("replay/0"),
+        )
+        .unwrap();
+    files
+        .record(
+            &unit_invocation(
+                &pkg,
+                "tool",
+                &[("CARGO_MANIFEST_DIR", &dir), ("CARGO_BIN_NAME", "tool")],
+            ),
+            &deps,
+            scratch.path().join("replay/1"),
+        )
+        .unwrap();
+    files
+        .record(
+            &unit_invocation(&pkg, "it", &[("CARGO_MANIFEST_DIR", &dir)]),
+            &deps,
+            scratch.path().join("replay/2"),
+        )
+        .unwrap();
+    let mapped = lookup_env(
+        &files.artifacts,
+        OsStr::new("CARGO_BIN_EXE_tool"),
+        uplifted_tool.as_os_str(),
+        Some(&pkg),
+    )
+    .unwrap();
+    assert_eq!(mapped, &scratch.path().join("replay/1/tool-2"));
+    let manifest_path = pkg.join("Cargo.toml").display().to_string();
+    let messages = format!(
+        "{{\"reason\":\"compiler-artifact\",\"package_id\":\"a\",\"manifest_path\":\"{manifest_path}\",\"target\":{{\"name\":\"a_b\",\"kind\":[\"dylib\"],\"crate_types\":[\"dylib\"]}},\"profile\":{{\"test\":false}},\"filenames\":[\"{}\"]}}\n\
+         {{\"reason\":\"compiler-artifact\",\"package_id\":\"a\",\"manifest_path\":\"{manifest_path}\",\"target\":{{\"name\":\"tool\",\"kind\":[\"bin\"]}},\"profile\":{{\"test\":false}},\"executable\":\"{}\"}}\n\
+         {{\"reason\":\"compiler-artifact\",\"package_id\":\"a\",\"manifest_path\":\"{manifest_path}\",\"target\":{{\"name\":\"it\",\"kind\":[\"test\"]}},\"profile\":{{\"test\":true}},\"executable\":\"{}\"}}",
+        uplifted_dylib.display(),
+        uplifted_tool.display(),
+        deps.join("it-3").display()
+    );
+    let mut build = Build::parse(&messages).unwrap();
+    redirect(&files, &mut build).unwrap();
+    assert_eq!(
+        build.executables[0].path,
+        scratch.path().join("replay/1/tool-2").display().to_string()
+    );
+    assert!(
+        build
+            .dylib_files
+            .contains(&scratch.path().join("replay/0/liba_b-1.so"))
+    );
+    let opened = Package::open(pkg).unwrap();
+    let env = variables(opened.test_env(&build, &build.executables[1]));
+    assert_eq!(
+        env["CARGO_BIN_EXE_tool"],
+        scratch.path().join("replay/1/tool-2").display().to_string()
+    );
 }

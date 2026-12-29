@@ -3,6 +3,8 @@
 #![cfg(target_os = "linux")]
 
 use std::fs;
+use std::os::unix::fs::PermissionsExt as _;
+use std::path::{Path, PathBuf};
 
 use receipt::capability::Capability;
 use receipt::digest::Digest;
@@ -13,7 +15,7 @@ mod support;
 
 use support::{
     ADAPTER_HEX, CORE_CAP, EPOCHS_REL, GRANTS_REL, MANIFEST_REL, STAGE_VERSION, TempTree,
-    TestResult, build_live_corpus, current_pin, run_gate,
+    TestResult, build_live_corpus, current_pin, refresh_crab_with, run_gate,
 };
 
 fn verify_granted_epoch(
@@ -114,5 +116,55 @@ fn check_live_crate_capability_miss() -> TestResult {
     assert!(stderr.contains("kind-fallback"), "{stderr}");
     assert_eq!(tree.read_string(EPOCHS_REL)?, "{}");
     assert_eq!(tree.read_string(GRANTS_REL)?, r#"{"rows":[]}"#);
+    Ok(())
+}
+
+#[test]
+fn existing_sibling_crab_is_refreshed_using_target_qualified_layout() -> TestResult {
+    check_existing_sibling_crab_is_refreshed()
+}
+
+fn write_fake_cargo(tree: &TempTree, crab: &Path) -> TestResult<(PathBuf, PathBuf)> {
+    let cargo = tree.path().join("fake-cargo.sh");
+    let log = tree.path().join("cargo-args.txt");
+    let script = format!(
+        "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$@\" >\"{}\"\nprintf 'fresh-crab' >\"{}\"\n",
+        log.display(),
+        crab.display()
+    );
+    fs::write(&cargo, script)?;
+    let mut permissions = fs::metadata(&cargo)?.permissions();
+    permissions.set_mode(0o755);
+    fs::set_permissions(&cargo, permissions)?;
+    Ok((cargo, log))
+}
+
+fn check_existing_sibling_crab_is_refreshed() -> TestResult {
+    let tree = TempTree::new("refresh")?;
+    tree.write("repo/Cargo.toml", "[workspace]\n")?;
+    tree.write("adapter.so", "adapter")?;
+    let gate = tree
+        .path()
+        .join("target/x86_64-unknown-linux-gnu/debug/gate");
+    let crab = tree
+        .path()
+        .join("target/x86_64-unknown-linux-gnu/debug/crab");
+    tree.write("target/x86_64-unknown-linux-gnu/debug/gate", "gate")?;
+    tree.write("target/x86_64-unknown-linux-gnu/debug/crab", "stale-crab")?;
+    let (cargo, log) = write_fake_cargo(&tree, &crab)?;
+    refresh_crab_with(
+        &cargo,
+        &tree.path().join("repo"),
+        &tree.path().join("adapter.so"),
+        &gate,
+        &crab,
+    )?;
+    assert_eq!(fs::read_to_string(&crab)?, "fresh-crab");
+    let args = fs::read_to_string(&log)?;
+    let expected = format!(
+        "--target-dir\n{}\n--target\nx86_64-unknown-linux-gnu\n",
+        tree.path().join("target").display()
+    );
+    assert!(args.ends_with(&expected), "{args}");
     Ok(())
 }

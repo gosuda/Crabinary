@@ -2,29 +2,17 @@
 //! not enough: Cargo can start a test target before the binary whose path it
 //! only reads through `CARGO_BIN_EXE_<name>`.
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::{Path, PathBuf};
+use std::collections::BTreeSet;
+use std::path::Path;
 
+use super::artifacts::{
+    ArtifactHint, ArtifactMap, insert_artifact, lookup_artifact, lookup_env, unit_meta,
+};
 use super::record::{Invocation, path_option};
 use crate::failure::Failure;
 
 #[cfg(test)]
 mod tests;
-
-/// The device and inode of the file at `path`.
-pub(super) fn identity(path: &Path) -> Option<(u64, u64)> {
-    std::fs::metadata(path)
-        .ok()
-        .and_then(|metadata| platform::artifact::file_identity(&metadata).ok())
-        .map(|found| (found.device(), found.node()))
-}
-
-/// The unit that wrote each output file, by path and by file identity.
-#[derive(Default)]
-struct Producers {
-    paths: BTreeMap<PathBuf, usize>,
-    identities: BTreeMap<(u64, u64), usize>,
-}
 
 /// The crate name and extra file name that each output file of a unit holds.
 fn stem(invocation: &Invocation) -> String {
@@ -41,7 +29,7 @@ fn stem(invocation: &Invocation) -> String {
 }
 
 fn record_outputs(
-    producers: &mut Producers,
+    producers: &mut ArtifactMap<usize>,
     unit: usize,
     invocation: &Invocation,
 ) -> Result<(), Failure> {
@@ -49,6 +37,7 @@ fn record_outputs(
         return Ok(());
     };
     let stem = stem(invocation);
+    let meta = unit_meta(invocation);
     let entries = std::fs::read_dir(directory)
         .and_then(Iterator::collect::<Result<Vec<_>, _>>)
         .map_err(|error| Failure::at(directory, error))?;
@@ -56,45 +45,36 @@ fn record_outputs(
         .into_iter()
         .filter(|entry| entry.file_name().to_string_lossy().contains(&stem));
     for entry in matching {
-        let path = entry.path();
-        if let Some(found) = identity(&path) {
-            producers.identities.insert(found, unit);
-        }
-        producers.paths.insert(path, unit);
+        insert_artifact(producers, entry.path(), &meta, unit);
     }
     Ok(())
-}
-
-impl Producers {
-    fn of(&self, path: &Path) -> Option<usize> {
-        if let Some(unit) = self.paths.get(path) {
-            return Some(*unit);
-        }
-        self.identities.get(&identity(path)?).copied()
-    }
 }
 
 /// The units read through `--extern` and uplifted `CARGO_BIN_EXE_<name>` paths.
 fn dependencies<'a>(
     invocation: &'a Invocation,
-    producers: &'a Producers,
+    producers: &'a ArtifactMap<usize>,
 ) -> impl Iterator<Item = usize> + 'a {
+    let manifest_dir = invocation.env_value("CARGO_MANIFEST_DIR").map(Path::new);
     let externs = invocation
         .args
         .windows(2)
         .filter(|pair| pair[0] == "--extern")
-        .filter_map(|pair| producers.of(&path_option(&pair[1])?.1));
+        .filter_map(|pair| {
+            let (_, path) = path_option(&pair[1])?;
+            lookup_artifact(producers, &path, ArtifactHint::default()).copied()
+        });
     let values = invocation
         .env
         .iter()
-        .filter_map(|(_, value)| producers.of(Path::new(value)));
+        .filter_map(move |(name, value)| lookup_env(producers, name, value, manifest_dir).copied());
     externs.chain(values)
 }
 
 /// `invocations` with each unit after every unit whose outputs it reads, and
 /// otherwise in start order.
 pub(super) fn dependency_order(invocations: Vec<Invocation>) -> Result<Vec<Invocation>, Failure> {
-    let mut producers = Producers::default();
+    let mut producers = ArtifactMap::default();
     for (unit, invocation) in invocations.iter().enumerate() {
         record_outputs(&mut producers, unit, invocation)?;
     }

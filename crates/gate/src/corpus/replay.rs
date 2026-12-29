@@ -3,7 +3,7 @@
 //! recorded compile invocation through the forced compiler role, followed by
 //! the same test executables. No test reruns (D39).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -12,8 +12,9 @@ use std::time::Duration;
 use receipt::canonical;
 use receipt::capability::Capability;
 
+use super::artifacts::lookup_env;
+pub(super) use super::artifacts::{Files, redirect};
 use super::detect::missed;
-use super::order::identity;
 use super::output::Build;
 use super::package::Package;
 use super::record::{Invocation, RECORD_DIR, path_option};
@@ -40,59 +41,6 @@ pub(crate) struct Forced<'a> {
     pub(crate) corpus: &'a Path,
     /// The line of the candidate descriptor.
     pub(crate) line: &'a [u8],
-}
-
-/// The outputs of the replayed units.
-#[derive(Default)]
-struct Files {
-    /// Reference output path to replayed output path.
-    paths: BTreeMap<PathBuf, PathBuf>,
-    /// The same by the identity of the reference file, for uplifted links.
-    identities: BTreeMap<(u64, u64), PathBuf>,
-    /// The private output directory of each replayed unit.
-    directories: Vec<PathBuf>,
-}
-
-impl Files {
-    fn replaced(&self, path: &Path) -> Option<&PathBuf> {
-        if let Some(new) = self.paths.get(path) {
-            return Some(new);
-        }
-        self.identities.get(&identity(path)?)
-    }
-
-    /// Records that the unit of `reference` wrote its outputs into `own`.
-    fn record(&mut self, reference: &Path, own: PathBuf) -> Result<(), Failure> {
-        let entries = std::fs::read_dir(&own)
-            .and_then(Iterator::collect::<Result<Vec<_>, _>>)
-            .map_err(|error| Failure::at(&own, error))?;
-        for entry in entries {
-            let old = reference.join(entry.file_name());
-            self.identities
-                .extend(identity(&old).map(|found| (found, entry.path())));
-            self.paths.insert(old, entry.path());
-        }
-        self.directories.push(own);
-        Ok(())
-    }
-
-    fn redirected(&self, value: &OsStr) -> OsString {
-        self.replaced(Path::new(value))
-            .map_or_else(|| value.to_owned(), |new| new.clone().into_os_string())
-    }
-
-    /// `name=path` of `--extern` with the replayed path.
-    fn external(&self, value: &OsStr) -> OsString {
-        let Some((prefix, path)) = path_option(value) else {
-            return value.to_owned();
-        };
-        let Some(replayed) = self.replaced(&path) else {
-            return value.to_owned();
-        };
-        let mut joined = OsString::from(prefix);
-        joined.push(replayed);
-        joined
-    }
 }
 
 fn dependency(directory: impl AsRef<Path>) -> [OsString; 2] {
@@ -176,10 +124,12 @@ fn role_command(
     lane: &str,
 ) -> Command {
     let mut command = Command::new(replay.forced.role);
-    let redirected = invocation
-        .env
-        .iter()
-        .map(|(name, value)| (name, replay.files.redirected(value)));
+    let manifest_dir = invocation.env_value("CARGO_MANIFEST_DIR").map(Path::new);
+    let redirected = invocation.env.iter().map(|(name, value)| {
+        let mapped = lookup_env(&replay.files.artifacts, name, value, manifest_dir)
+            .map_or_else(|| value.clone(), |new| new.clone().into_os_string());
+        (name, mapped)
+    });
     command
         .args(args)
         .current_dir(&invocation.cwd)
@@ -273,7 +223,9 @@ fn replay_units<T>(
         if let Some(end) = step(&replay, invocation, &own)? {
             return Ok(Err(end));
         }
-        replay.files.record(&out_dir(invocation)?, own)?;
+        replay
+            .files
+            .record(invocation, &out_dir(invocation)?, own)?;
     }
     Ok(Ok(replay.files))
 }
@@ -288,23 +240,6 @@ pub(super) fn detect_units(
 ) -> Result<Option<Capability>, Failure> {
     let forced = Forced { line, ..*forced };
     Ok(replay_units(&forced, invocations, root, detected)?.err())
-}
-
-/// Points each executable of `build` at its replayed output, so that no
-/// candidate test runs a reference binary.
-fn redirect(files: &Files, build: &mut Build) -> Result<(), Failure> {
-    for executable in &mut build.executables {
-        let new = files
-            .replaced(Path::new(&executable.path))
-            .ok_or_else(|| Failure::tool(format!("{}: no replayed output", executable.path)))?;
-        executable.path = new.display().to_string();
-    }
-    build.dylib_files = build
-        .dylib_files
-        .iter()
-        .map(|file| files.replaced(file).unwrap_or(file).clone())
-        .collect();
-    Ok(())
 }
 
 /// The observation of one lane: each test name and outcome in the canonical
@@ -373,22 +308,26 @@ impl Recorded {
     }
 }
 
+fn replayed_pair(unpacked: &mut Recorded, files: &Files) -> Result<(Outcome, Outcome), Failure> {
+    let clean = super::reset::snapshot(&unpacked.scratch.0, &unpacked.package.root)?;
+    let reference = unpacked.tested("target", Lane::ReferenceCode)?;
+    super::reset::restore(&clean)?;
+    redirect(files, &mut unpacked.build)?;
+    let candidate = unpacked.tested("replay", Lane::ProductCode)?;
+    Ok((reference, candidate))
+}
+
 /// The reference and candidate observations of the crate case of `archive`
-/// and `lock`.
+/// and `lock`, with clean post-build filesystem state restored between lanes.
 pub(crate) fn crate_pair(
     forced: &Forced<'_>,
     archive: &Path,
     lock: &Path,
 ) -> Result<(Outcome, Outcome), Failure> {
     let mut unpacked = recorded(forced, archive, lock)?;
-    let reference = unpacked.tested("target", Lane::ReferenceCode)?;
     let root = unpacked.replay_root("replay");
-    let candidate = match replay_units(forced, unpacked.invocations(), &root, unit)? {
-        Ok(files) => {
-            redirect(&files, &mut unpacked.build)?;
-            unpacked.tested("replay", Lane::ProductCode)?
-        }
-        Err(difference) => difference,
-    };
-    Ok((reference, candidate))
+    match replay_units(forced, unpacked.invocations(), &root, unit)? {
+        Ok(files) => replayed_pair(&mut unpacked, &files),
+        Err(difference) => Ok((unpacked.tested("target", Lane::ReferenceCode)?, difference)),
+    }
 }

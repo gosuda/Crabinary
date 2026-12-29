@@ -1,7 +1,6 @@
 //! Live corpus and compiler-role binary setup for `gate` integration tests.
 
 use std::error::Error;
-use std::ffi::OsString;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -13,6 +12,9 @@ use receipt::canonical;
 use receipt::digest::Digest;
 use receipt::keys::Pin;
 
+#[path = "../../src/cargo_compat/layout.rs"]
+mod cargo_layout;
+
 pub(crate) type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 pub(crate) const ADAPTER_HEX: &str =
@@ -23,48 +25,27 @@ pub(crate) const EPOCHS_REL: &str = "crates/gate/corpus/epochs.json";
 pub(crate) const GRANTS_REL: &str = "crates/crabinary/grants.json";
 pub(crate) const CORE_CAP: &str = "generate.core";
 
-const SCRUBBED_CARGO_ENV: [&str; 8] = [
-    "CARGO_MANIFEST_DIR",
-    "CARGO_MANIFEST_PATH",
-    "OUT_DIR",
-    "CARGO_BUILD_TARGET",
-    "RUSTC_WRAPPER",
-    "RUSTC_WORKSPACE_WRAPPER",
-    "CARGO_BUILD_RUSTC_WRAPPER",
-    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
-];
-
-fn reset_dir(dir: &Path) -> io::Result<()> {
-    if dir.exists() {
-        fs::remove_dir_all(dir)?;
-    }
-    fs::create_dir_all(dir)
-}
-
-pub(crate) struct TempTree {
-    root: PathBuf,
-    tools: PathBuf,
-}
+pub(crate) struct TempTree(PathBuf);
 
 impl TempTree {
     pub(crate) fn new(label: &str) -> io::Result<TempTree> {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let seq = NEXT.fetch_add(1, Ordering::Relaxed);
-        let pid = std::process::id();
-        let base = std::env::temp_dir();
-        let root = base.join(format!("live-replay-{pid}-{seq}-{label}"));
-        let tools = base.join(format!("live-replay-tools-{pid}-{seq}-{label}"));
-        reset_dir(&root)?;
-        reset_dir(&tools)?;
-        Ok(TempTree { root, tools })
+        let dir =
+            std::env::temp_dir().join(format!("live-replay-{}-{seq}-{label}", std::process::id()));
+        if dir.exists() {
+            fs::remove_dir_all(&dir)?;
+        }
+        fs::create_dir_all(&dir)?;
+        Ok(TempTree(dir))
     }
 
     pub(crate) fn path(&self) -> &Path {
-        &self.root
+        &self.0
     }
 
     pub(crate) fn write(&self, rel: &str, contents: &str) -> io::Result<Digest> {
-        let full = self.root.join(rel);
+        let full = self.0.join(rel);
         if let Some(parent) = full.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -73,27 +54,18 @@ impl TempTree {
     }
 
     pub(crate) fn read_string(&self, rel: &str) -> io::Result<String> {
-        fs::read_to_string(self.root.join(rel))
+        fs::read_to_string(self.0.join(rel))
     }
 }
 
 impl Drop for TempTree {
     fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.root);
-        let _ = fs::remove_dir_all(&self.tools);
+        let _ = fs::remove_dir_all(&self.0);
     }
 }
 
 fn pin_tool(name: &str) -> PathBuf {
     platform::artifact::toolchain_executable(&platform::host::pin_directory(), name)
-}
-
-fn pinned_path_env() -> io::Result<OsString> {
-    let mut entries = vec![platform::host::pin_directory().join("bin")];
-    if let Some(existing) = std::env::var_os("PATH") {
-        entries.extend(std::env::split_paths(&existing));
-    }
-    std::env::join_paths(entries).map_err(io::Error::other)
 }
 
 pub(crate) fn current_pin() -> io::Result<Pin> {
@@ -285,100 +257,99 @@ fn has_sidecar(adapter: &Path) -> bool {
     adapter.is_file() && Path::new(&sidecar).is_file()
 }
 
-fn configured_adapter(repo_root: &Path) -> io::Result<Option<PathBuf>> {
-    let Some(raw) = std::env::var_os("CRABINARY_ADAPTER_PATH").filter(|val| !val.is_empty()) else {
-        return Ok(None);
-    };
+fn configured_adapter(repo_root: &Path) -> Option<PathBuf> {
+    let raw = std::env::var_os("CRABINARY_ADAPTER_PATH").filter(|val| !val.is_empty())?;
     let candidate = PathBuf::from(raw);
-    let resolved = if candidate.is_absolute() || candidate.exists() {
-        candidate
-    } else {
-        repo_root.join(candidate)
-    };
-    if !has_sidecar(&resolved) {
-        return Err(io::Error::other(format!(
-            "missing adapter or .sha256 sidecar at {}",
-            resolved.display()
-        )));
-    }
-    resolved.canonicalize().map(Some)
+    [candidate.clone(), repo_root.join(candidate)]
+        .into_iter()
+        .find(|path| has_sidecar(path))
 }
 
 fn resolve_adapter(repo_root: &Path) -> io::Result<PathBuf> {
-    if let Some(found) = configured_adapter(repo_root)? {
-        return Ok(found);
+    if let Some(found) = configured_adapter(repo_root) {
+        return found.canonicalize();
     }
+    let pin_bin = platform::host::pin_directory().join("bin");
+    let search = platform::artifact::executable_search_path_with_first(&pin_bin)
+        .map_err(io::Error::other)?;
     let out = Command::new("sh")
         .arg(repo_root.join("scripts/build_adapter"))
         .current_dir(repo_root)
-        .env("PATH", pinned_path_env()?)
+        .env("PATH", search)
         .output()?;
     assert!(out.status.success(), "{out:?}");
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let line = stdout
-        .lines()
-        .rev()
-        .find_map(|entry| entry.strip_prefix("adapter "))
-        .ok_or_else(|| io::Error::other("build_adapter printed no adapter line"))?;
-    let (_, path) = line
-        .split_once(' ')
-        .ok_or_else(|| io::Error::other("malformed adapter line"))?;
-    Path::new(path).canonicalize()
+    repo_root
+        .join("target/adapter/reference_1_101.so")
+        .canonicalize()
 }
 
-fn install_fresh_crab_bytes() -> io::Result<Vec<u8>> {
+fn apply_layout_args(command: &mut Command, layout: &cargo_layout::TargetLayout) {
+    command.arg("--target-dir").arg(&layout.target_dir);
+    match layout.profile_dir.to_str() {
+        Some("debug") => {}
+        Some("release") => {
+            command.arg("--release");
+        }
+        _ => {
+            command.arg("--profile").arg(&layout.profile_dir);
+        }
+    }
+    if let Some(triple) = &layout.target {
+        command.arg("--target").arg(triple);
+    } else {
+        command.env_remove("CARGO_BUILD_TARGET");
+    }
+}
+
+pub(crate) fn refresh_crab_with(
+    cargo: &Path,
+    repo_root: &Path,
+    adapter: &Path,
+    gate: &Path,
+    crab: &Path,
+) -> io::Result<()> {
+    let layout = cargo_layout::target_layout(gate)?;
+    let mut command = Command::new(cargo);
+    command
+        .args([
+            "build",
+            "-p",
+            "crabinary",
+            "--bin",
+            "crab",
+            "--locked",
+            "--offline",
+        ])
+        .arg("--manifest-path")
+        .arg(repo_root.join("Cargo.toml"))
+        .current_dir(repo_root)
+        .env("CRABINARY_ADAPTER_PATH", adapter);
+    apply_layout_args(&mut command, &layout);
+    let out = command.output()?;
+    assert!(out.status.success(), "{out:?}");
+    assert!(crab.is_file(), "missing crab binary at {}", crab.display());
+    Ok(())
+}
+
+fn build_crab_sibling(gate: &Path, crab: &Path) -> io::Result<()> {
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../..")
         .canonicalize()?;
     let adapter = resolve_adapter(&repo_root)?;
-    let stage = TempTree::new("stage")?;
-    let mut command = Command::new(pin_tool("cargo"));
-    command
-        .args(["install", "--path"])
-        .arg(repo_root.join("crates/crabinary"))
-        .args(["--bin", "crab", "--all-features", "--debug"])
-        .args(["--locked", "--offline", "--force", "--no-track", "--root"])
-        .arg(stage.path())
-        .current_dir(&repo_root)
-        .env("PATH", pinned_path_env()?)
-        .env("CRABINARY_ADAPTER_PATH", adapter);
-    for key in SCRUBBED_CARGO_ENV {
-        command.env_remove(key);
-    }
-    command.env_remove("RUSTC");
-    let out = command.output()?;
-    assert!(out.status.success(), "{out:?}");
-    let installed = stage
-        .path()
-        .join("bin")
-        .join(platform::artifact::executable_name("crab"));
-    fs::read(installed)
+    refresh_crab_with(&pin_tool("cargo"), &repo_root, &adapter, gate, crab)
 }
 
-fn fresh_crab_bytes() -> io::Result<&'static [u8]> {
-    static CRAB_BYTES: OnceLock<Result<Vec<u8>, String>> = OnceLock::new();
+fn ensure_crab(gate: &Path) {
+    static CRAB_READY: OnceLock<Result<(), String>> = OnceLock::new();
+    let crab = gate.with_file_name(platform::artifact::executable_name("crab"));
     let ready =
-        CRAB_BYTES.get_or_init(|| install_fresh_crab_bytes().map_err(|err| err.to_string()));
-    ready
-        .as_deref()
-        .map_err(|message| io::Error::other(message.clone()))
-}
-
-fn staged_gate(tree: &TempTree) -> io::Result<PathBuf> {
-    let gate_dst = tree.tools.join(platform::artifact::executable_name("gate"));
-    if gate_dst.is_file() {
-        return Ok(gate_dst);
-    }
-    let crab_dst = tree.tools.join(platform::artifact::executable_name("crab"));
-    fs::write(&crab_dst, fresh_crab_bytes()?)?;
-    platform::fs::mark_executable(&crab_dst)?;
-    fs::copy(env!("CARGO_BIN_EXE_gate"), &gate_dst)?;
-    platform::fs::mark_executable(&gate_dst)?;
-    Ok(gate_dst)
+        CRAB_READY.get_or_init(|| build_crab_sibling(gate, &crab).map_err(|err| err.to_string()));
+    assert!(ready.is_ok(), "{ready:?}");
 }
 
 pub(crate) fn run_gate(tree: &TempTree, args: &[&str]) -> io::Result<Output> {
-    let gate = staged_gate(tree)?;
+    let gate = Path::new(env!("CARGO_BIN_EXE_gate"));
+    ensure_crab(gate);
     Command::new(gate)
         .args(args)
         .current_dir(tree.path())

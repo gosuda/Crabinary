@@ -69,7 +69,8 @@ fn file_digest(path: &Path) -> Result<Digest, Failure> {
 }
 
 /// The names and bytes of the JSON files of the manifest directory, whatever
-/// the manifest is called. The scratch grant table is an output of the run.
+/// the manifest is called. The scratch grant table and the binding epoch map
+/// are outputs of a gate run.
 fn json_digest(corpus: &Path) -> Result<Digest, Failure> {
     let mut files = std::fs::read_dir(corpus)
         .and_then(|entries| {
@@ -81,7 +82,9 @@ fn json_digest(corpus: &Path) -> Result<Digest, Failure> {
     files.retain(|path| {
         path.extension()
             .is_some_and(|extension| extension == "json")
-            && path.file_name().is_some_and(|name| name != "grants.json")
+            && path
+                .file_name()
+                .is_some_and(|name| name != "grants.json" && name != "epochs.json")
     });
     files.sort_unstable();
     let mut bytes = Vec::new();

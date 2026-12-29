@@ -1,6 +1,7 @@
 //! `gate corpus reference`: the run of the pinned tools over the frozen crate
 //! corpus, before any candidate run (D39).
 
+mod artifacts;
 mod detect;
 mod order;
 mod output;
@@ -8,6 +9,7 @@ mod package;
 mod record;
 mod recording;
 mod replay;
+mod reset;
 mod run;
 pub(crate) use detect::{update_capabilities, verify_capabilities};
 #[cfg(test)]

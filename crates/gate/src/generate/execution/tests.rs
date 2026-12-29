@@ -2,6 +2,8 @@
 //! role refuses a candidate without `generate.unwind` as a miss, and else
 //! compiles with the pinned compiler and removes `.comment`.
 
+mod hardening;
+
 use std::collections::BTreeSet;
 use std::path::Path;
 use std::process::Command;
@@ -36,7 +38,7 @@ const FILES: [(&str, &str); 4] = [
         "#[test]\nfn runs_the_binary() {\n    let run = std::process::Command::new(env!(\"CARGO_BIN_EXE_mini\"))\n        .output()\n        .unwrap();\n    assert_eq!(run.stdout, b\"4\\n\");\n}\n",
     ),
 ];
-const LOCK: &str = "version = 4\n\n[[package]]\nname = \"mini\"\nversion = \"0.1.0\"\n";
+pub(super) const LOCK: &str = "version = 4\n\n[[package]]\nname = \"mini\"\nversion = \"0.1.0\"\n";
 const GENERATED: &str = "fn main() {\n    println!(\"panic-location\\tx.rs\\t1\\t{}\", 1);\n}\n";
 
 const ROLE: &str = r#"#!/bin/sh
@@ -70,13 +72,15 @@ for object in "$out"/*.o "$out"/*.rlib; do
 done
 "#;
 
-struct Fixture {
-    scratch: Scratch,
-    tools: Tools,
+pub(super) struct Fixture {
+    pub(super) scratch: Scratch,
+    pub(super) tools: Tools,
 }
 
-fn crate_archive(scratch: &Scratch) {
-    for (name, content) in FILES {
+pub(super) fn pack_archive(scratch: &Scratch, files: &[(&str, &str)]) {
+    let source = scratch.path().join("source/mini-0.1.0");
+    let _ = std::fs::remove_dir_all(&source);
+    for (name, content) in files {
         scratch.write(&format!("source/mini-0.1.0/{name}"), content);
     }
     let crates = scratch.path().join("corpus/crates");
@@ -94,9 +98,9 @@ fn crate_archive(scratch: &Scratch) {
     scratch.write("corpus/locks/mini-0.1.0.lock", LOCK);
 }
 
-fn fixture() -> Fixture {
+pub(super) fn fixture() -> Fixture {
     let scratch = Scratch::new();
-    crate_archive(&scratch);
+    pack_archive(&scratch, &FILES);
     let pin = pin::toolchain().unwrap();
     let role = scratch.path().join("role.sh");
     let log = scratch.path().join("log");
@@ -113,7 +117,7 @@ fn fixture() -> Fixture {
 }
 
 impl Fixture {
-    fn lines(&self, name: &str) -> Vec<String> {
+    pub(super) fn lines(&self, name: &str) -> Vec<String> {
         std::fs::read_to_string(self.scratch.path().join(name))
             .unwrap_or_default()
             .lines()
@@ -121,7 +125,7 @@ impl Fixture {
             .collect()
     }
 
-    fn crate_case(&self, id: &str) -> Case {
+    pub(super) fn crate_case(&self, id: &str) -> Case {
         let read = |name: &str| Digest::of(&std::fs::read(self.scratch.path().join(name)).unwrap());
         Case {
             id: id.to_owned(),
@@ -136,7 +140,7 @@ impl Fixture {
         }
     }
 
-    fn generated_case(&self, seed: u64) -> Case {
+    pub(super) fn generated_case(&self, seed: u64) -> Case {
         let name = format!("crates/gate/corpus/generated/{seed}.rs");
         Case {
             id: format!("generated/{seed}.rs"),
@@ -151,11 +155,11 @@ impl Fixture {
         }
     }
 
-    fn observe_alone(&self, cases: &[&Case], permitted: &[&str]) -> Vec<Pair> {
+    pub(super) fn observe_alone(&self, cases: &[&Case], permitted: &[&str]) -> Vec<Pair> {
         self.observe_in(cases, permitted, None)
     }
 
-    fn observe_shared(&self, cases: &[&Case], permitted: &[&str]) -> Vec<Pair> {
+    pub(super) fn observe_shared(&self, cases: &[&Case], permitted: &[&str]) -> Vec<Pair> {
         let results = self.scratch.path().join("results");
         self.observe_in(cases, permitted, Some(&results))
     }
@@ -198,14 +202,8 @@ fn check_a_crate_case_replays_each_unit_into_its_own_directory() {
     assert_eq!(ids, ["crates/a.crate", "crates/b.crate"]);
     assert_eq!(differences(&seen), Vec::<String>::new());
     let observed = &seen[0].candidate.stdout;
-    assert!(
-        observed.contains(r#""name":"tests::adds","outcome":"passed""#),
-        "{observed}"
-    );
-    assert!(
-        observed.contains(r#""name":"runs_the_binary","outcome":"passed""#),
-        "{observed}"
-    );
+    assert!(observed.contains(r#""name":"tests::adds","outcome":"passed""#));
+    assert!(observed.contains(r#""name":"runs_the_binary","outcome":"passed""#));
     assert_eq!(seen[0].candidate.lane, Lane::ProductCode);
     let directories = fixture.lines("log");
     let distinct: BTreeSet<&String> = directories.iter().collect();
@@ -213,10 +211,7 @@ fn check_a_crate_case_replays_each_unit_into_its_own_directory() {
     assert!(directories.len() >= 8, "{directories:?}");
     let binaries = fixture.lines("log.bin");
     assert_ne!(binaries, Vec::<String>::new());
-    assert!(
-        binaries.iter().all(|path| path.contains("/replay/")),
-        "{binaries:?}"
-    );
+    assert!(binaries.iter().all(|path| path.contains("/replay/")));
 }
 
 #[test]
@@ -345,8 +340,7 @@ fn check_malformed_result_file_is_rejected() {
     assert_ne!(contents, [] as [u8; 0]);
     contents[0] ^= 0xff;
     std::fs::write(&file, &contents).unwrap();
-    let second = pairs(&fixture.tools, &[&case], &candidate, Some(&results));
-    assert!(second.is_err());
+    assert!(pairs(&fixture.tools, &[&case], &candidate, Some(&results)).is_err());
 }
 
 #[test]
@@ -395,6 +389,5 @@ fn check_unequal_result_file_is_rejected() {
     let second_contents = std::fs::read(&files[1]).unwrap();
     std::fs::write(&files[0], &second_contents).unwrap();
     std::fs::write(&files[1], &first_contents).unwrap();
-    let second = pairs(&fixture.tools, &selected, &candidate, Some(&results));
-    assert!(second.is_err());
+    assert!(pairs(&fixture.tools, &selected, &candidate, Some(&results)).is_err());
 }
