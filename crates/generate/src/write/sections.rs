@@ -34,8 +34,13 @@ fn is_macho_custom_code_or_data_kind(kind: SectionKind) -> bool {
     )
 }
 
-fn supports_macho_custom_kind(segment: &str, name: &str, kind: SectionKind) -> bool {
-    is_macho_custom_code_or_data_kind(kind) || macho_section::implied_flags(segment, name).is_none()
+fn supports_macho_custom_kind(
+    names: &macho_section::MachOSectionName<'_>,
+    kind: SectionKind,
+) -> bool {
+    is_macho_custom_code_or_data_kind(kind)
+        || (names.explicit_flags().is_none()
+            && macho_section::implied_flags(names.segment, names.section).is_none())
 }
 
 fn apply_macho_custom_section_flags(
@@ -49,11 +54,13 @@ fn apply_macho_custom_section_flags(
     {
         return;
     }
-    let Some((segment, name)) = macho_section::parse(&section.name) else {
+    let Some(names) = macho_section::parse(&section.name) else {
         return;
     };
-    let base =
-        macho_section::implied_flags(segment, name).unwrap_or_else(|| macho::S_REGULAR.into());
+    let base = names
+        .explicit_flags()
+        .or_else(|| macho_section::implied_flags(names.segment, names.section))
+        .unwrap_or_else(|| macho::S_REGULAR.into());
     let flags = if section.kind == SectionKind::Text {
         base | macho::S_ATTR_SOME_INSTRUCTIONS
     } else {
@@ -126,13 +133,16 @@ fn object_section_name(
 }
 
 fn custom_macho_section_name(section: &SectionRecord) -> Result<(Vec<u8>, Vec<u8>), RecordError> {
-    let Some((segment, name)) = macho_section::parse(&section.name) else {
+    let Some(names) = macho_section::parse(&section.name) else {
         return Err(RecordError::UnsupportedSection(section.kind));
     };
-    if !supports_macho_custom_kind(segment, name, section.kind) {
+    if !supports_macho_custom_kind(&names, section.kind) {
         return Err(RecordError::UnsupportedSection(section.kind));
     }
-    Ok((segment.as_bytes().to_vec(), name.as_bytes().to_vec()))
+    Ok((
+        names.segment.as_bytes().to_vec(),
+        names.section.as_bytes().to_vec(),
+    ))
 }
 
 fn macho_data_section_name(section: &SectionRecord) -> Option<(&'static [u8], &'static [u8])> {

@@ -232,11 +232,12 @@ fn check_implied_target_row(triple: &str, architecture: object::Architecture) {
 
 fn check_macho_name_implied_sections_preserve_target_types() {
     assert_eq!(
-        macho_section::parse("__DATA,__mod_init_func "),
+        macho_section::parse("__DATA,__mod_init_func ").map(|name| (name.segment, name.section)),
         Some(("__DATA", "__mod_init_func"))
     );
     assert_eq!(
-        macho_section::parse(" \t__TEXT\n,\r\x0b\x0c__cstring "),
+        macho_section::parse(" \t__TEXT\n,\r\x0b\x0c__cstring ")
+            .map(|name| (name.segment, name.section)),
         Some(("__TEXT", "__cstring"))
     );
     for (triple, architecture) in target_rows() {

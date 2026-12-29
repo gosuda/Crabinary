@@ -166,9 +166,8 @@ fn section_name(body: &Body, default_name: &str, format: ObjectFormat) -> Lowere
     if format.is_macho()
         && let Some(section) = &body.section
     {
-        let (segment, name) =
-            crate::record::macho_section::parse(section).ok_or_else(unsupported)?;
-        return Ok(format!("{segment},{name}"));
+        let parsed = crate::record::macho_section::parse(section).ok_or_else(unsupported)?;
+        return Ok(parsed.canonical());
     }
     Ok(body
         .section
