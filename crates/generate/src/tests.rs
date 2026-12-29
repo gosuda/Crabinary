@@ -67,6 +67,7 @@ mod tls;
 mod type_validity;
 mod unwind;
 mod variadic;
+mod visibility;
 mod zero_data;
 use crate::{CodeRecord, generate};
 const U32: LayoutId = LayoutId(0);
