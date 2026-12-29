@@ -4,9 +4,7 @@ use cranelift_codegen::binemit::Reloc;
 use cranelift_codegen::ir::{ExternalName, Function};
 use cranelift_codegen::isa::TargetIsa;
 use cranelift_codegen::{CompiledCode, MachReloc, RelocTarget};
-use instance::body::{
-    Body, Linkage, StaticData, Symbol, SymbolId, SymbolKind as BodySymbolKind, Visibility,
-};
+use instance::body::{Body, StaticData, SymbolId, SymbolKind as BodySymbolKind};
 use instance::constant::AllocId;
 use receipt::capability::capability_for_generate_construct;
 
@@ -17,6 +15,9 @@ use super::terminator::{append_thunks, libcall_name};
 use super::{ALLOCATION_NAMESPACE, Lowered, unsupported, unwind};
 use crate::variadic::THUNK_NAMESPACE;
 mod allocations;
+mod symbols;
+
+pub(in crate::lower) use symbols::imported_symbol_index;
 
 use crate::record::{
     CodeRecord, ObjectFormat, RelocKind, RelocationRecord, SectionKind, SectionRecord, SymbolKind,
@@ -24,21 +25,6 @@ use crate::record::{
 };
 
 pub(super) const TEXT_ALIGN: u64 = 16;
-
-/// The record linkage of the defined symbol.
-fn linkage_of(body: &Body) -> SymbolLinkage {
-    match body.linkage {
-        Linkage::External => match body.visibility {
-            Visibility::Default => SymbolLinkage::Export,
-            Visibility::Hidden => SymbolLinkage::Hidden,
-            Visibility::Protected => SymbolLinkage::Protected,
-        },
-        Linkage::Internal => SymbolLinkage::Local,
-        Linkage::LinkOnceOdr | Linkage::WeakOdr | Linkage::LinkOnceAny | Linkage::WeakAny => {
-            SymbolLinkage::Weak
-        }
-    }
-}
 
 /// The code record of a static body from its allocation.
 ///
@@ -59,7 +45,7 @@ pub(super) fn static_record(
         bytes: memory.bytes.clone(),
     };
     let mut sections = vec![section];
-    let mut symbols = vec![defined_symbol(
+    let mut symbols = vec![symbols::defined_symbol(
         body,
         static_symbol_kind(data.thread_local),
         &sections[0],
@@ -121,58 +107,6 @@ fn immutable_data_name(format: ObjectFormat) -> &'static str {
     }
 }
 
-fn imported_linkage(weak: bool) -> SymbolLinkage {
-    if weak {
-        SymbolLinkage::Weak
-    } else {
-        SymbolLinkage::Import
-    }
-}
-
-pub(super) fn imported_symbol_index(
-    body: &Body,
-    symbols: &mut Vec<SymbolRecord>,
-    referenced: &Symbol,
-) -> Lowered<usize> {
-    let kind = match referenced.kind {
-        BodySymbolKind::Function => SymbolKind::Function,
-        BodySymbolKind::Data => SymbolKind::Data,
-        BodySymbolKind::ThreadLocal => SymbolKind::Tls,
-    };
-    intern_symbol(body, symbols, referenced, kind)
-}
-
-fn intern_symbol(
-    body: &Body,
-    symbols: &mut Vec<SymbolRecord>,
-    referenced: &Symbol,
-    kind: SymbolKind,
-) -> Lowered<usize> {
-    let linkage = imported_linkage(referenced.weak);
-    if let Some(index) = symbols
-        .iter()
-        .position(|symbol| symbol.name == referenced.name)
-    {
-        let existing = &symbols[index];
-        if existing.linkage == linkage && existing.kind == kind {
-            return Ok(index);
-        }
-        if index == 0 && referenced.name == body.symbol && existing.kind == kind {
-            return Ok(index);
-        }
-        return Err(unsupported());
-    }
-    symbols.push(SymbolRecord {
-        name: referenced.name.clone(),
-        kind,
-        linkage,
-        section: None,
-        offset: 0,
-        size: 0,
-    });
-    Ok(symbols.len() - 1)
-}
-
 /// The code record of a compiled function.
 pub(super) fn function_record(
     body: &Body,
@@ -192,7 +126,11 @@ pub(super) fn function_record(
         bytes: compiled.code_buffer().to_vec(),
     };
     let mut sections = vec![section];
-    let mut symbols = vec![defined_symbol(body, SymbolKind::Function, &sections[0])?];
+    let mut symbols = vec![symbols::defined_symbol(
+        body,
+        SymbolKind::Function,
+        &sections[0],
+    )?];
     let mut relocations = Vec::new();
     let mut references = References {
         body,
@@ -240,17 +178,6 @@ fn section_name(body: &Body, default_name: &str, format: ObjectFormat) -> Lowere
         .section
         .clone()
         .unwrap_or_else(|| default_name.to_string()))
-}
-
-fn defined_symbol(body: &Body, kind: SymbolKind, section: &SectionRecord) -> Lowered<SymbolRecord> {
-    Ok(SymbolRecord {
-        name: body.symbol.clone(),
-        kind,
-        linkage: linkage_of(body),
-        section: Some(0),
-        offset: 0,
-        size: u64::try_from(section.bytes.len()).map_err(|_| unsupported())?,
-    })
 }
 
 struct References<'a> {
@@ -339,7 +266,7 @@ fn named_symbol(
                 .symbol_ref(SymbolId(index))
                 .ok_or_else(unsupported)?;
             if kind == Reloc::ElfX86_64TlsGd && symbol.kind == BodySymbolKind::ThreadLocal {
-                return intern_symbol(refs.body, symbols, symbol, SymbolKind::Tls);
+                return symbols::intern_symbol(refs.body, symbols, symbol, SymbolKind::Tls);
             }
             imported_symbol_index(refs.body, symbols, symbol)
         }
