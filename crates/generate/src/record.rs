@@ -22,6 +22,8 @@ pub enum SectionKind {
     UninitializedData,
     /// Initialized thread-local data.
     Tls,
+    /// Thread-local data that starts as zero.
+    UninitializedTls,
     /// The `.eh_frame` section.
     Unwind,
     /// A debug section.

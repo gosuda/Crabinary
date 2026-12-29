@@ -3,20 +3,20 @@
 mod coff;
 mod debug;
 mod macho_version;
+mod sections;
 
 use std::collections::BTreeMap;
 
 use object::elf;
 use object::write::{
-    MachOBuildVersion, Object, Relocation as ObjectRelocation, SectionFlags, SectionId,
-    SectionKind as ObjectSectionKind, Symbol as ObjectSymbol, SymbolFlags,
-    SymbolKind as ObjectSymbolKind, SymbolScope, SymbolSection,
+    MachOBuildVersion, Object, Relocation as ObjectRelocation, SectionId, Symbol as ObjectSymbol,
+    SymbolFlags, SymbolKind as ObjectSymbolKind, SymbolScope, SymbolSection,
 };
-use object::{Architecture, BinaryFormat, Endianness, FileFlags};
+use object::{BinaryFormat, Endianness, FileFlags};
 
 use super::record::{
-    CodeRecord, ObjectFormat, RelocKind, RelocationRecord, SectionKind, SectionRecord, SymbolKind,
-    SymbolLinkage, SymbolRecord,
+    CodeRecord, ObjectFormat, RelocKind, RelocationRecord, SectionKind, SymbolKind, SymbolLinkage,
+    SymbolRecord,
 };
 
 /// A failure to serialize a code record.
@@ -34,6 +34,8 @@ pub enum RecordError {
     Relocation(object::write::Error),
     /// The object writer rejected the record.
     Write(object::write::Error),
+    /// A section is too large for the object writer.
+    SectionTooLarge(usize),
     /// The Mach-O writer output does not have the shape this crate writes.
     MalformedMachO,
 }
@@ -59,6 +61,9 @@ impl std::fmt::Display for RecordError {
             RecordError::Relocation(cause) | RecordError::Write(cause) => {
                 write!(f, "cannot serialize the code record: {cause}")
             }
+            RecordError::SectionTooLarge(size) => {
+                write!(f, "cannot serialize the code record: section size {size}")
+            }
             RecordError::MalformedMachO => {
                 write!(
                     f,
@@ -80,7 +85,7 @@ impl CodeRecord {
     pub fn object(&self) -> Result<Object<'static>, RecordError> {
         let format = self.object_format();
         let mut object = empty_object(format);
-        let sections = add_sections(&mut object, format, self.sections())?;
+        let sections = sections::add_sections(&mut object, format, self.sections())?;
         let symbols = add_symbols(&mut object, format, self.symbols(), &sections);
         add_relocations(&mut object, format, self.relocations(), &sections, &symbols)?;
         Ok(object)
@@ -128,36 +133,6 @@ fn empty_object(format: ObjectFormat) -> Object<'static> {
         }
     }
     object
-}
-
-fn add_sections(
-    object: &mut Object<'static>,
-    format: ObjectFormat,
-    records: &[SectionRecord],
-) -> Result<Vec<SectionId>, RecordError> {
-    let mut sections = Vec::with_capacity(records.len());
-    for section in records {
-        validate_section_format(format, section.kind)?;
-        let (segment, name) = object_section_name(format, section)?;
-        let kind =
-            if format.binary_format() == BinaryFormat::Coff && section.kind == SectionKind::Tls {
-                ObjectSectionKind::Data
-            } else {
-                object_section_kind(section.kind)
-            };
-        let id = object.add_section(segment, name, kind);
-        if format.binary_format() == BinaryFormat::Elf {
-            *object.section_flags_mut(id) = object_section_flags(format, section.kind);
-        }
-        let bytes = if format.binary_format() == BinaryFormat::MachO && section.bytes.is_empty() {
-            &[0][..]
-        } else {
-            section.bytes.as_slice()
-        };
-        object.append_section_data(id, bytes, section.align.max(1));
-        sections.push(id);
-    }
-    Ok(sections)
 }
 
 fn add_symbols(
@@ -234,73 +209,6 @@ fn is_coff_aarch64_got(format: ObjectFormat, kind: RelocKind) -> bool {
             kind,
             RelocKind::Aarch64AdrGotPage21 | RelocKind::Aarch64Ld64GotLo12Nc
         )
-}
-
-fn object_section_name(
-    format: ObjectFormat,
-    section: &SectionRecord,
-) -> Result<(Vec<u8>, Vec<u8>), RecordError> {
-    if format.binary_format() != BinaryFormat::MachO {
-        return Ok((Vec::new(), section.name.as_bytes().to_vec()));
-    }
-    if section.kind == SectionKind::Debug {
-        return debug::macho_debug_section_name(&section.name);
-    }
-    let names = match section.kind {
-        SectionKind::Text => (&b"__TEXT"[..], &b"__text"[..]),
-        SectionKind::ReadOnlyData => (&b"__TEXT"[..], &b"__const"[..]),
-        SectionKind::ReadOnlyDataWithRel => (&b"__DATA"[..], &b"__const"[..]),
-        SectionKind::Data => (&b"__DATA"[..], &b"__data"[..]),
-        SectionKind::Tls => (&b"__DATA"[..], &b"__thread_data"[..]),
-        SectionKind::UninitializedData => (&b"__DATA"[..], &b"__bss"[..]),
-        SectionKind::Unwind | SectionKind::Debug | SectionKind::Linker => {
-            return Err(RecordError::UnsupportedSection(section.kind));
-        }
-    };
-    Ok((names.0.to_vec(), names.1.to_vec()))
-}
-
-fn validate_section_format(format: ObjectFormat, kind: SectionKind) -> Result<(), RecordError> {
-    if kind == SectionKind::Tls && !format.supports_tls() {
-        return Err(RecordError::UnsupportedSection(kind));
-    }
-    Ok(())
-}
-
-fn object_section_kind(kind: SectionKind) -> ObjectSectionKind {
-    match kind {
-        SectionKind::Text => ObjectSectionKind::Text,
-        SectionKind::ReadOnlyData => ObjectSectionKind::ReadOnlyData,
-        SectionKind::Debug => ObjectSectionKind::Debug,
-        SectionKind::ReadOnlyDataWithRel | SectionKind::Unwind => {
-            ObjectSectionKind::ReadOnlyDataWithRel
-        }
-        SectionKind::Data => ObjectSectionKind::Data,
-        SectionKind::UninitializedData => ObjectSectionKind::UninitializedData,
-        SectionKind::Tls => ObjectSectionKind::Tls,
-        SectionKind::Linker => ObjectSectionKind::Linker,
-    }
-}
-
-fn object_section_flags(format: ObjectFormat, kind: SectionKind) -> SectionFlags {
-    let writable = elf::SHF_ALLOC | elf::SHF_WRITE;
-    let sh_flags = match kind {
-        SectionKind::Text => elf::SHF_ALLOC | elf::SHF_EXECINSTR,
-        SectionKind::ReadOnlyData | SectionKind::Unwind => elf::SHF_ALLOC,
-        SectionKind::ReadOnlyDataWithRel | SectionKind::Data | SectionKind::UninitializedData => {
-            writable
-        }
-        SectionKind::Tls => writable | elf::SHF_TLS,
-        SectionKind::Debug | SectionKind::Linker => elf::SectionFlags(0),
-    };
-    let sh_type = match kind {
-        SectionKind::UninitializedData => elf::SHT_NOBITS,
-        SectionKind::Unwind if format.architecture() == Architecture::X86_64 => {
-            elf::SHT_X86_64_UNWIND
-        }
-        _ => elf::SHT_PROGBITS,
-    };
-    SectionFlags::Elf { sh_type, sh_flags }
 }
 
 fn object_symbol_kind(kind: SymbolKind) -> ObjectSymbolKind {
