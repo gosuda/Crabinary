@@ -1,9 +1,8 @@
 //! Disposable crate and generated cases with a role that requires `generate.unwind`.
 
 mod archive;
-mod replay;
-
 mod hardening;
+mod replay;
 
 use std::collections::BTreeSet;
 use std::path::Path;
@@ -77,10 +76,8 @@ pub(super) struct Fixture {
     pub(super) tools: Tools,
 }
 
-pub(super) fn pack_archive(scratch: &Scratch, files: &[(&str, &str)]) {
-    let source = scratch.path().join("source/mini-0.1.0");
-    let _ = std::fs::remove_dir_all(&source);
-    for (name, content) in files {
+pub(super) fn crate_archive(scratch: &Scratch) {
+    for (name, content) in FILES {
         scratch.write(&format!("source/mini-0.1.0/{name}"), content);
     }
     archive::pack_crate_archive(scratch);
@@ -88,7 +85,7 @@ pub(super) fn pack_archive(scratch: &Scratch, files: &[(&str, &str)]) {
 
 pub(super) fn fixture() -> Fixture {
     let scratch = Scratch::new();
-    pack_archive(&scratch, &FILES);
+    crate_archive(&scratch);
     let pin = pin::toolchain().unwrap();
     let role = scratch.path().join("role.sh");
     let log = scratch.path().join("log");

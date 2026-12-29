@@ -1,9 +1,11 @@
 //! Regression tests for shared-result cache invalidation across role and stage
 //! version updates, and clean per-lane filesystem state in crate replay.
 
-use super::{fixture, pack_archive};
+use super::archive::pack_crate_archive;
+use super::fixture;
 use crate::compare::differences;
 use crate::corpus::write_script;
+use crate::fixture::Scratch;
 use crate::run::OutcomeKind;
 
 const STATEFUL_FILES: [(&str, &str); 5] = [
@@ -22,6 +24,15 @@ const STATEFUL_FILES: [(&str, &str); 5] = [
         "fn main() {\n    std::fs::File::create_new(\"raw-marker\").unwrap();\n}\n",
     ),
 ];
+
+fn pack_stateful_archive(scratch: &Scratch) {
+    let source = scratch.path().join("source/mini-0.1.0");
+    let _ = std::fs::remove_dir_all(&source);
+    for (name, content) in STATEFUL_FILES {
+        scratch.write(&format!("source/mini-0.1.0/{name}"), content);
+    }
+    pack_crate_archive(scratch);
+}
 
 #[test]
 fn shared_results_track_role_and_stage_versions_but_ignore_epoch_updates() {
@@ -74,7 +85,7 @@ fn crate_replay_resets_filesystem_state_between_reference_and_product_lanes() {
 
 fn check_crate_replay_resets_filesystem_state_between_reference_and_product_lanes() {
     let fixture = fixture();
-    pack_archive(&fixture.scratch, &STATEFUL_FILES);
+    pack_stateful_archive(&fixture.scratch);
     let case = fixture.crate_case("crates/stateful.crate");
     let seen = fixture.observe_alone(&[&case], &["generate.core", "generate.unwind"]);
     assert_eq!(differences(&seen), Vec::<String>::new());

@@ -19,7 +19,7 @@ pub(crate) type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
 pub(crate) const ADAPTER_HEX: &str =
     "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
-pub(crate) const STAGE_VERSION: &str = "0.1.73";
+pub(crate) const STAGE_VERSION: &str = "0.1.74";
 pub(crate) const MANIFEST_REL: &str = "crates/gate/corpus/manifest.json";
 pub(crate) const EPOCHS_REL: &str = "crates/gate/corpus/epochs.json";
 pub(crate) const GRANTS_REL: &str = "crates/crabinary/grants.json";

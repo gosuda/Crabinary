@@ -3,15 +3,13 @@
 //! rather than hard-links (D51).
 
 use std::collections::BTreeMap;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use receipt::digest::Digest;
 
-use super::output::Build;
-use super::record::{Invocation, path_option};
-use crate::failure::Failure;
+use super::record::Invocation;
 
 /// The device and inode of the file at `path`.
 pub(super) fn identity(path: &Path) -> Option<(u64, u64)> {
@@ -126,6 +124,11 @@ impl<V> Default for ArtifactMap<V> {
     }
 }
 
+/// Records an exact `path` -> `value` entry (such as a build-script `OUT_DIR`).
+pub(super) fn insert_path<V>(map: &mut ArtifactMap<V>, path: PathBuf, value: V) {
+    map.paths.insert(path, value);
+}
+
 /// Records `reference` -> `value` under `meta`.
 pub(super) fn insert_artifact<V: Clone>(
     map: &mut ArtifactMap<V>,
@@ -228,82 +231,4 @@ pub(super) fn lookup_env<'a, V: PartialEq>(
         test: Some(false),
     };
     lookup_artifact(map, path, hint)
-}
-
-/// The outputs of the replayed units.
-#[derive(Default)]
-pub(super) struct Files {
-    pub(super) artifacts: ArtifactMap<PathBuf>,
-    /// The private output directory of each replayed unit.
-    pub(super) directories: Vec<PathBuf>,
-}
-
-impl Files {
-    /// Records that `invocation` of `reference` wrote its outputs into `own`.
-    pub(super) fn record(
-        &mut self,
-        invocation: &Invocation,
-        reference: &Path,
-        own: PathBuf,
-    ) -> Result<(), Failure> {
-        let meta = unit_meta(invocation);
-        let entries = std::fs::read_dir(&own)
-            .and_then(Iterator::collect::<Result<Vec<_>, _>>)
-            .map_err(|error| Failure::at(&own, error))?;
-        for entry in entries {
-            let old = reference.join(entry.file_name());
-            insert_artifact(&mut self.artifacts, old, &meta, entry.path());
-        }
-        self.directories.push(own);
-        Ok(())
-    }
-
-    /// `name=path` of `--extern` with the replayed path.
-    pub(super) fn external(&self, value: &OsStr) -> OsString {
-        let Some((prefix, path)) = path_option(value) else {
-            return value.to_owned();
-        };
-        let Some(replayed) = lookup_artifact(&self.artifacts, &path, ArtifactHint::default())
-        else {
-            return value.to_owned();
-        };
-        let mut joined = OsString::from(prefix);
-        joined.push(replayed);
-        joined
-    }
-}
-
-/// Points each executable and dynamic library of `build` at its replayed
-/// output, so that no candidate test runs a reference binary.
-pub(super) fn redirect(files: &Files, build: &mut Build) -> Result<(), Failure> {
-    for executable in &mut build.executables {
-        let hint = ArtifactHint {
-            target: Some(&executable.target.name),
-            manifest_dir: executable.manifest_dir.as_deref(),
-            test: Some(executable.test),
-        };
-        let new = lookup_artifact(&files.artifacts, Path::new(&executable.path), hint)
-            .ok_or_else(|| Failure::tool(format!("{}: no replayed output", executable.path)))?;
-        executable.path = new.display().to_string();
-    }
-    build.dylib_files = build
-        .dylib_files
-        .iter()
-        .map(|file| redirected_dylib(files, build, file))
-        .collect();
-    Ok(())
-}
-
-fn redirected_dylib(files: &Files, build: &Build, file: &PathBuf) -> PathBuf {
-    let hint = build
-        .dylib_origins
-        .get(file)
-        .map_or_else(ArtifactHint::default, |origin| ArtifactHint {
-            target: Some(&origin.target),
-            manifest_dir: origin.manifest_dir.as_deref(),
-            test: origin.test,
-        });
-    lookup_artifact(&files.artifacts, file, hint)
-        .unwrap_or(file)
-        .clone()
 }

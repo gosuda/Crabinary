@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -237,9 +237,20 @@ fn copied_uplifted_executables_and_dylibs_redirect_to_replayed_outputs() {
     assert_copied_uplifted_executables_and_dylibs_redirect_to_replayed_outputs();
 }
 
-fn unit_invocation(cwd: &Path, crate_name: &str, env: &[(&str, &str)]) -> Invocation {
+fn unit_invocation(
+    cwd: &Path,
+    out_dir: &Path,
+    crate_name: &str,
+    env: &[(&str, &str)],
+) -> Invocation {
     Invocation {
-        args: vec!["--crate-name".into(), crate_name.into()],
+        script: None,
+        args: vec![
+            "--crate-name".into(),
+            crate_name.into(),
+            "--out-dir".into(),
+            out_dir.as_os_str().to_owned(),
+        ],
         env: env
             .iter()
             .map(|(k, v)| (OsString::from(k), OsString::from(v)))
@@ -276,11 +287,10 @@ fn assert_copied_uplifted_executables_and_dylibs_redirect_to_replayed_outputs() 
     );
     let deps = scratch.path().join("target/debug/deps");
     let dir = pkg.display().to_string();
-    let mut files = Files::default();
+    let mut files = Files::new(BTreeSet::from([deps.clone()]));
     files
         .record(
-            &unit_invocation(&pkg, "a_b", &[("CARGO_MANIFEST_DIR", &dir)]),
-            &deps,
+            &unit_invocation(&pkg, &deps, "a_b", &[("CARGO_MANIFEST_DIR", &dir)]),
             scratch.path().join("replay/0"),
         )
         .unwrap();
@@ -288,17 +298,16 @@ fn assert_copied_uplifted_executables_and_dylibs_redirect_to_replayed_outputs() 
         .record(
             &unit_invocation(
                 &pkg,
+                &deps,
                 "tool",
                 &[("CARGO_MANIFEST_DIR", &dir), ("CARGO_BIN_NAME", "tool")],
             ),
-            &deps,
             scratch.path().join("replay/1"),
         )
         .unwrap();
     files
         .record(
-            &unit_invocation(&pkg, "it", &[("CARGO_MANIFEST_DIR", &dir)]),
-            &deps,
+            &unit_invocation(&pkg, &deps, "it", &[("CARGO_MANIFEST_DIR", &dir)]),
             scratch.path().join("replay/2"),
         )
         .unwrap();

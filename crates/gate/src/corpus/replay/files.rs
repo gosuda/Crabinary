@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
@@ -6,7 +6,9 @@ use platform::artifact::{
     DYNAMIC_LIBRARY_PATH_VARIABLE, dynamic_library_search_path, search_path_entries,
 };
 
-use super::super::order::identity;
+use super::super::artifacts::{
+    ArtifactHint, ArtifactMap, insert_artifact, lookup_artifact, lookup_env, unit_meta,
+};
 use super::super::record::{Invocation, path_option};
 use super::out_dir;
 use super::scripts;
@@ -14,22 +16,20 @@ use crate::failure::Failure;
 
 /// The outputs of the replayed units.
 #[derive(Default)]
-pub(super) struct Files {
+pub(in crate::corpus) struct Files {
     pub(super) scripts: scripts::Outputs,
     /// Reference output directories whose entries must not leak into a replayed process.
     reference_directories: BTreeSet<PathBuf>,
     /// Cargo profile directories that hold uplifted reference artifacts.
     cargo_output_roots: BTreeSet<PathBuf>,
-    /// Reference output path to replayed output path.
-    paths: BTreeMap<PathBuf, PathBuf>,
-    /// The same by the identity of the reference file, for uplifted links.
-    identities: BTreeMap<(u64, u64), PathBuf>,
+    /// Reference output files mapped by path, hard-link identity, or copy metadata.
+    pub(in crate::corpus) artifacts: ArtifactMap<PathBuf>,
     /// The private output directory of each replayed unit.
     pub(super) directories: Vec<PathBuf>,
 }
 
 impl Files {
-    pub(super) fn new(reference_directories: BTreeSet<PathBuf>) -> Self {
+    pub(in crate::corpus) fn new(reference_directories: BTreeSet<PathBuf>) -> Self {
         let cargo_output_roots = reference_directories
             .iter()
             .filter_map(|reference| cargo_output_root(reference))
@@ -42,26 +42,34 @@ impl Files {
     }
 
     pub(super) fn replaced(&self, path: &Path) -> Option<&PathBuf> {
-        if let Some(new) = self.paths.get(path) {
-            return Some(new);
-        }
-        self.identities.get(&identity(path)?)
+        lookup_artifact(&self.artifacts, path, ArtifactHint::default())
+    }
+
+    pub(super) fn replaced_with_hint(
+        &self,
+        path: &Path,
+        hint: ArtifactHint<'_>,
+    ) -> Option<&PathBuf> {
+        lookup_artifact(&self.artifacts, path, hint)
     }
 
     /// Maps the recorded unit's files or script directory to its replay outputs.
-    pub(super) fn record(&mut self, invocation: &Invocation, own: PathBuf) -> Result<(), Failure> {
+    pub(in crate::corpus) fn record(
+        &mut self,
+        invocation: &Invocation,
+        own: PathBuf,
+    ) -> Result<(), Failure> {
         if let Some(script) = &invocation.script {
             return self.scripts.record(&script.out_dir, &own);
         }
         let reference = out_dir(invocation)?;
+        let meta = unit_meta(invocation);
         let entries = std::fs::read_dir(&own)
             .and_then(Iterator::collect::<Result<Vec<_>, _>>)
             .map_err(|error| Failure::at(&own, error))?;
         for entry in entries {
             let old = reference.join(entry.file_name());
-            self.identities
-                .extend(identity(&old).map(|found| (found, entry.path())));
-            self.paths.insert(old, entry.path());
+            insert_artifact(&mut self.artifacts, old, &meta, entry.path());
         }
         self.directories.push(own);
         Ok(())
@@ -83,24 +91,37 @@ impl Files {
             .map_err(|error| Failure::tool(format!("dynamic library search path: {error}")))
     }
 
-    fn environment_value(&self, name: &OsStr, value: &OsStr) -> Result<OsString, Failure> {
+    fn environment_value(
+        &self,
+        name: &OsStr,
+        value: &OsStr,
+        manifest_dir: Option<&Path>,
+    ) -> Result<OsString, Failure> {
         if name == OsStr::new(DYNAMIC_LIBRARY_PATH_VARIABLE) {
             return self.loader_path(value);
         }
-        Ok(self.replaced(Path::new(value)).map_or_else(
-            || self.scripts.redirect(value),
-            |new| new.clone().into_os_string(),
-        ))
+        Ok(
+            lookup_env(&self.artifacts, name, value, manifest_dir).map_or_else(
+                || self.scripts.redirect(value),
+                |new| new.clone().into_os_string(),
+            ),
+        )
     }
 
     pub(super) fn environment<'a>(
         &'a self,
         invocation: &'a Invocation,
     ) -> Result<Vec<(&'a OsString, OsString)>, Failure> {
+        let manifest_dir = invocation.env_value("CARGO_MANIFEST_DIR").map(Path::new);
         invocation
             .env
             .iter()
-            .map(|(name, value)| Ok((name, self.environment_value(name.as_os_str(), value)?)))
+            .map(|(name, value)| {
+                Ok((
+                    name,
+                    self.environment_value(name.as_os_str(), value, manifest_dir)?,
+                ))
+            })
             .collect()
     }
 
