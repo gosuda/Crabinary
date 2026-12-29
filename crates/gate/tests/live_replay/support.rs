@@ -36,6 +36,24 @@ const SCRUBBED_CARGO_ENV: [&str; 8] = [
     "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
 ];
 
+const DEMO_SMOKE_SRC: &str = r#"#![no_main]
+#[repr(C)] struct Argv(*const u8, *const u8);
+unsafe extern "C" { fn fork() -> i32; fn execv(p: *const u8, a: *const *const u8) -> i32; fn waitpid(pid: i32, st: *mut i32, opt: i32) -> i32; fn _exit(c: i32); }
+#[unsafe(no_mangle)]
+pub extern "C" fn main(_c: i32, _v: *const *const u8) -> i32 {
+    if demo::answer() != 42 { return 1; }
+    let exe = concat!(env!("CARGO_BIN_EXE_demo"), "\0").as_ptr();
+    let argv = Argv(exe, 0usize as *const u8);
+    let pid = unsafe { fork() };
+    if pid < 0 { return 2; }
+    if pid == 0 { unsafe { execv(exe, (&raw const argv) as *const *const u8); _exit(127); } return 127; }
+    let mut st: i32 = -1;
+    if unsafe { waitpid(pid, &raw mut st, 0) } != pid { return 3; }
+    if (st & 0x7f) != 0 || ((st >> 8) & 0xff) != 0 { return 4; }
+    0
+}
+"#;
+
 pub(crate) struct TempTree(PathBuf);
 
 impl TempTree {
@@ -138,24 +156,8 @@ fn write_demo_targets(tree: &TempTree) -> io::Result<()> {
         "stage/demo-0.1.0/src/lib.rs",
         "#[cfg(from_build_script)]\npub fn answer() -> i32 { helper::compute(extdep::bonus()) }\n",
     )?;
-    tree.write(
-        "stage/demo-0.1.0/src/main.rs",
-        "#![no_main]\n#[unsafe(no_mangle)]\npub extern \"C\" fn main(_argc: i32, _argv: *const *const u8) -> i32 {\n    demo::answer().wrapping_sub(42)\n}\n",
-    )?;
-    tree.write(
-        "stage/demo-0.1.0/tests/smoke.rs",
-        concat!(
-            "#![no_main]\n",
-            "unsafe extern \"C\" { fn access(path: *const u8, mode: i32) -> i32; }\n",
-            "#[unsafe(no_mangle)]\n",
-            "pub extern \"C\" fn main(_argc: i32, _argv: *const *const u8) -> i32 {\n",
-            "    if demo::answer() != 42 { return 1; }\n",
-            "    let exe = concat!(env!(\"CARGO_BIN_EXE_demo\"), \"\\0\");\n",
-            "    if unsafe { access(exe.as_ptr(), 1) } != 0 { return 2; }\n",
-            "    0\n",
-            "}\n",
-        ),
-    )?;
+    tree.write("stage/demo-0.1.0/src/main.rs", "#![no_main]\n#![allow(unexpected_cfgs)]\n#[unsafe(no_mangle)]\npub extern \"C\" fn main(_c: i32, _v: *const *const u8) -> i32 {\n    if cfg!(faulty_candidate_bin) { return 9; }\n    demo::answer().wrapping_sub(42)\n}\n")?;
+    tree.write("stage/demo-0.1.0/tests/smoke.rs", DEMO_SMOKE_SRC)?;
     Ok(())
 }
 
@@ -362,17 +364,17 @@ fn build_crab_sibling(gate: &Path, crab: &Path) -> io::Result<()> {
     refresh_crab_with(&pin_tool("cargo"), &repo_root, &adapter, gate, crab)
 }
 
-fn ensure_crab(gate: &Path) {
+pub(crate) fn verified_crab_sibling() -> PathBuf {
     static CRAB_READY: OnceLock<Result<(), String>> = OnceLock::new();
+    let gate = Path::new(env!("CARGO_BIN_EXE_gate"));
     let crab = gate.with_file_name(platform::artifact::executable_name("crab"));
     let ready =
         CRAB_READY.get_or_init(|| build_crab_sibling(gate, &crab).map_err(|err| err.to_string()));
     assert!(ready.is_ok(), "{ready:?}");
+    crab
 }
 
-pub(crate) fn run_gate(tree: &TempTree, args: &[&str]) -> io::Result<Output> {
-    let gate = Path::new(env!("CARGO_BIN_EXE_gate"));
-    ensure_crab(gate);
+pub(crate) fn run_gate_binary(gate: &Path, tree: &TempTree, args: &[&str]) -> io::Result<Output> {
     Command::new(gate)
         .args(args)
         .current_dir(tree.path())
@@ -380,4 +382,9 @@ pub(crate) fn run_gate(tree: &TempTree, args: &[&str]) -> io::Result<Output> {
         .env("XDG_STATE_HOME", tree.path().join("state"))
         .env("CRABINARY_ADAPTER_PATH", tree.path().join("adapter.so"))
         .output()
+}
+
+pub(crate) fn run_gate(tree: &TempTree, args: &[&str]) -> io::Result<Output> {
+    let _ = verified_crab_sibling();
+    run_gate_binary(Path::new(env!("CARGO_BIN_EXE_gate")), tree, args)
 }

@@ -15,7 +15,8 @@ mod support;
 
 use support::{
     ADAPTER_HEX, CORE_CAP, EPOCHS_REL, GRANTS_REL, MANIFEST_REL, STAGE_VERSION, TempTree,
-    TestResult, build_live_corpus, current_pin, refresh_crab_with, run_gate,
+    TestResult, build_live_corpus, current_pin, refresh_crab_with, run_gate, run_gate_binary,
+    verified_crab_sibling,
 };
 
 fn verify_granted_epoch(
@@ -114,6 +115,47 @@ fn check_live_crate_capability_miss() -> TestResult {
     assert_eq!(failed.status.code(), Some(1), "{failed:?}");
     let stderr = String::from_utf8_lossy(&failed.stderr);
     assert!(stderr.contains("kind-fallback"), "{stderr}");
+    assert_eq!(tree.read_string(EPOCHS_REL)?, "{}");
+    assert_eq!(tree.read_string(GRANTS_REL)?, r#"{"rows":[]}"#);
+    Ok(())
+}
+
+#[test]
+fn live_gate_run_rejects_faulty_replayed_binary_runtime_behavior() -> TestResult {
+    check_live_faulty_replayed_binary_rejected()
+}
+
+fn stage_fault_injecting_tools(tree: &TempTree, real_crab: &Path) -> TestResult<PathBuf> {
+    let tools = tree.path().join("tools");
+    fs::create_dir_all(&tools)?;
+    let staged_gate = tools.join("gate");
+    fs::copy(env!("CARGO_BIN_EXE_gate"), &staged_gate)?;
+    let staged_crab = tools.join("crab");
+    let quoted_crab = real_crab.display().to_string().replace('\'', "'\\''");
+    let wrapper = format!(
+        "#!/bin/sh\nif [ \"${{CRABINARY_FORCE_LANE:-}}\" = \"ProductCode\" ] && [ \"${{CARGO_BIN_NAME:-}}\" = \"demo\" ]; then\n    exec '{quoted_crab}' \"$@\" --cfg faulty_candidate_bin\nfi\nexec '{quoted_crab}' \"$@\"\n"
+    );
+    fs::write(&staged_crab, wrapper)?;
+    let mut mode = fs::metadata(&staged_crab)?.permissions();
+    mode.set_mode(0o755);
+    fs::set_permissions(&staged_crab, mode.clone())?;
+    fs::set_permissions(&staged_gate, mode)?;
+    Ok(staged_gate)
+}
+
+fn check_live_faulty_replayed_binary_rejected() -> TestResult {
+    let real_crab = verified_crab_sibling();
+    let tree = TempTree::new("faulty-bin")?;
+    build_live_corpus(&tree, r#""generate.core","generate.unwind""#)?;
+    let staged_gate = stage_fault_injecting_tools(&tree, &real_crab)?;
+    let failed = run_gate_binary(&staged_gate, &tree, &["run", MANIFEST_REL, CORE_CAP])?;
+    assert_eq!(failed.status.code(), Some(1), "{failed:?}");
+    let stderr = String::from_utf8_lossy(&failed.stderr);
+    assert!(
+        stderr.contains("difference crates/demo-0.1.0.crate exit-status reference 0 candidate 4"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("kind-fallback"), "{stderr}");
     assert_eq!(tree.read_string(EPOCHS_REL)?, "{}");
     assert_eq!(tree.read_string(GRANTS_REL)?, r#"{"rows":[]}"#);
     Ok(())
