@@ -19,7 +19,12 @@ fn main() -> std::process::ExitCode {
     let mut child = std::process::Command::new(args.next().unwrap());
     child.args(args);
     let input = if mode == "compile" {
-        generate::process::configure_candidate(&mut child, "ProductCode");
+        // Use the same prepared launch even on revisions before gate TLS setup.
+        child
+            .env("CRABINARY_ROLE", "compiler")
+            .env("CRABINARY_FORCE_LANE", "ProductCode")
+            .env("CRABINARY_CANDIDATE_FD", "0");
+        platform::process::configure_glibc_optional_static_tls(&mut child);
         Some(std::fs::read("candidate.json").unwrap())
     } else {
         assert_eq!(mode, "run");
