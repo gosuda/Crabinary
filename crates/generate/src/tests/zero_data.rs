@@ -10,6 +10,8 @@ use super::{
 };
 use crate::CodeRecord;
 
+mod merged_external;
+
 const X86_64_WINDOWS: &str = "x86_64-pc-windows-msvc";
 const AARCH64_WINDOWS: &str = "aarch64-pc-windows-msvc";
 const X86_64_MACOS: &str = "x86_64-apple-darwin";
