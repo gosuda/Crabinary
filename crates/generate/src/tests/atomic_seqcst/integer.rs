@@ -320,12 +320,22 @@ pub(super) fn check_invalid_ordering_bits_and_i128_are_typed_refusals(intrinsic:
     }
     assert_eq!(
         exact_integer_rmw(intrinsic, X86_64_LINUX, U128)
+            .expect_err("a u128 SeqCst atomic RMW is refused")
+            .name(),
+        "atomics"
+    );
+    let mut signed = integer_rmw_raw(intrinsic, X86_64_LINUX, U128, vec![ATOMIC_ORDERING_SEQ_CST]);
+    signed.body.layouts.0[U128.0 as usize].repr = Repr::Scalar(Scalar::Int {
+        bits: 128,
+        signed: true,
+    });
+    assert_eq!(
+        generate_raw(signed)
             .expect_err("an i128 SeqCst atomic RMW is refused")
             .name(),
         "atomics"
     );
 }
-
 pub(super) fn check_non_exact_orderings_and_types_are_typed_refusals(intrinsic: &str) {
     check_non_exact_orderings_and_types_are_typed_refusals_with_layout(intrinsic, U64);
 }
@@ -365,11 +375,9 @@ pub(super) fn check_non_exact_orderings_and_types_are_typed_refusals_with_layout
         );
     }
 }
-
 pub(super) fn check_malformed_shapes_are_typed_refusals(intrinsic: &str) {
     check_malformed_shapes_are_typed_refusals_with_layout(intrinsic, U64);
 }
-
 pub(super) fn check_malformed_shapes_are_typed_refusals_with_layout(
     intrinsic: &str,
     result_layout: LayoutId,

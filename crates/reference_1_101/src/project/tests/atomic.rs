@@ -1,7 +1,14 @@
 use instance::body::BodyKind;
 use instance::layout::{LayoutId, Repr, Scalar};
 
+use projection::{
+    assert_projected_ordering, assert_projected_orderings, assert_projected_orderings_in_body,
+    body_intrinsics,
+};
+
 use super::*;
+
+mod projection;
 
 fn exact_cas_type_arg(expected_name: &str, block: &instance::mir::Block) -> Option<LayoutId> {
     let TerminatorKind::Call {
@@ -268,28 +275,6 @@ fn check_atomic_pointer_rmw_projection() {
     }
 }
 
-fn intrinsic_shape(block: &instance::mir::Block) -> Option<(&str, &[u128])> {
-    let TerminatorKind::Call {
-        callee: Callee::Intrinsic {
-            name, const_args, ..
-        },
-        ..
-    } = &block.terminator.kind
-    else {
-        return None;
-    };
-    Some((name.as_str(), const_args.as_slice()))
-}
-
-fn assert_projected_ordering(found: &[(&str, &[u128])], name: &str, args: &[u128]) {
-    assert!(
-        found
-            .iter()
-            .any(|(found_name, found_args)| *found_name == name && *found_args == args),
-        "SeqCst {name} is not projected with exact ordering constants: {found:?}"
-    );
-}
-
 pub(super) fn check_atomic_seqcst_intrinsic_projection() {
     let source = r"
         use std::sync::atomic::{AtomicI64, AtomicU64, Ordering, fence};
@@ -339,42 +324,50 @@ pub(super) fn check_atomic_seqcst_intrinsic_projection() {
     ";
     let projected =
         compile_and_project(source, &["-Copt-level=3"]).expect("atomic projection succeeds");
-    let found: Vec<_> = projected
-        .iter()
-        .filter_map(|item| match &item.body.kind {
-            BodyKind::Function(code) => Some(code),
-            _ => None,
-        })
-        .flat_map(|code| &code.blocks)
-        .filter_map(intrinsic_shape)
-        .collect();
+    let found: Vec<_> = projected.iter().flat_map(body_intrinsics).collect();
     let seq = ATOMIC_ORDERING_SEQ_CST;
-    assert_projected_ordering(&found, "atomic_load", &[ATOMIC_ORDERING_SEQ_CST, 0]);
-    assert_projected_ordering(&found, "atomic_load", &[ATOMIC_ORDERING_ACQUIRE, 0]);
-    assert_projected_ordering(&found, "atomic_load", &[ATOMIC_ORDERING_RELAXED, 0]);
-    assert_projected_ordering(&found, "atomic_store", &[ATOMIC_ORDERING_SEQ_CST, 0]);
-    assert_projected_ordering(&found, "atomic_store", &[ATOMIC_ORDERING_RELEASE, 0]);
-    assert_projected_ordering(&found, "atomic_store", &[ATOMIC_ORDERING_RELAXED, 0]);
+    assert_projected_orderings(
+        &found,
+        "atomic_load",
+        &[
+            ATOMIC_ORDERING_SEQ_CST,
+            ATOMIC_ORDERING_ACQUIRE,
+            ATOMIC_ORDERING_RELAXED,
+        ],
+        &[0],
+    );
+    assert_projected_orderings(
+        &found,
+        "atomic_store",
+        &[
+            ATOMIC_ORDERING_SEQ_CST,
+            ATOMIC_ORDERING_RELEASE,
+            ATOMIC_ORDERING_RELAXED,
+        ],
+        &[0],
+    );
     assert_projected_ordering(&found, "atomic_fence", &[ATOMIC_ORDERING_SEQ_CST]);
-    for ordering in [
+    let rmw_orderings = [
         ATOMIC_ORDERING_SEQ_CST,
         ATOMIC_ORDERING_ACQ_REL,
         ATOMIC_ORDERING_RELEASE,
         ATOMIC_ORDERING_ACQUIRE,
         ATOMIC_ORDERING_RELAXED,
+    ];
+    for (symbol, name) in [
+        ("swap_atomic", "atomic_xchg"),
+        ("add_atomic", "atomic_xadd"),
+        ("sub_atomic", "atomic_xsub"),
+        ("and_atomic", "atomic_and"),
+        ("or_atomic", "atomic_or"),
+        ("xor_atomic", "atomic_xor"),
+        ("nand_atomic", "atomic_nand"),
     ] {
-        assert_projected_ordering(&found, "atomic_xchg", &[ordering]);
-        assert_projected_ordering(&found, "atomic_xadd", &[ordering]);
-        assert_projected_ordering(&found, "atomic_xsub", &[ordering]);
-        assert_projected_ordering(&found, "atomic_and", &[ordering]);
-        assert_projected_ordering(&found, "atomic_or", &[ordering]);
-        assert_projected_ordering(&found, "atomic_xor", &[ordering]);
-        assert_projected_ordering(&found, "atomic_nand", &[ordering]);
+        assert_projected_orderings_in_body(&found, symbol, name, &rmw_orderings);
     }
-    assert_projected_ordering(&found, "atomic_umax", &[ATOMIC_ORDERING_SEQ_CST]);
-    assert_projected_ordering(&found, "atomic_umin", &[ATOMIC_ORDERING_SEQ_CST]);
-    assert_projected_ordering(&found, "atomic_max", &[ATOMIC_ORDERING_SEQ_CST]);
-    assert_projected_ordering(&found, "atomic_min", &[ATOMIC_ORDERING_SEQ_CST]);
+    for name in ["atomic_umax", "atomic_umin", "atomic_max", "atomic_min"] {
+        assert_projected_ordering(&found, name, &[ATOMIC_ORDERING_SEQ_CST]);
+    }
     assert_projected_ordering(&found, "atomic_cxchg", &[seq, seq]);
     assert_projected_ordering(&found, "atomic_cxchgweak", &[seq, seq]);
 }
