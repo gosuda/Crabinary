@@ -28,8 +28,9 @@ pub(super) const TEXT_ALIGN: u64 = 16;
 
 /// The code record of a static body from its allocation.
 ///
-/// x86-64 and `AArch64` ELF thread-local statics use initialized TLS data;
-/// other thread-local target formats are outside this lowering slice.
+/// ELF x86-64/`AArch64` and x86-64 Mach-O thread-local statics use
+/// initialized TLS data; other thread-local target formats are outside this
+/// lowering slice.
 pub(super) fn static_record(
     body: &Body,
     data: StaticData,
@@ -64,7 +65,7 @@ pub(super) fn static_record(
 }
 
 fn check_tls_static_target(body: &Body, data: StaticData, format: ObjectFormat) -> Lowered<()> {
-    if data.thread_local && (!format.supports_elf_tls() || body.section.is_some()) {
+    if data.thread_local && (!format.supports_tls() || body.section.is_some()) {
         return Err(capability_for_generate_construct("thread-local"));
     }
     Ok(())
@@ -329,6 +330,7 @@ fn x86_reloc_kind(reloc: Reloc) -> Option<RelocKind> {
         Reloc::X86CallPLTRel4 => Some(RelocKind::CallPltPcRel4),
         Reloc::X86GOTPCRel4 => Some(RelocKind::GotPcRel4),
         Reloc::ElfX86_64TlsGd => Some(RelocKind::X86ElfTlsGd),
+        Reloc::MachOX86_64Tlv => Some(RelocKind::MachOX86_64Tlv),
         _ => None,
     }
 }

@@ -81,7 +81,7 @@ impl CodeRecord {
         let format = self.object_format();
         let mut object = empty_object(format);
         let sections = add_sections(&mut object, format, self.sections())?;
-        let symbols = add_symbols(&mut object, self.symbols(), &sections);
+        let symbols = add_symbols(&mut object, format, self.symbols(), &sections);
         add_relocations(&mut object, format, self.relocations(), &sections, &symbols)?;
         Ok(object)
     }
@@ -143,7 +143,12 @@ fn add_sections(
         if format.binary_format() == BinaryFormat::Elf {
             *object.section_flags_mut(id) = object_section_flags(format, section.kind);
         }
-        object.append_section_data(id, &section.bytes, section.align.max(1));
+        let bytes = if format.binary_format() == BinaryFormat::MachO && section.bytes.is_empty() {
+            &[0][..]
+        } else {
+            section.bytes.as_slice()
+        };
+        object.append_section_data(id, bytes, section.align.max(1));
         sections.push(id);
     }
     Ok(sections)
@@ -151,12 +156,22 @@ fn add_sections(
 
 fn add_symbols(
     object: &mut Object<'static>,
+    format: ObjectFormat,
     records: &[SymbolRecord],
     sections: &[SectionId],
 ) -> Vec<object::write::SymbolId> {
     records
         .iter()
-        .map(|symbol| object.add_symbol(object_symbol(symbol, sections)))
+        .map(|symbol| {
+            let id = object.add_symbol(object_symbol(symbol, sections));
+            if format.is_macho()
+                && symbol.kind == SymbolKind::Tls
+                && let Some(section) = symbol.section
+            {
+                object.set_symbol_data(id, sections[section], symbol.offset, symbol.size);
+            }
+            id
+        })
         .collect()
 }
 
@@ -230,8 +245,9 @@ fn object_section_name(
         SectionKind::ReadOnlyData => (&b"__TEXT"[..], &b"__const"[..]),
         SectionKind::ReadOnlyDataWithRel => (&b"__DATA"[..], &b"__const"[..]),
         SectionKind::Data => (&b"__DATA"[..], &b"__data"[..]),
+        SectionKind::Tls => (&b"__DATA"[..], &b"__thread_data"[..]),
         SectionKind::UninitializedData => (&b"__DATA"[..], &b"__bss"[..]),
-        SectionKind::Tls | SectionKind::Unwind | SectionKind::Debug | SectionKind::Linker => {
+        SectionKind::Unwind | SectionKind::Debug | SectionKind::Linker => {
             return Err(RecordError::UnsupportedSection(section.kind));
         }
     };
@@ -239,7 +255,7 @@ fn object_section_name(
 }
 
 fn validate_section_format(format: ObjectFormat, kind: SectionKind) -> Result<(), RecordError> {
-    if kind == SectionKind::Tls && !format.supports_elf_tls() {
+    if kind == SectionKind::Tls && !format.supports_tls() {
         return Err(RecordError::UnsupportedSection(kind));
     }
     Ok(())
