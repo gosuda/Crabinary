@@ -12,9 +12,18 @@ env -0 >"$directory/env"
 pwd -P >"$directory/cwd"
 if [ -f "$directory/launch" ]; then
     shift
-    "$compiler/original" "$@" >"$directory/stdout"
+    fifo=$directory/pipe
+    mkfifo "$fifo"
+    cat "$fifo" >"$directory/stdout" &
+    reader=$!
+    set +e
+    "$compiler/original" "$@" >"$fifo"
+    status=$?
+    set -e
+    wait "$reader"
+    rm "$fifo"
     cat "$directory/stdout"
-    exit 0
+    exit "$status"
 fi
 
 case ${CARGO_CRATE_NAME-}:${CARGO_BIN_NAME-} in

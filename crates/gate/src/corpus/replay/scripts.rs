@@ -76,9 +76,17 @@ impl Outputs {
 }
 
 fn directives(output: &[u8]) -> Result<impl Iterator<Item = &str>, Failure> {
-    let text = std::str::from_utf8(output)
-        .map_err(|error| Failure::tool(format!("build script output: {error}")))?;
-    Ok(text.lines().filter(|line| line.starts_with("cargo:")))
+    let mut found = Vec::new();
+    for line in output.split(|byte| *byte == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.starts_with(b"cargo:") {
+            found.push(
+                std::str::from_utf8(line)
+                    .map_err(|error| Failure::tool(format!("build script directive: {error}")))?,
+            );
+        }
+    }
+    Ok(found.into_iter())
 }
 
 fn matching_directives(
@@ -104,11 +112,12 @@ pub(super) fn execute(
         .replaced(&script.program)
         .ok_or_else(|| Failure::at(&script.program, "no replayed build script"))?;
     let mut command = Command::new(binary);
+    let environment = files.environment(invocation)?;
     command
         .args(&invocation.args)
         .current_dir(&invocation.cwd)
         .env_clear()
-        .envs(files.environment(invocation))
+        .envs(environment)
         .env("OUT_DIR", own);
     scrub(&mut command);
     for name in RECORDING {

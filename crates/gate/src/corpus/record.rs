@@ -167,3 +167,58 @@ pub(super) fn invocations(directory: &Path) -> Result<Vec<Invocation>, Failure> 
         .filter(|item| item.script.is_some() || compiles(item))
         .collect())
 }
+
+#[cfg(test)]
+mod tests {
+    #[cfg(unix)]
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::process::Command;
+
+    use super::{RECORD_DIR, install};
+    use crate::fixture::Scratch;
+
+    #[cfg(unix)]
+    #[test]
+    fn inherited_stdout_is_drained_before_a_script_recording_is_published() {
+        check_inherited_stdout_is_drained_before_a_script_recording_is_published();
+    }
+
+    #[cfg(unix)]
+    fn check_inherited_stdout_is_drained_before_a_script_recording_is_published() {
+        let scratch = Scratch::new();
+        let records = scratch.path().join("records");
+        let compiler = records.join("compiler");
+        std::fs::create_dir_all(&compiler).unwrap();
+        scratch.write(
+            "records/compiler/original",
+            "#!/bin/sh\nsh -c 'sleep 0.25; echo cargo:rustc-cfg=selected' &\nexit 0\n",
+        );
+        let original = compiler.join("original");
+        let mut mode = std::fs::metadata(&original).unwrap().permissions();
+        mode.set_mode(0o700);
+        std::fs::set_permissions(&original, mode).unwrap();
+        std::fs::write(compiler.join("program"), "wrapper").unwrap();
+        let recorder = scratch.path().join("record.sh");
+        install(&recorder).unwrap();
+
+        let output = Command::new(&recorder)
+            .args(["--build-script", "compiler", "wrapper"])
+            .env(RECORD_DIR, &records)
+            .env("OUT_DIR", scratch.path().join("out"))
+            .current_dir(scratch.path())
+            .output()
+            .unwrap();
+
+        assert!(output.status.success());
+        assert_eq!(output.stdout, b"cargo:rustc-cfg=selected\n");
+        let record = std::fs::read_dir(&records)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| path.join("launch").exists())
+            .unwrap();
+        assert_eq!(
+            std::fs::read(record.join("stdout")).unwrap(),
+            b"cargo:rustc-cfg=selected\n"
+        );
+    }
+}

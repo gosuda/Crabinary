@@ -3,9 +3,12 @@
 //! recorded compile invocation through the forced compiler role, followed by
 //! the same test executables. No test reruns (D39).
 
+mod files;
 mod scripts;
 
-use std::collections::{BTreeMap, BTreeSet};
+use files::Files;
+
+use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -14,7 +17,6 @@ use std::time::Duration;
 use receipt::capability::Capability;
 
 use super::detect::missed;
-use super::order::identity;
 use super::output::Build;
 use super::package::Package;
 use super::record::{Invocation, RECORD_DIR, emits_code, path_option};
@@ -41,72 +43,6 @@ pub(crate) struct Forced<'a> {
     pub(crate) corpus: &'a Path,
     /// The line of the candidate descriptor.
     pub(crate) line: &'a [u8],
-}
-
-/// The outputs of the replayed units.
-#[derive(Default)]
-struct Files {
-    scripts: scripts::Outputs,
-    /// Reference output path to replayed output path.
-    paths: BTreeMap<PathBuf, PathBuf>,
-    /// The same by the identity of the reference file, for uplifted links.
-    identities: BTreeMap<(u64, u64), PathBuf>,
-    /// The private output directory of each replayed unit.
-    directories: Vec<PathBuf>,
-}
-
-impl Files {
-    fn replaced(&self, path: &Path) -> Option<&PathBuf> {
-        if let Some(new) = self.paths.get(path) {
-            return Some(new);
-        }
-        self.identities.get(&identity(path)?)
-    }
-
-    /// Maps the recorded unit's files or script directory to its replay outputs.
-    fn record(&mut self, invocation: &Invocation, own: PathBuf) -> Result<(), Failure> {
-        if let Some(script) = &invocation.script {
-            return self.scripts.record(&script.out_dir, &own);
-        }
-        let reference = out_dir(invocation)?;
-        let entries = std::fs::read_dir(&own)
-            .and_then(Iterator::collect::<Result<Vec<_>, _>>)
-            .map_err(|error| Failure::at(&own, error))?;
-        for entry in entries {
-            let old = reference.join(entry.file_name());
-            self.identities
-                .extend(identity(&old).map(|found| (found, entry.path())));
-            self.paths.insert(old, entry.path());
-        }
-        self.directories.push(own);
-        Ok(())
-    }
-
-    fn environment<'a>(
-        &'a self,
-        invocation: &'a Invocation,
-    ) -> impl Iterator<Item = (&'a OsString, OsString)> {
-        invocation.env.iter().map(|(name, value)| {
-            let new = self.replaced(Path::new(value)).map_or_else(
-                || self.scripts.redirect(value),
-                |new| new.clone().into_os_string(),
-            );
-            (name, new)
-        })
-    }
-
-    /// `name=path` of `--extern` with the replayed path.
-    fn external(&self, value: &OsStr) -> OsString {
-        let Some((prefix, path)) = path_option(value) else {
-            return value.to_owned();
-        };
-        let Some(replayed) = self.replaced(&path) else {
-            return value.to_owned();
-        };
-        let mut joined = OsString::from(prefix);
-        joined.push(replayed);
-        joined
-    }
 }
 
 fn dependency(directory: impl AsRef<Path>) -> [OsString; 2] {
@@ -180,9 +116,9 @@ fn role_command(
     invocation: &Invocation,
     args: &[OsString],
     lane: &str,
-) -> Command {
+) -> Result<Command, Failure> {
     let mut command = Command::new(replay.forced.role);
-    let redirected = replay.files.environment(invocation);
+    let redirected = replay.files.environment(invocation)?;
     command
         .args(args)
         .current_dir(&invocation.cwd)
@@ -193,7 +129,7 @@ fn role_command(
         command.env_remove(name);
     }
     crate::generate::process::configure_candidate(&mut command, lane);
-    command
+    Ok(command)
 }
 
 /// Replays one unit into `own`. A returned outcome is the difference that ends
@@ -211,7 +147,7 @@ fn unit(
         .unwrap_or_default()
         .to_string_lossy();
     let args = arguments(replay, &invocation.args, own);
-    let mut command = role_command(replay, invocation, &args, "ProductCode");
+    let mut command = role_command(replay, invocation, &args, "ProductCode")?;
     let output = run(&mut command, Some(replay.forced.line))?;
     if !output.status.success() {
         return Ok(Some(refused(&name, &output)));
@@ -233,7 +169,7 @@ fn detected(
 ) -> Result<Option<Capability>, Failure> {
     let name = invocation.value("--crate-name").unwrap_or_default();
     let args = arguments(replay, &invocation.args, own);
-    let mut command = role_command(replay, invocation, &args, "ReferenceCode");
+    let mut command = role_command(replay, invocation, &args, "ReferenceCode")?;
     let output = run_within(&mut command, Some(replay.forced.line), DETECTION_LIMIT)?;
     if output.status.success() {
         return Ok(None);
@@ -281,8 +217,8 @@ fn replay_units<'a, T>(
         .collect::<Result<BTreeSet<_>, _>>()?;
     let mut replay = Replay {
         forced,
+        files: Files::new(references.clone()),
         references,
-        files: Files::default(),
     };
     for (index, invocation) in invocations.enumerate() {
         let own = private_output(root, index, invocation)?;

@@ -1,3 +1,4 @@
+use super::archive::pack_crate_archive;
 use super::{
     Candidate, Fixture, OutcomeKind, capability, crate_archive, differences, fixture, pairs,
 };
@@ -10,6 +11,8 @@ fn main() {
     if cfg!(fail_script) {
         std::process::exit(77);
     }
+    use std::io::Write as _;
+    std::io::stdout().write_all(b"log: \xff\n").unwrap();
     let output = std::env::var("OUT_DIR").unwrap();
     let file = format!("{output}/value.rs");
     assert!(!std::path::Path::new(&file).exists());
@@ -130,4 +133,101 @@ fn check_failed_reference() {
     let failure = pairs(&fixture.tools, &[&case], &candidate, None).unwrap_err();
     assert!(failure.message.contains("reference") && failure.message.contains("101"));
     assert!(!fixture.scratch.path().join("log").exists());
+}
+
+const DYNAMIC_MANIFEST: &str = r#"[package]
+name = "mini"
+version = "0.1.0"
+edition = "2024"
+[workspace]
+
+[build-dependencies]
+helper = { path = "helper" }
+"#;
+
+const DYNAMIC_HELPER_MANIFEST: &str = r#"[package]
+name = "helper"
+version = "0.1.0"
+edition = "2024"
+
+[lib]
+crate-type = ["dylib"]
+"#;
+
+const DYNAMIC_HELPER: &str = r"#![allow(unexpected_cfgs)]
+
+pub fn value() -> u32 {
+    if cfg!(candidate) { 2 } else { 1 }
+}
+";
+
+const DYNAMIC_BUILD: &str = r#"fn main() {
+    println!("cargo:rustc-cfg=value{}", helper::value());
+}
+"#;
+
+const DYNAMIC_LIBRARY: &str = r"#![allow(unexpected_cfgs)]
+
+pub fn add(a: u32, b: u32) -> u32 {
+    a + b
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn reference_value() {
+        assert!(cfg!(value1));
+    }
+}
+";
+
+const DYNAMIC_LOCK: &str = r#"version = 4
+
+[[package]]
+name = "helper"
+version = "0.1.0"
+
+[[package]]
+name = "mini"
+version = "0.1.0"
+dependencies = [
+ "helper",
+]
+"#;
+
+#[test]
+fn replayed_build_scripts_load_candidate_dynamic_dependencies() {
+    check_replayed_build_scripts_load_candidate_dynamic_dependencies();
+}
+
+fn check_replayed_build_scripts_load_candidate_dynamic_dependencies() {
+    let fixture = fixture();
+    let scratch = &fixture.scratch;
+    scratch.write("source/mini-0.1.0/Cargo.toml", DYNAMIC_MANIFEST);
+    scratch.write(
+        "source/mini-0.1.0/helper/Cargo.toml",
+        DYNAMIC_HELPER_MANIFEST,
+    );
+    scratch.write("source/mini-0.1.0/helper/src/lib.rs", DYNAMIC_HELPER);
+    scratch.write("source/mini-0.1.0/build.rs", DYNAMIC_BUILD);
+    scratch.write("source/mini-0.1.0/src/lib.rs", DYNAMIC_LIBRARY);
+    pack_crate_archive(scratch);
+    scratch.write("corpus/locks/mini-0.1.0.lock", DYNAMIC_LOCK);
+    let role = &fixture.tools.role;
+    let script = std::fs::read_to_string(role).unwrap();
+    write_script(
+        role,
+        &script.replace("-C save-temps", "-C save-temps --cfg candidate"),
+    )
+    .unwrap();
+
+    let case = fixture.crate_case("crates/dynamic.crate");
+    let seen = fixture.observe_alone(&[&case], &["generate.unwind"]);
+    assert!(
+        seen[0]
+            .candidate
+            .stdout
+            .contains("build script directives differ")
+    );
+    assert_ne!(differences(&seen), Vec::<String>::new());
 }
