@@ -7,7 +7,8 @@ use crate::mir::{BlockId, Operand, Place, SourceLoc};
 use crate::wire::{wire_enum, wire_struct};
 
 /// Boundary bits for atomic memory orderings, independent of compiler enum
-/// layout: release is 1, acquire is 2 and sequential consistency is 4.
+/// layout: release is 1, acquire is 2, acquire-release is 3 and sequential
+/// consistency is 7.
 pub const ATOMIC_ORDERING_RELAXED: u128 = 0;
 /// Release ordering.
 pub const ATOMIC_ORDERING_RELEASE: u128 = 1;

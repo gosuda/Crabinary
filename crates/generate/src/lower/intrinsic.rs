@@ -250,7 +250,10 @@ fn exact_binary_rmw_shape(
 }
 
 fn integer_rmw_accepted_orderings(operation: AtomicRmwOp) -> &'static [u128] {
-    if matches!(operation, AtomicRmwOp::Add | AtomicRmwOp::Sub) {
+    if matches!(
+        operation,
+        AtomicRmwOp::Add | AtomicRmwOp::Sub | AtomicRmwOp::And
+    ) {
         &[
             ATOMIC_ORDERING_RELAXED,
             ATOMIC_ORDERING_ACQUIRE,
