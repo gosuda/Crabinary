@@ -1,6 +1,6 @@
 mod constant;
 mod counterexamples;
-mod harness;
+pub(super) mod harness;
 mod oracle;
 mod ordering;
 mod pointer_refusal;
