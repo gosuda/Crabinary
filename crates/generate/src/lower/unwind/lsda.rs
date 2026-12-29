@@ -6,7 +6,7 @@ use gimli::write::{EndianVec, Writer};
 use super::super::{Lowered, unsupported};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-pub(super) enum LandingKind {
+pub(crate) enum LandingKind {
     Cleanup,
     CatchAll,
     Terminate,
@@ -23,13 +23,13 @@ impl LandingKind {
 }
 
 #[derive(Clone, Copy)]
-pub(super) struct LandingSite {
-    pub(super) ret_addr: u64,
-    pub(super) lpad: u64,
-    pub(super) kind: LandingKind,
+pub(crate) struct LandingSite {
+    pub(crate) ret_addr: u64,
+    pub(crate) lpad: u64,
+    pub(crate) kind: LandingKind,
 }
 
-pub(super) fn encode_lsda(
+pub(crate) fn encode_lsda(
     sites: &[LandingSite],
     code_len: u64,
     data_format: gimli::DwEhPe,

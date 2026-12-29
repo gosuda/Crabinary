@@ -7,6 +7,7 @@ use super::unwind::{
 };
 use super::{AARCH64_ANDROID, AARCH64_LINUX, object_bytes};
 use crate::SectionKind;
+use crate::lower::{LandingKind, LandingSite, encode_lsda};
 
 const ROWS: [&str; 2] = [AARCH64_LINUX, AARCH64_ANDROID];
 
@@ -79,6 +80,42 @@ fn assert_llvm_aarch64_unwind_shape(bytes: &[u8]) {
     assert!(found_personality);
 }
 
+fn read_uleb128(bytes: &[u8]) -> (u64, usize) {
+    let mut value = 0_u64;
+    let mut shift = 0;
+    for (index, byte) in bytes.iter().copied().enumerate() {
+        value |= u64::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return (value, index + 1);
+        }
+        shift += 7;
+    }
+    panic!("truncated uleb128")
+}
+
+fn check_sdata8_type_table_entry_is_zeroed() {
+    let bytes = encode_lsda(
+        &[LandingSite {
+            ret_addr: 129,
+            lpad: 1,
+            kind: LandingKind::Terminate,
+        }],
+        130,
+        gimli::DW_EH_PE_sdata8,
+    )
+    .expect("synthetic LSDA encodes");
+    assert_eq!((bytes[0], bytes[1]), (0xff, 0x9c));
+    let (ttbase, ttbase_len) = read_uleb128(&bytes[2..]);
+    let ttbase_end = 2 + ttbase_len + usize::try_from(ttbase).expect("ttbase fits usize");
+    assert!(ttbase_end >= 8);
+    assert!(ttbase_end <= bytes.len());
+    assert!(
+        bytes[ttbase_end - 8..ttbase_end]
+            .iter()
+            .all(|byte| *byte == 0)
+    );
+}
+
 fn check_continue_rows() {
     for triple in ROWS {
         let record = build_instance(triple, "passthrough", continue_passthrough_code())
@@ -117,6 +154,11 @@ fn check_cleanup_rows() {
         assert_eq!(count_decoded_fdes(&bytes), (1, 1));
         assert_llvm_aarch64_unwind_shape(&bytes);
     }
+}
+
+#[test]
+fn aarch64_lsda_reserves_an_sdata8_type_table_entry() {
+    check_sdata8_type_table_entry_is_zeroed();
 }
 
 #[test]

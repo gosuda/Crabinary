@@ -1,6 +1,6 @@
 //! System V `.eh_frame` and `.gcc_except_table` LSDA emission for 64-bit Linux ELF targets (D18).
 
-mod lsda;
+pub(crate) mod lsda;
 
 use cranelift_codegen::isa::TargetIsa;
 use cranelift_codegen::isa::unwind::UnwindInfo;

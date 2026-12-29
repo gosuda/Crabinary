@@ -4,7 +4,7 @@
 //! width, while addressed, projected, `ScalarPair` and sized memory locals use
 //! explicit Cranelift stack slots. A construct without a lowering returns the
 //! capability that owns it, or `generate.unknown` (D45). Unwinding calls,
-//! `Resume` and `.eh_frame` with `.gcc_except_table` lower on Linux `x86-64` (D18).
+//! `Resume` and `.eh_frame` with `.gcc_except_table` lower on 64-bit Linux ELF targets (D18).
 
 mod aggregate;
 mod apple;
@@ -56,6 +56,8 @@ pub(crate) use self::function::generate_body;
 #[cfg(test)]
 pub(crate) use self::function::{Attempt, Reuse, lower_body_ir};
 pub(crate) use self::target_format::format_for_triple;
+#[cfg(test)]
+pub(crate) use self::unwind::lsda::{LandingKind, LandingSite, encode_lsda};
 pub(crate) use self::vector::register_type;
 use crate::abi::{CallSignature, Passing};
 use crate::record::CodeRecord;
