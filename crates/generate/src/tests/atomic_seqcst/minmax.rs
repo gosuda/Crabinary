@@ -244,3 +244,12 @@ pub(super) fn check_unsigned_type_is_a_typed_refusal(operation: MinMax) {
         "atomics"
     );
 }
+
+pub(super) fn check_pointer_type_shape_is_a_typed_refusal(minmax: MinMax) {
+    assert_eq!(
+        super::integer::exact_integer_rmw(minmax.intrinsic(), X86_64_LINUX, PTR)
+            .expect_err("a pointer-shaped atomic RMW is refused")
+            .name(),
+        "atomics"
+    );
+}
