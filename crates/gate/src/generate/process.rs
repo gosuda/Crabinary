@@ -126,25 +126,47 @@ fn spawn_child(
     Ok(child)
 }
 
-/// Polls `child` until it exits or `limit` elapses, returning whether it
-/// exited in time.
-fn wait_for_exit(child: &mut Child, program: &Path, limit: Duration) -> Result<bool, Failure> {
+type Capture = std::io::Result<Vec<u8>>;
+type PipeResult = Result<Capture, mpsc::RecvTimeoutError>;
+
+/// Reuse the stdout reader as an exit hint. EOF can precede exit, and a
+/// descendant can keep the pipe open after exit. Only the child status
+/// decides success. Return any early capture for the normal output checks.
+fn wait_for_exit(
+    child: &mut Child,
+    program: &Path,
+    limit: Duration,
+    stdout: &mpsc::Receiver<Capture>,
+) -> Result<Option<PipeResult>, Failure> {
     let start = Instant::now();
-    loop {
-        let status = child
-            .try_wait()
-            .map_err(|error| Failure::at(program, error))?;
-        match status {
-            Some(_) => return Ok(true),
-            None if start.elapsed() >= limit => return Ok(false),
-            None => std::thread::sleep(POLL),
+    let mut captured = None;
+    let mut retry = Duration::from_micros(100);
+    while child
+        .try_wait()
+        .map_err(|error| Failure::at(program, error))?
+        .is_none()
+    {
+        let remaining = limit.saturating_sub(start.elapsed());
+        if remaining.is_zero() {
+            child.kill().map_err(|error| Failure::at(program, error))?;
+            break;
+        }
+        if captured.is_some() {
+            std::thread::sleep(retry.min(remaining));
+            retry = (retry * 2).min(POLL);
+            continue;
+        }
+        let event = stdout.recv_timeout(POLL.min(remaining));
+        if !matches!(event, Err(mpsc::RecvTimeoutError::Timeout)) {
+            captured = Some(event);
         }
     }
+    Ok(captured)
 }
 
 fn reader(
     pipe: Option<impl Read + Send + 'static>,
-    finished: mpsc::Sender<std::io::Result<Vec<u8>>>,
+    finished: mpsc::Sender<Capture>,
 ) -> JoinHandle<()> {
     std::thread::spawn(move || {
         let mut captured = Vec::new();
@@ -161,12 +183,12 @@ fn reader(
 
 /// Only a failed child can be reported without complete output.
 fn collected(
-    receiver: &mpsc::Receiver<std::io::Result<Vec<u8>>>,
+    result: PipeResult,
     program: &Path,
     status: ExitStatus,
     stream: &str,
 ) -> Result<Vec<u8>, Failure> {
-    match receiver.recv_timeout(GRACE) {
+    match result {
         Ok(result) => result.map_err(|error| Failure::at(program, error)),
         Err(_) if status.success() => Err(Failure::at(program, format!("incomplete {stream}"))),
         Err(_) => Ok(Vec::new()),
@@ -196,15 +218,13 @@ pub(crate) fn run_within(
     let (stderr_finished, stderr_receiver) = mpsc::channel();
     let _stdout_reader = reader(child.stdout.take(), stdout_finished);
     let _stderr_reader = reader(child.stderr.take(), stderr_finished);
-    let ended = wait_for_exit(&mut child, program, limit)?;
-    if !ended {
-        child.kill().map_err(|error| Failure::at(program, error))?;
-    }
+    let early = wait_for_exit(&mut child, program, limit, &stdout_receiver)?;
     let status = child.wait().map_err(|error| Failure::at(program, error))?;
+    let stdout = early.unwrap_or_else(|| stdout_receiver.recv_timeout(GRACE));
     Ok(Output {
         status,
-        stdout: collected(&stdout_receiver, program, status, "stdout")?,
-        stderr: collected(&stderr_receiver, program, status, "stderr")?,
+        stdout: collected(stdout, program, status, "stdout")?,
+        stderr: collected(stderr_receiver.recv_timeout(GRACE), program, status, "stderr")?,
     })
 }
 
