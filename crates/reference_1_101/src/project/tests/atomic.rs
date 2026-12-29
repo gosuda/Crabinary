@@ -346,7 +346,6 @@ pub(super) fn check_atomic_seqcst_intrinsic_projection() {
         ],
         &[0],
     );
-    assert_projected_ordering(&found, "atomic_fence", &[ATOMIC_ORDERING_SEQ_CST]);
     let rmw_orderings = [
         ATOMIC_ORDERING_SEQ_CST,
         ATOMIC_ORDERING_ACQ_REL,
@@ -354,6 +353,7 @@ pub(super) fn check_atomic_seqcst_intrinsic_projection() {
         ATOMIC_ORDERING_ACQUIRE,
         ATOMIC_ORDERING_RELAXED,
     ];
+    assert_projected_orderings(&found, "atomic_fence", &rmw_orderings[..4], &[]);
     for (symbol, name) in [
         ("swap_atomic", "atomic_xchg"),
         ("add_atomic", "atomic_xadd"),

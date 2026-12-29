@@ -47,7 +47,7 @@ pub(super) fn assert_projected_orderings(
         .collect();
     assert_eq!(
         actual, expected,
-        "{name} does not project ordering constants bound to the source call sequence: {found:?}"
+        "{name} does not project the expected ordering constant sequence: {found:?}"
     );
 }
 
