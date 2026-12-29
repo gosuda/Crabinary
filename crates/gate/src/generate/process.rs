@@ -224,7 +224,12 @@ pub(crate) fn run_within(
     Ok(Output {
         status,
         stdout: collected(stdout, program, status, "stdout")?,
-        stderr: collected(stderr_receiver.recv_timeout(GRACE), program, status, "stderr")?,
+        stderr: collected(
+            stderr_receiver.recv_timeout(GRACE),
+            program,
+            status,
+            "stderr",
+        )?,
     })
 }
 
