@@ -65,7 +65,11 @@ fn uses_stack_probes(triple: &Triple) -> bool {
 }
 
 fn tls_model(triple: &Triple) -> &'static str {
-    if triple.architecture == Architecture::X86_64 && triple.binary_format == BinaryFormat::Elf {
+    if matches!(
+        triple.architecture,
+        Architecture::X86_64 | Architecture::Aarch64(_)
+    ) && triple.binary_format == BinaryFormat::Elf
+    {
         "elf_gd"
     } else {
         "none"

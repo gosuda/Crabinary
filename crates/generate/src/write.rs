@@ -239,7 +239,7 @@ fn object_section_name(
 }
 
 fn validate_section_format(format: ObjectFormat, kind: SectionKind) -> Result<(), RecordError> {
-    if kind == SectionKind::Tls && format != ObjectFormat::ELF_X86_64 {
+    if kind == SectionKind::Tls && !format.supports_elf_tls() {
         return Err(RecordError::UnsupportedSection(kind));
     }
     Ok(())
