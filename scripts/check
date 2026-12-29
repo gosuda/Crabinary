@@ -384,6 +384,9 @@ row_gate_full() {
             *) gate_qualifying="$gate_qualifying $gate_name" ;;
             esac
         done
+        if [ -n "$gate_qualifying" ] && [ "$gate_verify" -eq 0 ]; then
+            die 2 infrastructure 'gate run promotion not implemented: writes only a scratch table beside the manifest'
+        fi
         if [ -n "$gate_qualifying" ]; then
             gate_results=$CHECK_WORK/gate-full-results
             rm -rf "$gate_results"
