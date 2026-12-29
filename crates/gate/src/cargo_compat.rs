@@ -6,6 +6,8 @@ use std::path::{Path, PathBuf};
 
 use crate::failure::Failure;
 
+mod layout;
+
 /// A `linked_paths` entry without its Cargo kind prefix.
 pub(crate) fn linked_path(path: &str) -> PathBuf {
     match path.split_once('=') {
@@ -16,30 +18,7 @@ pub(crate) fn linked_path(path: &str) -> PathBuf {
 
 /// The final artifact root below which Cargo filters native library paths.
 pub(crate) fn artifact_root(executable: &Path) -> Result<PathBuf, Failure> {
-    let parent = executable
-        .parent()
-        .ok_or_else(|| Failure::tool("test executable has no directory"))?;
-    if parent.file_name() == Some(OsStr::new("out")) {
-        let root = parent
-            .parent()
-            .and_then(Path::parent)
-            .and_then(Path::parent)
-            .filter(|build| build.file_name() == Some(OsStr::new("build")))
-            .and_then(Path::parent);
-        if let Some(root) = root {
-            return Ok(root.to_path_buf());
-        }
-    }
-    if matches!(
-        parent.file_name(),
-        Some(name) if name == "deps" || name == "examples"
-    ) {
-        return parent
-            .parent()
-            .map(Path::to_path_buf)
-            .ok_or_else(|| Failure::tool("test executable has no artifact root"));
-    }
-    Ok(parent.to_path_buf())
+    layout::artifact_root_path(executable).map_err(|error| Failure::tool(error.to_string()))
 }
 
 /// The dynamic-library search path that pinned Cargo gives a test executable.
@@ -144,6 +123,7 @@ fn unit_output_in_package(
 
 #[cfg(test)]
 mod tests {
+    use super::layout::{TargetLayout, target_layout};
     use super::*;
 
     #[test]
@@ -242,6 +222,97 @@ mod tests {
         assert_eq!(
             dependency_outputs(&root, &files).unwrap(),
             BTreeSet::from([out])
+        );
+    }
+
+    #[test]
+    fn unqualified_host_layout_keeps_parent_target_dir_and_profile() {
+        check_unqualified_host_layout();
+    }
+
+    fn check_unqualified_host_layout() {
+        let found = target_layout(Path::new("/tmp/work-tree-1/debug/gate")).unwrap();
+        assert_eq!(
+            found,
+            TargetLayout {
+                target_dir: "/tmp/work-tree-1".into(),
+                target: None,
+                profile_dir: "debug".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn target_qualified_layout_resolves_without_cachedir_markers() {
+        check_target_qualified_layout_without_markers();
+    }
+
+    fn check_target_qualified_layout_without_markers() {
+        let linux =
+            target_layout(Path::new("/tmp/target/x86_64-unknown-linux-gnu/debug/gate")).unwrap();
+        assert_eq!(
+            linux,
+            TargetLayout {
+                target_dir: "/tmp/target".into(),
+                target: Some("x86_64-unknown-linux-gnu".into()),
+                profile_dir: "debug".into(),
+            }
+        );
+        let darwin = target_layout(Path::new(
+            "/tmp/target/aarch64-apple-darwin/release/deps/gate-123",
+        ))
+        .unwrap();
+        assert_eq!(
+            darwin,
+            TargetLayout {
+                target_dir: "/tmp/target".into(),
+                target: Some("aarch64-apple-darwin".into()),
+                profile_dir: "release".into(),
+            }
+        );
+    }
+
+    #[test]
+    fn cachedir_markers_override_custom_target_specs_and_named_target_dirs() {
+        check_cachedir_marker_precedence();
+    }
+
+    fn check_cachedir_marker_precedence() {
+        let scratch = crate::fixture::Scratch::new();
+        scratch.write("custom-target/custom_spec/release/gate", "");
+        scratch.write(
+            "custom-target/CACHEDIR.TAG",
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        );
+        let custom = target_layout(
+            &scratch
+                .path()
+                .join("custom-target/custom_spec/release/gate"),
+        )
+        .unwrap();
+        assert_eq!(
+            custom,
+            TargetLayout {
+                target_dir: scratch.path().join("custom-target"),
+                target: Some("custom_spec".into()),
+                profile_dir: "release".into(),
+            }
+        );
+
+        let named_dir = scratch.path().join("named/x86_64-unknown-linux-gnu");
+        scratch.write("named/x86_64-unknown-linux-gnu/debug/gate", "");
+        scratch.write(
+            "named/x86_64-unknown-linux-gnu/CACHEDIR.TAG",
+            "Signature: 8a477f597d28d172789f06886806bc55\n",
+        );
+        let direct = target_layout(&named_dir.join("debug/gate")).unwrap();
+        assert_eq!(
+            direct,
+            TargetLayout {
+                target_dir: named_dir,
+                target: None,
+                profile_dir: "debug".into(),
+            }
         );
     }
 }

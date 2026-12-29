@@ -6,7 +6,7 @@
 mod files;
 mod scripts;
 
-use files::Files;
+pub(super) use files::Files;
 
 use std::collections::BTreeSet;
 use std::ffi::{OsStr, OsString};
@@ -16,6 +16,7 @@ use std::time::Duration;
 
 use receipt::capability::Capability;
 
+use super::artifacts::ArtifactHint;
 use super::detect::missed;
 use super::output::Build;
 use super::package::Package;
@@ -243,20 +244,37 @@ pub(super) fn detect_units(
     Ok(replay_units(&forced, compiles, root, detected)?.err())
 }
 
-/// Points each executable of `build` at its replayed output, so that no
-/// candidate test runs a reference binary.
-fn redirect(files: &Files, build: &mut Build) -> Result<(), Failure> {
+fn redirected_dylib(files: &Files, build: &Build, file: &PathBuf) -> PathBuf {
+    let hint = build
+        .dylib_origins
+        .get(file)
+        .map_or_else(ArtifactHint::default, |origin| ArtifactHint {
+            target: Some(&origin.target),
+            manifest_dir: origin.manifest_dir.as_deref(),
+            test: origin.test,
+        });
+    files.replaced_with_hint(file, hint).unwrap_or(file).clone()
+}
+
+/// Points each executable and dynamic library of `build` at its replayed
+/// output, so that no candidate test runs a reference binary.
+pub(super) fn redirect(files: &Files, build: &mut Build) -> Result<(), Failure> {
     files.scripts.redirect_tests(build);
     for executable in &mut build.executables {
+        let hint = ArtifactHint {
+            target: Some(&executable.target.name),
+            manifest_dir: executable.manifest_dir.as_deref(),
+            test: Some(executable.test),
+        };
         let new = files
-            .replaced(Path::new(&executable.path))
+            .replaced_with_hint(Path::new(&executable.path), hint)
             .ok_or_else(|| Failure::tool(format!("{}: no replayed output", executable.path)))?;
         executable.path = new.display().to_string();
     }
     build.dylib_files = build
         .dylib_files
         .iter()
-        .map(|file| files.replaced(file).unwrap_or(file).clone())
+        .map(|file| redirected_dylib(files, build, file))
         .collect();
     Ok(())
 }
@@ -315,14 +333,16 @@ impl Recorded {
 }
 
 /// The reference and candidate observations of the crate case of `archive`
-/// and `lock`.
+/// and `lock`, with clean post-build filesystem state restored between lanes.
 pub(crate) fn crate_pair(
     forced: &Forced<'_>,
     archive: &Path,
     lock: &Path,
 ) -> Result<(Outcome, Outcome), Failure> {
     let mut unpacked = recorded(forced, archive, lock)?;
+    let clean = super::reset::snapshot(&unpacked.scratch.0, &unpacked.package.root)?;
     let reference = unpacked.tested("target", Lane::ReferenceCode)?;
+    super::reset::restore(&clean)?;
     let root = unpacked.replay_root("replay");
     let candidate = match replay_units(forced, unpacked.invocations().iter(), &root, unit)? {
         Ok(files) => {

@@ -4,7 +4,7 @@ use receipt::capability::Capability;
 use receipt::digest::Digest;
 use receipt::grant::{BOOTSTRAP_TARGET, Binding, ExpectedBindings, Grant};
 use receipt::keys::Pin;
-use receipt::revoke::Revoked;
+use receipt::revoke::{self, Revoked};
 
 use super::{Promotion, promote, verify};
 use crate::compare::{Corpus, pass};
@@ -243,6 +243,38 @@ fn check_a_revoked_identity_takes_one_new_epoch() {
     assert_eq!(files(&scratch), repaired);
     assert_eq!(rebuilt(&scratch, &first), Vec::new());
     assert_eq!(rebuilt(&scratch, &repaired[0]).len(), 1);
+}
+
+#[test]
+fn a_ledger_revocation_filters_the_grant_until_promotion_advances_the_epoch() {
+    check_a_ledger_revocation_filters_the_grant_until_promotion_advances_the_epoch();
+}
+
+fn check_a_ledger_revocation_filters_the_grant_until_promotion_advances_the_epoch() {
+    let scratch = tree();
+    gate_run(run(&scratch, &Revoked::new())).unwrap();
+    assert_eq!(scratch.read(EPOCHS), br#"{"syntax.a":1}"#);
+    let initial = rebuilt(&scratch, &scratch.read(TABLE));
+    assert_eq!(initial.len(), 1);
+    let authority = scratch.path().join("authority");
+    revoke::revoke_in(
+        Some(&authority),
+        initial[0].capability(),
+        initial[0].binding(),
+        &platform::fs::Authority,
+    )
+    .unwrap();
+    let revoked = revoke::revoked_in(&authority, &platform::fs::Authority).unwrap();
+    assert_eq!(
+        revoke::effective_grants(&initial, &revoked),
+        Vec::<&Grant>::new()
+    );
+    gate_run(run(&scratch, &revoked)).unwrap();
+    assert_eq!(scratch.read(EPOCHS), br#"{"syntax.a":2}"#);
+    let live = rebuilt(&scratch, &scratch.read(TABLE));
+    assert_eq!(live.len(), 1);
+    assert_ne!(live[0].binding(), initial[0].binding());
+    assert_eq!(revoke::effective_grants(&live, &revoked).len(), 1);
 }
 
 #[test]

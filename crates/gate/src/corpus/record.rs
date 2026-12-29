@@ -45,6 +45,14 @@ impl Invocation {
         let position = self.args.iter().position(|arg| arg == flag)?;
         self.args.get(position + 1).map(OsString::as_os_str)
     }
+
+    /// The value of the environment variable `key`.
+    pub(super) fn env_value(&self, key: &str) -> Option<&OsStr> {
+        self.env
+            .iter()
+            .find(|(name, _)| name == key)
+            .map(|(_, value)| value.as_os_str())
+    }
 }
 
 /// Writes the executable `content` to a temporary sibling of `path` and renames
