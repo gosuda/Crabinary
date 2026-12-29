@@ -20,18 +20,26 @@ pub(super) fn object_reloc_flags(
     kind: RelocKind,
     format: ObjectFormat,
 ) -> Result<RelocationFlags, RecordError> {
-    if kind == RelocKind::TlsGd && format == ObjectFormat::ELF_X86_64 {
-        return Ok(RelocationFlags::Elf {
-            r_type: elf::R_X86_64_TLSGD,
-        });
-    }
     if kind == RelocKind::SecRel4 {
         return sec_rel4_flags(format);
+    }
+    if kind == RelocKind::X86ElfTlsGd {
+        return x86_elf_tls_gd_flags(format);
     }
     if let Some(flags) = generic_reloc_flags(kind) {
         return Ok(flags);
     }
     aarch64_got_reloc_flags(kind, format)
+}
+
+fn x86_elf_tls_gd_flags(format: ObjectFormat) -> Result<RelocationFlags, RecordError> {
+    if format == ObjectFormat::ELF_X86_64 {
+        Ok(RelocationFlags::Elf {
+            r_type: elf::R_X86_64_TLSGD,
+        })
+    } else {
+        Err(RecordError::UnsupportedRelocation(RelocKind::X86ElfTlsGd))
+    }
 }
 
 fn sec_rel4_flags(format: ObjectFormat) -> Result<RelocationFlags, RecordError> {
@@ -76,9 +84,7 @@ fn generic_reloc_flags(kind: RelocKind) -> Option<RelocationFlags> {
         RelocKind::SecRel4
         | RelocKind::Aarch64AdrGotPage21
         | RelocKind::Aarch64Ld64GotLo12Nc
-        | RelocKind::TlsGd => {
-            return None;
-        }
+        | RelocKind::X86ElfTlsGd => return None,
     })
 }
 

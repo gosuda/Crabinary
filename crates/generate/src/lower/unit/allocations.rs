@@ -1,5 +1,6 @@
-use instance::body::Body;
+use instance::body::{Body, SymbolKind as BodySymbolKind};
 use instance::constant::{AllocId, Allocation, RelocTarget as ConstantRelocTarget, Relocation};
+use receipt::capability::capability_for_generate_construct;
 
 use super::{Lowered, immutable_data_name, imported_symbol_index, unsupported};
 use crate::record::{
@@ -13,6 +14,7 @@ pub(super) fn static_relocations(
     sections: &mut Vec<SectionRecord>,
     symbols: &mut Vec<SymbolRecord>,
     allocation_symbols: &mut Vec<(AllocId, usize)>,
+    tls_alloc: Option<AllocId>,
     format: ObjectFormat,
 ) -> Lowered<Vec<RelocationRecord>> {
     let mut relocations = Vec::new();
@@ -23,6 +25,7 @@ pub(super) fn static_relocations(
             sections,
             symbols,
             allocation_symbols,
+            tls_alloc,
             format,
         )?;
         relocations.append(&mut nested);
@@ -43,6 +46,7 @@ pub(super) fn allocation_symbol_index(
     sections: &mut Vec<SectionRecord>,
     symbols: &mut Vec<SymbolRecord>,
     allocation_symbols: &mut Vec<(AllocId, usize)>,
+    tls_alloc: Option<AllocId>,
     format: ObjectFormat,
 ) -> Lowered<(usize, Vec<RelocationRecord>)> {
     if let Some((_, index)) = allocation_symbols
@@ -83,6 +87,7 @@ pub(super) fn allocation_symbol_index(
             sections,
             symbols,
             allocation_symbols,
+            tls_alloc,
             format,
         )?;
         allocation_relocations.append(&mut nested);
@@ -127,15 +132,30 @@ fn relocation_symbol_index(
     sections: &mut Vec<SectionRecord>,
     symbols: &mut Vec<SymbolRecord>,
     allocation_symbols: &mut Vec<(AllocId, usize)>,
+    tls_alloc: Option<AllocId>,
     format: ObjectFormat,
 ) -> Lowered<(usize, Vec<RelocationRecord>)> {
     match relocation.target {
         ConstantRelocTarget::Symbol(id) => {
             let referenced = body.symbol_ref(id).ok_or_else(unsupported)?;
+            if referenced.kind == BodySymbolKind::ThreadLocal {
+                return Err(capability_for_generate_construct("thread-local"));
+            }
             imported_symbol_index(body, symbols, referenced).map(|index| (index, Vec::new()))
         }
         ConstantRelocTarget::Alloc(id) => {
-            allocation_symbol_index(body, id, sections, symbols, allocation_symbols, format)
+            if Some(id) == tls_alloc {
+                return Err(capability_for_generate_construct("thread-local"));
+            }
+            allocation_symbol_index(
+                body,
+                id,
+                sections,
+                symbols,
+                allocation_symbols,
+                tls_alloc,
+                format,
+            )
         }
     }
 }

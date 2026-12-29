@@ -344,12 +344,12 @@ fn colliding_allocation_record(
 
 fn check_pointer_constant_capability_boundaries() {
     let thread_local = pointer_record(
-        X86_64_LINUX,
+        AARCH64_LINUX,
         RelocTarget::Symbol(SymbolId(0)),
         0,
         SymbolKind::ThreadLocal,
     )
-    .expect_err("a thread-local pointer constant is refused");
+    .expect_err("an unsupported-target thread-local pointer constant is refused");
     assert_eq!(thread_local.name(), "tls");
 
     let mut raw = pointer_raw(
