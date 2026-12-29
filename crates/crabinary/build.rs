@@ -38,7 +38,7 @@ fn pin_digest() -> Result<Digest, String> {
     Ok(Digest::of(&output.stdout))
 }
 
-fn adapter() -> Result<(PathBuf, String, Vec<u8>), String> {
+fn adapter() -> Result<(String, Vec<u8>), String> {
     let path = variable("CRABINARY_ADAPTER_PATH")?;
     let mut sha256_os = path.clone().into_os_string();
     sha256_os.push(".sha256");
@@ -47,19 +47,25 @@ fn adapter() -> Result<(PathBuf, String, Vec<u8>), String> {
     println!("cargo:rerun-if-changed={}", sha256_path.display());
     let contents = fs::read_to_string(&sha256_path)
         .map_err(|error| format!("{}: {error}", sha256_path.display()))?;
-    let expected = contents.split_whitespace().next().unwrap_or("");
-    if expected.len() != 64
-        || !expected
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    {
+    let expected =
+        Digest::from_hex(contents.split_whitespace().next().unwrap_or("")).map_err(|_| {
+            format!(
+                "{}: expected 64 lowercase hex digits",
+                sha256_path.display()
+            )
+        })?;
+    let bytes = fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let actual = Digest::of(&bytes);
+    if actual != expected {
         return Err(format!(
-            "{}: expected 64 lowercase hex digits",
-            sha256_path.display()
+            "{}: digest of {} ({}) does not match expected digest {}",
+            sha256_path.display(),
+            path.display(),
+            actual.to_hex(),
+            expected.to_hex()
         ));
     }
-    let bytes = fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-    Ok((path, expected.to_string(), bytes))
+    Ok((expected.to_hex(), bytes))
 }
 
 fn generator_version() -> Result<String, String> {
@@ -140,12 +146,11 @@ fn main() -> Result<(), String> {
     println!("cargo:rerun-if-changed=grants.json");
     let pin = pin_digest()?;
     let inputs = binding_inputs::read(Path::new(CORPUS))?;
-    let (adapter_path, adapter_digest, adapter_bytes) = adapter()?;
+    let (adapter_digest, adapter_bytes) = adapter()?;
     let generator_version = generator_version()?;
     write_outputs(
         pin,
         &inputs,
-        &adapter_path,
         &adapter_digest,
         &adapter_bytes,
         &generator_version,
@@ -155,18 +160,10 @@ fn main() -> Result<(), String> {
 fn write_outputs(
     pin: Digest,
     inputs: &binding_inputs::Inputs,
-    adapter_path: &Path,
     adapter_digest: &str,
     adapter_bytes: &[u8],
     generator_version: &str,
 ) -> Result<(), String> {
-    println!("cargo:rerun-if-changed={}", adapter_path.display());
-    let adapter_sha256_path = PathBuf::from({
-        let mut sha256_os = adapter_path.as_os_str().to_os_string();
-        sha256_os.push(".sha256");
-        sha256_os
-    });
-    println!("cargo:rerun-if-changed={}", adapter_sha256_path.display());
     let adapter_target = variable("OUT_DIR")?.join("adapter.so");
     fs::write(&adapter_target, adapter_bytes)
         .map_err(|error| format!("{}: {error}", adapter_target.display()))?;

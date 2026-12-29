@@ -88,7 +88,7 @@ fn emit(
             memory::transmute_assign(lowerer, site.destination, value, id)
         }
         ("assume" | "forget", [_])
-        | ("assert_inhabited" | "assert_zero_valid" | "cold_path", [])
+        | ("cold_path", [])
         | (
             "prefetch_read_data"
             | "prefetch_write_data"

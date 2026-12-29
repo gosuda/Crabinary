@@ -60,6 +60,77 @@ fn check_a_timed_out_unit_returns_within_its_grace() {
 }
 
 #[test]
+fn retained_stdout_after_success_is_not_a_success() {
+    check_retained_stream_is_not_a_success("stdout");
+}
+
+#[test]
+fn retained_stderr_after_success_is_not_a_success() {
+    check_retained_stream_is_not_a_success("stderr");
+}
+
+fn check_retained_stream_is_not_a_success(held_stream: &str) {
+    let scratch = Scratch::new(if held_stream == "stdout" {
+        "retained-stdout"
+    } else {
+        "retained-stderr"
+    })
+    .unwrap();
+    let release = scratch.0.join("release");
+    let done = scratch.0.join("done");
+    let redirection = if held_stream == "stdout" {
+        "2>/dev/null"
+    } else {
+        ">/dev/null"
+    };
+    let script = format!(
+        "(while [ ! -e \"$1/release\" ]; do sleep 0.05; done; touch \"$1/done\") {redirection} &\n\
+         printf 'complete stdout'; printf 'complete stderr' >&2\n"
+    );
+    let mut command = Command::new("sh");
+    command.arg("-c").arg(script).arg("sh").arg(&scratch.0);
+    let result = run_within(&mut command, None, Duration::from_secs(5));
+    std::fs::write(&release, b"").unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !done.exists() {
+        assert!(
+            Instant::now() < deadline,
+            "background holder did not finish after being released"
+        );
+        sleep(Duration::from_millis(10));
+    }
+    let failure = result.unwrap_err();
+    assert!(
+        failure.message.contains(held_stream),
+        "retained {held_stream} should be named, got: {}",
+        failure.message
+    );
+}
+
+#[test]
+fn ordinary_complete_and_empty_output_succeed() {
+    check_ordinary_complete_and_empty_output_succeed();
+}
+
+fn check_ordinary_complete_and_empty_output_succeed() {
+    let mut command = Command::new("sh");
+    command
+        .arg("-c")
+        .arg("printf 'complete stdout'; printf 'complete stderr' >&2");
+    let output = run_within(&mut command, None, Duration::from_secs(5)).unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, b"complete stdout".to_vec());
+    assert_eq!(output.stderr, b"complete stderr".to_vec());
+
+    let mut command = Command::new("sh");
+    command.arg("-c").arg("exit 0");
+    let output = run_within(&mut command, None, Duration::from_secs(5)).unwrap();
+    assert!(output.status.success());
+    assert_eq!(output.stdout, Vec::<u8>::new());
+    assert_eq!(output.stderr, Vec::<u8>::new());
+}
+
+#[test]
 fn a_colliding_acquire_leaves_the_stale_file_unchanged() {
     check_a_colliding_acquire_leaves_the_stale_file_unchanged();
 }

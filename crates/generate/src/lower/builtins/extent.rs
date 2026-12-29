@@ -10,6 +10,7 @@ use super::super::{Lowered, Lowerer, locals, place, unsupported};
 struct Extent {
     size: Value,
     align: Value,
+    static_align: Option<u64>,
 }
 
 pub(super) fn measure(
@@ -90,11 +91,13 @@ fn tail_extent(lowerer: &mut Lowerer<'_>, id: LayoutId, meta: Value) -> Lowered<
             Ok(Extent {
                 size: lowerer.builder.ins().imul(meta, stride),
                 align: place::iconst_u64(lowerer, align)?,
+                static_align: Some(align),
             })
         }
         (Fields::Primitive, Repr::Memory(Tail::TraitObject)) => Ok(Extent {
             size: lowerer.load_mem(types::I64, meta, 8),
             align: lowerer.load_mem(types::I64, meta, 16),
+            static_align: None,
         }),
         _ => Err(unsupported()),
     }
@@ -106,6 +109,12 @@ fn struct_extent(
     offset: u64,
     tail: Extent,
 ) -> Lowered<Extent> {
+    if let Some(required) = tail.static_align
+        && (align < required || !offset.is_multiple_of(required))
+    {
+        return Err(unsupported());
+    }
+    let static_align = tail.static_align.map(|_| align);
     let sized = place::iconst_u64(lowerer, align)?;
     let align = lowerer.builder.ins().umax(sized, tail.align);
     let offset = place::iconst_u64(lowerer, offset)?;
@@ -114,6 +123,7 @@ fn struct_extent(
     Ok(Extent {
         size: round_up(lowerer, end, align),
         align,
+        static_align,
     })
 }
 

@@ -153,6 +153,13 @@ fn project_tail<'tcx>(
     if sized {
         return Ok(Tail::Sized);
     }
+    if let ty::Adt(def, _) = *ty.kind()
+        && def.repr().packed()
+    {
+        return Err(ProjectionError::unknown(
+            "packed unsized ADT has no B5 representation",
+        ));
+    }
     let tail = tables.tcx.struct_tail_for_codegen(ty, tables.typing_env);
     match tail.kind() {
         ty::Slice(_) | ty::Str => Ok(Tail::Slice),

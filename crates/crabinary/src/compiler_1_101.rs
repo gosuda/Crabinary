@@ -1,6 +1,7 @@
 //! Adapter for pinned Rust 1.101.0 CLI queries, `rustdoc` flags, unit argument decoding, stderr JSON messages, and output discovery (D3, D51, D53).
 
 mod cli;
+pub(crate) mod dep_info;
 mod unit_args;
 
 use std::collections::BTreeSet;
@@ -129,7 +130,7 @@ fn discover_source_paths(args: &[OsString], cwd: &Path, outputs: &[PathBuf]) -> 
         .iter()
         .filter(|path| path.extension().is_some_and(|ext| ext == "d"))
         .filter_map(|dep_file| fs::read_to_string(dep_file).ok())
-        .flat_map(|text| parse_dep_info_sources(&text))
+        .flat_map(|text| dep_info::first_rule_sources(&text))
         .map(|dep| resolve_against(cwd, Path::new(&dep)))
         .collect();
     if candidates.is_empty()
@@ -141,43 +142,6 @@ fn discover_source_paths(args: &[OsString], cwd: &Path, outputs: &[PathBuf]) -> 
         .into_iter()
         .filter(|path| !is_secret_path(path))
         .collect()
-}
-
-fn parse_dep_info_sources(text: &str) -> Vec<String> {
-    let Some(first_rule) = text
-        .lines()
-        .find(|line| !line.trim().is_empty() && line.contains(": "))
-    else {
-        return Vec::new();
-    };
-    let Some((_, deps)) = first_rule.split_once(": ") else {
-        return Vec::new();
-    };
-    split_makefile_words(deps)
-}
-
-fn split_makefile_words(deps: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut current = String::new();
-    let mut chars = deps.chars().peekable();
-    while let Some(ch) = chars.next() {
-        if ch == '\\' && chars.peek() == Some(&' ') {
-            current.push(' ');
-            let _ = chars.next();
-        } else if ch.is_whitespace() {
-            flush_word(&mut words, &mut current);
-        } else {
-            current.push(ch);
-        }
-    }
-    flush_word(&mut words, &mut current);
-    words
-}
-
-fn flush_word(words: &mut Vec<String>, current: &mut String) {
-    if !current.is_empty() {
-        words.push(std::mem::take(current));
-    }
 }
 
 pub(crate) fn is_secret_path(path: &Path) -> bool {
@@ -276,7 +240,7 @@ fn secret_name(name: &str) -> bool {
 mod tests {
     use std::path::PathBuf;
 
-    use super::decode_stderr_artifacts;
+    use super::{decode_stderr_artifacts, dep_info};
 
     fn check_decode_stderr_artifacts_extracts_only_artifact_notifications() {
         let stream = br#"{"$message_type":"diagnostic","message":"ok"}
@@ -290,5 +254,19 @@ plain warning line
     #[test]
     fn decode_stderr_artifacts_extracts_only_artifact_notifications() {
         check_decode_stderr_artifacts_extracts_only_artifact_notifications();
+    }
+
+    fn check_empty_rule_source() {
+        assert_eq!(
+            dep_info::empty_rule_source("value\\ table.rs:").as_deref(),
+            Some("value table.rs")
+        );
+        assert_eq!(dep_info::empty_rule_source("# env-dep:FOO=bar:"), None);
+        assert_eq!(dep_info::empty_rule_source("demo: src/main.rs:"), None);
+    }
+
+    #[test]
+    fn empty_rule_source_unescapes_spaces_and_skips_env_dep() {
+        check_empty_rule_source();
     }
 }

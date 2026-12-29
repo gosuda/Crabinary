@@ -4,7 +4,7 @@
 use std::collections::VecDeque;
 use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Output, Stdio};
+use std::process::{Child, Command, ExitStatus, Output, Stdio};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
@@ -20,7 +20,7 @@ mod tests;
 
 const LIMIT: Duration = Duration::from_secs(60);
 const POLL: Duration = Duration::from_millis(20);
-/// Bounds the wait for the pipe readers after a kill.
+/// Bounds the wait for pipe readers after the child exits.
 const GRACE: Duration = Duration::from_secs(2);
 
 /// A private directory below `TMPDIR` that lives as long as one build. Each
@@ -159,16 +159,16 @@ fn reader(
     })
 }
 
-/// A process which outlives the limit may leave a grandchild holding the
-/// pipe, so the wait for its output is bounded and an overrun yields no
-/// output.
+/// Only a failed child can be reported without complete output.
 fn collected(
     receiver: &mpsc::Receiver<std::io::Result<Vec<u8>>>,
     program: &Path,
+    status: ExitStatus,
+    stream: &str,
 ) -> Result<Vec<u8>, Failure> {
     match receiver.recv_timeout(GRACE) {
-        Ok(Ok(bytes)) => Ok(bytes),
-        Ok(Err(error)) => Err(Failure::at(program, error)),
+        Ok(result) => result.map_err(|error| Failure::at(program, error)),
+        Err(_) if status.success() => Err(Failure::at(program, format!("incomplete {stream}"))),
         Err(_) => Ok(Vec::new()),
     }
 }
@@ -203,8 +203,8 @@ pub(crate) fn run_within(
     let status = child.wait().map_err(|error| Failure::at(program, error))?;
     Ok(Output {
         status,
-        stdout: collected(&stdout_receiver, program)?,
-        stderr: collected(&stderr_receiver, program)?,
+        stdout: collected(&stdout_receiver, program, status, "stdout")?,
+        stderr: collected(&stderr_receiver, program, status, "stderr")?,
     })
 }
 

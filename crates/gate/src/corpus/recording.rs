@@ -48,7 +48,23 @@ pub(super) fn record_build(
         command.env_remove(name);
     }
     let build = built(&mut command)?;
-    Ok((build, dependency_order(record::invocations(&records)?)?))
+    let invocations = record::invocations(&records)?;
+    let mut expected = build
+        .scripts
+        .iter()
+        .map(|script| script.out_dir.as_ref())
+        .collect::<Vec<_>>();
+    let mut observed = invocations
+        .iter()
+        .filter_map(|unit| unit.script.as_ref())
+        .map(|script| Some(&script.out_dir))
+        .collect::<Vec<_>>();
+    expected.sort_unstable();
+    observed.sort_unstable();
+    if observed != expected {
+        return Err(Failure::at(&records, "incomplete build script recording"));
+    }
+    Ok((build, dependency_order(invocations)?))
 }
 
 /// The replay outcome for a unit, refused if recording missed it.
