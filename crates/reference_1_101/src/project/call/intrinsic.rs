@@ -56,6 +56,7 @@ const ORDERING_INTRINSICS: &[&str] = &[
     "atomic_load",
     "atomic_store",
     "atomic_fence",
+    "atomic_singlethreadfence",
     "atomic_xchg",
     "atomic_xadd",
     "atomic_xsub",

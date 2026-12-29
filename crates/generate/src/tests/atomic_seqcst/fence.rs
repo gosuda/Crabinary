@@ -1,9 +1,12 @@
 use super::*;
 
-fn fence_call(const_args: Vec<u128>) -> Code {
+const ATOMIC_FENCE: &str = "atomic_fence";
+const ATOMIC_SINGLETHREADFENCE: &str = "atomic_singlethreadfence";
+
+fn fence_call(name: &str, const_args: Vec<u128>) -> Code {
     let call = block(TerminatorKind::Call {
         callee: Callee::Intrinsic {
-            name: "atomic_fence".to_owned(),
+            name: name.to_owned(),
             type_args: Vec::new(),
             const_args,
         },
@@ -20,9 +23,9 @@ fn fence_call(const_args: Vec<u128>) -> Code {
     }
 }
 
-fn fence_raw(triple: &str, const_args: Vec<u128>) -> RawInstance {
+fn fence_raw(triple: &str, name: &str, const_args: Vec<u128>) -> RawInstance {
     let body = Body {
-        kind: BodyKind::Function(fence_call(const_args)),
+        kind: BodyKind::Function(fence_call(name, const_args)),
         symbol: "atomicfence".to_owned(),
         linkage: Linkage::External,
         visibility: Visibility::Hidden,
@@ -55,13 +58,14 @@ fn fence_raw(triple: &str, const_args: Vec<u128>) -> RawInstance {
 
 fn fence_record(
     triple: &str,
+    name: &str,
     const_args: Vec<u128>,
 ) -> Result<crate::CodeRecord, receipt::capability::Capability> {
-    generate_raw(fence_raw(triple, const_args))
+    generate_raw(fence_raw(triple, name, const_args))
 }
 
-fn nonempty_fence_type_args() -> RawInstance {
-    let mut raw = fence_raw(X86_64_LINUX, vec![ATOMIC_ORDERING_SEQ_CST]);
+fn nonempty_fence_type_args(name: &str) -> RawInstance {
+    let mut raw = fence_raw(X86_64_LINUX, name, vec![ATOMIC_ORDERING_SEQ_CST]);
     let instance::body::BodyKind::Function(code) = &mut raw.body.kind else {
         panic!("the fence test body is a function")
     };
@@ -76,8 +80,8 @@ fn nonempty_fence_type_args() -> RawInstance {
     raw
 }
 
-fn nonempty_fence_args() -> RawInstance {
-    let mut raw = fence_raw(X86_64_LINUX, vec![ATOMIC_ORDERING_SEQ_CST]);
+fn nonempty_fence_args(name: &str) -> RawInstance {
+    let mut raw = fence_raw(X86_64_LINUX, name, vec![ATOMIC_ORDERING_SEQ_CST]);
     let instance::body::BodyKind::Function(code) = &mut raw.body.kind else {
         panic!("the fence test body is a function")
     };
@@ -88,8 +92,8 @@ fn nonempty_fence_args() -> RawInstance {
     raw
 }
 
-fn missing_fence_target() -> RawInstance {
-    let mut raw = fence_raw(X86_64_LINUX, vec![ATOMIC_ORDERING_SEQ_CST]);
+fn missing_fence_target(name: &str) -> RawInstance {
+    let mut raw = fence_raw(X86_64_LINUX, name, vec![ATOMIC_ORDERING_SEQ_CST]);
     let instance::body::BodyKind::Function(code) = &mut raw.body.kind else {
         panic!("the fence test body is a function")
     };
@@ -100,8 +104,8 @@ fn missing_fence_target() -> RawInstance {
     raw
 }
 
-fn non_unit_fence_destination() -> RawInstance {
-    let mut raw = fence_raw(X86_64_LINUX, vec![ATOMIC_ORDERING_SEQ_CST]);
+fn non_unit_fence_destination(name: &str) -> RawInstance {
+    let mut raw = fence_raw(X86_64_LINUX, name, vec![ATOMIC_ORDERING_SEQ_CST]);
     let instance::body::BodyKind::Function(code) = &mut raw.body.kind else {
         panic!("the fence test body is a function")
     };
@@ -109,18 +113,18 @@ fn non_unit_fence_destination() -> RawInstance {
     raw
 }
 
-fn check_x86_seqcst_fence_matches_pinned_oracle() {
-    let record = fence_record(X86_64_LINUX, vec![ATOMIC_ORDERING_SEQ_CST])
+fn check_x86_seqcst_fence_matches_pinned_oracle(name: &str) {
+    let record = fence_record(X86_64_LINUX, name, vec![ATOMIC_ORDERING_SEQ_CST])
         .expect("x86 SeqCst fence generation succeeds");
     let text = text(&record);
     assert!(
         contains(&text, &[0x0f, 0xae, 0xf0]),
-        "x86 SeqCst fence is not the pinned mfence oracle: {text:02x?}"
+        "x86 SeqCst {name} is not the pinned mfence oracle: {text:02x?}"
     );
 }
 
-fn check_aarch64_seqcst_fence_matches_pinned_oracle() {
-    let record = fence_record(AARCH64_LINUX, vec![ATOMIC_ORDERING_SEQ_CST])
+fn check_aarch64_seqcst_fence_matches_pinned_oracle(name: &str) {
+    let record = fence_record(AARCH64_LINUX, name, vec![ATOMIC_ORDERING_SEQ_CST])
         .expect("AArch64 SeqCst fence generation succeeds");
     let text = text(&record);
     assert!(
@@ -130,31 +134,31 @@ fn check_aarch64_seqcst_fence_matches_pinned_oracle() {
             .copied()
             .map(u32::from_le_bytes)
             .any(|word| word == 0xd503_3bbf),
-        "AArch64 SeqCst fence is not the pinned dmb ish oracle: {text:02x?}"
+        "AArch64 SeqCst {name} is not the pinned dmb ish oracle: {text:02x?}"
     );
 }
 
-fn check_exact_fence_orderings_match_seqcst_object_oracle() {
+fn check_exact_fence_orderings_match_seqcst_object_oracle(name: &str) {
     for triple in [X86_64_LINUX, AARCH64_LINUX] {
-        let seqcst = fence_record(triple, vec![ATOMIC_ORDERING_SEQ_CST])
+        let seqcst = fence_record(triple, name, vec![ATOMIC_ORDERING_SEQ_CST])
             .expect("SeqCst fence generation succeeds");
         for ordering in [
             ATOMIC_ORDERING_ACQUIRE,
             ATOMIC_ORDERING_RELEASE,
             ATOMIC_ORDERING_ACQ_REL,
         ] {
-            let weaker = fence_record(triple, vec![ordering])
+            let weaker = fence_record(triple, name, vec![ordering])
                 .expect("valid atomic fence ordering generation succeeds");
             assert_eq!(
                 text(&weaker),
                 text(&seqcst),
-                "{triple} ordering {ordering} does not use the SeqCst fence implementation"
+                "{triple} {name} ordering {ordering} does not use the SeqCst fence implementation"
             );
         }
     }
 }
 
-fn check_invalid_fence_ordering_bits_are_typed_refusals() {
+fn check_invalid_fence_ordering_bits_are_typed_refusals(name: &str) {
     for const_args in [
         vec![ATOMIC_ORDERING_RELAXED],
         vec![4],
@@ -167,7 +171,7 @@ fn check_invalid_fence_ordering_bits_are_typed_refusals() {
         vec![ATOMIC_ORDERING_SEQ_CST, 0, 0],
     ] {
         assert_eq!(
-            fence_record(X86_64_LINUX, const_args)
+            fence_record(X86_64_LINUX, name, const_args)
                 .expect_err("an invalid atomic fence ordering or shape is refused")
                 .name(),
             "atomics"
@@ -175,50 +179,75 @@ fn check_invalid_fence_ordering_bits_are_typed_refusals() {
     }
 }
 
+fn assert_malformed_fence_shape_is_typed_refusal(name: &str, index: usize, raw: RawInstance) {
+    let pin = raw.pin;
+    let (body, abis) = verify(raw, &pin)
+        .unwrap_or_else(|error| panic!("malformed {name} fence case {index} verifies: {error:?}"));
+    assert_eq!(
+        generate(body, abis, options())
+            .expect_err("a malformed atomic fence shape is refused")
+            .name(),
+        "atomics"
+    );
+}
+
 fn check_malformed_fence_shapes_are_typed_refusals() {
-    for raw in [
-        nonempty_fence_type_args(),
-        nonempty_fence_args(),
-        missing_fence_target(),
-        non_unit_fence_destination(),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let (index, raw) = raw;
-        let pin = raw.pin;
-        let (body, abis) = verify(raw, &pin)
-            .unwrap_or_else(|error| panic!("malformed fence case {index} verifies: {error:?}"));
-        assert_eq!(
-            generate(body, abis, options())
-                .expect_err("a malformed atomic fence shape is refused")
-                .name(),
-            "atomics"
-        );
+    for name in [ATOMIC_FENCE, ATOMIC_SINGLETHREADFENCE] {
+        for (index, raw) in [
+            nonempty_fence_type_args(name),
+            nonempty_fence_args(name),
+            missing_fence_target(name),
+            non_unit_fence_destination(name),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert_malformed_fence_shape_is_typed_refusal(name, index, raw);
+        }
     }
 }
 
 #[test]
 fn x86_seqcst_fence_matches_pinned_oracle() {
-    check_x86_seqcst_fence_matches_pinned_oracle();
+    check_x86_seqcst_fence_matches_pinned_oracle(ATOMIC_FENCE);
 }
 
 #[test]
 fn aarch64_seqcst_fence_matches_pinned_oracle() {
-    check_aarch64_seqcst_fence_matches_pinned_oracle();
+    check_aarch64_seqcst_fence_matches_pinned_oracle(ATOMIC_FENCE);
 }
 
 #[test]
 fn exact_fence_orderings_match_seqcst_object_oracle() {
-    check_exact_fence_orderings_match_seqcst_object_oracle();
+    check_exact_fence_orderings_match_seqcst_object_oracle(ATOMIC_FENCE);
 }
 
 #[test]
 fn invalid_fence_ordering_bits_are_typed_refusals() {
-    check_invalid_fence_ordering_bits_are_typed_refusals();
+    check_invalid_fence_ordering_bits_are_typed_refusals(ATOMIC_FENCE);
 }
 
 #[test]
 fn malformed_fence_shapes_are_typed_refusals() {
     check_malformed_fence_shapes_are_typed_refusals();
+}
+
+#[test]
+fn x86_seqcst_singlethreadfence_matches_pinned_oracle() {
+    check_x86_seqcst_fence_matches_pinned_oracle(ATOMIC_SINGLETHREADFENCE);
+}
+
+#[test]
+fn aarch64_seqcst_singlethreadfence_matches_pinned_oracle() {
+    check_aarch64_seqcst_fence_matches_pinned_oracle(ATOMIC_SINGLETHREADFENCE);
+}
+
+#[test]
+fn exact_singlethreadfence_orderings_match_seqcst_object_oracle() {
+    check_exact_fence_orderings_match_seqcst_object_oracle(ATOMIC_SINGLETHREADFENCE);
+}
+
+#[test]
+fn invalid_singlethreadfence_ordering_bits_are_typed_refusals() {
+    check_invalid_fence_ordering_bits_are_typed_refusals(ATOMIC_SINGLETHREADFENCE);
 }

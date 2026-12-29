@@ -76,7 +76,7 @@ fn emit_atomic(
             site.target,
         ),
         "atomic_store" => atomic_store(lowerer, type_args, const_args, site.args, site.target),
-        "atomic_fence" => atomic_fence(
+        "atomic_fence" | "atomic_singlethreadfence" => atomic_fence(
             lowerer,
             type_args,
             const_args,
