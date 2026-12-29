@@ -1,13 +1,15 @@
-//! The pin writes one empty rule per input, even for dependencies on stdout.
-//! Keep a private inventory when there is no public dependency file to read.
+//! Private dep-info inventory of a staged attempt. The rustc 1.101.0
+//! dep-info grammar and output-path derivation live in
+//! `crate::compiler_1_101::dep_info`; filesystem capture stays here.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use crate::compiler_1_101::dep_info;
 
 use super::{Staging, emissions, extra_filename, flag_text, options};
 
@@ -38,30 +40,16 @@ impl Capture {
     }
 }
 
-fn single_output<'a>(
-    args: &'a [OsString],
-    outputs: &BTreeMap<&str, Option<&str>>,
-) -> Option<&'a str> {
-    flag_text(args, "-o").filter(|_| outputs.values().filter(|path| path.is_none()).count() == 1)
-}
-
-/// Leave conflicting requests intact for the pin's multiple-stdout diagnostic.
-fn another_stdout(args: &[OsString], outputs: &BTreeMap<&str, Option<&str>>) -> bool {
-    let single = single_output(args, outputs);
-    outputs
-        .iter()
-        .any(|(&kind, path)| kind != "dep-info" && path.or(single) == Some("-"))
-}
-
 pub(super) fn capture(args: &[OsString]) -> io::Result<Option<Capture>> {
     static NEXT: AtomicU64 = AtomicU64::new(0);
     let outputs = emissions(args);
+    let single = dep_info::single_output(flag_text(args, "-o"), &outputs);
     let stdout = match outputs.get("dep-info") {
         None => false,
-        Some(path) if path.or_else(|| single_output(args, &outputs)) == Some("-") => true,
+        Some(path) if path.or(single) == Some("-") => true,
         Some(_) => return Ok(None),
     };
-    if stdout && another_stdout(args, &outputs) {
+    if stdout && dep_info::another_stdout(&outputs, single) {
         return Ok(None);
     }
     let pid = platform::process::current_process_id();
@@ -87,10 +75,8 @@ pub(super) struct Dependencies {
 }
 
 impl Dependencies {
-    /// The empty rules avoid tokenizing the prerequisite list. Only spaces
-    /// are escaped in input paths; the output targets are unescaped.
     pub(super) fn sources(&self) -> impl Iterator<Item = Cow<'_, str>> {
-        self.text.lines().filter_map(source)
+        self.text.lines().filter_map(dep_info::empty_rule_source)
     }
 
     pub(super) fn emit(self, stdout: &mut impl Write) -> Result<(), PathBuf> {
@@ -104,25 +90,13 @@ impl Dependencies {
     }
 }
 
-fn source(line: &str) -> Option<Cow<'_, str>> {
-    let path = line.strip_suffix(':')?;
-    if path.contains(": ") || path.starts_with("# env-dep:") {
-        return None;
-    }
-    Some(if path.contains("\\ ") {
-        Cow::Owned(path.replace("\\ ", " "))
-    } else {
-        Cow::Borrowed(path)
-    })
-}
-
 pub(super) fn prepare(staging: &Staging) -> Result<Dependencies, PathBuf> {
     if let Some(capture) = &staging.capture {
         let path = &capture.path;
         let text = fs::read_to_string(path).map_err(|_| path.clone())?;
         return Ok(Dependencies {
             text: if capture.stdout {
-                rebase(&text, &staging.tag, path.to_str())
+                dep_info::rebase_dep_info(&text, &staging.tag, path.to_str())
             } else {
                 text
             },
@@ -131,7 +105,7 @@ pub(super) fn prepare(staging: &Staging) -> Result<Dependencies, PathBuf> {
     }
     let path = public_file(options(&staging.args))?;
     let text = fs::read_to_string(&path).map_err(|_| path.clone())?;
-    let rebased = rebase(&text, &staging.tag, None);
+    let rebased = dep_info::rebase_dep_info(&text, &staging.tag, None);
     if rebased.len() != text.len() {
         fs::write(&path, &rebased).map_err(|_| path)?;
     }
@@ -143,85 +117,11 @@ pub(super) fn prepare(staging: &Staging) -> Result<Dependencies, PathBuf> {
 
 fn public_file(args: &[OsString]) -> Result<PathBuf, PathBuf> {
     let outputs = emissions(args);
-    let dep_info = outputs.get("dep-info").ok_or_else(|| PathBuf::from("-"))?;
-    if let Some(path) = dep_info.or_else(|| single_output(args, &outputs)) {
-        return Ok(PathBuf::from(path));
-    }
-    let (directory, stem) = match flag_text(args, "-o") {
-        Some(path) => {
-            let path = Path::new(path);
-            (
-                path.parent(),
-                path.file_stem().and_then(|name| name.to_str()),
-            )
-        }
-        None => (
-            flag_text(args, "--out-dir").map(Path::new),
-            flag_text(args, "--crate-name"),
-        ),
-    };
-    let directory = directory.ok_or_else(|| PathBuf::from("."))?;
-    let suffix = format!("{}.d", extra_filename(args));
-    derived_file(directory, stem, &suffix, &outputs).map_err(|_| directory.to_owned())
-}
-
-/// Without an explicit crate name, rustc may take the stem from a crate
-/// attribute. Only the unnamed dependency file gets this suffix in the
-/// effective output directory; explicitly named outputs can use any suffix.
-fn derived_file(
-    directory: &Path,
-    stem: Option<&str>,
-    suffix: &str,
-    outputs: &BTreeMap<&str, Option<&str>>,
-) -> io::Result<PathBuf> {
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let Some(base) = name.to_str().and_then(|name| name.strip_suffix(suffix)) else {
-            continue;
-        };
-        if stem.is_some_and(|stem| stem != base) {
-            continue;
-        }
-        let path = entry.path();
-        if !explicit_output(&path, outputs)? {
-            return Ok(path);
-        }
-    }
-    Err(io::ErrorKind::NotFound.into())
-}
-
-fn explicit_output(path: &Path, outputs: &BTreeMap<&str, Option<&str>>) -> io::Result<bool> {
-    for named in outputs.values().flatten().map(Path::new) {
-        if named.file_name() == path.file_name() && named.canonicalize()? == path.canonicalize()? {
-            return Ok(true);
-        }
-    }
-    Ok(false)
-}
-
-fn rebase(text: &str, tag: &str, omit: Option<&str>) -> String {
-    let mut rebased = String::with_capacity(text.len());
-    let component = format!("{tag}{}", std::path::MAIN_SEPARATOR);
-    let mut lines = text.split_inclusive('\n').peekable();
-    while let Some(line) = lines.next() {
-        let Some((target, _)) = line.rsplit_once(": ") else {
-            rebased.push_str(line);
-            continue;
-        };
-        if Some(target) == omit {
-            lines.next_if_eq(&"\n");
-            continue;
-        }
-        if let Some((prefix, _)) = target.rsplit_once(&component)
-            && (prefix.is_empty() || prefix.ends_with(std::path::is_separator))
-            && !line.starts_with("# env-dep:")
-        {
-            rebased.push_str(prefix);
-            rebased.push_str(&line[prefix.len() + component.len()..]);
-        } else {
-            rebased.push_str(line);
-        }
-    }
-    rebased
+    dep_info::public_dep_info_path(&dep_info::PublicPath {
+        outputs: &outputs,
+        dash_o: flag_text(args, "-o"),
+        out_dir: flag_text(args, "--out-dir"),
+        crate_name: flag_text(args, "--crate-name"),
+        extra_filename: extra_filename(args),
+    })
 }
