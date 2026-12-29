@@ -95,6 +95,7 @@ fn check_exact_pointer_sub_matches_integer_object_oracle() {
 fn check_exact_pointer_bitwise_orderings_match_integer_object_oracle() {
     for triple in [X86_64_LINUX, AARCH64_LINUX] {
         assert_pointer_rmw_orderings_match_integer("atomic_and", triple);
+        assert_pointer_rmw_orderings_match_integer("atomic_or", triple);
     }
 }
 
@@ -245,7 +246,10 @@ fn check_non_exact_pointer_rmw_orderings_are_typed_refusals() {
         "atomic_xor",
     ] {
         let mut orderings = vec![vec![4], vec![5], vec![6], vec![8], vec![u128::MAX]];
-        if !matches!(intrinsic, "atomic_xadd" | "atomic_xsub" | "atomic_and") {
+        if !matches!(
+            intrinsic,
+            "atomic_xadd" | "atomic_xsub" | "atomic_and" | "atomic_or"
+        ) {
             orderings.splice(0..0, [vec![0], vec![1], vec![2], vec![3]]);
         }
         orderings.extend([vec![], vec![ATOMIC_ORDERING_SEQ_CST, 0]]);
