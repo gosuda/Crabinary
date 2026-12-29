@@ -8,7 +8,7 @@ use receipt::digest::Digest;
 use receipt::grant::Grant;
 
 /// Internal `CRABINARY_*` environment variables scrubbed before launching child processes.
-pub(crate) const REMOVED_VARIABLES: [&str; 27] = [
+pub(crate) const REMOVED_VARIABLES: &[&str] = &[
     "CRABINARY_CAPTURE_BIN",
     "CRABINARY_CAPTURE_DIR",
     "CRABINARY_CAPTURE_MODE",
@@ -30,6 +30,7 @@ pub(crate) const REMOVED_VARIABLES: [&str; 27] = [
     "CRABINARY_REQUEST_POLICY",
     "CRABINARY_ROLE",
     "CRABINARY_STORE",
+    "CRABINARY_STORE_FAILURE",
     "CRABINARY_CANDIDATE_FD",
     "CRABINARY_RESTART",
     "CRABINARY_ADAPTER_COPY",
@@ -66,11 +67,7 @@ pub fn compute_with_revocations(
         .ok()
         .filter(|value| !value.is_empty())
         .unwrap_or_else(|| "none".to_owned());
-    let lookup = receipt::revoke::lookup_in(
-        authority,
-        grants,
-        &crate::authority_host::PLATFORM_AUTHORITY_HOST,
-    );
+    let lookup = receipt::revoke::lookup_in(authority, grants, &platform::fs::Authority);
     let revocations_hex = lookup.revocations_digest.to_hex();
     let label = if authority.is_none() {
         "unresolved".to_owned()

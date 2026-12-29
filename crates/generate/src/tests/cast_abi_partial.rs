@@ -86,6 +86,7 @@ pub(super) fn partial_abi(mode: PassMode) -> AbiRecord {
         ret: arg,
         variadic: false,
         fixed_count: 1,
+        promoted: Vec::new(),
         can_unwind: false,
     }
 }

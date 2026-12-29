@@ -15,15 +15,18 @@ pub(crate) fn empty_directory(name: &str) -> io::Result<PathBuf> {
 }
 
 pub(crate) fn fake_cargo(cwd: &Path, variable: &str) -> io::Result<PathBuf> {
+    const FINISHED: &str = r#"{"reason":"build-finished","success":true}"#;
     #[cfg(unix)]
     let (cargo, script) = (
         cwd.join("cargo"),
-        format!("#!/bin/sh\nprintf started > \"${variable}\"\n"),
+        format!("#!/bin/sh\nprintf started > \"${variable}\"\nprintf '%s\\n' '{FINISHED}'\n"),
     );
     #[cfg(windows)]
     let (cargo, script) = (
         cwd.join("cargo.cmd"),
-        format!("@<nul set /p \"=started\" > \"%{variable}%\"\r\n@exit /b 0\r\n"),
+        format!(
+            "@<nul set /p \"=started\" > \"%{variable}%\"\r\n@echo {FINISHED}\r\n@exit /b 0\r\n"
+        ),
     );
     fs::write(&cargo, script)?;
     platform::fs::mark_executable(&cargo)?;

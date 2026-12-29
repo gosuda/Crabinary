@@ -15,9 +15,12 @@ use self::reuse::Buffers;
 pub use self::reuse::Generator;
 use super::debug::DebugLocs;
 use super::target_format::CompilationTarget;
-use super::{Lowered, Lowerer, target_format, target_isa, unit, unsupported, unwind_call};
+use super::{
+    DebugUnit, Lowered, Lowerer, target_format, target_isa, unit, unsupported, unwind_call,
+};
 use crate::abi::CallSignature;
 use crate::record::CodeRecord;
+use crate::variadic::Thunk;
 
 /// Lowers an unboxed instance body to its code record.
 pub(crate) fn generate_body(
@@ -25,7 +28,12 @@ pub(crate) fn generate_body(
     abis: AbiRecords,
     options: Options,
 ) -> Lowered<CodeRecord> {
-    generate_in(body, abis, options, fresh)
+    generate_in(body, abis, options, |job, abis| fresh(job, abis, None))
+}
+
+pub(super) struct FunctionExtras {
+    pub(super) debug: Option<DebugLocs>,
+    pub(super) thunks: Vec<Thunk>,
 }
 
 struct Job<'a> {
@@ -63,6 +71,11 @@ fn compile_for(
     compile: impl FnOnce(&Job<'_>, AbiRecords) -> Lowered<CodeRecord>,
 ) -> Lowered<CodeRecord> {
     let record = abis.get(code.abi).ok_or_else(unsupported)?;
+    if record.variadic {
+        return Err(receipt::capability::capability_for_generate_construct(
+            "c-variadic-call",
+        ));
+    }
     let emit_unwind =
         unwind_call::check_function_unwind(record, code, &abis, target.supports_unwind())?;
     let default_call_conv = isa.default_call_conv();
@@ -79,10 +92,10 @@ fn compile_for(
     compile(&job, abis)
 }
 
-fn fresh(job: &Job<'_>, abis: AbiRecords) -> Lowered<CodeRecord> {
+fn fresh(job: &Job<'_>, abis: AbiRecords, group: Option<&mut DebugUnit>) -> Lowered<CodeRecord> {
     let mut func = job.new_function();
-    let debug = job.lower(abis, &mut func, &mut FunctionBuilderContext::new())?;
-    job.emit(&mut Context::for_function(func), debug.as_ref())
+    let data = job.lower(abis, &mut func, &mut FunctionBuilderContext::new())?;
+    job.emit(&mut Context::for_function(func), &data, group)
 }
 
 impl Job<'_> {
@@ -95,7 +108,7 @@ impl Job<'_> {
         abis: AbiRecords,
         func: &mut Function,
         frontend: &mut FunctionBuilderContext,
-    ) -> Lowered<Option<DebugLocs>> {
+    ) -> Lowered<FunctionExtras> {
         self.lower_into(abis, func, frontend, &mut Buffers::default())
     }
 
@@ -105,7 +118,7 @@ impl Job<'_> {
         func: &mut Function,
         frontend: &mut FunctionBuilderContext,
         buffers: &mut Buffers,
-    ) -> Lowered<Option<DebugLocs>> {
+    ) -> Lowered<FunctionExtras> {
         let mut lowerer = Lowerer {
             builder: FunctionBuilder::new(func, frontend),
             body: self.body,
@@ -120,6 +133,7 @@ impl Job<'_> {
             supports_unwind: self.target.supports_unwind(),
             exc_ptr_slot: None,
             debug_locs: self.debug_lines.then(DebugLocs::new),
+            thunks: Vec::new(),
         };
         lowerer.init_entry_source_loc()?;
         lowerer.declare_locals(&self.signature, &mut buffers.on_stack)?;
@@ -132,10 +146,18 @@ impl Job<'_> {
         buffers.locals = lowerer.locals;
         buffers.blocks = lowerer.blocks;
         buffers.on_stack.clear();
-        Ok(lowerer.debug_locs)
+        Ok(FunctionExtras {
+            debug: lowerer.debug_locs,
+            thunks: lowerer.thunks,
+        })
     }
 
-    fn emit(&self, context: &mut Context, debug: Option<&DebugLocs>) -> Lowered<CodeRecord> {
+    fn emit(
+        &self,
+        context: &mut Context,
+        data: &FunctionExtras,
+        group: Option<&mut DebugUnit>,
+    ) -> Lowered<CodeRecord> {
         context
             .compile(self.isa, &mut ControlPlane::default())
             .map_err(|_| unsupported())?;
@@ -145,8 +167,7 @@ impl Job<'_> {
             &context.func,
             compiled,
             self.target.format,
-            debug,
-            self.emit_unwind.then_some(self.isa),
+            (data, self.emit_unwind.then_some(self.isa), group),
         )
     }
 }
@@ -193,21 +214,21 @@ impl Attempt {
 
     fn compile(&mut self, job: &Job<'_>, abis: AbiRecords) -> Lowered<CodeRecord> {
         if self.reuse == Reuse::Fresh {
-            return fresh(job, abis);
+            return fresh(job, abis, None);
         }
         let frontend = self
             .frontend
             .get_or_insert_with(FunctionBuilderContext::new);
         if self.reuse == Reuse::Frontend {
             let mut func = job.new_function();
-            let debug = job.lower(abis, &mut func, frontend)?;
-            return job.emit(&mut Context::for_function(func), debug.as_ref());
+            let data = job.lower(abis, &mut func, frontend)?;
+            return job.emit(&mut Context::for_function(func), &data, None);
         }
         let context = self.context.get_or_insert_with(Context::new);
         context.func.name = UserFuncName::user(1, 0);
         context.func.signature.clone_from(&job.signature.signature);
-        let debug = job.lower(abis, &mut context.func, frontend)?;
-        let record = job.emit(context, debug.as_ref())?;
+        let data = job.lower(abis, &mut context.func, frontend)?;
+        let record = job.emit(context, &data, None)?;
         context.clear();
         Ok(record)
     }

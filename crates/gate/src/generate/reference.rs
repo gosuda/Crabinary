@@ -1,19 +1,25 @@
 //! The reference-only run of the generated set, before any candidate run
 //! (S1 task 17, D38, D39).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use receipt::canonical;
-use receipt::capability::{Capability, Owner};
+use receipt::capability::Capability;
 use receipt::digest::Digest;
 use serde::Serialize;
 
 use crate::failure::{Failure, read};
-use crate::generate::execution::{Tools, observe, seed};
+use crate::generate::execution::{Build, observe, seed};
 use crate::generate::generated;
-use crate::manifest::{Document, Exclusion, Kind, Member};
+use crate::generate::process::bounded;
+use crate::generate::spool::Spool;
+use crate::manifest::{Case, Document, Exclusion, Kind, Member, s1_populations};
+use crate::pin;
 use crate::run::{Lane, Outcome, OutcomeKind};
+
+#[cfg(test)]
+mod tests;
 
 const JOURNAL: &str = "journal/generated.json";
 
@@ -35,52 +41,91 @@ fn rejected(failure: Failure) -> Outcome {
     }
 }
 
-/// Observes every generated case with the pinned compiler alone and excludes
-/// the cases that the reference refuses.
-fn journal(tools: &Tools, document: &mut Document) -> Result<BTreeMap<String, Outcome>, Failure> {
-    let build = tools.build(Lane::ReferenceCode, None);
-    let mut journal = BTreeMap::new();
-    for case in document
-        .cases
-        .iter_mut()
-        .filter(|case| case.kind == Kind::Generated)
-    {
-        let observed = observe(&build, seed(case)?).unwrap_or_else(rejected);
-        if observed.kind != OutcomeKind::Ok {
-            case.exclusion.get_or_insert(Exclusion::ReferenceFails);
-        }
-        journal.insert(case.id.clone(), observed);
+/// Observes the reference lane of one generated case. A tool error stops the
+/// run, and so does a process that outlives the limit: neither is a verdict
+/// of the reference. A program without a `panic-location` record is one the
+/// reference fails.
+fn observed(build: &Build, case: &Case) -> Result<Outcome, Failure> {
+    match observe(build, seed(case)?) {
+        Ok(outcome) if outcome.kind == OutcomeKind::Timeout => Err(Failure::tool(format!(
+            "case {}: a process of the reference outlived the limit",
+            case.id
+        ))),
+        Ok(outcome) => Ok(outcome),
+        Err(failure) if failure.code == 1 => Ok(rejected(failure)),
+        Err(failure) => Err(failure),
     }
-    Ok(journal)
 }
 
-fn save(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
-    let parent = path.parent().unwrap_or(Path::new("/"));
-    std::fs::create_dir_all(parent)
-        .and_then(|()| std::fs::write(path, bytes))
-        .map_err(|error| Failure::at(path, error))
+/// The reference outcome of `case`: the one the last unfinished run kept, or
+/// a new observation that is kept for a run that is stopped after this one.
+fn one(build: &Build, spool: &Spool, case: &Case) -> Result<Outcome, Failure> {
+    if let Some(outcome) = spool.kept(case) {
+        return Ok(outcome);
+    }
+    let outcome = observed(build, case)?;
+    spool.keep(case, &outcome)?;
+    Ok(outcome)
 }
 
-/// Writes one population file per `generate.*` capability that a case of
-/// `document` names.
-fn populations(directory: &Path, document: &Document) -> Result<(), Failure> {
-    let named: BTreeSet<Capability> = document
+/// Observes every generated case with the pinned compiler alone, at most
+/// `nproc` at a time. Each case keeps its own id, and the journal holds the
+/// outcomes in the byte order of the id.
+fn journal(
+    build: &Build,
+    spool: &Spool,
+    document: &Document,
+) -> Result<BTreeMap<String, Outcome>, Failure> {
+    let cases: Vec<&Case> = document
         .cases
         .iter()
-        .flat_map(|case| &case.capabilities)
-        .filter(|capability| capability.owner() == Owner::Generate)
-        .cloned()
+        .filter(|case| case.kind == Kind::Generated)
         .collect();
-    for capability in named {
-        let name = String::from(capability.clone());
+    let entries = bounded(cases, |case| {
+        Ok((case.id.clone(), one(build, spool, case)?))
+    })?;
+    spool.clear()?;
+    Ok(entries.into_iter().collect())
+}
+
+/// Excludes each generated case whose reference outcome is not `ok`.
+fn exclude(document: &mut Document, journal: &BTreeMap<String, Outcome>) {
+    for case in &mut document.cases {
+        let failed = journal
+            .get(&case.id)
+            .is_some_and(|outcome| outcome.kind != OutcomeKind::Ok);
+        if failed {
+            case.exclusion.get_or_insert(Exclusion::ReferenceFails);
+        }
+    }
+}
+
+/// Writes `bytes` to `path` through a temporary sibling and one rename.
+fn save(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
+    let temporary = path.with_extension(format!("tmp-{}", platform::process::current_process_id()));
+    let written = std::fs::create_dir_all(path.parent().unwrap_or(Path::new("/")))
+        .and_then(|()| std::fs::write(&temporary, bytes))
+        .and_then(|()| std::fs::rename(&temporary, path));
+    if let Err(error) = written {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(Failure::at(path, error));
+    }
+    Ok(())
+}
+
+/// Writes one population file per capability of the shared helper
+/// `s1_populations`, with its cases in the byte order of their id and each
+/// exclusion of the reference-only run.
+fn populations(directory: &Path, document: &Document) -> Result<(), Failure> {
+    for capability in s1_populations(&document.cases) {
         let cases = document
             .cases
             .iter()
             .filter(|case| case.capabilities.contains(&capability))
-            .map(|case| Member {
-                id: case.id.clone(),
-                exclusion: case.exclusion,
-            })
+            .map(|case| (case.id.clone(), case.exclusion))
+            .collect::<BTreeMap<_, _>>()
+            .into_iter()
+            .map(|(id, exclusion)| Member { id, exclusion })
             .collect();
         let file = PopulationDocument {
             capability: &capability,
@@ -88,6 +133,7 @@ fn populations(directory: &Path, document: &Document) -> Result<(), Failure> {
             kind: "population",
             version: generated::VERSION,
         };
+        let name = String::from(capability.clone());
         let path: PathBuf = directory.join("population").join(format!("{name}.json"));
         let bytes = canonical::to_vec(&file).map_err(|error| Failure::at(&path, error))?;
         save(&path, &bytes)?;
@@ -107,6 +153,16 @@ fn load_document(manifest: &Path) -> Result<(PathBuf, PathBuf, Document), Failur
     Ok((path, directory, document))
 }
 
+/// The root the one command of task 17 runs from. The manifest lies in
+/// `crates/gate/corpus` below it, so the command names its source path.
+fn root(directory: &Path) -> PathBuf {
+    directory
+        .ancestors()
+        .nth(3)
+        .unwrap_or(Path::new("/"))
+        .to_path_buf()
+}
+
 /// Writes the generated programs into `directory` and merges them into
 /// `document`, replacing any listed case with the same id.
 fn merge_generated_cases(document: &mut Document, directory: &Path) -> Result<(), Failure> {
@@ -117,18 +173,19 @@ fn merge_generated_cases(document: &mut Document, directory: &Path) -> Result<()
     Ok(())
 }
 
-/// Runs the reference journal over `document`, writes its canonical bytes
-/// under `directory`, and returns those bytes so the caller can record the
-/// journal digest.
-fn write_journal(
-    tools: &Tools,
+/// Observes the generated cases of `document`, writes their journal and
+/// returns its canonical bytes so the caller can record the journal digest.
+fn record(
+    build: &Build,
+    spool: &Spool,
     document: &mut Document,
     directory: &Path,
 ) -> Result<Vec<u8>, Failure> {
-    let journal_path = directory.join(JOURNAL);
-    let bytes = canonical::to_vec(&journal(tools, document)?)
-        .map_err(|error| Failure::at(&journal_path, error))?;
-    save(&journal_path, &bytes)?;
+    let journal = journal(build, spool, document)?;
+    exclude(document, &journal);
+    let path = directory.join(JOURNAL);
+    let bytes = canonical::to_vec(&journal).map_err(|error| Failure::at(&path, error))?;
+    save(&path, &bytes)?;
     Ok(bytes)
 }
 
@@ -137,9 +194,11 @@ fn write_journal(
 /// the journal digest and the exclusions in the manifest.
 pub(crate) fn reference(manifest: &Path) -> Result<(), Failure> {
     let (path, directory, mut document) = load_document(manifest)?;
-    let tools = Tools::detect()?;
+    let root = root(&directory);
+    let build = Build::reference(&root)?;
+    let spool = Spool::new(&root, pin::current()?.digest());
     merge_generated_cases(&mut document, &directory)?;
-    let bytes = write_journal(&tools, &mut document, &directory)?;
+    let bytes = record(&build, &spool, &mut document, &directory)?;
     document
         .journals
         .insert("generated".to_owned(), Digest::of(&bytes));

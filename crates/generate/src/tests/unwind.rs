@@ -3,7 +3,6 @@ use instance::abi::{AbiId, AbiRecord, AbiRecords, ArgAbi, Convention, Extension,
 use instance::body::{
     Body, BodyKind, Code, Linkage, Symbol, SymbolId, SymbolKind, TargetDescriptor, Visibility,
 };
-use instance::key::{OptLevel, Options};
 use instance::layout::{Fields, Layout, LayoutId, LayoutTable, Repr, Scalar, Variants};
 use instance::mir::{Block, BlockId, Operand};
 use instance::record::RawInstance;
@@ -34,15 +33,6 @@ const NON_LINUX_X86_TRIPLES: [&str; 7] = [
     "aarch64-pc-windows-msvc",
 ];
 
-fn checked_options() -> Options {
-    Options {
-        debug_lines: false,
-        enable_verifier: true,
-        opt_level: OptLevel::Speed,
-        regalloc_checker: true,
-    }
-}
-
 fn scalar_layout(size: u64, align: u64, scalar: Scalar) -> Layout {
     Layout {
         size,
@@ -72,6 +62,7 @@ fn rust_abi(args: Vec<ArgAbi>, ret: ArgAbi, can_unwind: bool) -> AbiRecord {
         ret,
         variadic: false,
         fixed_count,
+        promoted: Vec::new(),
         can_unwind,
     }
 }
@@ -127,7 +118,7 @@ fn build_instance(
         abis: AbiRecords(abis),
     };
     let (verified, abis) = verify(raw, &pin).expect("the unwind instance verifies");
-    generate(verified, abis, checked_options())
+    generate(verified, abis, super::checked_options())
 }
 
 fn cleanup_block(kind: TerminatorKind) -> Block {
@@ -192,6 +183,7 @@ fn indirect_terminate_code() -> (Code, Vec<AbiRecord>, Vec<&'static str>) {
         ret: u32_ret.clone(),
         variadic: false,
         fixed_count: 1,
+        promoted: Vec::new(),
         can_unwind: false,
     };
     let call_bb = block(TerminatorKind::Call {

@@ -1,0 +1,22 @@
+[package]
+name = "reference_1_101"
+version = "0.1.0"
+edition = "2024"
+license.workspace = true
+publish.workspace = true
+rust-version.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+# Builds the adapter against the compiler-private crates; needs the scoped bootstrap variable.
+[features]
+reference = ["dep:platform"]
+
+[lints]
+workspace = true
+
+[dependencies]
+instance = { path = "../instance" }
+receipt = { path = "../receipt" }
+platform = { path = "../platform", optional = true }

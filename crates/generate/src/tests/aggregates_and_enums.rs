@@ -214,6 +214,7 @@ fn build_aggregate_slice_and_niche_code() -> (Code, Vec<Constant>, AbiRecord) {
         ret: u32_arg,
         variadic: false,
         fixed_count: 1,
+        promoted: Vec::new(),
         can_unwind: false,
     };
     let mut b0 = block(TerminatorKind::Switch {

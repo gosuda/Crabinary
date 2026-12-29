@@ -43,6 +43,7 @@ fn wide_abi() -> AbiRecord {
         },
         variadic: false,
         fixed_count: 0,
+        promoted: Vec::new(),
         can_unwind: false,
     }
 }

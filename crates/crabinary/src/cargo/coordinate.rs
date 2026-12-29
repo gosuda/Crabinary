@@ -18,12 +18,11 @@ use receipt::mac::KEY_LEN;
 
 use super::messages::{read_build_phase, stream_remaining_stdout};
 use super::no_store::{NoStoreError, NoStoreGuard};
-use super::request::CargoRequest;
+use super::request::{CargoRequest, RequestError};
 use super::verify::{VerifiedUnits, verify_artifacts};
-use crate::authority_host::PLATFORM_AUTHORITY_HOST;
-use crate::cargo_1_101::ExecutionKind;
-use crate::policy::{self, REMOVED_VARIABLES};
-use crate::receipt_auth::{ReceiptAuthKey, ensure_private_receipts_tree};
+use crate::cargo_1_101::{ExecutionKind, prepare_cargo_environment};
+use crate::policy;
+use crate::receipt_auth::ReceiptAuthKey;
 use capture::terminate_descendants_of;
 use outcome::{
     AttemptOutcome, CoordinatorFailure, build_command_receipt, finish_with_error,
@@ -49,9 +48,26 @@ pub fn execute(
     args: &[OsString],
 ) -> io::Result<u8> {
     let started = Instant::now();
-    let req = CargoRequest::resolve(pin, targets, args)?;
+    let req = match CargoRequest::resolve(pin, targets, args) {
+        Ok(req) => req,
+        Err(RequestError::Io(error)) => return Err(error),
+        Err(RequestError::Conflict) => {
+            eprintln!("error: cannot specify two kinds of `message-format` arguments");
+            return Ok(101);
+        }
+        Err(RequestError::InvalidFormat) => {
+            eprintln!("error: invalid value for `--message-format`");
+            return Ok(101);
+        }
+    };
     if !req.json_stream {
         return run_informational(&req);
+    }
+    if !req.ignored_wrappers.is_empty() {
+        eprintln!(
+            "crab: warning: ignored compiler wrapper: {}",
+            req.ignored_wrappers.join(",")
+        );
     }
     let store_dir = resolve_coordinator_store_dir();
     if !req.no_store && store_dir.is_none() {
@@ -95,9 +111,7 @@ fn resolve_coordinator_store_dir() -> Option<PathBuf> {
 fn run_informational(req: &CargoRequest) -> io::Result<u8> {
     let mut cmd = Command::new(resolve_cargo_executable());
     cmd.args(&req.cargo_args);
-    for name in REMOVED_VARIABLES {
-        cmd.env_remove(name);
-    }
+    prepare_cargo_environment(&mut cmd);
     let status = cmd.status()?;
     Ok(u8::try_from(platform::process::exit_code(status)).unwrap_or(101))
 }
@@ -141,7 +155,7 @@ fn run_with_single_revocation_retry(
 
 fn used_grants_revoked(used: &Uses) -> bool {
     let authority = platform::fs::authority_directory();
-    receipt::revoke::any_used_revoked(authority.as_deref(), used, &PLATFORM_AUTHORITY_HOST)
+    receipt::revoke::any_used_revoked(authority.as_deref(), used, &platform::fs::Authority)
 }
 
 fn flush_stdout(bytes: &[u8]) -> io::Result<()> {
@@ -165,8 +179,8 @@ fn run_single_attempt(
         policy::compute_with_revocations(authority.as_deref(), grants).map_err(|_| {
             CoordinatorFailure::StoreWriteFailed(req.target_dir.join("crabinary/policy"))
         })?;
-    ensure_private_receipts_tree(&req.target_dir, &req.receipts_dir)
-        .map_err(|_| CoordinatorFailure::StoreWriteFailed(req.receipts_dir.clone()))?;
+    req.prepare_receipts()
+        .map_err(CoordinatorFailure::StoreWriteFailed)?;
     sync_policy_file(&req.target_dir, &policy_hex)?;
     let env = AttemptEnv {
         policy_hex: &policy_hex,
@@ -218,14 +232,12 @@ fn build_cargo_command(
     cmd.args(cargo_args)
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());
-    for name in REMOVED_VARIABLES {
-        cmd.env_remove(name);
-    }
+    prepare_cargo_environment(&mut cmd);
     cmd.env("RUSTC", crab)
         .env("CRABINARY_ROLE", "compiler")
         .env("CARGO_CACHE_RUSTC_INFO", "0")
         .env("CRABINARY_REQUEST_POLICY", env.policy_hex)
-        .env("CRABINARY_RECEIPTS", &req.receipts_dir)
+        .env("CRABINARY_RECEIPTS", &req.unit_receipts_dir)
         .env("CRABINARY_RECEIPT_KEY_FILE", env.auth_key.key_file())
         .env("CRABINARY_RECEIPT_KEY_ID", env.auth_key.key_id())
         .env("CRABINARY_PROFILE", &req.profile);
@@ -262,14 +274,10 @@ fn spawn_cargo_with_stdout(
     let isolated =
         !(io::stdin().is_terminal() || io::stdout().is_terminal() || io::stderr().is_terminal())
             && platform::process::isolate_child(&mut cmd).is_ok();
-    let mut child = cmd
-        .spawn()
-        .map_err(|_| CoordinatorFailure::StoreWriteFailed(req.receipts_dir.clone()))?;
+    let mut child = cmd.spawn().map_err(|_| CoordinatorFailure::EffectFailed)?;
     let Some(stdout) = child.stdout.take() else {
         kill_and_reap(&mut child);
-        return Err(CoordinatorFailure::StoreWriteFailed(
-            req.receipts_dir.clone(),
-        ));
+        return Err(CoordinatorFailure::EffectFailed);
     };
     Ok((child, BufReader::new(stdout), isolated))
 }
@@ -278,28 +286,24 @@ fn read_and_verify_build(
     req: &CargoRequest,
     policy_hex: &str,
     auth_key: &[u8; KEY_LEN],
-    child: &mut Child,
     reader: &mut BufReader<ChildStdout>,
 ) -> Result<(Vec<u8>, VerifiedUnits, bool), CoordinatorFailure> {
-    let Ok(build) = read_build_phase(reader, req.json_stream, req.user_wants_json_stdout) else {
-        kill_and_reap(child);
-        return Err(CoordinatorFailure::StoreWriteFailed(
-            req.receipts_dir.clone(),
-        ));
-    };
-    match verify_artifacts(
+    let build =
+        read_build_phase(reader, req.json_stream, req.user_wants_json_stdout).map_err(|error| {
+            match error.kind() {
+                io::ErrorKind::InvalidData => CoordinatorFailure::InvalidStream,
+                _ => CoordinatorFailure::EffectFailed,
+            }
+        })?;
+    let verified = verify_artifacts(
         &build.artifacts,
-        &req.receipts_dir,
+        &req.unit_receipts_dir,
         auth_key,
         policy_hex,
         &req.profile,
-    ) {
-        Ok(units) => Ok((build.buffered_stdout, units, build.build_succeeded)),
-        Err(missing) => {
-            kill_and_reap(child);
-            Err(CoordinatorFailure::ReceiptMissing(missing))
-        }
-    }
+    )
+    .map_err(CoordinatorFailure::Verification)?;
+    Ok((build.buffered_stdout, verified, build.build_succeeded))
 }
 
 fn spawn_verify_and_stream(
@@ -310,13 +314,9 @@ fn spawn_verify_and_stream(
         return terminal::spawn_capture_runtime(req, env);
     }
     let (mut child, mut reader, isolated) = spawn_cargo_with_stdout(req, env)?;
-    let (buffered_stdout, verified, _) = read_and_verify_build(
-        req,
-        env.policy_hex,
-        env.auth_key.key(),
-        &mut child,
-        &mut reader,
-    )?;
+    let (buffered_stdout, verified, build_succeeded) =
+        read_and_verify_build(req, env.policy_hex, env.auth_key.key(), &mut reader)
+            .inspect_err(|_| stop_child(&mut child, isolated))?;
     if used_grants_revoked(&verified.grants) {
         drop(reader);
         stop_child(&mut child, isolated);
@@ -326,10 +326,8 @@ fn spawn_verify_and_stream(
         stop_child(&mut child, isolated);
         return Err(CoordinatorFailure::StdoutForwardFailed(error.to_string()));
     }
-    let status = child
-        .wait()
-        .map_err(|_| CoordinatorFailure::StoreWriteFailed(req.receipts_dir.clone()))?;
-    post_wait_outcome(req, status, verified)
+    let status = child.wait().map_err(|_| CoordinatorFailure::EffectFailed)?;
+    post_wait_outcome(req, status, verified, build_succeeded)
 }
 
 fn stop_child(child: &mut Child, isolated: bool) {
@@ -346,7 +344,11 @@ fn post_wait_outcome(
     req: &CargoRequest,
     status: ExitStatus,
     verified: VerifiedUnits,
+    build_succeeded: bool,
 ) -> Result<Option<(u8, VerifiedUnits)>, CoordinatorFailure> {
+    if status.success() && !build_succeeded {
+        return Err(CoordinatorFailure::InvalidStream);
+    }
     if used_grants_revoked(&verified.grants) {
         if req.execution == ExecutionKind::RunsCode {
             return Err(CoordinatorFailure::RevokedAfterExecution);

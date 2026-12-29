@@ -227,7 +227,7 @@ fi
 sed \"s/__POLICY_PLACEHOLDER__/$CRABINARY_REQUEST_POLICY/g\" \"$TPL\" | tr -d '\\n' > \"$CRABINARY_RECEIPTS/{unit_hex}.json\"
 SHIM_SIGN_KIND=output SHIM_SIGN_ID='{index_name}' SHIM_SIGN_FILE=\"$CRABINARY_RECEIPTS/outputs/{index_name}\" '{}' --exact {TEST_NAME} >/dev/null
 SHIM_SIGN_KIND=unit SHIM_SIGN_ID='{unit_hex}.json' SHIM_SIGN_FILE=\"$CRABINARY_RECEIPTS/{unit_hex}.json\" '{}' --exact {TEST_NAME} >/dev/null
-printf '%s\\n' '{{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file://{}#0.1.0\",\"manifest_path\":\"{}\",\"target\":{{\"name\":\"mini\"}},\"profile\":{{\"opt_level\":\"0\",\"debuginfo\":2,\"test\":false}},\"filenames\":[\"{}\"],\"fresh\":false}}'
+printf '%s\\n' '{{\"reason\":\"compiler-artifact\",\"package_id\":\"path+file://{}#0.1.0\",\"manifest_path\":\"{}\",\"target\":{{\"name\":\"mini\",\"kind\":[\"lib\"]}},\"profile\":{{\"opt_level\":\"0\",\"debuginfo\":2,\"test\":false}},\"filenames\":[\"{}\"],\"fresh\":false}}'
 printf '%s\\n' '{{\"reason\":\"build-finished\",\"success\":true}}'
 printf '%s\\n' \"$OUT_LABEL\"
 ",

@@ -31,6 +31,16 @@ pub(super) fn read_pair_constant(
     }
 }
 
+pub(in crate::lower) fn read_scalar_constant(
+    lowerer: &mut Lowerer<'_>,
+    alloc: AllocId,
+    offset: u64,
+    ty: Type,
+) -> Lowered<Value> {
+    let memory = lowerer.body.allocation(alloc).ok_or_else(unsupported)?;
+    read_allocation_scalar(lowerer, memory, offset, ty)
+}
+
 fn read_indirect_pair_constant(
     lowerer: &mut Lowerer<'_>,
     alloc: AllocId,
@@ -70,8 +80,7 @@ fn read_allocation_scalar(
     let bytes = memory
         .bytes
         .get(start..finish)
-        .ok_or_else(|| capability_for_generate_construct("scalar-constant"))?
-        .to_vec();
+        .ok_or_else(|| capability_for_generate_construct("scalar-constant"))?;
     let mut bits = 0u128;
     for (index, byte) in bytes.iter().enumerate() {
         bits |= u128::from(*byte) << (index * 8);
@@ -97,7 +106,7 @@ fn exact_relocation_scalar(
     Err(capability_for_generate_construct("scalar-constant"))
 }
 
-pub(super) fn write_indirect_constant(
+pub(in crate::lower) fn write_indirect_constant(
     lowerer: &mut Lowerer<'_>,
     dest_addr: Value,
     alloc: AllocId,
@@ -109,11 +118,11 @@ pub(super) fn write_indirect_constant(
         return copy_constant_allocation(lowerer, dest_addr, alloc, offset, size);
     }
     let emittable = !memory.mutable && memory.relocations.is_empty();
-    let slice = slice_allocation_bytes(memory, offset, size)?.to_vec();
+    let slice = slice_allocation_bytes(memory, offset, size)?;
     if size > INLINE_INDIRECT_CONST_LIMIT && emittable {
         return copy_constant_allocation(lowerer, dest_addr, alloc, offset, size);
     }
-    store_constant_slice(lowerer, dest_addr, &slice)
+    store_constant_slice(lowerer, dest_addr, slice)
 }
 
 fn copied_slice_has_relocation(memory: &Allocation, offset: u64, size: u64) -> Lowered<bool> {

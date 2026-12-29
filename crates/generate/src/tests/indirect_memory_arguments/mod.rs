@@ -229,6 +229,7 @@ fn indirect_memory_argument_instance() -> (Code, Vec<Constant>, Vec<AbiRecord>) 
         ret: direct_u64(),
         variadic: false,
         fixed_count: 1,
+        promoted: Vec::new(),
         can_unwind: false,
     };
     let first = first_element(1);
@@ -263,6 +264,7 @@ fn forward_indirect_memory_call_instance_for(
         ret: direct_u64(),
         variadic: false,
         fixed_count: 1,
+        promoted: Vec::new(),
         can_unwind: false,
     };
     let callee = AbiRecord {
@@ -271,6 +273,7 @@ fn forward_indirect_memory_call_instance_for(
         ret: direct_u64(),
         variadic: false,
         fixed_count: 1,
+        promoted: Vec::new(),
         can_unwind: false,
     };
     let call = block(TerminatorKind::Call {
@@ -310,6 +313,7 @@ fn indirect_memory_call_instance_for(
         ret: direct_u64(),
         variadic: false,
         fixed_count: 0,
+        promoted: Vec::new(),
         can_unwind: false,
     };
     let callee = AbiRecord {
@@ -318,6 +322,7 @@ fn indirect_memory_call_instance_for(
         ret: direct_u64(),
         variadic: false,
         fixed_count: 1,
+        promoted: Vec::new(),
         can_unwind: false,
     };
     let mut call = block(TerminatorKind::Call {

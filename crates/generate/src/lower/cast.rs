@@ -2,14 +2,13 @@
 
 use cranelift_codegen::ir::condcodes::IntCC;
 use cranelift_codegen::ir::{InstBuilder, Type, Value, types};
-use instance::constant::{ConstId, ConstValue};
+use instance::constant::ConstId;
 use instance::layout::{Fields, LayoutId};
 use instance::mir::{BinaryOp, CastKind, Operand};
-use receipt::capability::capability_for_generate_construct;
 
 use super::locals::is_wide_pointer;
 use super::value::Signedness;
-use super::{Lowered, Lowerer, place, unsupported};
+use super::{Lowered, Lowerer, memory, place, unsupported};
 
 impl Lowerer<'_> {
     /// Reads one 64-bit word (`0` for data address, `8` for metadata) from a wide pointer operand.
@@ -28,16 +27,9 @@ impl Lowerer<'_> {
     }
 
     fn const_pair_word(&mut self, id: ConstId, byte_offset: i32) -> Lowered<Value> {
-        let constant = self.body.constant(id).ok_or_else(unsupported)?;
-        let ConstValue::Pair(first, second) = &constant.value else {
-            return Err(capability_for_generate_construct("scalar-constant"));
-        };
-        let chosen = if byte_offset == 0 {
-            first.clone()
-        } else {
-            second.clone()
-        };
-        self.const_scalar_value(&chosen, types::I64)
+        let (first, second) =
+            memory::read_pair_operand(self, &Operand::Constant(id), (types::I64, types::I64))?;
+        Ok(if byte_offset == 0 { first } else { second })
     }
 
     fn try_wide_to_thin_ptr(

@@ -23,6 +23,7 @@ fn check_trailing_padded_uniform_word_pressure_lowers() {
         ret: scalar_arg(),
         variadic: false,
         fixed_count: 9,
+        promoted: Vec::new(),
         can_unwind: false,
     };
     let lowered = crate::abi::lower(

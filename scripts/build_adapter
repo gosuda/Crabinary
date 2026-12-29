@@ -13,46 +13,49 @@ case "$#" in
     *) exit 2 ;;
 esac
 
-RUSTC_BOOTSTRAP=reference_1_100 CARGO_TARGET_DIR="$PWD/target/adapter-target" cargo build -p reference_1_100 --locked --offline "$@"
-RUSTC_BOOTSTRAP=reference_1_100 CARGO_TARGET_DIR="$PWD/target/adapter-target" cargo clippy -p reference_1_100 --all-targets --locked --offline -- -D warnings
-RUSTC_BOOTSTRAP=reference_1_100 CARGO_TARGET_DIR="$PWD/target/adapter-target" cargo test -p reference_1_100 --locked --offline
-cargo --offline fmt --check -p reference_1_100
+RUSTC_BOOTSTRAP=reference_1_101 cargo build -p reference_1_101 --features reference --locked --offline "$@"
+RUSTC_BOOTSTRAP=reference_1_101 cargo clippy -p reference_1_101 --features reference --all-targets --locked --offline -- -D warnings
+RUSTC_BOOTSTRAP=reference_1_101 cargo test -p reference_1_101 --features reference --locked --offline
+cargo --offline fmt --check -p reference_1_101
 
-mkdir -p "$output"
 host=$(rustc --print host-tuple)
+expected=crabinary_adapter_v1
 case "$host" in
     *-windows-msvc)
-        extension=dll
-        adapter=$output/reference_1_100.dll
-        cp target/adapter-target/$profile/reference_1_100.dll "$adapter"
+        filename=reference_1_101.dll
+        staged=$CARGO_TARGET_DIR/$profile/$filename
         sysroot=$(rustc --print sysroot)
-        exports=$("$sysroot/lib/rustlib/$host/bin/llvm-readobj.exe" --coff-exports "$adapter")
+        exports=$("$sysroot/lib/rustlib/$host/bin/llvm-readobj.exe" --coff-exports "$staged")
         symbols=$(printf '%s\n' "$exports" | tr -d '\r' | awk '$1 == "Name:" {print $2}')
-        expected=crabinary_adapter_v1
         ;;
     *-apple-darwin)
-        extension=dylib
-        adapter=$output/reference_1_100.dylib
-        cp target/adapter-target/$profile/libreference_1_100.dylib "$adapter"
-        symbols=$(nm -gUj "$adapter")
+        filename=reference_1_101.dylib
+        staged=$CARGO_TARGET_DIR/$profile/lib$filename
+        symbols=$(nm -gUj "$staged")
         expected=_crabinary_adapter_v1
         ;;
     *)
-        extension=so
-        adapter=$output/reference_1_100.so
-        cp target/adapter-target/$profile/libreference_1_100.so "$adapter"
-        symbols=$(nm -D --defined-only --extern-only --format=just-symbols "$adapter")
-        expected=crabinary_adapter_v1
+        filename=reference_1_101.so
+        staged=$CARGO_TARGET_DIR/$profile/lib$filename
+        symbols=$(nm -D --defined-only --extern-only --format=just-symbols "$staged")
         ;;
 esac
 if [ "$symbols" != "$expected" ]; then
     echo "adapter export check failed: $symbols" >&2
     exit 1
 fi
-case $extension in
-    dylib) checksum=$(shasum -a 256 "$adapter") ;;
+
+mkdir -p "$output"
+adapter=$output/$filename
+if ! cmp -s "$staged" "$adapter"; then
+    cp "$staged" "$adapter"
+fi
+case "$host" in
+    *-apple-darwin) checksum=$(shasum -a 256 "$adapter") ;;
     *) checksum=$(sha256sum "$adapter") ;;
 esac
 digest=${checksum%% *}
-printf '%s\n' "$digest" > "$adapter.sha256"
+if ! printf '%s' "$digest" | cmp -s - "$adapter.sha256"; then
+    printf '%s' "$digest" > "$adapter.sha256"
+fi
 printf 'adapter %s %s\n' "$digest" "$PWD/$adapter"

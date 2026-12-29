@@ -135,7 +135,13 @@ fn assert_failed_listed_test_is_unstable() {
     let (scratch, executable) = counting_executable();
     let mut tests = Vec::new();
     let launch = || Command::new(&executable.path);
-    super::run::listed(&executable, &launch, &mut tests).unwrap();
+    super::run::listed(
+        &executable,
+        &launch,
+        super::run::Attempts::Classified,
+        &mut tests,
+    )
+    .unwrap();
 
     assert_eq!(tests.len(), 1);
     assert_eq!(tests[0].outcome, "unstable");
@@ -153,7 +159,12 @@ fn a_failed_custom_harness_that_passes_on_one_unchanged_rerun_is_unstable() {
 
 fn assert_failed_custom_harness_is_unstable() {
     let (scratch, executable) = counting_executable();
-    let test = super::run::whole(&executable, &mut Command::new(&executable.path)).unwrap();
+    let test = super::run::whole(
+        &executable,
+        &mut Command::new(&executable.path),
+        super::run::Attempts::Classified,
+    )
+    .unwrap();
 
     assert_eq!(test.outcome, "unstable");
     assert_eq!(test.status, 101);
@@ -166,11 +177,7 @@ fn assert_failed_custom_harness_is_unstable() {
 fn counting_executable() -> (crate::fixture::Scratch, super::output::Executable) {
     let scratch = crate::fixture::Scratch::new();
     let script = scratch.path().join("counting-test");
-    scratch.write(
-        "counting-test",
-        "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--list\" ]; then printf 'flaky: test\\n'; exit 0; fi\ndone\ncount_file=\"$(dirname \"$0\")/count\"\ncount=0\n[ -f \"$count_file\" ] && count=$(cat \"$count_file\")\ncount=$((count + 1))\nprintf %s \"$count\" > \"$count_file\"\nif [ \"$count\" -eq 1 ]; then echo 'test flaky ... FAILED'; exit 101; fi\necho 'test flaky ... ok'\nexit 0\n",
-    );
-    platform::fs::mark_executable(&script).unwrap();
+    super::write_script(&script, "#!/bin/sh\nfor a in \"$@\"; do\n  if [ \"$a\" = \"--list\" ]; then printf 'flaky: test\\n'; exit 0; fi\ndone\ncount_file=\"$(dirname \"$0\")/count\"\ncount=0\n[ -f \"$count_file\" ] && count=$(cat \"$count_file\")\ncount=$((count + 1))\nprintf %s \"$count\" > \"$count_file\"\nif [ \"$count\" -eq 1 ]; then echo 'test flaky ... FAILED'; exit 101; fi\necho 'test flaky ... ok'\nexit 0\n").unwrap();
     let messages = format!(
         r#"{{"reason":"compiler-artifact","package_id":"a","target":{{"name":"counting","kind":["test"]}},"profile":{{"test":true}},"executable":"{}"}}"#,
         script.display()

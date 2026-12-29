@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 repo=$PWD
 base=$(git rev-parse --verify --end-of-options "$1^{commit}")
 git diff --exit-code "$base" -- rust-toolchain.toml Cargo.toml .cargo vendor \
-    crates/reference_1_100 crates/instance crates/receipt crates/platform
+    crates/receipt crates/platform scripts/build_adapter rustfmt.toml clippy.toml
 normalize_lock() {
     sed '/^name = "generate"$/ { n; /^version = /d; }'
 }
@@ -15,32 +15,41 @@ unset RUSTFLAGS RUSTC_WRAPPER RUSTC_WORKSPACE_WRAPPER CARGO_BUILD_TARGET
 temp=$(mktemp -d)
 trap 'rm -rf "$temp"' EXIT
 mkdir "$temp"/{base,head,tree,oracle,run,stripped}
-git archive "$base" .cargo Cargo.toml Cargo.lock crates rust-toolchain.toml | tar -x -C "$temp/tree"
+git archive "$base" .cargo Cargo.toml Cargo.lock crates rust-toolchain.toml \
+    rustfmt.toml clippy.toml scripts/build_adapter | tar -x -C "$temp/tree"
 ln -s "$repo/vendor" "$temp/tree/vendor"
 cc -std=gnu11 -O2 -Wall -Wextra -Werror scripts/codegen/time_child.c -o "$temp/timed"
 ./scripts/build_adapter --release
-export CRABINARY_ADAPTER_PATH="$repo/target/release-adapter/reference_1_100.so"
+export CRABINARY_ADAPTER_PATH="$repo/target/release-adapter/reference_1_101.so"
+# Share the release adapter only if both revisions used identical sources.
+base_adapter=$CRABINARY_ADAPTER_PATH
+if ! git diff --quiet "$base" -- 'crates/reference_*' crates/instance; then
+    (cd "$temp/tree" && ./scripts/build_adapter --release)
+    base_adapter="$temp/tree/target/release-adapter/${CRABINARY_ADAPTER_PATH##*/}"
+    test -s "$base_adapter"
+fi
 export CARGO_TARGET_DIR="$temp/target"
 build_compiler() {
     (cd "$1" && cargo build --release -p crabinary --locked --offline)
     cp "$CARGO_TARGET_DIR/release/crab" "$temp/$2/crab"
 }
-build_compiler "$temp/tree" base
+CRABINARY_ADAPTER_PATH="$base_adapter" build_compiler "$temp/tree" base
 build_compiler "$repo" head
 echo "codegen-revisions $base $(git rev-parse HEAD)"
 rustc -vV
 grep -m1 "model name" /proc/cpuinfo
-sha256sum "$temp"/{base,head}/crab "$CRABINARY_ADAPTER_PATH"
+sha256sum "$temp"/{base,head}/crab "$base_adapter" "$CRABINARY_ADAPTER_PATH"
 rustc_bin="$(rustc --print sysroot)/bin/rustc"
 cd "$temp/run"
 printf '%s\n' '{"capabilities":["generate.abi-i128","generate.atomics","generate.core","generate.unwind"],"capability":"generate.core","front":"ReferenceFront","lane":"ProductCode"}' >candidate.json
 
 compile_unit() {
-    local arm=$1 output=$2 stats=$3
+    local arm=$1 output=$2 stats=$3 adapter=$CRABINARY_ADAPTER_PATH
+    if [[ $arm == base ]]; then adapter=$base_adapter; fi
     shift 3
     rm -f "$output" report.json "$stats"
     CRABINARY_ROLE=compiler CRABINARY_CANDIDATE_FD=0 CRABINARY_REPORT_FD=3 \
-    CRABINARY_ADAPTER_COPY="$CRABINARY_ADAPTER_PATH" CRABINARY_FORCE_LANE=ProductCode \
+    CRABINARY_ADAPTER_COPY="$adapter" CRABINARY_FORCE_LANE=ProductCode \
         "$temp/timed" "$stats" "$temp/$arm/crab" "$@" \
         <candidate.json 3>report.json || {
             local status=$?
@@ -247,3 +256,7 @@ for required in unicode_ident unicode_width utf8parse libm_kernels fnv_calls; do
     test -f "$temp/$required.validated" || { echo "codegen-missing $required"; exit 1; }
 done
 ((failed == 0))
+
+if [[ ${2:-} == --startup ]]; then
+    source "$repo/scripts/codegen/startup.sh"
+fi

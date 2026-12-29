@@ -1,6 +1,7 @@
 //! Outgoing call argument marshaling and fixed-stack argument copying.
 
-use cranelift_codegen::ir::{InstBuilder, Value, types};
+use cranelift_codegen::ir::{InstBuilder, Type, Value, types};
+use instance::abi::Extension;
 use instance::layout::LayoutId;
 use instance::mir::Operand;
 
@@ -19,7 +20,7 @@ pub(super) fn checked_call_values(
         return Err(unsupported());
     }
     let hidden_return = usize::from(matches!(signature.ret, Passing::Indirect { .. }));
-    let mut values = Vec::with_capacity(site.args.len() + hidden_return);
+    let mut values = Vec::with_capacity(signature.signature.params.len());
     if hidden_return == 1 {
         let destination = place::expect_memory_place(lowerer, site.destination)?;
         values.push(destination);
@@ -39,6 +40,15 @@ fn push_call_value(
     match passing {
         Passing::Ignore => {}
         Passing::One(ty) => values.push(lowerer.typed_operand(operand, ty)?),
+        Passing::Promoted {
+            from,
+            to,
+            extension,
+        } => {
+            let value = lowerer.typed_operand(operand, from)?;
+            let widened = promote(lowerer, value, to, extension);
+            values.push(widened);
+        }
         Passing::Pair(first_ty, second_ty) => {
             let pair = memory::read_pair_operand(lowerer, operand, (first_ty, second_ty))?;
             values.push(pair.0);
@@ -49,6 +59,16 @@ fn push_call_value(
         }
     }
     Ok(())
+}
+
+fn promote(lowerer: &mut Lowerer<'_>, value: Value, to: Type, extension: Extension) -> Value {
+    if to.is_float() {
+        lowerer.builder.ins().fpromote(to, value)
+    } else if extension == Extension::Sign {
+        lowerer.builder.ins().sextend(to, value)
+    } else {
+        lowerer.builder.ins().uextend(to, value)
+    }
 }
 
 fn push_memory_call_value(

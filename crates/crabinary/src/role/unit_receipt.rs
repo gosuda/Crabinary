@@ -162,20 +162,25 @@ fn build_unit_receipt(
     store_hits.sort();
     store_hits.dedup();
     let timings = BTreeMap::from([(String::from("compile_us"), attempt.elapsed_us)]);
-    Some(
-        Receipt::new(
-            ReceiptId::Unit {
-                unit_key: attempt.state.unit_key(),
-            },
-            inputs,
-            Some((front, generation)),
-            grants,
-            attempt.pin,
-            store_hits,
-            timings,
-        )
-        .with_unit_metadata(meta),
+    let receipt = Receipt::new(
+        ReceiptId::Unit {
+            unit_key: attempt.state.unit_key(),
+        },
+        inputs,
+        Some((front, generation)),
+        grants,
+        attempt.pin,
+        store_hits,
+        timings,
     )
+    .with_unit_metadata(meta);
+    if matches!(attempt.origin, ReferenceOrigin::Restart(_))
+        && let Some(path) =
+            std::env::var_os("CRABINARY_STORE_FAILURE").filter(|value| !value.is_empty())
+    {
+        return Some(receipt.with_store_failure(path.to_string_lossy().into_owned()));
+    }
+    Some(receipt)
 }
 
 fn build_unit_metadata(
@@ -309,4 +314,30 @@ fn cargo_package_pair() -> Option<String> {
     let pkg = env_nonempty("CARGO_PKG_NAME")?;
     let ver = env_nonempty("CARGO_PKG_VERSION")?;
     Some(format!("{pkg}@{ver}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+
+    use crate::cargo_1_101::extract_unit_profile;
+
+    fn test_harness(values: &[&str]) -> bool {
+        let args: Vec<_> = values.iter().map(OsString::from).collect();
+        extract_unit_profile(String::from("test"), &args).test
+    }
+
+    fn check_cargo_test_unit_forms() {
+        assert!(test_harness(&["--test"]));
+        assert!(test_harness(&["--cfg", "test"]));
+        assert!(test_harness(&["--cfg=test"]));
+        assert!(!test_harness(&["--cfg", "feature=\"test\""]));
+        assert!(!test_harness(&["--check-cfg", "cfg(docsrs,test)"]));
+        assert!(!test_harness(&["--emit=dep-info,link"]));
+    }
+
+    #[test]
+    fn a_cargo_test_or_bench_target_is_a_test_unit() {
+        check_cargo_test_unit_forms();
+    }
 }

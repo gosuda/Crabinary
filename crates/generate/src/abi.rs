@@ -1,8 +1,6 @@
 //! Call ABI records lowered to Cranelift signatures (S1 task 14).
 //!
-//! Values that are ignored, passed in one scalar register, passed in two
-//! scalar registers or passed behind pointer-indirect sized memory have a
-//! lowering. Every other pass mode returns `generate.unknown`.
+//! The producer supplies register shapes and C default argument promotions.
 
 use cranelift_codegen::ir::{AbiParam, ArgumentPurpose, Signature, Type, types};
 use cranelift_codegen::isa::CallConv;
@@ -11,7 +9,7 @@ use instance::layout::{LayoutId, LayoutTable, Repr, Tail};
 use receipt::capability::capability_for_generate_construct;
 use target_lexicon::{Architecture, CallingConvention, Triple};
 
-use crate::lower::{Lowered, scalar_type, scalar_value_type, unsupported};
+use crate::lower::{Lowered, register_type, scalar_type, scalar_value_type, unsupported};
 
 mod cast;
 mod registers;
@@ -25,6 +23,12 @@ pub(crate) enum Passing {
     Ignore,
     /// The value occupies one scalar register.
     One(Type),
+    /// An outgoing scalar widened by the recorded C default promotion.
+    Promoted {
+        from: Type,
+        to: Type,
+        extension: Extension,
+    },
     /// The value occupies two scalar registers in order.
     Pair(Type, Type),
     /// The value memory is reinterpreted as scalar machine pieces.
@@ -51,6 +55,8 @@ pub(crate) struct CallSignature {
     pub args: Vec<Passing>,
     /// The register passing shape of the return value.
     pub ret: Passing,
+    /// The vector-register count in AL, only for System V variadic calls.
+    pub vector_registers: Option<u8>,
 }
 
 /// Lowers one ABI record.
@@ -60,20 +66,10 @@ pub(crate) fn lower(
     default_call_conv: CallConv,
     triple: &Triple,
 ) -> Lowered<CallSignature> {
-    if record.variadic {
-        return Err(capability_for_generate_construct("c-variadic-call"));
-    }
     let conv = call_conv(record.convention, default_call_conv)?;
+    let target = register_target(layouts, triple, conv, record)?;
     let mut signature = Signature::new(conv);
-    let sysv_x86_64 = fixed_stack_argument_target(triple, conv);
-    let consecutive_float_casts = matches!(triple.architecture, Architecture::Aarch64(_));
-    let (ret, returns) = register(
-        &record.ret,
-        layouts,
-        RegisterRole::Return,
-        consecutive_float_casts,
-        false,
-    )?;
+    let (ret, returns) = register(&record.ret, RegisterRole::Return, target)?;
     let indirect_return = matches!(ret, Passing::Indirect { .. });
     if indirect_return {
         let hidden = returns.first().copied().ok_or_else(unsupported)?;
@@ -83,7 +79,7 @@ pub(crate) fn lower(
     }
     let (integer_capacity, float_capacity) = argument_capacities(triple);
     let mut register_state = registers::ArgumentRegisterState {
-        integer_slots: u32::from(indirect_return && sysv_x86_64),
+        integer_slots: u32::from(indirect_return && target.fixed_stack_arguments),
         float_slots: 0,
         integer_capacity,
         float_capacity,
@@ -91,15 +87,11 @@ pub(crate) fn lower(
         spilled_wide_boundary: false,
         windows_wide_spill_padding: 0,
     };
-    let args = lower_arguments(
-        record,
-        layouts,
-        &mut signature,
-        &mut register_state,
-        consecutive_float_casts,
-        sysv_x86_64,
-    )?;
+    let args = lower_arguments(record, &mut signature, &mut register_state, target)?;
     Ok(CallSignature {
+        vector_registers: record
+            .variadic
+            .then(|| crate::variadic::vector_registers(&signature.params)),
         signature,
         args,
         ret,
@@ -141,23 +133,47 @@ fn argument_capacities(triple: &Triple) -> (u32, u32) {
     )
 }
 
+#[derive(Clone, Copy)]
+struct RegisterTarget<'a> {
+    layouts: &'a LayoutTable,
+    fixed_stack_arguments: bool,
+    consecutive_float_casts: bool,
+    linux_sysv: bool,
+}
+
+fn register_target<'a>(
+    layouts: &'a LayoutTable,
+    triple: &Triple,
+    conv: CallConv,
+    record: &AbiRecord,
+) -> Lowered<RegisterTarget<'a>> {
+    let target = RegisterTarget {
+        layouts,
+        fixed_stack_arguments: fixed_stack_argument_target(triple, conv),
+        consecutive_float_casts: matches!(triple.architecture, Architecture::Aarch64(_)),
+        linux_sysv: conv == CallConv::SystemV && crate::variadic::supported(triple),
+    };
+    if record.variadic && !target.linux_sysv {
+        return Err(capability_for_generate_construct("c-variadic-call"));
+    }
+    Ok(target)
+}
+
 fn lower_arguments(
     record: &AbiRecord,
-    layouts: &LayoutTable,
     signature: &mut Signature,
     state: &mut registers::ArgumentRegisterState,
-    consecutive_float_casts: bool,
-    fixed_stack_arguments: bool,
+    target: RegisterTarget<'_>,
 ) -> Lowered<Vec<Passing>> {
     let mut args = Vec::with_capacity(record.args.len());
-    for arg in &record.args {
-        let (mut passing, mut params) = register(
-            arg,
-            layouts,
-            RegisterRole::Argument,
-            consecutive_float_casts,
-            fixed_stack_arguments,
-        )?;
+    let fixed = usize::try_from(record.fixed_count).map_err(|_| unsupported())?;
+    for (index, arg) in record.args.iter().enumerate() {
+        let (mut passing, mut params) = register(arg, RegisterRole::Argument, target)?;
+        if let Some(extra) = index.checked_sub(fixed)
+            && let Some(scalar) = record.promoted.get(extra).copied().flatten()
+        {
+            passing = crate::variadic::promote(passing, &mut params, scalar)?;
+        }
         let forced_stack =
             registers::force_uniform_word_cast_stack(&mut passing, &mut params, state);
         if !forced_stack && registers::wide_integer_boundary(passing, state) {
@@ -186,35 +202,30 @@ enum RegisterRole {
 
 fn register(
     arg: &ArgAbi,
-    layouts: &LayoutTable,
     role: RegisterRole,
-    consecutive_float_casts: bool,
-    fixed_stack_arguments: bool,
+    target: RegisterTarget<'_>,
 ) -> Lowered<(Passing, Vec<AbiParam>)> {
+    let layouts = target.layouts;
     match arg.mode {
         PassMode::Ignore => Ok((Passing::Ignore, Vec::new())),
-        PassMode::Direct(extension) => direct_register(arg, layouts, extension),
+        PassMode::Direct(extension) => direct_register(arg, target, extension),
         PassMode::Pair(first_extension, second_extension) => {
             pair_register(arg, layouts, first_extension, second_extension)
         }
         PassMode::Indirect {
             stack_align,
             unsized_meta,
-        } if role == RegisterRole::Argument => indirect_register(
-            arg,
-            layouts,
-            stack_align,
-            unsized_meta,
-            fixed_stack_arguments,
-        ),
+        } if role == RegisterRole::Argument => {
+            indirect_register(arg, target, stack_align, unsized_meta)
+        }
         PassMode::Indirect {
             stack_align,
             unsized_meta,
         } if role == RegisterRole::Return => {
-            indirect_return_register(arg, layouts, stack_align, unsized_meta)
+            indirect_return_register(arg, target, stack_align, unsized_meta)
         }
         PassMode::Cast { pad_i32, ref cast } => {
-            cast::cast_register(arg, layouts, pad_i32, cast, consecutive_float_casts)
+            cast::cast_register(arg, layouts, pad_i32, cast, target.consecutive_float_casts)
         }
         PassMode::Indirect { .. } => Err(unsupported()),
     }
@@ -222,11 +233,15 @@ fn register(
 
 fn direct_register(
     arg: &ArgAbi,
-    layouts: &LayoutTable,
+    target: RegisterTarget<'_>,
     extension: Extension,
 ) -> Lowered<(Passing, Vec<AbiParam>)> {
-    let layout = layouts.get(arg.layout).ok_or_else(unsupported)?;
-    let ty = scalar_type(layout)?.ok_or_else(unsupported)?;
+    let layout = target.layouts.get(arg.layout).ok_or_else(unsupported)?;
+    let ty = if target.linux_sysv && matches!(layout.repr, Repr::Vector { .. }) {
+        register_type(layout)?
+    } else {
+        scalar_type(layout)?.ok_or_else(unsupported)?
+    };
     let param = scalar_param(ty, extension);
     Ok((Passing::One(ty), vec![param]))
 }
@@ -255,17 +270,21 @@ fn pair_register(
 
 fn indirect_register(
     arg: &ArgAbi,
-    layouts: &LayoutTable,
+    target: RegisterTarget<'_>,
     stack_align: Option<u64>,
     unsized_meta: bool,
-    fixed_stack_arguments: bool,
 ) -> Lowered<(Passing, Vec<AbiParam>)> {
-    indirect_memory_layout(arg, layouts, unsized_meta)?;
+    indirect_memory_layout(arg, target, unsized_meta)?;
     if stack_align.is_none() {
         let passing = Passing::Indirect { layout: arg.layout };
         return Ok((passing, vec![AbiParam::new(types::I64)]));
     }
-    fixed_stack_register(arg, layouts, stack_align, fixed_stack_arguments)
+    fixed_stack_register(
+        arg,
+        target.layouts,
+        stack_align,
+        target.fixed_stack_arguments,
+    )
 }
 
 fn fixed_stack_register(
@@ -294,25 +313,34 @@ fn fixed_stack_register(
 
 fn indirect_return_register(
     arg: &ArgAbi,
-    layouts: &LayoutTable,
+    target: RegisterTarget<'_>,
     stack_align: Option<u64>,
     unsized_meta: bool,
 ) -> Lowered<(Passing, Vec<AbiParam>)> {
     if stack_align.is_some() {
         return Err(unsupported());
     }
-    indirect_memory_layout(arg, layouts, unsized_meta)?;
+    indirect_memory_layout(arg, target, unsized_meta)?;
     let passing = Passing::Indirect { layout: arg.layout };
     let hidden = AbiParam::special(types::I64, ArgumentPurpose::StructReturn);
     Ok((passing, vec![hidden]))
 }
 
-fn indirect_memory_layout(arg: &ArgAbi, layouts: &LayoutTable, unsized_meta: bool) -> Lowered<()> {
+fn indirect_memory_layout(
+    arg: &ArgAbi,
+    target: RegisterTarget<'_>,
+    unsized_meta: bool,
+) -> Lowered<()> {
     if unsized_meta {
         return Err(unsupported());
     }
-    let layout = layouts.get(arg.layout).ok_or_else(unsupported)?;
-    if !matches!(layout.repr, Repr::Memory(Tail::Sized)) || layout.size == 0 {
+    let layout = target.layouts.get(arg.layout).ok_or_else(unsupported)?;
+    let sized = match layout.repr {
+        Repr::Memory(Tail::Sized) => true,
+        Repr::Vector { .. } => target.linux_sysv,
+        _ => false,
+    };
+    if !sized || layout.size == 0 {
         return Err(unsupported());
     }
     Ok(())

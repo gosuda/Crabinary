@@ -6,7 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use super::git;
 use crate::failure::Failure;
 
-const ADAPTER_PATH: &str = "crates/reference_1_100/src/entry.rs";
+const ADAPTER_PATH: &str = "crates/reference_1_101/src/entry.rs";
 
 /// `Ok(true)` if passed, `Ok(false)` if live, `Err` if the form is not allowed.
 pub(super) fn passed(

@@ -18,7 +18,7 @@ pub(crate) struct CargoBuildPhase {
 ///
 /// # Errors
 ///
-/// Returns an I/O error if reading from the Cargo stdout pipe fails.
+/// Returns an I/O error if reading from the Cargo stdout pipe fails or if a malformed Cargo protocol line is encountered.
 pub(crate) fn read_build_phase<R: BufRead>(
     reader: &mut R,
     json_stream: bool,
@@ -34,7 +34,7 @@ pub(crate) fn read_build_phase<R: BufRead>(
     }
     let mut line = Vec::new();
     while reader.read_until(b'\n', &mut line)? > 0 {
-        let finished = consume_decoded_line(&line, user_wants_json_stdout, &mut phase);
+        let finished = consume_decoded_line(&line, user_wants_json_stdout, &mut phase)?;
         line.clear();
         if finished {
             break;
@@ -51,7 +51,10 @@ pub(crate) fn read_build_phase<R: BufRead>(
 pub fn stream_remaining_stdout<R: Read, W: Write>(reader: &mut R, out: &mut W) -> io::Result<()> {
     let mut chunk = [0_u8; 4096];
     loop {
-        let count = reader.read(&mut chunk)?;
+        let count = match reader.read(&mut chunk) {
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
         if count == 0 {
             return Ok(());
         }
@@ -60,33 +63,31 @@ pub fn stream_remaining_stdout<R: Read, W: Write>(reader: &mut R, out: &mut W) -
     }
 }
 
-fn consume_decoded_line(line: &[u8], keep_json: bool, phase: &mut CargoBuildPhase) -> bool {
-    match decode_stdout_line(line) {
+fn consume_decoded_line(
+    line: &[u8],
+    keep_json: bool,
+    phase: &mut CargoBuildPhase,
+) -> io::Result<bool> {
+    if !line.trim_ascii_start().starts_with(b"{") {
+        phase.buffered_stdout.extend_from_slice(line);
+        return Ok(false);
+    }
+    let finished = match decode_stdout_line(line) {
         DecodedCargoLine::Artifact(artifact) => {
             phase.artifacts.push(*artifact);
-            if keep_json {
-                phase.buffered_stdout.extend_from_slice(line);
-            }
             false
         }
         DecodedCargoLine::BuildFinished(success) => {
             phase.build_succeeded = success;
-            if keep_json {
-                phase.buffered_stdout.extend_from_slice(line);
-            }
             true
         }
-        DecodedCargoLine::OtherJson => {
-            if keep_json {
-                phase.buffered_stdout.extend_from_slice(line);
-            }
-            false
-        }
-        DecodedCargoLine::PlainText => {
-            phase.buffered_stdout.extend_from_slice(line);
-            false
-        }
+        DecodedCargoLine::OtherJson => false,
+        DecodedCargoLine::Invalid => return Err(io::Error::from(io::ErrorKind::InvalidData)),
+    };
+    if keep_json {
+        phase.buffered_stdout.extend_from_slice(line);
     }
+    Ok(finished)
 }
 
 #[cfg(test)]
@@ -96,11 +97,11 @@ mod tests {
     use super::{read_build_phase, stream_remaining_stdout};
 
     fn check_build_phase_stops_at_build_finished_leaving_runtime_prompt_unconsumed() {
-        let input = b"{\"reason\":\"build-finished\",\"success\":true}\nprompt> ";
+        let input = b"cc -o app\n{\"reason\":\"build-finished\",\"success\":true}\nprompt> ";
         let mut reader = BufReader::new(Cursor::new(&input[..]));
         let phase = read_build_phase(&mut reader, true, false).unwrap();
         assert_eq!(phase.artifacts.len(), 0);
-        assert_eq!(phase.buffered_stdout, b"");
+        assert_eq!(phase.buffered_stdout, b"cc -o app\n");
         let mut live_out = Vec::new();
         stream_remaining_stdout(&mut reader, &mut live_out).unwrap();
         assert_eq!(live_out, b"prompt> ");

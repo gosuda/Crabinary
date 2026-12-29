@@ -4,6 +4,7 @@ mod abi;
 mod adapter_io;
 mod env;
 mod report;
+mod staging;
 mod state;
 mod unit_receipt;
 mod wire_json;
@@ -201,6 +202,8 @@ pub fn run(args: &[OsString]) -> u8 {
     if let Some(status) = version_status(args) {
         return status;
     }
+    let expanded = staging::expand(args);
+    let args = expanded.as_ref();
     if let Some(status) = query_status(args) {
         return status;
     }
@@ -220,7 +223,46 @@ pub fn run(args: &[OsString]) -> u8 {
     let Ok(adapter) = load_adapter(unit_key, report_fd) else {
         return 101;
     };
-    execute_role(args, pin, unit_key, report_fd, launch, &adapter)
+    let started = Instant::now();
+    let forced = launch.1;
+    let no_store = std::env::var_os("CRABINARY_ADAPTER_COPY").is_some();
+    let store_root = (!forced && !no_store)
+        .then(platform::fs::store_directory)
+        .flatten();
+    let (authority, lane, origin) =
+        resolve_authority_and_lane(args, pin, unit_key, launch, store_root.as_deref());
+    let mut state = RoleState::new(pin, unit_key, authority, store_root.clone());
+    let staged = match (forced, lane, report_fd) {
+        _ if staging::stdout_query(args) => Ok(None),
+        (true, _, _) => staging::Staging::forced(args).map(Some),
+        (false, 0, ..0) if crate::compiler_1_101::needs_codegen(args) => {
+            staging::Staging::new(args).map(Some)
+        }
+        _ => Ok(None),
+    };
+    let Ok(staging) = staged else {
+        return report_effect_failed(
+            "crab: EffectFailed: effect failed: check the effect receipt",
+            Some(unit_key),
+            report_fd,
+        );
+    };
+    let compiler_args = staging
+        .as_ref()
+        .map_or(args, |attempt| attempt.args.as_slice());
+    let result = adapter.invoke_role(&invocation_args(compiler_args), lane, &mut state, report_fd);
+    let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    let ctx = ReportContext {
+        args,
+        pin,
+        lane,
+        origin,
+        forced,
+        report_fd,
+        store_root,
+        elapsed_us,
+    };
+    finish(&ctx, &mut state, result, staging)
 }
 
 fn resolve_authority_and_lane(
@@ -244,40 +286,6 @@ fn resolve_authority_and_lane(
     let (lane, origin) =
         select_unforced_lane(initial_lane, args, unit_key, store_root, failed_closed);
     (authority, lane, origin)
-}
-
-fn execute_role(
-    args: &[OsString],
-    pin: Pin,
-    unit_key: UnitKey,
-    report_fd: c_int,
-    launch: Launch,
-    adapter: &Adapter,
-) -> u8 {
-    let started = Instant::now();
-    let forced = launch.1;
-    let no_store = std::env::var_os("CRABINARY_ADAPTER_COPY").is_some();
-    let store_root = (!forced && !no_store)
-        .then(platform::fs::store_directory)
-        .flatten();
-    let (authority, lane, origin) =
-        resolve_authority_and_lane(args, pin, unit_key, launch, store_root.as_deref());
-    let mut state = RoleState::new(pin, unit_key, authority, store_root.clone());
-    let (exit_code, captured_stderr) =
-        adapter.invoke_role(&invocation_args(args), lane, &mut state, report_fd);
-    let elapsed_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
-    let ctx = ReportContext {
-        args,
-        pin,
-        lane,
-        origin,
-        forced,
-        no_store,
-        report_fd,
-        store_root,
-        elapsed_us,
-    };
-    finish(&ctx, &mut state, exit_code, &captured_stderr)
 }
 
 #[cfg(test)]

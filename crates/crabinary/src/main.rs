@@ -54,6 +54,7 @@ fn run(args: &[OsString]) -> io::Result<u8> {
             print!("{}", cli::HELP);
             Ok(0)
         }
+        cli::Invocation::Version => pinned_version(args),
         cli::Invocation::Doctor => doctor(pin),
         cli::Invocation::Cargo => cargo_invocation(pin, args),
         cli::Invocation::Refuse(refusal) => {
@@ -63,6 +64,12 @@ fn run(args: &[OsString]) -> io::Result<u8> {
             })
         }
     }
+}
+
+fn pinned_version(args: &[OsString]) -> io::Result<u8> {
+    let rustc = platform::artifact::toolchain_executable(&platform::host::pin_directory(), "rustc");
+    let status = std::process::Command::new(rustc).args(args).status()?;
+    Ok(u8::try_from(platform::process::exit_code(status)).unwrap_or(101))
 }
 
 fn internal_role(args: &[OsString]) -> io::Result<Option<u8>> {
@@ -160,14 +167,7 @@ fn parsed_grants_for_targets(pin: Pin, targets: &[impl AsRef<str>]) -> Vec<Grant
 
 pub(crate) fn live_grants_lookup_for_target(pin: Pin, target: &str) -> (Vec<Grant>, bool) {
     let grants = parsed_grants_for_targets(pin, &[target]);
-    let authority = platform::fs::authority_directory();
-    let lookup = receipt::revoke::lookup_in(
-        authority.as_deref(),
-        &grants,
-        &authority_host::PLATFORM_AUTHORITY_HOST,
-    );
-    let failed_closed =
-        authority.is_none() || lookup.revocations_digest == Digest::of(b"unreadable");
+    let (lookup, failed_closed) = authority_host::lookup(&grants);
     (lookup.effective, failed_closed)
 }
 
@@ -176,14 +176,8 @@ fn doctor(pin: Pin) -> io::Result<u8> {
     let expected = expected_bindings(EXPECTED, &bootstrap_target)?;
     let grants = Grant::parse(GRANTS, &pin, &expected).map_err(io::Error::other)?;
     let table = canonical::from_slice(GRANTS).map_err(io::Error::other)?;
-    let authority = platform::fs::authority_directory();
-    let effective = receipt::revoke::lookup_in(
-        authority.as_deref(),
-        &grants,
-        &authority_host::PLATFORM_AUTHORITY_HOST,
-    )
-    .effective;
-    let report = command::doctor::run(&table, &grants, &effective);
+    let (lookup, _) = authority_host::lookup(&grants);
+    let report = command::doctor::run(&table, &grants, &lookup.effective);
     let line = receipt_line("doctor", &[], pin)?;
     print!("{}", report.stdout);
     let status = report.failed.map_or(0, |label| {

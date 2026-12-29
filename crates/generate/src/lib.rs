@@ -14,6 +14,8 @@ mod lower;
 mod record;
 #[cfg(test)]
 mod tests;
+mod unit;
+mod variadic;
 mod write;
 
 use instance::abi::AbiRecords;
@@ -25,6 +27,7 @@ pub use record::{
     CodeRecord, RelocKind, RelocationRecord, SectionKind, SectionRecord, SymbolKind, SymbolLinkage,
     SymbolRecord,
 };
+pub use unit::Unit;
 pub use write::RecordError;
 
 /// Lowers one instance to relocatable machine code (S1 task 14).

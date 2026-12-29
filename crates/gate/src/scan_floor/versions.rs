@@ -94,7 +94,7 @@ fn rules(path: &str) -> Vec<(&'static str, &'static str)> {
         .map(|&owner| (owner, "own sources"))
         .collect();
     let feeds =
-        name == "instance" || (name == "reference_1_100" && !ADAPTER_EXEMPT.contains(&file));
+        name == "instance" || (name == "reference_1_101" && !ADAPTER_EXEMPT.contains(&file));
     if feeds {
         found.push(("generate", "instance body producers"));
     }

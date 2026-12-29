@@ -179,7 +179,7 @@ pub enum Rvalue {
     },
     /// The discriminant of an enum or coroutine.
     Discriminant(Place),
-    /// Builds a struct, tuple, variant, union, array or wide pointer of the
+    /// Builds a struct, tuple, variant, union or array of the
     /// destination type.
     Aggregate {
         /// The variant index; 0 for non-enums.
@@ -188,6 +188,13 @@ pub enum Rvalue {
         union_field: Option<u32>,
         /// The field values in declaration order.
         fields: Vec<Operand>,
+    },
+    /// Builds a wide pointer from a data address and metadata.
+    WidePointer {
+        /// The data address.
+        data: Operand,
+        /// The metadata, such as a length or vtable.
+        metadata: Operand,
     },
 }
 
@@ -317,6 +324,7 @@ wire_enum!(Rvalue {
     6 => Unary { op, operand },
     7 => Discriminant(place),
     8 => Aggregate { variant, union_field, fields },
+    9 => WidePointer { data, metadata },
 });
 wire_enum!(CastKind {
     0 => IntToInt,

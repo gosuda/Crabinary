@@ -14,10 +14,10 @@ use instance::body::{Body, BodyKind, Code, TargetDescriptor};
 use instance::key::Options;
 use instance::record::InstanceBody;
 
-use super::super::LocalStorage;
+use super::super::{DebugUnit, LocalStorage};
 use super::{
-    CodeRecord, CompilationTarget, Job, Lowered, compile_for, fresh, generate_body, target_format,
-    target_isa,
+    CodeRecord, CompilationTarget, Job, Lowered, compile_for, fresh, generate_body, generate_in,
+    target_format, target_isa,
 };
 
 const MAX_BUFFER_BYTES: usize = 256 * 1024;
@@ -66,19 +66,35 @@ impl Generator {
         abis: AbiRecords,
         options: Options,
     ) -> Lowered<CodeRecord> {
+        self.generate_part(body, abis, options, None)
+    }
+
+    pub(crate) fn generate_part(
+        &mut self,
+        body: &InstanceBody,
+        abis: AbiRecords,
+        options: Options,
+        group: Option<&mut DebugUnit>,
+    ) -> Lowered<CodeRecord> {
         let mut attempt = std::mem::take(self);
-        let record = attempt.run(body.body(), abis, options)?;
+        let record = attempt.run(body.body(), abis, options, group)?;
         *self = attempt;
         Ok(record)
     }
 
-    fn run(&mut self, body: &Body, abis: AbiRecords, options: Options) -> Lowered<CodeRecord> {
+    fn run(
+        &mut self,
+        body: &Body,
+        abis: AbiRecords,
+        options: Options,
+        group: Option<&mut DebugUnit>,
+    ) -> Lowered<CodeRecord> {
         let code = match &body.kind {
             BodyKind::Function(code) | BodyKind::Shim(code) => code,
             BodyKind::Static(_) => return generate_body(body, abis, options),
         };
         if !fits_target(&body.target) {
-            return generate_body(body, abis, options);
+            return generate_in(body, abis, options, |job, abis| fresh(job, abis, group));
         }
         let machine = machine_for(&mut self.machine, body, options)?;
         compile_for(
@@ -88,7 +104,7 @@ impl Generator {
             options,
             &machine.target,
             &*machine.isa,
-            |job, abis| compile(&mut self.scratch, job, abis),
+            |job, abis| compile(&mut self.scratch, job, abis, group),
         )
     }
 
@@ -148,9 +164,10 @@ fn compile(
     slot: &mut Option<Box<Scratch>>,
     job: &Job<'_>,
     abis: AbiRecords,
+    group: Option<&mut DebugUnit>,
 ) -> Lowered<CodeRecord> {
     if !small_body(job.code) {
-        return fresh(job, abis);
+        return fresh(job, abis, group);
     }
     let state = slot.get_or_insert_with(|| {
         Box::new(Scratch {
@@ -165,9 +182,9 @@ fn compile(
     func.signature.clear(signature.call_conv);
     func.signature.params.extend_from_slice(&signature.params);
     func.signature.returns.extend_from_slice(&signature.returns);
-    let debug = job.lower_into(abis, func, &mut state.frontend, &mut state.buffers)?;
+    let data = job.lower_into(abis, func, &mut state.frontend, &mut state.buffers)?;
     let small = fits_ir(func);
-    let record = job.emit(&mut state.context, debug.as_ref())?;
+    let record = job.emit(&mut state.context, &data, group)?;
     if small && fits_ir(&state.context.func) && state.buffer_bytes() <= MAX_BUFFER_BYTES {
         state.context.clear();
     } else {

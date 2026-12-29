@@ -31,6 +31,7 @@ fn identity_abi(convention: Convention) -> AbiRecord {
         ret: direct,
         variadic: false,
         fixed_count: 1,
+        promoted: Vec::new(),
         can_unwind: false,
     }
 }
@@ -111,6 +112,7 @@ fn constant_call_abis(convention: Convention) -> AbiRecords {
         ret: ret.clone(),
         variadic: false,
         fixed_count: 0,
+        promoted: Vec::new(),
         can_unwind: false,
     };
     let imported = AbiRecord {
@@ -119,6 +121,7 @@ fn constant_call_abis(convention: Convention) -> AbiRecords {
         ret,
         variadic: false,
         fixed_count: 1,
+        promoted: Vec::new(),
         can_unwind: false,
     };
     AbiRecords(vec![outer, imported])

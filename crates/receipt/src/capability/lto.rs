@@ -1,5 +1,7 @@
 //! The requested LTO mode of a unit (D45).
 
+use std::ffi::OsStr;
+
 use crate::lane::GenerationLane;
 
 /// The requested LTO mode of a unit (D45).
@@ -48,22 +50,25 @@ enum Flag {
     CrateType,
     Emit,
     Output,
-    Optimize,
 }
 
 /// Each flag as `(exact spelling, attached-value prefix, flag)`.
-const FLAG_SPELLINGS: [(&str, &str, Flag); 7] = [
+const FLAG_SPELLINGS: [(&str, &str, Flag); 6] = [
     ("-C", "-C", Flag::Codegen),
     ("--codegen", "--codegen=", Flag::Codegen),
     ("-Z", "-Z", Flag::Unstable),
     ("--crate-type", "--crate-type=", Flag::CrateType),
     ("--emit", "--emit=", Flag::Emit),
     ("-o", "-o", Flag::Output),
-    ("-O", "-O", Flag::Optimize),
 ];
 
 /// The flag of one argument and its attached value, if it has one.
 fn split_flag(arg: &str) -> Option<(Flag, Option<&str>)> {
+    match arg {
+        "-O" => return Some((Flag::Codegen, Some("opt-level=3"))),
+        "-g" => return Some((Flag::Codegen, Some("debuginfo=2"))),
+        _ => {}
+    }
     FLAG_SPELLINGS.iter().find_map(|&(exact, prefix, flag)| {
         if arg == exact {
             return Some((flag, None));
@@ -123,7 +128,7 @@ impl<'a> LtoArgs<'a> {
             Flag::Unstable => self.apply_unstable(value),
             Flag::CrateType => self.rlib |= value.split(',').any(|kind| kind == "rlib"),
             Flag::Emit => self.incompatible_emit |= value.split(',').any(is_single_unit_emit),
-            Flag::Output | Flag::Optimize => {}
+            Flag::Output => {}
         }
     }
 
@@ -131,10 +136,14 @@ impl<'a> LtoArgs<'a> {
         let (key, value) = split_option(text);
         match key {
             "lto" => self.cli = lto_cli(value).unwrap_or(self.cli),
-            "linker-plugin-lto" => self.plugin = bool_value(value).unwrap_or(true),
-            "embed-bitcode" => self.embed_bitcode = bool_value(value),
-            "codegen-units" => self.units = value.and_then(|units| units.parse().ok()),
-            "opt-level" => self.opt_level = value,
+            "linker-plugin-lto" | "linker_plugin_lto" => {
+                self.plugin = bool_value(value).unwrap_or(true);
+            }
+            "embed-bitcode" | "embed_bitcode" => self.embed_bitcode = bool_value(value),
+            "codegen-units" | "codegen_units" => {
+                self.units = value.and_then(|units| units.parse().ok());
+            }
+            "opt-level" | "opt_level" => self.opt_level = value,
             _ => {}
         }
     }
@@ -147,32 +156,60 @@ impl<'a> LtoArgs<'a> {
     }
 }
 
+fn flags<T: AsRef<OsStr>>(args: &[T]) -> impl Iterator<Item = (Flag, &str)> + use<'_, T> {
+    let mut rest = args
+        .iter()
+        .map(AsRef::as_ref)
+        .take_while(|arg| *arg != "--");
+    std::iter::from_fn(move || next_flag(&mut rest))
+}
+
+fn next_flag<'a>(rest: &mut impl Iterator<Item = &'a OsStr>) -> Option<(Flag, &'a str)> {
+    loop {
+        let (flag, attached) = rest.find_map(|arg| split_flag(arg.to_str()?))?;
+        if let Some(value) = attached.or_else(|| rest.next()?.to_str()) {
+            return Some((flag, value));
+        }
+    }
+}
+
 fn parse_lto_args(args: &[String]) -> LtoArgs<'_> {
     let mut parsed = LtoArgs::default();
-    let mut rest = args.iter().map(String::as_str);
-    while let Some(arg) = rest.next() {
-        let Some((flag, attached)) = split_flag(arg) else {
-            continue;
-        };
-        step_lto_arg(&mut parsed, &mut rest, flag, attached);
+    for (flag, value) in flags(args) {
+        parsed.apply(flag, value);
     }
     parsed
 }
 
-fn step_lto_arg<'a>(
-    parsed: &mut LtoArgs<'a>,
-    rest: &mut impl Iterator<Item = &'a str>,
-    flag: Flag,
-    attached: Option<&'a str>,
-) {
-    match flag {
-        Flag::Optimize => parsed.opt_level = Some("3"),
-        _ => {
-            if let Some(value) = attached.or_else(|| rest.next()) {
-                parsed.apply(flag, value);
-            }
-        }
-    }
+fn codegen_options<T: AsRef<OsStr>>(
+    args: &[T],
+) -> impl Iterator<Item = (&str, Option<&str>)> + use<'_, T> {
+    flags(args)
+        .filter(|(flag, _)| matches!(flag, Flag::Codegen))
+        .map(|(_, text)| split_option(text))
+}
+
+/// The last explicit value of a codegen option, including `-O` and `-g` shorthands.
+#[must_use]
+pub fn codegen_value<'a>(args: &'a [impl AsRef<OsStr>], key: &str) -> Option<&'a str> {
+    codegen_options(args)
+        .filter(|(name, _)| name.split(['-', '_']).eq(key.split(['-', '_'])))
+        .filter_map(|(_, value)| value)
+        .last()
+}
+
+/// Whether the final recognized coverage setting enables instrumentation.
+#[must_use]
+pub fn coverage_enabled(args: &[String]) -> bool {
+    codegen_options(args)
+        .filter(|(key, _)| matches!(*key, "instrument-coverage" | "instrument_coverage"))
+        .filter_map(|(_, value)| match value {
+            Some("all") => Some(true),
+            Some("0") => Some(false),
+            _ => bool_value(value),
+        })
+        .last()
+        .unwrap_or(false)
 }
 
 fn split_option(text: &str) -> (&str, Option<&str>) {
@@ -241,5 +278,40 @@ pub fn lto_requested(args: &[String]) -> LtoRequested {
         LtoCli::Fat => LtoRequested::Fat,
         LtoCli::Thin => LtoRequested::Thin,
         LtoCli::Unspecified => parsed.automatic_mode(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::codegen_value;
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
+
+    #[test]
+    fn final_codegen_setting_wins_across_spellings() {
+        check_final_setting();
+    }
+
+    fn check_final_setting() {
+        for (args, expected) in [
+            ("-Cpanic=unwind -C panic=abort", "abort"),
+            ("-C panic=abort -Cpanic=unwind", "unwind"),
+            ("--codegen panic=unwind --codegen=panic=abort", "abort"),
+            ("--codegen=panic=abort --codegen panic=unwind", "unwind"),
+        ] {
+            let args: Vec<_> = args.split_ascii_whitespace().collect();
+            assert_eq!(codegen_value(&args, "panic"), Some(expected));
+        }
+        let args = [
+            OsStr::new("-Clink-arg=a=b"),
+            OsStr::new("-C"),
+            OsStr::from_bytes(&[0xff]),
+            OsStr::new("link-arg=c"),
+            OsStr::new("--"),
+            OsStr::new("-Clink-arg=d"),
+        ];
+        assert_eq!(codegen_value(&args, "link-arg"), Some("a=b"));
+        let suffix = ["-Cextra-filename=-first", "--codegen=extra_filename=-last"];
+        assert_eq!(codegen_value(&suffix, "extra-filename"), Some("-last"));
     }
 }

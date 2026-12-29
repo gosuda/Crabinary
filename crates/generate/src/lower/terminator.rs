@@ -1,21 +1,17 @@
 //! Block terminators: jumps, switches, returns, unwinding and direct or indirect calls.
 
 mod call_args;
+mod calls;
+mod thunks;
 
 use cranelift_codegen::ir::condcodes::IntCC;
-use cranelift_codegen::ir::{
-    Block, ExtFuncData, ExternalName, FuncRef, InstBuilder, SigRef, Signature, TrapCode, Type,
-    UserExternalName, Value, types,
-};
-use instance::abi::AbiId;
-use instance::body::{SymbolId, SymbolKind};
+use cranelift_codegen::ir::{Block, InstBuilder, LibCall, TrapCode, Type, Value};
 use instance::mir::{BlockId, LocalId, Operand, Place};
-use instance::terminator::{Callee, SwitchCase, TerminatorKind, UnwindAction};
-use receipt::capability::capability_for_generate_construct;
+use instance::terminator::{SwitchCase, TerminatorKind};
 
-use self::call_args::checked_call_values;
+pub(super) use self::thunks::append_thunks;
 use super::value::mask_bits;
-use super::{Lowered, Lowerer, cast_abi, intrinsic, memory, place, unsupported};
+use super::{Lowered, Lowerer, cast_abi, memory, place, unsupported};
 use crate::abi::{CallSignature, Passing};
 
 /// The parts of one call terminator that do not name the callee.
@@ -25,11 +21,31 @@ pub(super) struct CallSite<'a> {
     pub(super) target: Option<BlockId>,
 }
 
-fn has_landing_pad(unwind: UnwindAction) -> bool {
-    matches!(
-        unwind,
-        UnwindAction::Cleanup(_) | UnwindAction::Terminate(_)
-    )
+pub(super) fn libcall_name(call: LibCall) -> Lowered<&'static str> {
+    match call {
+        LibCall::Memcpy => Ok("memcpy"),
+        LibCall::Memset => Ok("memset"),
+        LibCall::Memmove => Ok("memmove"),
+        LibCall::Memcmp => Ok("memcmp"),
+        LibCall::ElfTlsGetAddr => Ok("__tls_get_addr"),
+        LibCall::FmaF32 => Ok("fmaf"),
+        LibCall::FmaF64 => Ok("fma"),
+        _ => rounding_libcall(call),
+    }
+}
+
+fn rounding_libcall(call: LibCall) -> Lowered<&'static str> {
+    match call {
+        LibCall::CeilF32 => Ok("ceilf"),
+        LibCall::CeilF64 => Ok("ceil"),
+        LibCall::FloorF32 => Ok("floorf"),
+        LibCall::FloorF64 => Ok("floor"),
+        LibCall::TruncF32 => Ok("truncf"),
+        LibCall::TruncF64 => Ok("trunc"),
+        LibCall::NearestF32 => Ok("nearbyintf"),
+        LibCall::NearestF64 => Ok("nearbyint"),
+        _ => Err(unsupported()),
+    }
 }
 
 impl Lowerer<'_> {
@@ -114,7 +130,8 @@ impl Lowerer<'_> {
                 let addr = place::expect_memory_place(self, &ret_place)?;
                 values.extend(cast_abi::load_piece_values(self, addr, plan)?);
             }
-            Passing::Ignore | Passing::Indirect { .. } | Passing::StackArgument { .. } => {}
+            Passing::Ignore | Passing::Indirect { .. } => {}
+            Passing::Promoted { .. } | Passing::StackArgument { .. } => return Err(unsupported()),
         }
         self.builder.ins().return_(&values);
         Ok(())
@@ -124,134 +141,6 @@ impl Lowerer<'_> {
         let code = TrapCode::user(1).ok_or_else(unsupported)?;
         self.builder.ins().trap(code);
         Ok(())
-    }
-
-    pub(super) fn abort(&mut self, symbol: SymbolId) -> Lowered<()> {
-        let signature = CallSignature {
-            signature: Signature::new(self.default_call_conv),
-            args: Vec::new(),
-            ret: Passing::Ignore,
-        };
-        let (function, _) = self.import_symbol(symbol, &signature)?;
-        self.builder.ins().call(function, &[]);
-        self.trap()
-    }
-
-    fn call(&mut self, callee: &Callee, unwind: UnwindAction, site: &CallSite<'_>) -> Lowered<()> {
-        match callee {
-            Callee::Direct { symbol, abi } => self.direct_call(*symbol, *abi, unwind, site),
-            Callee::Indirect { pointer, abi } => self.indirect_call(pointer, *abi, unwind, site),
-            Callee::Intrinsic { name, .. } if name == "catch_unwind" => {
-                self.emit_catch_unwind_intrinsic(site, unwind)
-            }
-            Callee::Intrinsic { .. } => intrinsic::call(self, callee, unwind, site),
-        }
-    }
-
-    fn check_call_unwind(&self, can_unwind: bool, unwind: UnwindAction) -> Lowered<()> {
-        let needs_unwind = can_unwind || unwind != UnwindAction::Unreachable;
-        if needs_unwind && !self.supports_unwind {
-            return Err(capability_for_generate_construct("unwind"));
-        }
-        Ok(())
-    }
-
-    fn direct_call(
-        &mut self,
-        symbol: SymbolId,
-        abi: AbiId,
-        unwind: UnwindAction,
-        site: &CallSite<'_>,
-    ) -> Lowered<()> {
-        let (function, sig_ref, signature) = self.import(symbol, abi)?;
-        self.check_call_unwind(false, unwind)?;
-        let values = checked_call_values(self, &signature, site)?;
-        if has_landing_pad(unwind) {
-            return self.emit_try_call(function, sig_ref, &signature, &values, site, unwind);
-        }
-        let inst = self.builder.ins().call(function, &values);
-        let results = self.builder.inst_results(inst).to_vec();
-        self.finish_call_values(&results, &signature, site)
-    }
-
-    fn indirect_call(
-        &mut self,
-        pointer: &Operand,
-        abi: AbiId,
-        unwind: UnwindAction,
-        site: &CallSite<'_>,
-    ) -> Lowered<()> {
-        let record = self.abis.get(abi).ok_or_else(unsupported)?;
-        self.check_call_unwind(record.can_unwind, unwind)?;
-        let signature = crate::abi::lower(
-            record,
-            &self.body.layouts,
-            self.default_call_conv,
-            &self.target_triple,
-        )?;
-        let callee_val = self.typed_operand(pointer, types::I64)?;
-        let values = checked_call_values(self, &signature, site)?;
-        let sig_ref = self
-            .builder
-            .func
-            .import_signature(signature.signature.clone());
-        if has_landing_pad(unwind) {
-            return self
-                .emit_try_call_indirect(callee_val, sig_ref, &signature, &values, site, unwind);
-        }
-        let inst = self
-            .builder
-            .ins()
-            .call_indirect(sig_ref, callee_val, &values);
-        let results = self.builder.inst_results(inst).to_vec();
-        self.finish_call_values(&results, &signature, site)
-    }
-
-    fn import(
-        &mut self,
-        symbol: SymbolId,
-        abi: AbiId,
-    ) -> Lowered<(FuncRef, SigRef, CallSignature)> {
-        let record = self.abis.get(abi).ok_or_else(unsupported)?;
-        self.check_call_unwind(record.can_unwind, UnwindAction::Unreachable)?;
-        let signature = crate::abi::lower(
-            record,
-            &self.body.layouts,
-            self.default_call_conv,
-            &self.target_triple,
-        )?;
-        let (function, sig_ref) = self.import_symbol(symbol, &signature)?;
-        Ok((function, sig_ref, signature))
-    }
-
-    fn import_symbol(
-        &mut self,
-        symbol: SymbolId,
-        signature: &CallSignature,
-    ) -> Lowered<(FuncRef, SigRef)> {
-        let referenced = self.body.symbol_ref(symbol).ok_or_else(unsupported)?;
-        match referenced.kind {
-            SymbolKind::Function if !referenced.weak => {}
-            SymbolKind::ThreadLocal => {
-                return Err(capability_for_generate_construct("thread-local"));
-            }
-            SymbolKind::Function | SymbolKind::Data => return Err(unsupported()),
-        }
-        let name = self
-            .builder
-            .func
-            .declare_imported_user_function(UserExternalName::new(0, symbol.0));
-        let signature_ref = self
-            .builder
-            .func
-            .import_signature(signature.signature.clone());
-        let func = self.builder.import_function(ExtFuncData {
-            name: ExternalName::user(name),
-            signature: signature_ref,
-            colocated: false,
-            patchable: false,
-        });
-        Ok((func, signature_ref))
     }
 
     fn store_call_return(
@@ -269,7 +158,8 @@ impl Lowerer<'_> {
                 self.write_pair_values(results, destination, (first_ty, second_ty))
             }
             Passing::Cast(plan) => cast_abi::store_piece_place(self, destination, plan, results),
-            Passing::Ignore | Passing::Indirect { .. } | Passing::StackArgument { .. } => Ok(()),
+            Passing::Ignore | Passing::Indirect { .. } => Ok(()),
+            Passing::Promoted { .. } | Passing::StackArgument { .. } => Err(unsupported()),
         }
     }
 

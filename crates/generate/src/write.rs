@@ -230,7 +230,10 @@ fn object_section_name(
         SectionKind::ReadOnlyDataWithRel => (&b"__DATA"[..], &b"__const"[..]),
         SectionKind::Data => (&b"__DATA"[..], &b"__data"[..]),
         SectionKind::UninitializedData => (&b"__DATA"[..], &b"__bss"[..]),
-        SectionKind::Unwind | SectionKind::Debug | SectionKind::Linker => {
+        SectionKind::Unwind
+        | SectionKind::Debug
+        | SectionKind::Linker
+        | SectionKind::ThreadData => {
             return Err(RecordError::UnsupportedSection(section.kind));
         }
     };
@@ -248,6 +251,7 @@ fn object_section_kind(kind: SectionKind) -> ObjectSectionKind {
         SectionKind::Data => ObjectSectionKind::Data,
         SectionKind::UninitializedData => ObjectSectionKind::UninitializedData,
         SectionKind::Linker => ObjectSectionKind::Linker,
+        SectionKind::ThreadData => ObjectSectionKind::Tls,
     }
 }
 
@@ -259,6 +263,7 @@ fn object_section_flags(format: ObjectFormat, kind: SectionKind) -> SectionFlags
         SectionKind::ReadOnlyDataWithRel | SectionKind::Data | SectionKind::UninitializedData => {
             writable
         }
+        SectionKind::ThreadData => writable | elf::SHF_TLS,
         SectionKind::Debug | SectionKind::Linker => elf::SectionFlags(0),
     };
     let sh_type = match kind {
@@ -276,6 +281,7 @@ fn object_symbol_kind(kind: SymbolKind) -> ObjectSymbolKind {
         SymbolKind::Function => ObjectSymbolKind::Text,
         SymbolKind::Data => ObjectSymbolKind::Data,
         SymbolKind::Label => ObjectSymbolKind::Label,
+        SymbolKind::Tls => ObjectSymbolKind::Tls,
     }
 }
 
@@ -286,6 +292,7 @@ fn object_symbol_flags(kind: SymbolKind) -> SymbolFlags<SectionId, object::write
         SymbolKind::Function => elf::STT_FUNC,
         SymbolKind::Data => elf::STT_OBJECT,
         SymbolKind::Label => elf::STT_NOTYPE,
+        SymbolKind::Tls => elf::STT_TLS,
     };
     SymbolFlags::Elf {
         st_info: elf::SymbolInfo::new(elf::STB_GLOBAL, ty),

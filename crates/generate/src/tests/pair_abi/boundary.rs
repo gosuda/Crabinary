@@ -57,6 +57,7 @@ fn boundary_abi(pair_after_wide: bool) -> AbiRecord {
         },
         variadic: false,
         fixed_count: 1,
+        promoted: Vec::new(),
         can_unwind: false,
     }
 }

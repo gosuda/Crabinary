@@ -23,6 +23,8 @@ Options:
 pub enum Invocation {
     /// Print [`HELP`] and exit 0.
     Help,
+    /// A compiler version query: the pinned compiler answers it.
+    Version,
     /// Run `doctor`.
     Doctor,
     /// Run a Cargo command through the compiler role.
@@ -110,6 +112,7 @@ pub fn parse(args: &[OsString]) -> Invocation {
     };
     let first = first.to_string_lossy();
     match &*first {
+        "-V" | "-vV" | "-Vv" | "--version" if args.len() == 1 => Invocation::Version,
         "--help" => Invocation::Help,
         "doctor" if args.len() == 1 => Invocation::Doctor,
         "doctor" => refuse(RefusalKind::FlagGrammar, first, 1),
