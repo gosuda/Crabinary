@@ -3,22 +3,23 @@
 //! recorded compile invocation through the forced compiler role, followed by
 //! the same test executables. No test reruns (D39).
 
+mod scripts;
+
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use receipt::canonical;
 use receipt::capability::Capability;
 
 use super::detect::missed;
 use super::order::identity;
 use super::output::Build;
 use super::package::Package;
-use super::record::{Invocation, RECORD_DIR, path_option};
+use super::record::{Invocation, RECORD_DIR, emits_code, path_option};
 use super::recording::{record_build, refused};
-use super::run::{Attempts, CaseRun, Tools, unpack};
+use super::run::{Attempts, Tools, unpack};
 use crate::failure::Failure;
 use crate::generate::comment::{Comment, comment};
 use crate::generate::execution::scrub;
@@ -45,6 +46,7 @@ pub(crate) struct Forced<'a> {
 /// The outputs of the replayed units.
 #[derive(Default)]
 struct Files {
+    scripts: scripts::Outputs,
     /// Reference output path to replayed output path.
     paths: BTreeMap<PathBuf, PathBuf>,
     /// The same by the identity of the reference file, for uplifted links.
@@ -61,8 +63,12 @@ impl Files {
         self.identities.get(&identity(path)?)
     }
 
-    /// Records that the unit of `reference` wrote its outputs into `own`.
-    fn record(&mut self, reference: &Path, own: PathBuf) -> Result<(), Failure> {
+    /// Maps the recorded unit's files or script directory to its replay outputs.
+    fn record(&mut self, invocation: &Invocation, own: PathBuf) -> Result<(), Failure> {
+        if let Some(script) = &invocation.script {
+            return self.scripts.record(&script.out_dir, &own);
+        }
+        let reference = out_dir(invocation)?;
         let entries = std::fs::read_dir(&own)
             .and_then(Iterator::collect::<Result<Vec<_>, _>>)
             .map_err(|error| Failure::at(&own, error))?;
@@ -76,9 +82,17 @@ impl Files {
         Ok(())
     }
 
-    fn redirected(&self, value: &OsStr) -> OsString {
-        self.replaced(Path::new(value))
-            .map_or_else(|| value.to_owned(), |new| new.clone().into_os_string())
+    fn environment<'a>(
+        &'a self,
+        invocation: &'a Invocation,
+    ) -> impl Iterator<Item = (&'a OsString, OsString)> {
+        invocation.env.iter().map(|(name, value)| {
+            let new = self.replaced(Path::new(value)).map_or_else(
+                || self.scripts.redirect(value),
+                |new| new.clone().into_os_string(),
+            );
+            (name, new)
+        })
     }
 
     /// `name=path` of `--extern` with the replayed path.
@@ -157,16 +171,8 @@ fn arguments(replay: &Replay<'_>, args: &[OsString], own: &Path) -> Vec<OsString
             rewritten.push(incremental(arg, own));
         }
     }
+    replay.files.scripts.redirect_arguments(&mut rewritten);
     rewritten
-}
-
-/// Whether a unit with these arguments generates code.
-fn emits_code(args: &[OsString]) -> bool {
-    args.iter()
-        .filter_map(|arg| arg.to_str()?.strip_prefix("--emit="))
-        .flat_map(|list| list.split(','))
-        .map(|entry| entry.split('=').next().unwrap_or_default())
-        .any(|kind| !matches!(kind, "metadata" | "dep-info"))
 }
 
 fn role_command(
@@ -176,10 +182,7 @@ fn role_command(
     lane: &str,
 ) -> Command {
     let mut command = Command::new(replay.forced.role);
-    let redirected = invocation
-        .env
-        .iter()
-        .map(|(name, value)| (name, replay.files.redirected(value)));
+    let redirected = replay.files.environment(invocation);
     command
         .args(args)
         .current_dir(&invocation.cwd)
@@ -200,6 +203,9 @@ fn unit(
     invocation: &Invocation,
     own: &Path,
 ) -> Result<Option<Outcome>, Failure> {
+    if let Some(script) = &invocation.script {
+        return scripts::execute(&replay.files, invocation, script, own);
+    }
     let name = invocation
         .value("--crate-name")
         .unwrap_or_default()
@@ -243,6 +249,16 @@ fn detected(
     )))
 }
 
+fn private_output(root: &Path, index: usize, unit: &Invocation) -> Result<PathBuf, Failure> {
+    let own = if unit.script.is_some() {
+        scripts::directory(root, index)
+    } else {
+        root.join(index.to_string())
+    };
+    std::fs::create_dir_all(&own).map_err(|error| Failure::at(&own, error))?;
+    Ok(own)
+}
+
 fn out_dir(invocation: &Invocation) -> Result<PathBuf, Failure> {
     invocation
         .value("--out-dir")
@@ -252,14 +268,15 @@ fn out_dir(invocation: &Invocation) -> Result<PathBuf, Failure> {
 
 /// Replays every recorded unit in order, each into its own directory below
 /// `root`, until `step` returns what ends the replay.
-fn replay_units<T>(
+fn replay_units<'a, T>(
     forced: &Forced<'_>,
-    invocations: &[Invocation],
+    invocations: impl Iterator<Item = &'a Invocation> + Clone,
     root: &Path,
     step: fn(&Replay<'_>, &Invocation, &Path) -> Result<Option<T>, Failure>,
 ) -> Result<Result<Files, T>, Failure> {
     let references = invocations
-        .iter()
+        .clone()
+        .filter(|unit| unit.script.is_none())
         .map(out_dir)
         .collect::<Result<BTreeSet<_>, _>>()?;
     let mut replay = Replay {
@@ -267,13 +284,12 @@ fn replay_units<T>(
         references,
         files: Files::default(),
     };
-    for (index, invocation) in invocations.iter().enumerate() {
-        let own = root.join(index.to_string());
-        std::fs::create_dir_all(&own).map_err(|error| Failure::at(&own, error))?;
+    for (index, invocation) in invocations.enumerate() {
+        let own = private_output(root, index, invocation)?;
         if let Some(end) = step(&replay, invocation, &own)? {
             return Ok(Err(end));
         }
-        replay.files.record(&out_dir(invocation)?, own)?;
+        replay.files.record(invocation, own)?;
     }
     Ok(Ok(replay.files))
 }
@@ -287,12 +303,14 @@ pub(super) fn detect_units(
     line: &[u8],
 ) -> Result<Option<Capability>, Failure> {
     let forced = Forced { line, ..*forced };
-    Ok(replay_units(&forced, invocations, root, detected)?.err())
+    let compiles = invocations.iter().filter(|item| item.script.is_none());
+    Ok(replay_units(&forced, compiles, root, detected)?.err())
 }
 
 /// Points each executable of `build` at its replayed output, so that no
 /// candidate test runs a reference binary.
 fn redirect(files: &Files, build: &mut Build) -> Result<(), Failure> {
+    files.scripts.redirect_tests(build);
     for executable in &mut build.executables {
         let new = files
             .replaced(Path::new(&executable.path))
@@ -305,19 +323,6 @@ fn redirect(files: &Files, build: &mut Build) -> Result<(), Failure> {
         .map(|file| files.replaced(file).unwrap_or(file).clone())
         .collect();
     Ok(())
-}
-
-/// The observation of one lane: each test name and outcome in the canonical
-/// bytes of the run.
-fn observed(lane: Lane, run: &CaseRun) -> Result<Outcome, Failure> {
-    let bytes = canonical::to_vec(run).map_err(|error| Failure::tool(error.to_string()))?;
-    Ok(Outcome {
-        exit_status: 0,
-        kind: OutcomeKind::Ok,
-        lane,
-        panic: None,
-        stdout: String::from_utf8_lossy(&bytes).into_owned(),
-    })
 }
 
 /// One unpacked case and its recorded reference build.
@@ -369,7 +374,7 @@ impl Recorded {
         let run = self
             .tools
             .run_tests(&self.package, &self.build, &target, Attempts::Single)?;
-        observed(lane, &run)
+        run.observed(lane)
     }
 }
 
@@ -383,7 +388,7 @@ pub(crate) fn crate_pair(
     let mut unpacked = recorded(forced, archive, lock)?;
     let reference = unpacked.tested("target", Lane::ReferenceCode)?;
     let root = unpacked.replay_root("replay");
-    let candidate = match replay_units(forced, unpacked.invocations(), &root, unit)? {
+    let candidate = match replay_units(forced, unpacked.invocations().iter(), &root, unit)? {
         Ok(files) => {
             redirect(&files, &mut unpacked.build)?;
             unpacked.tested("replay", Lane::ProductCode)?

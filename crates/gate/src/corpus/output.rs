@@ -38,6 +38,7 @@ struct Line {
     target: Option<Target>,
     profile: Option<Profile>,
     executable: Option<String>,
+    out_dir: Option<PathBuf>,
     #[serde(default)]
     filenames: Vec<String>,
     #[serde(default)]
@@ -57,6 +58,7 @@ pub(super) struct Executable {
 #[derive(Debug)]
 pub(super) struct Script {
     pub(super) package_id: String,
+    pub(super) out_dir: Option<PathBuf>,
     pub(super) env: Vec<(String, String)>,
     pub(super) linked_paths: Vec<String>,
 }
@@ -85,6 +87,7 @@ impl Build {
         match line.reason.as_str() {
             "compiler-artifact" => self.add_artifact(line),
             "build-script-executed" => self.scripts.push(Script {
+                out_dir: line.out_dir,
                 package_id: line.package_id,
                 env: line.env,
                 linked_paths: line.linked_paths,

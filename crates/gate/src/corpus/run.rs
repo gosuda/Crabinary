@@ -9,6 +9,7 @@ use platform::artifact::{
     toolchain_executable,
 };
 use platform::process::exit_code;
+use receipt::canonical;
 use receipt::grant::BOOTSTRAP_TARGET;
 use serde::Serialize;
 
@@ -17,6 +18,7 @@ use super::package::{Package, library_path};
 use crate::failure::Failure;
 use crate::generate::execution::scrub;
 use crate::generate::process::Scratch;
+use crate::run::{Lane, Outcome, OutcomeKind};
 
 const OFFLINE_FAILURES: [&str; 4] = [
     "attempting to make an HTTP request",
@@ -85,8 +87,37 @@ impl CaseRun {
         CaseRun { build: 0, tests }
     }
 
+    fn status(&self) -> i32 {
+        self.tests
+            .iter()
+            .map(|test| test.status)
+            .find(|status| *status != 0)
+            .unwrap_or(self.build)
+    }
+
     pub(super) fn failed(&self) -> bool {
-        self.build != 0 || self.tests.iter().any(|test| test.status != 0)
+        self.status() != 0
+    }
+
+    pub(super) fn observed(&self, lane: Lane) -> Result<Outcome, Failure> {
+        let exit_status = self.status();
+        if lane == Lane::ReferenceCode && exit_status != 0 {
+            return Err(Failure::tool(format!(
+                "reference crate tests failed with status {exit_status}"
+            )));
+        }
+        let bytes = canonical::to_vec(self).map_err(|error| Failure::tool(error.to_string()))?;
+        Ok(Outcome {
+            exit_status,
+            kind: if exit_status == 0 {
+                OutcomeKind::Ok
+            } else {
+                OutcomeKind::Crash
+            },
+            lane,
+            panic: None,
+            stdout: String::from_utf8(bytes).map_err(|error| Failure::tool(error.to_string()))?,
+        })
     }
 }
 

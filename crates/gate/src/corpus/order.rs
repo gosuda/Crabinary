@@ -45,6 +45,10 @@ fn record_outputs(
     unit: usize,
     invocation: &Invocation,
 ) -> Result<(), Failure> {
+    if let Some(script) = &invocation.script {
+        producers.paths.insert(script.out_dir.clone(), unit);
+        return Ok(());
+    }
     let Some(directory) = invocation.value("--out-dir").map(Path::new) else {
         return Ok(());
     };
@@ -88,7 +92,11 @@ fn dependencies<'a>(
         .env
         .iter()
         .filter_map(|(_, value)| producers.of(Path::new(value)));
-    externs.chain(values)
+    let script = invocation
+        .script
+        .iter()
+        .filter_map(|launch| producers.of(&launch.program));
+    externs.chain(values).chain(script)
 }
 
 /// `invocations` with each unit after every unit whose outputs it reads, and

@@ -9,6 +9,7 @@ fn invocation(scratch: &Scratch, name: &str, args: &[&str], env: &[(&str, &str)]
     let mut all = vec!["--crate-name", name, "--out-dir", out.as_str()];
     all.extend(args);
     Invocation {
+        script: None,
         args: all.into_iter().map(OsString::from).collect(),
         env: env
             .iter()

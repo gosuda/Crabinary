@@ -14,20 +14,29 @@ use crate::generate::process::run;
 /// The variable that names the directory of the records.
 pub(super) const RECORD_DIR: &str = "GATE_RECORD_DIR";
 
-const RECORDER: &str = r#"#!/bin/sh
-set -eu
-directory=$(mktemp -d "$GATE_RECORD_DIR/$(date +%s%N)-XXXXXX")
-printf '%s\0' "$@" >"$directory/args"
-env -0 >"$directory/env"
-pwd -P >"$directory/cwd"
-exec "$@"
-"#;
+const RECORDER: &str = include_str!("../cargo_compat/record.sh");
 
-/// One compile invocation of Cargo, without the compiler path.
+pub(super) struct Launch {
+    pub(super) program: PathBuf,
+    pub(super) out_dir: PathBuf,
+    pub(super) stdout: Vec<u8>,
+}
+
+/// A compiler or build-script invocation, without the program name.
 pub(super) struct Invocation {
+    pub(super) script: Option<Launch>,
     pub(super) args: Vec<OsString>,
     pub(super) env: Vec<(OsString, OsString)>,
     pub(super) cwd: PathBuf,
+}
+
+/// Whether a unit with these arguments generates code.
+pub(super) fn emits_code(args: &[OsString]) -> bool {
+    args.iter()
+        .filter_map(|arg| arg.to_str()?.strip_prefix("--emit="))
+        .flat_map(|list| list.split(','))
+        .map(|entry| entry.split('=').next().unwrap_or_default())
+        .any(|kind| !matches!(kind, "metadata" | "dep-info"))
 }
 
 impl Invocation {
@@ -90,14 +99,40 @@ pub(super) fn path_option(value: &OsStr) -> Option<(&str, PathBuf)> {
     Some((name, platform::fs::decode_path(&bytes[at..])?))
 }
 
+fn recorded_script(
+    directory: &Path,
+    env: &[(OsString, OsString)],
+) -> Result<Option<Launch>, Failure> {
+    let path = directory.join("launch");
+    if !path
+        .try_exists()
+        .map_err(|error| Failure::at(&path, error))?
+    {
+        return Ok(None);
+    }
+    let out_dir = env
+        .iter()
+        .find(|(key, _)| key == "OUT_DIR")
+        .map(|(_, value)| PathBuf::from(value))
+        .ok_or_else(|| Failure::at(directory, "build script without OUT_DIR"))?;
+    Ok(Some(Launch {
+        program: PathBuf::from(word(&read(&path)?)?),
+        out_dir,
+        stdout: read(&directory.join("stdout"))?,
+    }))
+}
+
 fn invocation(directory: &Path) -> Result<Invocation, Failure> {
     let args = read(&directory.join("args"))?;
     let env = read(&directory.join("env"))?;
     let mut cwd = read(&directory.join("cwd"))?;
     cwd.pop_if(|byte| *byte == b'\n');
+    let env = split(&env).map(pair).collect::<Result<Vec<_>, _>>()?;
+    let script = recorded_script(directory, &env)?;
     Ok(Invocation {
+        script,
         args: split(&args).skip(1).map(word).collect::<Result<_, _>>()?,
-        env: split(&env).map(pair).collect::<Result<_, _>>()?,
+        env,
         cwd: PathBuf::from(word(&cwd)?),
     })
 }
@@ -113,7 +148,7 @@ fn compiles(found: &Invocation) -> bool {
     unit && !query && found.value("--crate-name").is_some()
 }
 
-/// The compile invocations recorded below `directory`, in start order.
+/// The compiler and build-script invocations recorded below `directory`, in start order.
 pub(super) fn invocations(directory: &Path) -> Result<Vec<Invocation>, Failure> {
     let mut found = std::fs::read_dir(directory)
         .and_then(|entries| {
@@ -127,5 +162,8 @@ pub(super) fn invocations(directory: &Path) -> Result<Vec<Invocation>, Failure> 
         .iter()
         .map(|path| invocation(path))
         .collect::<Result<Vec<_>, _>>()?;
-    Ok(parsed.into_iter().filter(compiles).collect())
+    Ok(parsed
+        .into_iter()
+        .filter(|item| item.script.is_some() || compiles(item))
+        .collect())
 }

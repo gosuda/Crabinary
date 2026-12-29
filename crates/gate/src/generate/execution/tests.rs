@@ -1,6 +1,6 @@
-//! Crate and generated case pairs on disposable fixtures. A stand-in compiler
-//! role refuses a candidate without `generate.unwind` as a miss, and else
-//! compiles with the pinned compiler and removes `.comment`.
+//! Disposable crate and generated cases with a role that requires `generate.unwind`.
+
+mod replay;
 
 use std::collections::BTreeSet;
 use std::path::Path;
