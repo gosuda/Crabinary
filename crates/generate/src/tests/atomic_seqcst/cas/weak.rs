@@ -1,5 +1,3 @@
-use instance::terminator::ATOMIC_ORDERING_RELAXED;
-
 use super::super::*;
 use super::harness;
 
@@ -57,8 +55,6 @@ fn check_weak_cas_uses_strong_refinement() {
 
 fn check_malformed_weak_cas_shapes_are_typed_refusals() {
     for const_args in [
-        vec![ATOMIC_ORDERING_RELAXED, ATOMIC_ORDERING_SEQ_CST],
-        vec![ATOMIC_ORDERING_SEQ_CST, ATOMIC_ORDERING_RELAXED],
         vec![ATOMIC_ORDERING_SEQ_CST],
         vec![ATOMIC_ORDERING_SEQ_CST, ATOMIC_ORDERING_SEQ_CST, 0],
     ] {

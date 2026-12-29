@@ -69,15 +69,44 @@ pub(super) fn assert_projected_orderings_in_body(
     );
 }
 
-pub(super) fn assert_projected_ordering(
-    found: &[(&str, &str, &[u128])],
-    name: &str,
-    args: &[u128],
-) {
-    assert!(
-        found
-            .iter()
-            .any(|(_, found_name, found_args)| *found_name == name && *found_args == args),
-        "{name} is not projected with exact ordering constants: {found:?}"
+pub(super) fn assert_projected_cas_orderings(found: &[(&str, &str, &[u128])], name: &str) {
+    use instance::terminator::{
+        ATOMIC_ORDERING_ACQ_REL, ATOMIC_ORDERING_ACQUIRE, ATOMIC_ORDERING_RELAXED,
+        ATOMIC_ORDERING_RELEASE, ATOMIC_ORDERING_SEQ_CST,
+    };
+
+    let seq = ATOMIC_ORDERING_SEQ_CST;
+    let acqrel = ATOMIC_ORDERING_ACQ_REL;
+    let release = ATOMIC_ORDERING_RELEASE;
+    let acquire = ATOMIC_ORDERING_ACQUIRE;
+    let relaxed = ATOMIC_ORDERING_RELAXED;
+    let expected: Vec<Vec<u128>> = [
+        [seq, seq],
+        [seq, acquire],
+        [seq, relaxed],
+        [acqrel, seq],
+        [acqrel, acquire],
+        [acqrel, relaxed],
+        [release, seq],
+        [release, acquire],
+        [release, relaxed],
+        [acquire, seq],
+        [acquire, acquire],
+        [acquire, relaxed],
+        [relaxed, seq],
+        [relaxed, acquire],
+        [relaxed, relaxed],
+    ]
+    .into_iter()
+    .map(Vec::from)
+    .collect();
+    let actual: Vec<Vec<u128>> = found
+        .iter()
+        .filter(|(_, found_name, _)| *found_name == name)
+        .map(|(_, _, args)| args.to_vec())
+        .collect();
+    assert_eq!(
+        actual, expected,
+        "{name} does not project the exact pinned compare-exchange ordering matrix: {found:?}"
     );
 }

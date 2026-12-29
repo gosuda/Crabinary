@@ -122,10 +122,6 @@ fn valid_fence_ordering(const_args: &[u128]) -> bool {
     )
 }
 
-fn exact_seqcst_cas(const_args: &[u128]) -> bool {
-    const_args == [ATOMIC_ORDERING_SEQ_CST, ATOMIC_ORDERING_SEQ_CST]
-}
-
 fn atomic_address_compatible(
     lowerer: &Lowerer<'_>,
     operand: &Operand,

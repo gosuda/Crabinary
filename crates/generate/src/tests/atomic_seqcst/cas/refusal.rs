@@ -311,23 +311,6 @@ fn unsupported_cas_type_cases() -> [RawInstance; 2] {
     ]
 }
 
-pub(super) fn check_non_exact_cas_orderings_are_typed_refusals() {
-    for const_args in [
-        vec![0, ATOMIC_ORDERING_SEQ_CST],
-        vec![ATOMIC_ORDERING_SEQ_CST, 0],
-        vec![4, 4],
-        vec![ATOMIC_ORDERING_SEQ_CST],
-        vec![ATOMIC_ORDERING_SEQ_CST, ATOMIC_ORDERING_SEQ_CST, 0],
-    ] {
-        assert_eq!(
-            harness::cas_record(X86_64_LINUX, U64, harness::U64_PAIR, const_args)
-                .expect_err("a non-exact strong CAS ordering shape is refused")
-                .name(),
-            "atomics"
-        );
-    }
-}
-
 pub(super) fn check_malformed_cas_shapes_are_typed_refusals() {
     for raw in [
         mismatched_cas_type_arg(),

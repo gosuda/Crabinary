@@ -2,7 +2,7 @@ use instance::body::BodyKind;
 use instance::layout::{LayoutId, Repr, Scalar};
 
 use projection::{
-    assert_projected_ordering, assert_projected_orderings, assert_projected_orderings_in_body,
+    assert_projected_cas_orderings, assert_projected_orderings, assert_projected_orderings_in_body,
     body_intrinsics,
 };
 
@@ -325,7 +325,6 @@ pub(super) fn check_atomic_seqcst_intrinsic_projection() {
     let projected =
         compile_and_project(source, &["-Copt-level=3"]).expect("atomic projection succeeds");
     let found: Vec<_> = projected.iter().flat_map(body_intrinsics).collect();
-    let seq = ATOMIC_ORDERING_SEQ_CST;
     assert_projected_orderings(
         &found,
         "atomic_load",
@@ -370,8 +369,8 @@ pub(super) fn check_atomic_seqcst_intrinsic_projection() {
     ] {
         assert_projected_orderings_in_body(&found, symbol, name, &rmw_orderings);
     }
-    assert_projected_ordering(&found, "atomic_cxchg", &[seq, seq]);
-    assert_projected_ordering(&found, "atomic_cxchgweak", &[seq, seq]);
+    assert_projected_cas_orderings(&found, "atomic_cxchg");
+    assert_projected_cas_orderings(&found, "atomic_cxchgweak");
 }
 
 #[test]
