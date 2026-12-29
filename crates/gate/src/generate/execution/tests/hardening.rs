@@ -59,7 +59,7 @@ fn check_shared_results_track_role_and_stage_versions_but_ignore_epoch_updates()
 
     write_script(
         &fixture.tools.role,
-        "#!/bin/sh\nprintf 'regressed compiler role\\n' >&2\nexit 1\n",
+        "#!/bin/sh\ncat >/dev/null\nprintf 'regressed compiler role\\n' >&2\nexit 1\n",
     )
     .unwrap();
     let after_role = fixture.observe_shared(&[&case], &permitted);

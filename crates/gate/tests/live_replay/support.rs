@@ -25,6 +25,17 @@ pub(crate) const EPOCHS_REL: &str = "crates/gate/corpus/epochs.json";
 pub(crate) const GRANTS_REL: &str = "crates/crabinary/grants.json";
 pub(crate) const CORE_CAP: &str = "generate.core";
 
+const SCRUBBED_CARGO_ENV: [&str; 8] = [
+    "CARGO_MANIFEST_DIR",
+    "CARGO_MANIFEST_PATH",
+    "OUT_DIR",
+    "RUSTC",
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_BUILD_RUSTC_WRAPPER",
+    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+];
+
 pub(crate) struct TempTree(PathBuf);
 
 impl TempTree {
@@ -151,14 +162,16 @@ fn write_demo_targets(tree: &TempTree) -> io::Result<()> {
 fn generate_demo_lockfile(tree: &TempTree, vendor: &Path) -> TestResult<String> {
     let stage_pkg = tree.path().join("stage/demo-0.1.0");
     let vendor_json = sonic_rs::to_string(&vendor.display().to_string())?;
-    let lock_out = Command::new(pin_tool("cargo"))
+    let mut command = Command::new(pin_tool("cargo"));
+    command
         .args(["generate-lockfile", "--offline"])
         .args(["--config", "source.crates-io.replace-with=\"corpus\""])
         .arg("--config")
         .arg(format!("source.corpus.directory={vendor_json}"))
         .current_dir(&stage_pkg)
-        .env("CARGO_HOME", tree.path().join("stage-home"))
-        .output()?;
+        .env("CARGO_HOME", tree.path().join("stage-home"));
+    scrub_nested_cargo_env(&mut command);
+    let lock_out = command.output()?;
     assert!(lock_out.status.success(), "{lock_out:?}");
     let lock_dir = tree.path().join("crates/gate/corpus/locks");
     fs::create_dir_all(&lock_dir)?;
@@ -265,17 +278,25 @@ fn configured_adapter(repo_root: &Path) -> Option<PathBuf> {
         .find(|path| has_sidecar(path))
 }
 
+fn pinned_search_path() -> io::Result<std::ffi::OsString> {
+    let pin_bin = platform::host::pin_directory().join("bin");
+    platform::artifact::executable_search_path_with_first(&pin_bin).map_err(io::Error::other)
+}
+
+fn scrub_nested_cargo_env(command: &mut Command) {
+    for key in SCRUBBED_CARGO_ENV {
+        command.env_remove(key);
+    }
+}
+
 fn resolve_adapter(repo_root: &Path) -> io::Result<PathBuf> {
     if let Some(found) = configured_adapter(repo_root) {
         return found.canonicalize();
     }
-    let pin_bin = platform::host::pin_directory().join("bin");
-    let search = platform::artifact::executable_search_path_with_first(&pin_bin)
-        .map_err(io::Error::other)?;
     let out = Command::new("sh")
         .arg(repo_root.join("scripts/build_adapter"))
         .current_dir(repo_root)
-        .env("PATH", search)
+        .env("PATH", pinned_search_path()?)
         .output()?;
     assert!(out.status.success(), "{out:?}");
     repo_root
@@ -323,7 +344,9 @@ pub(crate) fn refresh_crab_with(
         .arg("--manifest-path")
         .arg(repo_root.join("Cargo.toml"))
         .current_dir(repo_root)
+        .env("PATH", pinned_search_path()?)
         .env("CRABINARY_ADAPTER_PATH", adapter);
+    scrub_nested_cargo_env(&mut command);
     apply_layout_args(&mut command, &layout);
     let out = command.output()?;
     assert!(out.status.success(), "{out:?}");
