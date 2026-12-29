@@ -213,9 +213,9 @@ fn collect_output_digests(paths: &[PathBuf]) -> Option<Vec<PathDigestEntry>> {
         if !path.is_file() {
             return None;
         }
-        let bytes = fs::read(path).ok()?;
+        let digest = Digest::from_reader(fs::File::open(path).ok()?).ok()?;
         entries.push(PathDigestEntry {
-            digest: Digest::of(&bytes),
+            digest,
             path: path.to_string_lossy().into_owned(),
         });
     }

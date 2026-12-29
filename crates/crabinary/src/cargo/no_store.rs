@@ -1,7 +1,6 @@
 //! `--no-store` request locking, sibling sweeping, and coordinator adapter extraction (D46, D51).
 
 use std::fs::{self, File};
-use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use platform::artifact::file_identity;
@@ -125,10 +124,8 @@ fn extract_verified_adapter(
     let mut file = adapter_dir
         .write_atomic_file(&file_name, crate::ADAPTER_BYTES)
         .map_err(|_| NoStoreError::StoreWriteFailed(copy_path.clone()))?;
-    let mut read_back = Vec::new();
-    file.read_to_end(&mut read_back)
-        .map_err(|_| NoStoreError::AdapterDamaged)?;
-    if Digest::of(&read_back).to_hex() != crate::ADAPTER_DIGEST {
+    let digest = Digest::from_reader(&mut file).map_err(|_| NoStoreError::AdapterDamaged)?;
+    if digest.to_hex() != crate::ADAPTER_DIGEST {
         adapter_dir.remove_children_except(None);
         return Err(NoStoreError::AdapterDamaged);
     }

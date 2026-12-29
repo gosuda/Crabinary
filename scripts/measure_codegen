@@ -237,6 +237,9 @@ run_case() {
 }
 
 corpus=$repo/crates/gate/corpus
+if [[ ${2:-} == --startup ]]; then
+    source "$repo/scripts/codegen/coordinator.sh"
+fi
 for archive in strsim-0.10.0 utf8parse-0.2.0 unicode-width-0.1.10; do
     tar -xzf "$corpus/crates/$archive.crate" -C "$temp"
 done

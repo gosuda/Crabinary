@@ -4,7 +4,7 @@ mod index;
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
-use std::io::Read as _;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 use platform::fs::{ContainedDirectory, is_owned_by_effective_user};
@@ -270,12 +270,10 @@ fn resolve_output_unit_key(
     if !is_owned_by_effective_user(&meta) {
         return Err(expected.missing_index(display_name));
     }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)
-        .map_err(|_| expected.missing_index(display_name))?;
-    let actual_digest = Digest::of(&bytes);
+    let (actual_digest, runtime_bytes) =
+        read_output(file_path, &mut file).map_err(|_| expected.missing_index(display_name))?;
     let key = match_output_key(&meta, tree, actual_digest, expected, display_name)?;
-    let retained = retain_runtime_handle(file_path).then(|| VerifiedArtifactFile {
+    let retained = runtime_bytes.map(|bytes| VerifiedArtifactFile {
         path: file_path.to_path_buf(),
         file,
         bytes,
@@ -283,11 +281,16 @@ fn resolve_output_unit_key(
     Ok((key, actual_digest, retained))
 }
 
-fn retain_runtime_handle(file_path: &Path) -> bool {
-    !matches!(
+fn read_output(file_path: &Path, mut reader: impl Read) -> io::Result<(Digest, Option<Vec<u8>>)> {
+    if matches!(
         file_path.extension().and_then(|ext| ext.to_str()),
         Some("rlib" | "rmeta" | "d" | "pdb")
-    )
+    ) {
+        return Ok((Digest::from_reader(reader)?, None));
+    }
+    let mut bytes = Vec::new();
+    reader.read_to_end(&mut bytes)?;
+    Ok((Digest::of(&bytes), Some(bytes)))
 }
 
 fn validate_receipt_metadata(
@@ -375,4 +378,52 @@ pub(crate) fn is_authenticated_neighbor_output(
         return false;
     };
     verify_neighbor_output_digest(&tree, meta, Digest::of(bytes))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Digest, Path, Read, io, read_output};
+
+    struct Stream<'a>(&'a [u8]);
+
+    impl Read for Stream<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.0.read(buf)
+        }
+
+        fn read_to_end(&mut self, _: &mut Vec<u8>) -> io::Result<usize> {
+            Err(io::Error::other("unexpected whole-file read"))
+        }
+    }
+
+    #[test]
+    fn non_runtime_outputs_stream_through_the_last_byte() -> io::Result<()> {
+        check_streamed_outputs()
+    }
+
+    fn check_streamed_outputs() -> io::Result<()> {
+        let mut bytes = vec![0; 64 * 1024];
+        bytes.push(1);
+        let digest = Digest::of(&bytes);
+        for name in ["lib.rlib", "lib.rmeta", "app.d", "app.pdb"] {
+            let output = read_output(Path::new(name), Stream(&bytes))?;
+            assert_eq!(output, (digest, None));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn runtime_outputs_keep_the_exact_hashed_bytes() -> io::Result<()> {
+        check_runtime_outputs()
+    }
+
+    fn check_runtime_outputs() -> io::Result<()> {
+        let bytes = b"code\0and data\xff".as_slice();
+        for name in ["app", "app.exe", "lib.so", "lib.rlib.backup"] {
+            let (digest, retained) = read_output(Path::new(name), bytes)?;
+            assert_eq!(digest, Digest::of(bytes));
+            assert_eq!(retained.as_deref(), Some(bytes));
+        }
+        Ok(())
+    }
 }

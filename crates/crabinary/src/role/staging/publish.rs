@@ -140,8 +140,10 @@ fn digests(files: &[Output], args: &[OsString]) -> Result<Vec<(PathBuf, Digest)>
         {
             continue;
         }
-        let bytes = fs::read(&file.staged).map_err(|_| file.destination.clone())?;
-        outputs.push((file.destination.clone(), Digest::of(&bytes)));
+        let digest = fs::File::open(&file.staged)
+            .and_then(Digest::from_reader)
+            .map_err(|_| file.destination.clone())?;
+        outputs.push((file.destination.clone(), digest));
     }
     outputs.sort_unstable_by(|left, right| left.0.as_os_str().cmp(right.0.as_os_str()));
     Ok(outputs)
