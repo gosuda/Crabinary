@@ -323,7 +323,7 @@ pub(super) fn check_atomic_seqcst_intrinsic_projection() {
         #[unsafe(no_mangle)] pub fn and_atomic(value: &AtomicU64, next: u64) -> u64 { value.fetch_and(next, Ordering::SeqCst) ^ value.fetch_and(next, Ordering::AcqRel) ^ value.fetch_and(next, Ordering::Release) ^ value.fetch_and(next, Ordering::Acquire) ^ value.fetch_and(next, Ordering::Relaxed) }
         #[unsafe(no_mangle)] pub fn or_atomic(value: &AtomicU64, next: u64) -> u64 { value.fetch_or(next, Ordering::SeqCst) ^ value.fetch_or(next, Ordering::AcqRel) ^ value.fetch_or(next, Ordering::Release) ^ value.fetch_or(next, Ordering::Acquire) ^ value.fetch_or(next, Ordering::Relaxed) }
         #[unsafe(no_mangle)] pub fn xor_atomic(value: &AtomicU64, next: u64) -> u64 { value.fetch_xor(next, Ordering::SeqCst) ^ value.fetch_xor(next, Ordering::AcqRel) ^ value.fetch_xor(next, Ordering::Release) ^ value.fetch_xor(next, Ordering::Acquire) ^ value.fetch_xor(next, Ordering::Relaxed) }
-        rmw!(nand_atomic, fetch_nand, AtomicU64, u64);
+        #[unsafe(no_mangle)] pub fn nand_atomic(value: &AtomicU64, next: u64) -> u64 { value.fetch_nand(next, Ordering::SeqCst) ^ value.fetch_nand(next, Ordering::AcqRel) ^ value.fetch_nand(next, Ordering::Release) ^ value.fetch_nand(next, Ordering::Acquire) ^ value.fetch_nand(next, Ordering::Relaxed) }
         rmw!(umax_atomic, fetch_max, AtomicU64, u64);
         rmw!(umin_atomic, fetch_min, AtomicU64, u64);
         rmw!(smax_atomic, fetch_max, AtomicI64, i64);
@@ -369,8 +369,8 @@ pub(super) fn check_atomic_seqcst_intrinsic_projection() {
         assert_projected_ordering(&found, "atomic_and", &[ordering]);
         assert_projected_ordering(&found, "atomic_or", &[ordering]);
         assert_projected_ordering(&found, "atomic_xor", &[ordering]);
+        assert_projected_ordering(&found, "atomic_nand", &[ordering]);
     }
-    assert_projected_ordering(&found, "atomic_nand", &[ATOMIC_ORDERING_SEQ_CST]);
     assert_projected_ordering(&found, "atomic_umax", &[ATOMIC_ORDERING_SEQ_CST]);
     assert_projected_ordering(&found, "atomic_umin", &[ATOMIC_ORDERING_SEQ_CST]);
     assert_projected_ordering(&found, "atomic_max", &[ATOMIC_ORDERING_SEQ_CST]);
