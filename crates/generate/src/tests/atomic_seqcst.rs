@@ -16,6 +16,7 @@ use receipt::keys::Pin;
 mod address;
 mod bitand;
 mod cas;
+mod cross_target;
 mod fence;
 mod integer;
 mod memory;
