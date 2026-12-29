@@ -12,7 +12,10 @@ fn zero_initialized(memory: &Allocation) -> bool {
 fn zero_data_name(linkage: Linkage, format: ObjectFormat) -> Option<&'static str> {
     match format.binary_format() {
         object::BinaryFormat::Elf | object::BinaryFormat::Coff
-            if matches!(linkage, Linkage::Internal | Linkage::External) =>
+            if matches!(
+                linkage,
+                Linkage::Internal | Linkage::External | Linkage::WeakAny
+            ) =>
         {
             Some(".bss")
         }
