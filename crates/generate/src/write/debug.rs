@@ -29,6 +29,12 @@ pub(super) fn object_reloc_flags(
     if kind == RelocKind::MachOX86_64Tlv {
         return macho_x86_64_tlv_flags(format);
     }
+    if matches!(
+        kind,
+        RelocKind::MachOAarch64TlsAdrPage21 | RelocKind::MachOAarch64TlsAdrPageOff12
+    ) {
+        return macho_aarch64_tlv_flags(kind, format);
+    }
     if let Some(r_type) = aarch64_tlsdesc_type(kind) {
         return aarch64_tlsdesc_flags(kind, r_type, format);
     }
@@ -51,6 +57,32 @@ fn macho_x86_64_tlv_flags(format: ObjectFormat) -> Result<RelocationFlags, Recor
         Err(RecordError::UnsupportedRelocation(
             RelocKind::MachOX86_64Tlv,
         ))
+    }
+}
+
+fn macho_aarch64_tlv_flags(
+    kind: RelocKind,
+    format: ObjectFormat,
+) -> Result<RelocationFlags, RecordError> {
+    if format.binary_format() == object::BinaryFormat::MachO
+        && format.architecture() == object::Architecture::Aarch64
+    {
+        let (r_type, r_pcrel) = match kind {
+            RelocKind::MachOAarch64TlsAdrPage21 => {
+                (object::macho::ARM64_RELOC_TLVP_LOAD_PAGE21, true)
+            }
+            RelocKind::MachOAarch64TlsAdrPageOff12 => {
+                (object::macho::ARM64_RELOC_TLVP_LOAD_PAGEOFF12, false)
+            }
+            _ => return Err(RecordError::UnsupportedRelocation(kind)),
+        };
+        Ok(RelocationFlags::MachO {
+            r_type,
+            r_pcrel,
+            r_length: 2,
+        })
+    } else {
+        Err(RecordError::UnsupportedRelocation(kind))
     }
 }
 
@@ -133,7 +165,9 @@ fn generic_reloc_flags(kind: RelocKind) -> Option<RelocationFlags> {
         | RelocKind::Aarch64TlsDescLd64Lo12
         | RelocKind::Aarch64TlsDescAddLo12
         | RelocKind::Aarch64TlsDescCall
-        | RelocKind::MachOX86_64Tlv => return None,
+        | RelocKind::MachOX86_64Tlv
+        | RelocKind::MachOAarch64TlsAdrPage21
+        | RelocKind::MachOAarch64TlsAdrPageOff12 => return None,
     })
 }
 

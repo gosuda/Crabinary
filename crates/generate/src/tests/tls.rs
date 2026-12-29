@@ -1,4 +1,6 @@
 mod aarch64;
+mod aarch64_macho;
+mod macho_evidence;
 mod x86_macho;
 
 use instance::abi::{AbiId, AbiRecord, AbiRecords, ArgAbi, Convention, Extension, PassMode};
@@ -302,13 +304,14 @@ fn expect_tls_refusal(result: Result<CodeRecord, Capability>, context: &str) {
 }
 
 fn check_tls_target_and_shape_boundaries_are_typed_refusals() {
-    for triple in [AARCH64_MACOS, X86_64_WINDOWS] {
-        expect_tls_refusal(
-            tls_function_record(triple, SymbolKind::ThreadLocal, false),
-            &format!("{triple} TLS address"),
-        );
-        expect_tls_refusal(tls_static_record(triple), &format!("{triple} TLS static"));
-    }
+    expect_tls_refusal(
+        tls_function_record(X86_64_WINDOWS, SymbolKind::ThreadLocal, false),
+        "x86-64 Windows TLS address",
+    );
+    expect_tls_refusal(
+        tls_static_record(X86_64_WINDOWS),
+        "x86-64 Windows TLS static",
+    );
     expect_tls_refusal(
         tls_function_record(X86_64_LINUX, SymbolKind::Data, false),
         "a non-TLS symbol in a TLS address",
