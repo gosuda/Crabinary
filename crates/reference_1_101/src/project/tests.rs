@@ -20,6 +20,7 @@ use super::{ProjectionError, project_unit, synthesize_allocator_shims, synthesiz
 use crate::detect::{SessionOptions, intrinsic_capability, required_capabilities};
 
 mod atomic;
+mod packed;
 mod weak_linkage;
 
 const VIRTUAL_PATH: &str = "virtual_b5_input.rs";
@@ -347,4 +348,9 @@ fn check_control_flow() {
             expected
         );
     }
+}
+
+#[test]
+fn packed_dst_projection_is_refused() {
+    packed::check_packed_dst_projection_is_refused();
 }

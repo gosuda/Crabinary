@@ -1,12 +1,12 @@
-//! Crate and generated case pairs on disposable fixtures. A stand-in compiler
-//! role refuses a candidate without `generate.unwind` as a miss, and else
-//! compiles with the pinned compiler and removes `.comment`.
+//! Disposable crate and generated cases with a role that requires `generate.unwind`.
+
+mod archive;
+mod replay;
 
 mod hardening;
 
 use std::collections::BTreeSet;
 use std::path::Path;
-use std::process::Command;
 
 use receipt::canonical;
 use receipt::capability::Capability;
@@ -83,19 +83,7 @@ pub(super) fn pack_archive(scratch: &Scratch, files: &[(&str, &str)]) {
     for (name, content) in files {
         scratch.write(&format!("source/mini-0.1.0/{name}"), content);
     }
-    let crates = scratch.path().join("corpus/crates");
-    std::fs::create_dir_all(&crates).unwrap();
-    std::fs::create_dir_all(scratch.path().join("corpus/vendor")).unwrap();
-    let packed = Command::new("tar")
-        .arg("-czf")
-        .arg(crates.join("mini-0.1.0.crate"))
-        .arg("-C")
-        .arg(scratch.path().join("source"))
-        .arg("mini-0.1.0")
-        .status()
-        .unwrap();
-    assert!(packed.success());
-    scratch.write("corpus/locks/mini-0.1.0.lock", LOCK);
+    archive::pack_crate_archive(scratch);
 }
 
 pub(super) fn fixture() -> Fixture {
