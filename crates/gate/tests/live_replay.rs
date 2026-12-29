@@ -17,6 +17,9 @@ use receipt::keys::Pin;
 
 type TestResult<T = ()> = Result<T, Box<dyn Error>>;
 
+const ADAPTER_HEX: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+const STAGE_VERSION: &str = "0.1.73";
+
 struct TempTree(PathBuf);
 
 impl TempTree {
@@ -56,14 +59,8 @@ impl Drop for TempTree {
     }
 }
 
-fn pin_dir() -> io::Result<PathBuf> {
-    let home = platform::host::rustup_home()
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "missing rustup home"))?;
-    Ok(platform::host::pin_in(home))
-}
-
 fn current_pin() -> io::Result<Pin> {
-    let rustc = platform::artifact::toolchain_executable(&pin_dir()?, "rustc");
+    let rustc = platform::artifact::toolchain_executable(&platform::host::pin_directory(), "rustc");
     let out = Command::new(rustc).arg("-vV").output()?;
     assert!(out.status.success());
     Ok(Pin::new(Digest::of(&out.stdout)))
@@ -71,11 +68,7 @@ fn current_pin() -> io::Result<Pin> {
 
 fn write_vendored_extdep(tree: &TempTree) -> io::Result<PathBuf> {
     let toml = "[package]\nname = \"extdep\"\nversion = \"0.1.0\"\nedition = \"2024\"\n";
-    let lib = concat!(
-        "#[inline(never)]\npub fn base() -> i32 { 5 }\n",
-        "#[inline(never)]\npub fn bonus() -> i32 { 2 }\n",
-        "pub fn host_only_box() -> Box<i32> { Box::new(99) }\n",
-    );
+    let lib = "#[inline(never)]\npub fn base() -> i32 { 5 }\n#[inline(never)]\npub fn bonus() -> i32 { 2 }\n";
     let toml_hex = tree
         .write("crates/gate/corpus/vendor/extdep/Cargo.toml", toml)?
         .to_hex();
@@ -120,13 +113,7 @@ fn write_demo_helper_and_manifest(tree: &TempTree) -> io::Result<()> {
 fn write_demo_targets(tree: &TempTree) -> io::Result<()> {
     tree.write(
         "stage/demo-0.1.0/build.rs",
-        concat!(
-            "fn main() {\n",
-            "    let flag = Box::new(\"from_build_script\");\n",
-            "    println!(\"cargo:rustc-check-cfg=cfg(from_build_script)\");\n",
-            "    println!(\"cargo:rustc-cfg={flag}\");\n",
-            "}\n",
-        ),
+        "fn main() {\n    println!(\"cargo:rustc-check-cfg=cfg(from_build_script)\");\n    println!(\"cargo:rustc-cfg=from_build_script\");\n}\n",
     )?;
     tree.write(
         "stage/demo-0.1.0/src/lib.rs",
@@ -134,13 +121,7 @@ fn write_demo_targets(tree: &TempTree) -> io::Result<()> {
     )?;
     tree.write(
         "stage/demo-0.1.0/src/main.rs",
-        concat!(
-            "#![no_main]\n",
-            "#[unsafe(no_mangle)]\n",
-            "pub extern \"C\" fn main(_argc: i32, _argv: *const *const u8) -> i32 {\n",
-            "    demo::answer().wrapping_sub(42)\n",
-            "}\n",
-        ),
+        "#![no_main]\n#[unsafe(no_mangle)]\npub extern \"C\" fn main(_argc: i32, _argv: *const *const u8) -> i32 {\n    demo::answer().wrapping_sub(42)\n}\n",
     )?;
     tree.write(
         "stage/demo-0.1.0/tests/smoke.rs",
@@ -162,7 +143,7 @@ fn write_demo_targets(tree: &TempTree) -> io::Result<()> {
 fn generate_demo_lockfile(tree: &TempTree, vendor: &Path) -> TestResult<String> {
     let stage_pkg = tree.path().join("stage/demo-0.1.0");
     let vendor_json = sonic_rs::to_string(&vendor.display().to_string())?;
-    let cargo = platform::artifact::toolchain_executable(&pin_dir()?, "cargo");
+    let cargo = platform::artifact::toolchain_executable(&platform::host::pin_directory(), "cargo");
     let lock_out = Command::new(cargo)
         .args(["generate-lockfile", "--offline"])
         .args(["--config", "source.crates-io.replace-with=\"corpus\""])
@@ -172,7 +153,6 @@ fn generate_demo_lockfile(tree: &TempTree, vendor: &Path) -> TestResult<String> 
         .env("CARGO_HOME", tree.path().join("stage-home"))
         .output()?;
     assert!(lock_out.status.success(), "{lock_out:?}");
-
     let lock_dir = tree.path().join("crates/gate/corpus/locks");
     fs::create_dir_all(&lock_dir)?;
     let lock_path = lock_dir.join("demo-0.1.0.lock");
@@ -239,7 +219,6 @@ fn build_live_corpus(tree: &TempTree, crate_caps: &str) -> TestResult<(Digest, D
     )];
     let mut pop_entries = vec![r#"{"exclusion":null,"id":"crates/demo-0.1.0.crate"}"#.to_owned()];
     write_generated_cases(tree, &mut case_entries, &mut pop_entries)?;
-
     let manifest_json = format!(r#"{{"cases":[{}]}}"#, case_entries.join(","));
     let pop_json = format!(
         r#"{{"capability":"generate.core","cases":[{}],"kind":"population","version":1}}"#,
@@ -257,22 +236,24 @@ fn write_corpus_metadata(tree: &TempTree, manifest_json: &str, pop_json: &str) -
     tree.write("crates/gate/corpus/population/generate.core.json", pop_json)?;
     tree.write(
         "crates/gate/corpus/stage_versions.json",
-        r#"{"generate":"0.1.71"}"#,
+        &format!(r#"{{"generate":"{STAGE_VERSION}"}}"#),
     )?;
     tree.write("crates/gate/corpus/epochs.json", "{}")?;
     tree.write("crates/crabinary/grants.json", r#"{"rows":[]}"#)?;
+    tree.write("adapter.so.sha256", ADAPTER_HEX)?;
     Ok(())
 }
 
 fn run_gate(tree: &TempTree, args: &[&str]) -> io::Result<Output> {
     let gate = Path::new(env!("CARGO_BIN_EXE_gate"));
-    let bin_dir = gate.parent().unwrap_or_else(|| Path::new("."));
-    let crab = bin_dir.join(platform::artifact::executable_name("crab"));
+    let crab = gate.with_file_name(platform::artifact::executable_name("crab"));
     assert!(crab.is_file(), "missing crab binary at {}", crab.display());
     Command::new(gate)
         .args(args)
         .current_dir(tree.path())
         .env("CRABINARY_STORE", tree.path().join("store"))
+        .env("XDG_STATE_HOME", tree.path().join("state"))
+        .env("CRABINARY_ADAPTER_PATH", tree.path().join("adapter.so"))
         .output()
 }
 
@@ -293,7 +274,7 @@ fn verify_granted_epoch(
         BOOTSTRAP_TARGET.to_owned(),
         manifest_digest,
         pop_digest,
-        "0.1.71".to_owned(),
+        STAGE_VERSION.to_owned(),
         epoch,
     );
     let expected = ExpectedBindings::new([(core.clone(), binding.clone())]);
@@ -302,6 +283,11 @@ fn verify_granted_epoch(
     assert_eq!(grants.len(), 1);
     assert_eq!(grants[0].capability(), &core);
     assert_eq!(grants[0].binding(), &binding);
+    let expected_pkg = format!(
+        "embedded adapter {ADAPTER_HEX} grants {}\n",
+        Digest::of(&table_bytes).to_hex()
+    );
+    assert_eq!(tree.read_string("target/gate/packaging.txt")?, expected_pkg);
     Ok(())
 }
 
@@ -316,7 +302,6 @@ fn check_live_promote_verify_withdraw_regrant() -> TestResult {
         build_live_corpus(&tree, r#""generate.core","generate.unwind""#)?;
     let results = tree.path().join("results");
     let results_str = results.to_string_lossy().into_owned();
-
     let first = run_gate(
         &tree,
         &[
@@ -330,7 +315,6 @@ fn check_live_promote_verify_withdraw_regrant() -> TestResult {
     assert_eq!(first.status.code(), Some(0), "{first:?}");
     verify_granted_epoch(&tree, manifest_digest, pop_digest, 1)?;
     assert_eq!(fs::read_dir(&results)?.count(), 21);
-
     check_verify_and_regrant(&tree, &results_str, manifest_digest, pop_digest)
 }
 
@@ -352,14 +336,12 @@ fn check_verify_and_regrant(
         ],
     )?;
     assert_eq!(verify.status.code(), Some(0), "{verify:?}");
-
     let withdraw = run_gate(tree, &["reconcile", "--withdraw-only", "generate.core"])?;
     assert_eq!(withdraw.status.code(), Some(0), "{withdraw:?}");
     assert_eq!(
         tree.read_string("crates/crabinary/grants.json")?,
         r#"{"rows":[]}"#
     );
-
     let regrant = run_gate(
         tree,
         &[

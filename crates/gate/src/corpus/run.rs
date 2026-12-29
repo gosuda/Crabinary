@@ -18,7 +18,7 @@ const OFFLINE_FAILURES: [&str; 4] = [
     "no matching package",
 ];
 
-pub(crate) const INHERITED: [&str; 5] = [
+const INHERITED: [&str; 5] = [
     "RUSTFLAGS",
     "CARGO_ENCODED_RUSTFLAGS",
     "CARGO_BUILD_TARGET",
@@ -27,29 +27,29 @@ pub(crate) const INHERITED: [&str; 5] = [
 ];
 
 #[derive(Debug, Serialize)]
-pub(crate) struct TestRun {
-    pub(crate) target: String,
-    pub(crate) name: String,
-    pub(crate) outcome: &'static str,
-    pub(crate) status: i32,
+pub(super) struct TestRun {
+    target: String,
+    name: String,
+    pub(super) outcome: &'static str,
+    pub(super) status: i32,
 }
 
 #[derive(Debug, Serialize)]
-pub(crate) struct CaseRun {
-    pub(crate) build: i32,
-    pub(crate) tests: Vec<TestRun>,
+pub(super) struct CaseRun {
+    build: i32,
+    tests: Vec<TestRun>,
 }
 
 impl CaseRun {
     /// A case whose build ended with `status`, so that no test ran.
-    pub(crate) fn unbuilt(status: i32) -> CaseRun {
+    pub(super) fn unbuilt(status: i32) -> CaseRun {
         CaseRun {
             build: status,
             tests: Vec::new(),
         }
     }
 
-    pub(crate) fn failed(&self) -> bool {
+    pub(super) fn failed(&self) -> bool {
         self.build != 0 || self.tests.iter().any(|test| test.status != 0)
     }
 }
@@ -222,7 +222,7 @@ fn unless_offline(run: CaseRun, stderr: &[u8]) -> Result<CaseRun, Failure> {
     Ok(run)
 }
 
-pub(crate) fn table(executable: &Executable) -> &'static str {
+fn table(executable: &Executable) -> &'static str {
     match executable.target.table() {
         "bin" => "bin",
         "test" => "test",
@@ -232,7 +232,7 @@ pub(crate) fn table(executable: &Executable) -> &'static str {
     }
 }
 
-pub(crate) fn label(executable: &Executable) -> String {
+fn label(executable: &Executable) -> String {
     format!("{}/{}", table(executable), executable.target.name)
 }
 

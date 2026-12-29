@@ -18,7 +18,7 @@ mod tests;
 
 const TABLE: &str = "crates/crabinary/grants.json";
 const EPOCHS: &str = "crates/gate/corpus/epochs.json";
-pub(crate) const VERSIONS: &str = "crates/gate/corpus/stage_versions.json";
+const VERSIONS: &str = "crates/gate/corpus/stage_versions.json";
 const MANIFEST: &str = "crates/gate/corpus/manifest.json";
 const POPULATIONS: &str = "crates/gate/corpus/population";
 const PRIVATE: &str = "target/gate/authority";
@@ -58,9 +58,9 @@ struct Expected {
     known: BTreeSet<Capability>,
 }
 
-pub(crate) struct Authority {
-    pub(crate) table: PathBuf,
-    pub(crate) epochs: PathBuf,
+struct Authority {
+    table: PathBuf,
+    epochs: PathBuf,
 }
 
 fn json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T, Failure> {
@@ -139,21 +139,10 @@ fn selected(withdraw: &[Capability], expected: &Expected) -> Result<BTreeSet<Cap
     Ok(selected)
 }
 
-pub(crate) fn replace(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
-    let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    let name = path
-        .file_name()
-        .and_then(|file| file.to_str())
-        .unwrap_or("authority");
-    let staged = parent.join(format!(
-        ".{name}.tmp-{}",
-        platform::process::current_process_id()
-    ));
+fn replace(path: &Path, bytes: &[u8]) -> Result<(), Failure> {
+    let staged = path.with_extension("json.tmp");
     std::fs::write(&staged, bytes).map_err(|error| Failure::at(&staged, error))?;
-    std::fs::rename(&staged, path).map_err(|error| {
-        let _ = std::fs::remove_file(&staged);
-        Failure::at(path, error)
-    })
+    std::fs::rename(&staged, path).map_err(|error| Failure::at(path, error))
 }
 
 /// Removes rows from the table and returns one receipt line for each. The
@@ -197,24 +186,19 @@ fn private_copy(root: &Path, committed: &Authority) -> Result<Authority, Failure
     Ok(copy)
 }
 
-pub(crate) fn committed(root: &Path) -> Authority {
+fn committed(root: &Path) -> Authority {
     Authority {
         table: root.join(TABLE),
         epochs: root.join(EPOCHS),
     }
 }
 
-/// Copies the committed authority files to `target/gate/authority/` (D40).
-pub(crate) fn private_authority(root: &Path) -> Result<Authority, Failure> {
-    private_copy(root, &committed(root))
-}
-
 /// Copies the committed authority files and returns the private table (D40).
 pub(crate) fn private_table(root: &Path) -> Result<PathBuf, Failure> {
-    Ok(private_authority(root)?.table)
+    Ok(private_copy(root, &committed(root))?.table)
 }
 
-pub(crate) fn check_packaging(committed: &Authority) -> Result<(), Failure> {
+fn check_packaging(committed: &Authority) -> Result<(), Failure> {
     packaging_line(&read(&committed.table)?)?;
     Ok(())
 }

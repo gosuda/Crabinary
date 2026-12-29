@@ -1,9 +1,9 @@
 //! `gate corpus reference`: the run of the pinned tools over the frozen crate
 //! corpus, before any candidate run (D39).
 
-pub(crate) mod output;
-pub(crate) mod package;
-pub(crate) mod run;
+mod output;
+mod package;
+mod run;
 #[cfg(test)]
 mod tests;
 

@@ -37,7 +37,7 @@ fn objects(out: &Path) -> Result<Vec<PathBuf>, Failure> {
 
 /// The lane that the objects of a forced launch name in `.comment`. A forced
 /// launch that leaves no object is a tool error.
-pub(crate) fn comment(out: &Path) -> Result<Comment, Failure> {
+pub(super) fn comment(out: &Path) -> Result<Comment, Failure> {
     let found = objects(out)?;
     if found.is_empty() {
         return Err(Failure::tool(format!(

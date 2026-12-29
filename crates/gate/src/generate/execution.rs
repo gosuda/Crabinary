@@ -1,22 +1,27 @@
-//! Forced-lane execution of the generated and crate corpora through the
-//! compiler role, `.comment` object check and shared result files (D20, D51).
+//! Forced-lane execution of the generated corpus through the compiler role,
+//! its `.comment` object check and the shared result files of a gate run
+//! (S1 task 17, D20, D51).
 
+use std::collections::VecDeque;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::Mutex;
 
 use receipt::canonical;
 use receipt::capability::Capability;
+use receipt::digest::Digest;
+use serde::{Deserialize, Serialize};
 
-use crate::failure::Failure;
+use crate::failure::{Failure, read};
 use crate::generate::comment::{Comment, comment};
-use crate::generate::process::{Scratch, outcome, run};
-use crate::generate::replay::observe_crate_pair;
-use crate::manifest::{Case, Kind};
+use crate::generate::process::{Scratch, outcome, run, with};
+use crate::manifest::Case;
 use crate::pin;
 use crate::run::{Lane, Outcome, OutcomeKind, Pair};
 
 mod pairing;
 
+const SOURCE: &str = "crates/gate/corpus/generated/";
 const CONTROL: [&str; 6] = [
     "CRABINARY_FORCE_LANE",
     "CRABINARY_CANDIDATE_FD",
@@ -44,6 +49,23 @@ pub(super) struct Build {
     pub(super) candidate: Option<Vec<u8>>,
 }
 
+#[derive(PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Key {
+    id: String,
+    digest: Digest,
+    tested: Capability,
+    permitted: Vec<Capability>,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ResultFile {
+    key: Key,
+    reference: Outcome,
+    candidate: Outcome,
+}
+
 /// Computes the D20 sorted permitted capability set for `case`, optionally withholding `tested`.
 #[must_use]
 pub(crate) fn permitted_for_case(
@@ -66,7 +88,7 @@ impl Tools {
             .map_err(|error| Failure::tool(format!("own executable: {error}")))?
             .parent()
             .unwrap_or(Path::new("/"))
-            .join(platform::artifact::executable_name("crab"));
+            .join("crab");
         if !role.is_file() {
             return Err(Failure::at(&role, "the compiler role executable is absent"));
         }
@@ -74,14 +96,6 @@ impl Tools {
             pin: pin::toolchain()?,
             role,
         })
-    }
-
-    pub(crate) fn pin(&self) -> &Path {
-        &self.pin
-    }
-
-    pub(crate) fn role(&self) -> &Path {
-        &self.role
     }
 
     pub(super) fn build(&self, lane: Lane, candidate_line: Option<Vec<u8>>) -> Build {
@@ -122,8 +136,8 @@ impl Candidate<'_> {
     }
 }
 
-/// Compiles the program of `seed` at `source` into `out` with the task 17 flags.
-fn compile(build: &Build, seed: u64, source: &Path, out: &Path) -> Result<Outcome, Failure> {
+/// Compiles the program of `seed` into `out` with the one command of task 17.
+fn compile(build: &Build, seed: u64, out: &Path) -> Result<Outcome, Failure> {
     let name = format!("case_{seed}");
     let mut command = Command::new(&build.compiler);
     command
@@ -144,7 +158,7 @@ fn compile(build: &Build, seed: u64, source: &Path, out: &Path) -> Result<Outcom
             "-o",
         ])
         .arg(out.join(&name))
-        .arg(source);
+        .arg(format!("{SOURCE}{seed}.rs"));
     for name in CONTROL {
         command.env_remove(name);
     }
@@ -192,15 +206,10 @@ fn panic_location(stdout: &str) -> Result<String, Failure> {
 /// Builds and runs the program of `seed` in the lane of `build`. An object
 /// whose `.comment` names the reference compiler makes the outcome a fallback.
 pub(super) fn observe(build: &Build, seed: u64) -> Result<Outcome, Failure> {
-    let source = PathBuf::from(format!("crates/gate/corpus/generated/{seed}.rs"));
-    observe_at(build, seed, &source)
-}
-
-fn observe_at(build: &Build, seed: u64, source: &Path) -> Result<Outcome, Failure> {
     let lane = build.lane;
     let tag = format!("{seed}-{lane:?}");
     let scratch = Scratch::new(&tag)?;
-    let mut observed = compile(build, seed, source, &scratch.0)?;
+    let mut observed = compile(build, seed, &scratch.0)?;
     if observed.kind != OutcomeKind::Ok {
         return Ok(observed);
     }
@@ -227,13 +236,57 @@ pub(super) fn seed(case: &Case) -> Result<u64, Failure> {
         .map_err(|_| Failure::tool(format!("case {}: no numeric seed", case.id)))
 }
 
-fn reference_outcome(tools: &Tools, corpus_dir: &Path, case: &Case) -> Result<Outcome, Failure> {
-    let source = corpus_dir.join(&case.path);
-    match observe_at(
-        &tools.build(Lane::ReferenceCode, None),
-        seed(case)?,
-        &source,
-    ) {
+fn decode<T: Serialize + serde::de::DeserializeOwned>(
+    path: &Path,
+    bytes: &[u8],
+) -> Result<T, Failure> {
+    canonical::from_slice(bytes).map_err(|error| Failure::at(path, error))
+}
+
+/// The result-file key of `case` under `candidate`, and the digest name of
+/// the file that holds its qualifying execution.
+fn result_key(case: &Case, candidate: &Candidate<'_>) -> Result<(Key, String), Failure> {
+    let key = Key {
+        id: case.id.clone(),
+        digest: case.digest,
+        tested: candidate.tested.clone(),
+        permitted: candidate.permitted.to_vec(),
+    };
+    let name =
+        Digest::of(&canonical::to_vec(&key).map_err(|error| Failure::tool(error.to_string()))?)
+            .to_hex();
+    Ok((key, name))
+}
+
+/// The execution `results` already holds for `key`, if it holds a qualifying
+/// one under `name`.
+fn cached_pair(
+    case: &Case,
+    key: &Key,
+    name: &str,
+    results: Option<&Path>,
+) -> Result<Option<Pair>, Failure> {
+    let Some(directory) = results else {
+        return Ok(None);
+    };
+    let path = directory.join(name);
+    if !path.exists() {
+        return Ok(None);
+    }
+    let file: ResultFile = decode(&path, &read(&path)?)?;
+    if &file.key != key {
+        return Err(Failure::at(&path, "the result holds another object"));
+    }
+    Ok(Some(Pair {
+        id: case.id.clone(),
+        reference: file.reference,
+        candidate: file.candidate,
+    }))
+}
+
+/// Observes the reference lane of `case`, rejecting a program it rejects.
+fn reference_outcome(tools: &Tools, case: &Case) -> Result<Outcome, Failure> {
+    match observe(&tools.build(Lane::ReferenceCode, None), seed(case)?) {
         Ok(observed) if observed.kind == OutcomeKind::Ok => Ok(observed),
         Ok(observed) => Err(Failure::tool(format!(
             "case {}: the reference rejects the program: {}",
@@ -246,47 +299,90 @@ fn reference_outcome(tools: &Tools, corpus_dir: &Path, case: &Case) -> Result<Ou
     }
 }
 
-fn product_outcome(
-    tools: &Tools,
-    corpus_dir: &Path,
-    case: &Case,
-    line: Vec<u8>,
-) -> Result<Outcome, Failure> {
-    let source = corpus_dir.join(&case.path);
-    observe_at(
-        &tools.build(Lane::ProductCode, Some(line)),
-        seed(case)?,
-        &source,
+/// Observes the product lane of `case` under the candidate `line`.
+fn product_outcome(tools: &Tools, case: &Case, line: Vec<u8>) -> Result<Outcome, Failure> {
+    observe(&tools.build(Lane::ProductCode, Some(line)), seed(case)?)
+}
+
+/// Stores the `reference`/`product` execution of `key` in `results` under
+/// `name`, by writing a temporary file and renaming it into place.
+fn store_result(
+    results: Option<&Path>,
+    name: &str,
+    key: Key,
+    reference: &Outcome,
+    product: &Outcome,
+) -> Result<(), Failure> {
+    let Some(directory) = results else {
+        return Ok(());
+    };
+    let file = ResultFile {
+        key,
+        reference: reference.clone(),
+        candidate: product.clone(),
+    };
+    let path = directory.join(name);
+    let temporary = directory.join(format!(
+        ".{name}.tmp-{}",
+        platform::process::current_process_id()
+    ));
+    std::fs::write(
+        &temporary,
+        canonical::to_vec(&file).map_err(|error| Failure::at(&path, error))?,
     )
+    .and_then(|()| std::fs::rename(&temporary, &path))
+    .map_err(|error| Failure::at(&path, error))?;
+    Ok(())
 }
 
-pub(super) fn observe_live(
+/// Observes both lanes of `case`, or reuses the qualifying execution that
+/// `results` holds for its object (Promotion and revocation rule 13).
+fn pair(
     tools: &Tools,
-    corpus_dir: &Path,
     case: &Case,
-    line: Vec<u8>,
-) -> Result<(Outcome, Outcome), Failure> {
-    match case.kind {
-        Kind::Generated => Ok((
-            reference_outcome(tools, corpus_dir, case)?,
-            product_outcome(tools, corpus_dir, case, line)?,
-        )),
-        Kind::Crate => observe_crate_pair(tools, corpus_dir, case, &line),
-        _ => Err(Failure::tool(format!(
-            "case {}: unsupported live replay kind",
-            case.id
-        ))),
+    tested: &Capability,
+    results: Option<&Path>,
+) -> Result<Pair, Failure> {
+    let permitted = permitted_for_case(case, tested, false);
+    let candidate = Candidate {
+        tested,
+        permitted: &permitted,
+    };
+    let line = candidate.line()?;
+    let (key, name) = result_key(case, &candidate)?;
+    if let Some(cached) = cached_pair(case, &key, &name, results)? {
+        return Ok(cached);
     }
+    let reference = reference_outcome(tools, case)?;
+    let product = product_outcome(tools, case, line)?;
+    store_result(results, &name, key, &reference, &product)?;
+    Ok(Pair {
+        id: case.id.clone(),
+        reference,
+        candidate: product,
+    })
 }
 
-/// Observes every `cases` entry in id order with at most `nproc` case children
-/// alive at one time. A difference never stops the other cases.
+/// Observes every generated `cases` in id order with at most `nproc` case
+/// children alive at one time. A difference never stops the other cases.
 pub(crate) fn pairs(
     tools: &Tools,
-    corpus_dir: &Path,
     cases: &[&Case],
     tested: &Capability,
     results: Option<&Path>,
 ) -> Result<Vec<Pair>, Failure> {
-    pairing::run_all(tools, corpus_dir, cases, tested, results)
+    pairing::create(results)?;
+    let queue = Mutex::new(cases.iter().collect::<VecDeque<_>>());
+    let found = Mutex::new(Vec::new());
+    let failed = Mutex::new(Vec::new());
+    let workers = std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| pairing::drain_queue(tools, &queue, tested, results, &found, &failed));
+        }
+    });
+    with(&failed, Vec::pop).map_or(Ok(()), Err)?;
+    let mut seen = with(&found, std::mem::take);
+    seen.sort_unstable_by(|left, right| left.id.cmp(&right.id));
+    Ok(seen)
 }
