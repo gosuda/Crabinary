@@ -45,6 +45,16 @@ fn elf_coff_target_rows() -> [(&'static str, BinaryFormat, Architecture); 6] {
     ]
 }
 
+fn macho_target_rows() -> [(&'static str, BinaryFormat, Architecture); 5] {
+    [
+        (X86_64_MACOS, BinaryFormat::MachO, Architecture::X86_64),
+        (AARCH64_MACOS, BinaryFormat::MachO, Architecture::Aarch64),
+        (X86_64_IOS, BinaryFormat::MachO, Architecture::X86_64),
+        (AARCH64_IOS, BinaryFormat::MachO, Architecture::Aarch64),
+        (AARCH64_IOS_SIM, BinaryFormat::MachO, Architecture::Aarch64),
+    ]
+}
+
 fn generate_raw(raw: RawInstance) -> CodeRecord {
     let pin = raw.pin;
     let (body, abis) = verify(raw, &pin).expect("the zero data instance verifies");
@@ -224,6 +234,55 @@ fn check_external_zero_data_objects_match_target_oracles() {
     }
 }
 
+fn check_macho_common_zero_data_object(
+    record: &CodeRecord,
+    format: BinaryFormat,
+    architecture: Architecture,
+) {
+    assert_eq!(record.sections()[0].name, ".common");
+    assert_eq!(
+        record.sections()[0].kind,
+        crate::SectionKind::UninitializedData
+    );
+    let bytes = object_bytes(record);
+    let object =
+        object::File::parse(bytes.as_slice()).expect("the Mach-O common zero data object parses");
+    assert_eq!(object.format(), format);
+    assert_eq!(object.architecture(), architecture);
+    let common = object
+        .sections()
+        .find(|section| {
+            section.kind() == object::SectionKind::UninitializedData
+                && section.name() == Ok("__common")
+        })
+        .expect("the Mach-O common zero data section exists");
+    assert_eq!(common.size(), 8);
+    assert_eq!(common.align(), 8);
+    assert!(
+        !object
+            .sections()
+            .any(|section| { matches!(section.name(), Ok("__bss" | "__data")) }),
+        "external zero data does not use private bss or initialized data"
+    );
+    let symbol = object
+        .symbols()
+        .find(|symbol| symbol.name() == Ok("_static"))
+        .expect("the Mach-O common zero data symbol exists");
+    assert_eq!(symbol.kind(), object::SymbolKind::Data);
+    assert_eq!(symbol.section_index(), Some(common.index()));
+    assert_eq!(symbol.address(), common.address());
+    assert!(!symbol.is_local());
+}
+
+fn check_external_zero_data_objects_match_macho_common_oracles() {
+    for (triple, format, architecture) in macho_target_rows() {
+        for visibility in [Visibility::Default, Visibility::Hidden] {
+            let record = external_zero_data_record(triple, visibility);
+            check_macho_common_zero_data_object(&record, format, architecture);
+        }
+    }
+}
+
 fn immutable_zero_data_record(triple: &str) -> CodeRecord {
     let mut raw = internal_zero_data_raw(triple);
     raw.body.allocations[0].mutable = false;
@@ -272,14 +331,9 @@ fn weak_zero_data_record(triple: &str) -> CodeRecord {
 
 fn check_zero_data_classification_boundaries_hold() {
     for triple in [X86_64_LINUX, X86_64_WINDOWS, X86_64_MACOS] {
-        let external_kind = if triple == X86_64_MACOS {
-            crate::SectionKind::Data
-        } else {
-            crate::SectionKind::UninitializedData
-        };
         assert_eq!(
             external_zero_data_record(triple, Visibility::Default).sections()[0].kind,
-            external_kind
+            crate::SectionKind::UninitializedData
         );
         assert_eq!(
             weak_zero_data_record(triple).sections()[0].kind,
@@ -323,6 +377,11 @@ fn merged_zero_data_objects_match_target_oracles() {
 #[test]
 fn external_zero_data_objects_match_elf_coff_oracles() {
     check_external_zero_data_objects_match_target_oracles();
+}
+
+#[test]
+fn external_zero_data_objects_match_macho_common_oracles() {
+    check_external_zero_data_objects_match_macho_common_oracles();
 }
 
 #[test]

@@ -34,8 +34,8 @@ pub(super) const TEXT_ALIGN: u64 = 16;
 /// target formats are outside this lowering slice. Internal mutable statics
 /// with non-empty all-zero relocation-free allocations use uninitialized data sections
 /// when no explicit section overrides placement. ELF and COFF also use those
-/// sections for strong external linkage; weak linkage and Mach-O external
-/// common-symbol placement are outside this lowering slice.
+/// sections for strong external linkage. Mach-O uses common zero-fill
+/// sections for strong external linkage; weak linkage is outside this lowering slice.
 pub(super) fn static_record(
     body: &Body,
     data: StaticData,

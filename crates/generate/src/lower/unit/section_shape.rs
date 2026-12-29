@@ -9,13 +9,16 @@ fn zero_initialized(memory: &Allocation) -> bool {
         && memory.bytes.iter().all(|byte| *byte == 0)
 }
 
-fn zero_data_linkage(linkage: Linkage, format: ObjectFormat) -> bool {
+fn zero_data_name(linkage: Linkage, format: ObjectFormat) -> Option<&'static str> {
     match format.binary_format() {
-        object::BinaryFormat::Elf | object::BinaryFormat::Coff => {
-            matches!(linkage, Linkage::Internal | Linkage::External)
+        object::BinaryFormat::Elf | object::BinaryFormat::Coff
+            if matches!(linkage, Linkage::Internal | Linkage::External) =>
+        {
+            Some(".bss")
         }
-        object::BinaryFormat::MachO => linkage == Linkage::Internal,
-        _ => false,
+        object::BinaryFormat::MachO if linkage == Linkage::Internal => Some(".bss"),
+        object::BinaryFormat::MachO if linkage == Linkage::External => Some(".common"),
+        _ => None,
     }
 }
 
@@ -42,8 +45,11 @@ pub(super) fn static_section_shape(
         return tls_section_shape(memory, format);
     }
     if memory.mutable {
-        if zero_data_linkage(linkage, format) && !custom_section && zero_initialized(memory) {
-            return (SectionKind::UninitializedData, ".bss");
+        if !custom_section
+            && zero_initialized(memory)
+            && let Some(name) = zero_data_name(linkage, format)
+        {
+            return (SectionKind::UninitializedData, name);
         }
         return (SectionKind::Data, ".data");
     }
