@@ -9,6 +9,7 @@ use projection::{
 use super::*;
 
 mod projection;
+mod volatile;
 
 fn exact_cas_type_arg(expected_name: &str, block: &instance::mir::Block) -> Option<LayoutId> {
     let TerminatorKind::Call {
@@ -367,7 +368,7 @@ pub(super) fn check_atomic_seqcst_intrinsic_projection() {
         ("smax_atomic", "atomic_max"),
         ("smin_atomic", "atomic_min"),
     ] {
-        assert_projected_orderings_in_body(&found, symbol, name, &rmw_orderings);
+        assert_projected_orderings_in_body(&found, symbol, name, &rmw_orderings, &[]);
     }
     assert_projected_cas_orderings(&found, "atomic_cxchg");
     assert_projected_cas_orderings(&found, "atomic_cxchgweak");
@@ -391,4 +392,9 @@ fn direct_atomic_weak_pointer_cas_projection() {
 #[test]
 fn atomic_pointer_rmw_projection() {
     check_atomic_pointer_rmw_projection();
+}
+
+#[test]
+fn atomic_volatile_projection() {
+    volatile::check_atomic_volatile_projection();
 }

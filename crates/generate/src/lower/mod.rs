@@ -54,7 +54,7 @@ pub(crate) use self::debug::DebugUnit;
 pub use self::function::Generator;
 pub(crate) use self::function::generate_body;
 #[cfg(test)]
-pub(crate) use self::function::{Attempt, Reuse};
+pub(crate) use self::function::{Attempt, Reuse, lower_body_ir};
 pub(crate) use self::target_format::format_for_triple;
 pub(crate) use self::vector::register_type;
 use crate::abi::{CallSignature, Passing};

@@ -113,15 +113,12 @@ fn check_non_seqcst_and_i128_are_typed_refusals() {
         vec![4, 0],
         vec![5, 0],
         vec![6, 0],
-        vec![ATOMIC_ORDERING_RELAXED, 1],
-        vec![ATOMIC_ORDERING_ACQUIRE, 1],
-        vec![ATOMIC_ORDERING_SEQ_CST, 1],
         vec![ATOMIC_ORDERING_SEQ_CST],
         vec![ATOMIC_ORDERING_SEQ_CST, 0, 0],
     ] {
         assert_eq!(
             record_with_consts(false, X86_64_LINUX, U64, const_args)
-                .expect_err("a non-exact atomic load ordering or volatility is refused")
+                .expect_err("an invalid atomic load ordering shape is refused")
                 .name(),
             "atomics"
         );
@@ -138,15 +135,12 @@ fn check_non_seqcst_and_i128_are_typed_refusals() {
         vec![4, 0],
         vec![5, 0],
         vec![6, 0],
-        vec![ATOMIC_ORDERING_RELAXED, 1],
-        vec![ATOMIC_ORDERING_RELEASE, 1],
-        vec![ATOMIC_ORDERING_SEQ_CST, 1],
         vec![ATOMIC_ORDERING_SEQ_CST],
         vec![ATOMIC_ORDERING_SEQ_CST, 0, 0],
     ] {
         assert_eq!(
             record_with_consts(true, X86_64_LINUX, U64, const_args)
-                .expect_err("a non-exact atomic store ordering or volatility is refused")
+                .expect_err("an invalid atomic store ordering shape is refused")
                 .name(),
             "atomics"
         );
@@ -169,6 +163,126 @@ fn check_mismatched_atomic_shapes_are_typed_refusals() {
         assert_eq!(
             generate(body, abis, options())
                 .expect_err("a mismatched atomic intrinsic shape is refused")
+                .name(),
+            "atomics"
+        );
+    }
+}
+
+fn check_volatile_memory_orderings_match_nonvolatile_object_oracles() {
+    for triple in [X86_64_LINUX, AARCH64_LINUX] {
+        for ordering in [
+            ATOMIC_ORDERING_SEQ_CST,
+            ATOMIC_ORDERING_ACQUIRE,
+            ATOMIC_ORDERING_RELAXED,
+        ] {
+            let plain = record_with_consts(false, triple, U64, vec![ordering, 0])
+                .expect("non-volatile atomic load generation succeeds");
+            let volatile = record_with_consts(false, triple, U64, vec![ordering, 1])
+                .expect("volatile atomic load generation succeeds");
+            assert_eq!(
+                text(&volatile),
+                text(&plain),
+                "{triple} volatile load ordering {ordering} does not use the pinned atomic load implementation"
+            );
+        }
+        for ordering in [
+            ATOMIC_ORDERING_SEQ_CST,
+            ATOMIC_ORDERING_RELEASE,
+            ATOMIC_ORDERING_RELAXED,
+        ] {
+            let plain = record_with_consts(true, triple, U64, vec![ordering, 0])
+                .expect("non-volatile atomic store generation succeeds");
+            let volatile = record_with_consts(true, triple, U64, vec![ordering, 1])
+                .expect("volatile atomic store generation succeeds");
+            assert_eq!(
+                text(&volatile),
+                text(&plain),
+                "{triple} volatile store ordering {ordering} does not use the pinned atomic store implementation"
+            );
+        }
+    }
+}
+
+fn ir_text(store: bool, volatile: u128) -> String {
+    let raw = raw(
+        store,
+        X86_64_LINUX,
+        U64,
+        vec![ATOMIC_ORDERING_SEQ_CST, volatile],
+    );
+    let pin = raw.pin;
+    let (body, abis) = verify(raw, &pin).expect("the volatile atomic instance verifies");
+    crate::lower::lower_body_ir(body.body(), abis, options())
+        .expect("volatile atomic Cranelift lowering succeeds")
+}
+
+fn instruction_line(ir: &str, name: &str) -> String {
+    ir.lines()
+        .find(|line| line.contains(name))
+        .unwrap_or_else(|| panic!("the lowered function has no {name} instruction: {ir}"))
+        .to_owned()
+}
+
+fn check_volatile_clif_memflags() {
+    for (store, name) in [(false, "atomic_load"), (true, "atomic_store")] {
+        let volatile = instruction_line(&ir_text(store, 1), name);
+        assert!(
+            volatile.split_whitespace().any(|part| part == "volatile"),
+            "{name} does not carry the volatile memory flag: {volatile}"
+        );
+        let plain = instruction_line(&ir_text(store, 0), name);
+        assert!(
+            !plain.split_whitespace().any(|part| part == "volatile"),
+            "non-volatile {name} carries the volatile memory flag: {plain}"
+        );
+    }
+}
+
+fn check_invalid_volatile_memory_shapes_are_typed_refusals() {
+    for store in [false, true] {
+        for volatile in [2, 3, u128::MAX] {
+            assert_eq!(
+                record_with_consts(
+                    store,
+                    X86_64_LINUX,
+                    U64,
+                    vec![ATOMIC_ORDERING_SEQ_CST, volatile],
+                )
+                .expect_err("a non-boolean atomic volatility bit is refused")
+                .name(),
+                "atomics"
+            );
+        }
+    }
+    for ordering in [
+        ATOMIC_ORDERING_RELEASE,
+        ATOMIC_ORDERING_ACQ_REL,
+        4,
+        5,
+        6,
+        8,
+        u128::MAX,
+    ] {
+        assert_eq!(
+            record_with_consts(false, X86_64_LINUX, U64, vec![ordering, 1])
+                .expect_err("an invalid volatile atomic load ordering is refused")
+                .name(),
+            "atomics"
+        );
+    }
+    for ordering in [
+        ATOMIC_ORDERING_ACQUIRE,
+        ATOMIC_ORDERING_ACQ_REL,
+        4,
+        5,
+        6,
+        8,
+        u128::MAX,
+    ] {
+        assert_eq!(
+            record_with_consts(true, X86_64_LINUX, U64, vec![ordering, 1])
+                .expect_err("an invalid volatile atomic store ordering is refused")
                 .name(),
             "atomics"
         );
@@ -208,4 +322,19 @@ fn non_seqcst_and_i128_are_typed_refusals() {
 #[test]
 fn mismatched_atomic_shapes_are_typed_refusals() {
     check_mismatched_atomic_shapes_are_typed_refusals();
+}
+
+#[test]
+fn volatile_memory_orderings_match_nonvolatile_object_oracles() {
+    check_volatile_memory_orderings_match_nonvolatile_object_oracles();
+}
+
+#[test]
+fn invalid_volatile_memory_shapes_are_typed_refusals() {
+    check_invalid_volatile_memory_shapes_are_typed_refusals();
+}
+
+#[test]
+fn volatile_clif_memflags() {
+    check_volatile_clif_memflags();
 }
