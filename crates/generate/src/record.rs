@@ -110,6 +110,8 @@ pub enum RelocKind {
     SecRel4,
     /// A 32-bit PC-relative address.
     PcRel4,
+    /// A 64-bit PC-relative address.
+    PcRel8,
     /// A 32-bit PC-relative call.
     CallPcRel4,
     /// A 32-bit PC-relative call through the procedure linkage table.

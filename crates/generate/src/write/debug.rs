@@ -141,6 +141,7 @@ fn generic_reloc_flags(kind: RelocKind) -> Option<RelocationFlags> {
         RelocKind::Abs4 => generic(RelocationKind::Absolute, RelocationEncoding::Generic, 32),
         RelocKind::Abs8 => generic(RelocationKind::Absolute, RelocationEncoding::Generic, 64),
         RelocKind::PcRel4 => generic(RelocationKind::Relative, RelocationEncoding::Generic, 32),
+        RelocKind::PcRel8 => generic(RelocationKind::Relative, RelocationEncoding::Generic, 64),
         RelocKind::GotPcRel4 => {
             generic(RelocationKind::GotRelative, RelocationEncoding::Generic, 32)
         }

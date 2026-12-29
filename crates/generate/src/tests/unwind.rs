@@ -9,24 +9,21 @@ use instance::record::RawInstance;
 use instance::terminator::{Callee, Terminator, TerminatorKind, UnwindAction};
 use instance::verify::verify;
 use object::read::{ObjectSection, SectionFlags};
-use object::{Object, elf};
+use object::{Architecture, Object, elf};
 use receipt::capability::Capability;
 use receipt::digest::Digest;
 use receipt::keys::Pin;
 
 use super::{
-    AARCH64_ANDROID, AARCH64_LINUX, LOC, U32, X86_64_ANDROID, X86_64_LINUX, block, cpu_for_triple,
-    layout, object_bytes, place,
+    LOC, U32, X86_64_ANDROID, X86_64_LINUX, block, cpu_for_triple, layout, object_bytes, place,
 };
 use crate::{CodeRecord, SectionKind, generate};
 
 const FN_PTR: LayoutId = LayoutId(1);
 const BOOL_TY: LayoutId = LayoutId(2);
 
-const NON_LINUX_X86_TRIPLES: [&str; 7] = [
-    AARCH64_LINUX,
+const UNSUPPORTED_UNWIND_TRIPLES: [&str; 5] = [
     X86_64_ANDROID,
-    AARCH64_ANDROID,
     "x86_64-apple-darwin",
     "aarch64-apple-darwin",
     "x86_64-pc-windows-msvc",
@@ -79,7 +76,7 @@ fn unit_layouts() -> LayoutTable {
     ])
 }
 
-fn build_instance(
+pub(super) fn build_instance(
     triple: &str,
     symbol: &str,
     (code, abis, symbols): (Code, Vec<AbiRecord>, Vec<&str>),
@@ -142,7 +139,7 @@ fn direct_call(sym: u32, abi: u32, dst: u32, target: u32, unwind: UnwindAction) 
     }
 }
 
-fn direct_cleanup_code() -> (Code, Vec<AbiRecord>, Vec<&'static str>) {
+pub(super) fn direct_cleanup_code() -> (Code, Vec<AbiRecord>, Vec<&'static str>) {
     let u32_ret = direct_arg(U32, Extension::None);
     let call_bb = block(direct_call(0, 1, 0, 1, UnwindAction::Cleanup(BlockId(2))));
     let drop_bb = cleanup_block(direct_call(
@@ -209,7 +206,7 @@ fn indirect_terminate_code() -> (Code, Vec<AbiRecord>, Vec<&'static str>) {
     )
 }
 
-fn continue_passthrough_code() -> (Code, Vec<AbiRecord>, Vec<&'static str>) {
+pub(super) fn continue_passthrough_code() -> (Code, Vec<AbiRecord>, Vec<&'static str>) {
     let u32_ret = direct_arg(U32, Extension::None);
     let call_bb = block(direct_call(0, 1, 0, 1, UnwindAction::Continue));
     let code = Code {
@@ -256,15 +253,19 @@ fn catch_unwind_intrinsic_code() -> (Code, Vec<AbiRecord>, Vec<&'static str>) {
     (code, abis, Vec::new())
 }
 
-fn count_decoded_fdes(bytes: &[u8]) -> (usize, usize) {
+pub(super) fn count_decoded_fdes(bytes: &[u8]) -> (usize, usize) {
     let parsed = object::File::parse(bytes).expect("emitted ELF object parses");
     let eh_sec = parsed
         .section_by_name(".eh_frame")
         .expect("object carries .eh_frame");
+    let sh_type = match parsed.architecture() {
+        Architecture::X86_64 => elf::SHT_X86_64_UNWIND,
+        _ => elf::SHT_PROGBITS,
+    };
     assert_eq!(
         eh_sec.flags(),
         SectionFlags::Elf {
-            sh_type: elf::SHT_X86_64_UNWIND,
+            sh_type,
             sh_flags: elf::SHF_ALLOC,
         }
     );
@@ -352,7 +353,7 @@ fn check_catch_unwind_intrinsic_and_merge_emit_valid_unwind_tables() {
 }
 
 fn check_non_linux_x86_64_targets_refuse_unwind_capability() {
-    for triple in NON_LINUX_X86_TRIPLES {
+    for triple in UNSUPPORTED_UNWIND_TRIPLES {
         for (name, spec) in [
             ("cleanup", direct_cleanup_code()),
             ("continue", continue_passthrough_code()),
@@ -360,7 +361,7 @@ fn check_non_linux_x86_64_targets_refuse_unwind_capability() {
             ("catch_unwind", catch_unwind_intrinsic_code()),
         ] {
             let err = build_instance(triple, name, spec)
-                .expect_err("non-Linux-x86-64 unwind must refuse capability");
+                .expect_err("unsupported unwind target must refuse capability");
             assert_eq!(err.name(), "unwind", "{triple}:{name}");
         }
     }

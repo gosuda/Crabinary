@@ -1,6 +1,6 @@
-//! System V `.eh_frame` and `.gcc_except_table` LSDA emission for Linux `x86-64` (D18).
+//! System V `.eh_frame` and `.gcc_except_table` LSDA emission for 64-bit Linux ELF targets (D18).
 
-mod lsda;
+pub(crate) mod lsda;
 
 use cranelift_codegen::isa::TargetIsa;
 use cranelift_codegen::isa::unwind::UnwindInfo;
@@ -10,6 +10,7 @@ use gimli::write::{
     Address, EhFrame, EndianVec, FrameTable, RelocateWriter, Relocation as DwarfRelocation,
     RelocationTarget as DwarfRelocTarget,
 };
+use target_lexicon::Architecture;
 
 use self::lsda::{LandingKind, LandingSite, encode_lsda};
 use super::unit::symbol_index;
@@ -76,14 +77,30 @@ pub(super) fn append_function_unwind(
         return Err(unsupported());
     };
     let sites = collect_landing_sites(compiled, code_len)?;
+    let data_format = unwind_data_format(isa)?;
     let lsda_and_personality = if sites.is_empty() {
         None
     } else {
-        let lsda_sym = append_lsda_section(&sites, code_len, sections, symbols)?;
+        let lsda_sym = append_lsda_section(&sites, code_len, data_format, sections, symbols)?;
         let pers_ref_sym = append_personality_ref(sections, symbols, relocations)?;
         Some((lsda_sym, pers_ref_sym))
     };
-    append_eh_frame(isa, &systemv, lsda_and_personality, sections, relocations)
+    append_eh_frame(
+        isa,
+        &systemv,
+        lsda_and_personality,
+        data_format,
+        sections,
+        relocations,
+    )
+}
+
+fn unwind_data_format(isa: &dyn TargetIsa) -> Lowered<gimli::DwEhPe> {
+    match isa.triple().architecture {
+        Architecture::X86_64 => Ok(gimli::DW_EH_PE_sdata4),
+        Architecture::Aarch64(_) => Ok(gimli::DW_EH_PE_sdata8),
+        _ => Err(unsupported()),
+    }
 }
 
 fn collect_landing_sites(compiled: &CompiledCode, code_len: u64) -> Lowered<Vec<LandingSite>> {
@@ -136,10 +153,11 @@ fn decode_handler(handlers: &[MachExceptionHandler], code_len: u64) -> Lowered<(
 fn append_lsda_section(
     sites: &[LandingSite],
     code_len: u64,
+    data_format: gimli::DwEhPe,
     sections: &mut Vec<SectionRecord>,
     symbols: &mut Vec<SymbolRecord>,
 ) -> Lowered<usize> {
-    let bytes = encode_lsda(sites, code_len)?;
+    let bytes = encode_lsda(sites, code_len, data_format)?;
     let size = u64::try_from(bytes.len()).map_err(|_| unsupported())?;
     let sec_idx = sections.len();
     sections.push(SectionRecord {
@@ -194,10 +212,12 @@ fn append_eh_frame(
     isa: &dyn TargetIsa,
     systemv: &cranelift_codegen::isa::unwind::systemv::UnwindInfo,
     lsda_and_personality: Option<(usize, usize)>,
+    data_format: gimli::DwEhPe,
     sections: &mut Vec<SectionRecord>,
     relocations: &mut Vec<RelocationRecord>,
 ) -> Lowered<()> {
     let pcrel = gimli::DW_EH_PE_pcrel | gimli::DW_EH_PE_sdata4;
+    let data_pcrel = gimli::DW_EH_PE_pcrel | data_format;
     let mut cie = isa.create_systemv_cie().ok_or_else(unsupported)?;
     cie.fde_address_encoding = pcrel;
     let mut fde = systemv.to_fde(Address::Symbol {
@@ -205,9 +225,9 @@ fn append_eh_frame(
         addend: 0,
     });
     if let Some((lsda_sym, pers_ref_sym)) = lsda_and_personality {
-        cie.lsda_encoding = Some(pcrel);
+        cie.lsda_encoding = Some(data_pcrel);
         cie.personality = Some((
-            gimli::DW_EH_PE_indirect | pcrel,
+            gimli::DW_EH_PE_indirect | data_pcrel,
             Address::Symbol {
                 symbol: pers_ref_sym,
                 addend: 0,
@@ -244,19 +264,23 @@ fn append_eh_relocations(
         let DwarfRelocTarget::Symbol(symbol) = reloc.target else {
             return Err(unsupported());
         };
-        let is_pcrel_sdata4 = reloc.size == 4
-            && reloc.eh_pe.is_some_and(|pe| {
-                pe.application() == gimli::DW_EH_PE_pcrel && pe.format() == gimli::DW_EH_PE_sdata4
-            });
-        if !is_pcrel_sdata4 {
+        let Some(pe) = reloc.eh_pe else {
+            return Err(unsupported());
+        };
+        if pe.application() != gimli::DW_EH_PE_pcrel {
             return Err(unsupported());
         }
+        let kind = match (reloc.size, pe.format()) {
+            (4, gimli::DW_EH_PE_sdata4) => RelocKind::PcRel4,
+            (8, gimli::DW_EH_PE_sdata8) => RelocKind::PcRel8,
+            _ => return Err(unsupported()),
+        };
         let offset = u64::try_from(reloc.offset).map_err(|_| unsupported())?;
         relocations.push(RelocationRecord {
             section,
             offset,
             symbol,
-            kind: RelocKind::PcRel4,
+            kind,
             addend: reloc.addend,
         });
     }
