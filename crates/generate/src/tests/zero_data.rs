@@ -1,4 +1,4 @@
-use instance::body::Linkage;
+use instance::body::{Linkage, Visibility};
 use instance::constant::{AllocId, RelocTarget, Relocation};
 use instance::record::RawInstance;
 use instance::verify::verify;
@@ -31,6 +31,17 @@ fn target_rows() -> [(&'static str, BinaryFormat, Architecture); 11] {
         (X86_64_IOS, BinaryFormat::MachO, Architecture::X86_64),
         (AARCH64_IOS, BinaryFormat::MachO, Architecture::Aarch64),
         (AARCH64_IOS_SIM, BinaryFormat::MachO, Architecture::Aarch64),
+    ]
+}
+
+fn elf_coff_target_rows() -> [(&'static str, BinaryFormat, Architecture); 6] {
+    [
+        (X86_64_LINUX, BinaryFormat::Elf, Architecture::X86_64),
+        (AARCH64_LINUX, BinaryFormat::Elf, Architecture::Aarch64),
+        (X86_64_ANDROID, BinaryFormat::Elf, Architecture::X86_64),
+        (AARCH64_ANDROID, BinaryFormat::Elf, Architecture::Aarch64),
+        (X86_64_WINDOWS, BinaryFormat::Coff, Architecture::X86_64),
+        (AARCH64_WINDOWS, BinaryFormat::Coff, Architecture::Aarch64),
     ]
 }
 
@@ -182,10 +193,35 @@ fn check_merged_zero_data_objects_match_target_oracles() {
     }
 }
 
-fn external_zero_data_record(triple: &str) -> CodeRecord {
+fn external_zero_data_record(triple: &str, visibility: Visibility) -> CodeRecord {
     let mut raw = internal_zero_data_raw(triple);
     raw.body.linkage = Linkage::External;
+    raw.body.visibility = visibility;
     generate_raw(raw)
+}
+
+fn check_external_zero_data_objects_match_target_oracles() {
+    for (triple, format, architecture) in elf_coff_target_rows() {
+        for visibility in [Visibility::Default, Visibility::Hidden] {
+            let record = external_zero_data_record(triple, visibility);
+            assert_eq!(
+                record.sections()[0].kind,
+                crate::SectionKind::UninitializedData
+            );
+            let bytes = object_bytes(&record);
+            let object = object::File::parse(bytes.as_slice())
+                .expect("the external zero data object parses");
+            assert_eq!(object.format(), format);
+            assert_eq!(object.architecture(), architecture);
+            check_zero_data_object(&object, format);
+            let name = symbol_name(format, "static");
+            let symbol = object
+                .symbols()
+                .find(|symbol| symbol.name() == Ok(name.as_str()))
+                .expect("the external zero data symbol exists");
+            assert!(!symbol.is_local());
+        }
+    }
 }
 
 fn immutable_zero_data_record(triple: &str) -> CodeRecord {
@@ -228,10 +264,25 @@ fn relocated_zero_data_record(triple: &str) -> CodeRecord {
     generate_raw(raw)
 }
 
+fn weak_zero_data_record(triple: &str) -> CodeRecord {
+    let mut raw = internal_zero_data_raw(triple);
+    raw.body.linkage = Linkage::WeakAny;
+    generate_raw(raw)
+}
+
 fn check_zero_data_classification_boundaries_hold() {
     for triple in [X86_64_LINUX, X86_64_WINDOWS, X86_64_MACOS] {
+        let external_kind = if triple == X86_64_MACOS {
+            crate::SectionKind::Data
+        } else {
+            crate::SectionKind::UninitializedData
+        };
         assert_eq!(
-            external_zero_data_record(triple).sections()[0].kind,
+            external_zero_data_record(triple, Visibility::Default).sections()[0].kind,
+            external_kind
+        );
+        assert_eq!(
+            weak_zero_data_record(triple).sections()[0].kind,
             crate::SectionKind::Data
         );
         assert_eq!(
@@ -267,6 +318,11 @@ fn zero_data_objects_match_target_oracles() {
 #[test]
 fn merged_zero_data_objects_match_target_oracles() {
     check_merged_zero_data_objects_match_target_oracles();
+}
+
+#[test]
+fn external_zero_data_objects_match_elf_coff_oracles() {
+    check_external_zero_data_objects_match_target_oracles();
 }
 
 #[test]
