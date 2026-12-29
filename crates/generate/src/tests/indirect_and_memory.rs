@@ -209,15 +209,16 @@ fn check_indirect_call_emits_register_call_without_relocations() {
     assert!(has_aarch64_blr(&text_section(&arm)));
 }
 
-fn check_unwinding_indirect_call_reports_unwind_capability() {
+fn check_unwinding_indirect_call_emits_eh_frame_on_linux_elf() {
     let (x86_code, x86_abis) = indirect_call_instance(true);
     let x86 = compile_checked(X86_64_LINUX, x86_code, Vec::new(), x86_abis)
         .expect("Linux x86-64 unwinding indirect ABI lowers");
     assert!(x86.sections().iter().any(|sec| sec.name == ".eh_frame"));
     let (arm_code, arm_abis) = indirect_call_instance(true);
-    let err = compile_checked(AARCH64_LINUX, arm_code, Vec::new(), arm_abis)
-        .expect_err("non-Linux-x86-64 unwinding indirect ABI is refused");
-    assert_eq!(err.name(), "unwind");
+    let arm = compile_checked(AARCH64_LINUX, arm_code, Vec::new(), arm_abis)
+        .expect("Linux AArch64 unwinding indirect ABI lowers");
+    assert!(arm.sections().iter().any(|sec| sec.name == ".eh_frame"));
+    assert!(has_aarch64_blr(&text_section(&arm)));
 }
 
 fn deref_u32(local: u32) -> Place {
@@ -380,8 +381,8 @@ fn indirect_call_emits_register_call_without_relocations() {
 }
 
 #[test]
-fn unwinding_indirect_call_reports_unwind_capability() {
-    check_unwinding_indirect_call_reports_unwind_capability();
+fn unwinding_indirect_call_emits_eh_frame_on_linux_elf() {
+    check_unwinding_indirect_call_emits_eh_frame_on_linux_elf();
 }
 
 #[test]

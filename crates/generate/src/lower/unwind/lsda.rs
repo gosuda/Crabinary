@@ -29,13 +29,17 @@ pub(super) struct LandingSite {
     pub(super) kind: LandingKind,
 }
 
-pub(super) fn encode_lsda(sites: &[LandingSite], code_len: u64) -> Lowered<Vec<u8>> {
+pub(super) fn encode_lsda(
+    sites: &[LandingSite],
+    code_len: u64,
+    data_format: gimli::DwEhPe,
+) -> Lowered<Vec<u8>> {
     let cs_bytes = encode_call_site_table(sites, code_len)?;
     let cs_len = u64::try_from(cs_bytes.len()).map_err(|_| unsupported())?;
     if sites.iter().all(|site| site.kind == LandingKind::Cleanup) {
         encode_cleanup_lsda(&cs_bytes, cs_len)
     } else {
-        encode_ttype_lsda(&cs_bytes, cs_len)
+        encode_ttype_lsda(&cs_bytes, cs_len, data_format)
     }
 }
 
@@ -48,15 +52,23 @@ fn uleb128_len(mut value: u64) -> u64 {
     len
 }
 
-fn align_ttype_body(body_bytes: &mut Vec<u8>) -> Lowered<u64> {
+fn data_width(data_format: gimli::DwEhPe) -> Lowered<u64> {
+    match data_format {
+        gimli::DW_EH_PE_sdata4 => Ok(4),
+        gimli::DW_EH_PE_sdata8 => Ok(8),
+        _ => Err(unsupported()),
+    }
+}
+
+fn align_ttype_body(body_bytes: &mut Vec<u8>, width: u64) -> Lowered<u64> {
     let base_len = u64::try_from(body_bytes.len()).map_err(|_| unsupported())?;
-    for pad in 0..8_u64 {
-        let candidate = base_len.checked_add(pad + 4).ok_or_else(unsupported)?;
+    for pad in 0..16_u64 {
+        let candidate = base_len.checked_add(pad + width).ok_or_else(unsupported)?;
         let total = (2 + uleb128_len(candidate))
-            .checked_add(candidate)
+            .checked_add(candidate + 4)
             .ok_or_else(unsupported)?;
-        if total % 4 == 0 {
-            let extra = usize::try_from(pad + 4).map_err(|_| unsupported())?;
+        if total % width == 0 {
+            let extra = usize::try_from(pad + width).map_err(|_| unsupported())?;
             body_bytes.resize(body_bytes.len() + extra, 0);
             return Ok(candidate);
         }
@@ -85,20 +97,24 @@ fn encode_cleanup_lsda(cs_bytes: &[u8], cs_len: u64) -> Lowered<Vec<u8>> {
     Ok(out.into_vec())
 }
 
-fn build_ttype_body(cs_bytes: &[u8], cs_len: u64) -> Lowered<(u64, Vec<u8>)> {
+fn build_ttype_body(
+    cs_bytes: &[u8],
+    cs_len: u64,
+    data_format: gimli::DwEhPe,
+) -> Lowered<(u64, Vec<u8>)> {
     let mut body = EndianVec::new(LittleEndian);
     push_bytes(&mut body, &[gimli::DW_EH_PE_uleb128.0])?;
     push_uleb(&mut body, cs_len)?;
     push_bytes(&mut body, cs_bytes)?;
     push_bytes(&mut body, &[0x01, 0x00, 0x7f, 0x00])?;
     let mut body_bytes = body.into_vec();
-    let ttbase_off = align_ttype_body(&mut body_bytes)?;
+    let ttbase_off = align_ttype_body(&mut body_bytes, data_width(data_format)?)?;
     Ok((ttbase_off, body_bytes))
 }
 
-fn encode_ttype_lsda(cs_bytes: &[u8], cs_len: u64) -> Lowered<Vec<u8>> {
-    let (ttbase_off, body_bytes) = build_ttype_body(cs_bytes, cs_len)?;
-    let ttype_enc = gimli::DW_EH_PE_indirect | gimli::DW_EH_PE_pcrel | gimli::DW_EH_PE_sdata4;
+fn encode_ttype_lsda(cs_bytes: &[u8], cs_len: u64, data_format: gimli::DwEhPe) -> Lowered<Vec<u8>> {
+    let (ttbase_off, body_bytes) = build_ttype_body(cs_bytes, cs_len, data_format)?;
+    let ttype_enc = gimli::DW_EH_PE_indirect | gimli::DW_EH_PE_pcrel | data_format;
     let mut out = EndianVec::new(LittleEndian);
     push_bytes(&mut out, &[gimli::DW_EH_PE_omit.0, ttype_enc.0])?;
     push_uleb(&mut out, ttbase_off)?;

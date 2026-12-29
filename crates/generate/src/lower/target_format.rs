@@ -22,10 +22,16 @@ impl CompilationTarget {
     }
 
     pub(super) fn supports_unwind(&self) -> bool {
-        self.triple.binary_format == BinaryFormat::Elf
-            && self.triple.architecture == Architecture::X86_64
-            && self.triple.operating_system == OperatingSystem::Linux
-            && self.triple.environment != Environment::Android
+        if self.triple.binary_format != BinaryFormat::Elf
+            || self.triple.operating_system != OperatingSystem::Linux
+        {
+            return false;
+        }
+        match self.triple.architecture {
+            Architecture::X86_64 => self.triple.environment != Environment::Android,
+            Architecture::Aarch64(_) => true,
+            _ => false,
+        }
     }
 }
 
