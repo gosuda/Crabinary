@@ -1,6 +1,7 @@
 mod aarch64;
 mod aarch64_macho;
 mod macho_evidence;
+mod x86_coff;
 mod x86_macho;
 
 use instance::abi::{AbiId, AbiRecord, AbiRecords, ArgAbi, Convention, Extension, PassMode};
@@ -27,6 +28,7 @@ const PTR: LayoutId = LayoutId(1);
 const X86_64_MACOS: &str = "x86_64-apple-darwin";
 const AARCH64_MACOS: &str = "aarch64-apple-darwin";
 const X86_64_WINDOWS: &str = "x86_64-pc-windows-msvc";
+const AARCH64_WINDOWS: &str = "aarch64-pc-windows-msvc";
 const TLS_SEQUENCE: [u8; 16] = [
     0x66, 0x48, 0x8d, 0x3d, 0, 0, 0, 0, 0x66, 0x66, 0x48, 0xe8, 0, 0, 0, 0,
 ];
@@ -305,12 +307,12 @@ fn expect_tls_refusal(result: Result<CodeRecord, Capability>, context: &str) {
 
 fn check_tls_target_and_shape_boundaries_are_typed_refusals() {
     expect_tls_refusal(
-        tls_function_record(X86_64_WINDOWS, SymbolKind::ThreadLocal, false),
-        "x86-64 Windows TLS address",
+        tls_function_record(AARCH64_WINDOWS, SymbolKind::ThreadLocal, false),
+        "AArch64 Windows TLS address",
     );
     expect_tls_refusal(
-        tls_static_record(X86_64_WINDOWS),
-        "x86-64 Windows TLS static",
+        tls_static_record(AARCH64_WINDOWS),
+        "AArch64 Windows TLS static",
     );
     expect_tls_refusal(
         tls_function_record(X86_64_LINUX, SymbolKind::Data, false),

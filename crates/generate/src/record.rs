@@ -257,6 +257,8 @@ impl ObjectFormat {
                     self.architecture,
                     Architecture::X86_64 | Architecture::Aarch64
                 ))
+            || (self.binary_format == BinaryFormat::Coff
+                && self.architecture == Architecture::X86_64)
     }
 }
 

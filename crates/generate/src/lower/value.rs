@@ -138,10 +138,15 @@ impl<'a> Lowerer<'a> {
         {
             return true;
         }
-        matches!(
+        if matches!(
             self.target_triple.architecture,
             Architecture::X86_64 | Architecture::Aarch64(_)
         ) && self.target_triple.binary_format == BinaryFormat::Macho
+        {
+            return true;
+        }
+        self.target_triple.architecture == Architecture::X86_64
+            && self.target_triple.binary_format == BinaryFormat::Coff
     }
 
     fn thread_local_value(&mut self, id: instance::body::SymbolId, addend: i64) -> Lowered<Value> {

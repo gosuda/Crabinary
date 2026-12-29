@@ -1,7 +1,7 @@
 //! The code record of one instance: its section, symbols and relocations.
 
 use cranelift_codegen::binemit::Reloc;
-use cranelift_codegen::ir::{ExternalName, Function};
+use cranelift_codegen::ir::{ExternalName, Function, KnownSymbol};
 use cranelift_codegen::isa::TargetIsa;
 use cranelift_codegen::{CompiledCode, MachReloc, RelocTarget};
 use instance::body::{Body, StaticData, SymbolId, SymbolKind as BodySymbolKind};
@@ -78,7 +78,11 @@ fn static_section_shape(
 ) -> (SectionKind, &'static str) {
     let relocated = !memory.relocations.is_empty();
     if thread_local {
-        return (SectionKind::Tls, ".tdata");
+        let name = match format.binary_format() {
+            object::BinaryFormat::Coff => ".tls$",
+            _ => ".tdata",
+        };
+        return (SectionKind::Tls, name);
     }
     if memory.mutable {
         return (SectionKind::Data, ".data");
@@ -218,12 +222,11 @@ fn referenced_symbol_index(
     sections: &mut Vec<SectionRecord>,
     symbols: &mut Vec<SymbolRecord>,
 ) -> Lowered<(usize, Vec<RelocationRecord>)> {
-    let reference = match &reloc.target {
-        RelocTarget::ExternalName(ExternalName::LibCall(call)) => {
-            return Ok((symbol_index(symbols, libcall_name(*call)?)?, Vec::new()));
-        }
-        RelocTarget::ExternalName(ExternalName::User(reference)) => reference,
-        _ => return Err(unsupported()),
+    if let Some(index) = special_symbol_index(reloc, symbols)? {
+        return Ok((index, Vec::new()));
+    }
+    let RelocTarget::ExternalName(ExternalName::User(reference)) = &reloc.target else {
+        return Err(unsupported());
     };
     let name = refs
         .func
@@ -275,18 +278,45 @@ fn named_symbol(
     }
 }
 
+fn special_symbol_index(
+    reloc: &MachReloc,
+    symbols: &mut Vec<SymbolRecord>,
+) -> Lowered<Option<usize>> {
+    match &reloc.target {
+        RelocTarget::ExternalName(ExternalName::LibCall(call)) => {
+            symbol_index(symbols, libcall_name(*call)?).map(Some)
+        }
+        RelocTarget::ExternalName(ExternalName::KnownSymbol(KnownSymbol::CoffTlsIndex)) => {
+            data_symbol_index(symbols, "_tls_index").map(Some)
+        }
+        _ => Ok(None),
+    }
+}
+
 /// The index of the symbol with this name, adding an import when it is new.
 pub(super) fn symbol_index(symbols: &mut Vec<SymbolRecord>, name: &str) -> Lowered<usize> {
+    named_import_symbol_index(symbols, name, SymbolKind::Function)
+}
+
+fn data_symbol_index(symbols: &mut Vec<SymbolRecord>, name: &str) -> Lowered<usize> {
+    named_import_symbol_index(symbols, name, SymbolKind::Data)
+}
+
+fn named_import_symbol_index(
+    symbols: &mut Vec<SymbolRecord>,
+    name: &str,
+    kind: SymbolKind,
+) -> Lowered<usize> {
     if let Some(index) = symbols.iter().position(|symbol| symbol.name == name) {
         let existing = &symbols[index];
-        if existing.linkage == SymbolLinkage::Import && existing.kind == SymbolKind::Function {
+        if existing.linkage == SymbolLinkage::Import && existing.kind == kind {
             return Ok(index);
         }
         return Err(unsupported());
     }
     symbols.push(SymbolRecord {
         name: name.to_string(),
-        kind: SymbolKind::Function,
+        kind,
         linkage: SymbolLinkage::Import,
         section: None,
         offset: 0,
@@ -339,6 +369,7 @@ fn x86_reloc_kind(reloc: Reloc) -> Option<RelocKind> {
         Reloc::X86GOTPCRel4 => Some(RelocKind::GotPcRel4),
         Reloc::ElfX86_64TlsGd => Some(RelocKind::X86ElfTlsGd),
         Reloc::MachOX86_64Tlv => Some(RelocKind::MachOX86_64Tlv),
+        Reloc::X86SecRel => Some(RelocKind::SecRel4),
         _ => None,
     }
 }

@@ -79,5 +79,8 @@ fn tls_model(triple: &Triple) -> &'static str {
     {
         return "macho";
     }
+    if triple.architecture == Architecture::X86_64 && triple.binary_format == BinaryFormat::Coff {
+        return "coff";
+    }
     "none"
 }
