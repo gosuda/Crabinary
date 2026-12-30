@@ -1,0 +1,50 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+cd "$(dirname "$0")/.."
+if (( $# > 1 )); then
+    echo "usage: scripts/verify_instance [new-proof-directory]" >&2
+    exit 2
+fi
+if [[ $(cargo verificable --version) != 'verificable 0.4.0' ]]; then
+    echo "Install Verificable 0.4.0 first." >&2
+    exit 2
+fi
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+cargo test --locked --offline -p instance --lib -- tests::bounds:: | tee "$work/tests"
+grep -Fxq 'test tests::bounds::relocation_word_fits_in_the_allocation ... ok' "$work/tests"
+grep -Fxq 'test tests::bounds::fixed_and_promoted_arguments_cover_the_signature ... ok' "$work/tests"
+
+# Only the proof input needs hax. Use the same model bodies that Cargo just tested.
+models=crates/instance/src/tests/bounds
+{
+    echo '#[hax_lib::ensures(|r| r == (offset <= length && length - offset >= 8))]'
+    cat "$models/relocation.rs"
+    echo '#[hax_lib::ensures(|r| r == (fixed <= count && count - fixed == promoted && (variadic || fixed == count)))]'
+    cat "$models/arguments.rs"
+} > "$work/bounds.rs"
+
+for name in relocation_fits argument_counts_fit; do
+    code=0
+    cargo verificable test --edition 2024 --pbt --cases 1000 --function "$name" --json "$work/bounds.rs" > "$work/pbt" || code=$?
+    jq -e --arg name "$name" '
+        select(.status == "tested" and .exit_code == 6) | .targets[]
+        | select(.name == $name and .property == "contracts")
+        | .methods[] | select(.name == "pbt" and .status == "passed" and .inputs == 1000)
+        | {function: $name, inputs}
+    ' "$work/pbt" || { cat "$work/pbt" >&2; exit 1; }
+    [[ $code == 6 ]]
+done
+
+keep=()
+if (( $# )); then
+    keep=(--keep "$1")
+fi
+cargo verificable --strict --edition 2024 "${keep[@]}" --json "$work/bounds.rs" | tee "$work/proof"
+jq -e '
+    .file_verified and .strict and .edition == "2024" and .replayed == 2 and
+    ([.targets[].name] | sort) == ["argument_counts_fit", "relocation_fits"] and
+    all(.targets[]; .mode == "contracts" and .requires == false)
+' "$work/proof" > /dev/null
