@@ -41,7 +41,7 @@ fn declarations(file: &File<'_>, modules: &mut Modules) {
     };
     let code = &file.code;
     for at in 0..code.len().saturating_sub(1) {
-        if !code[at].is("mod") || code[at + 1].kind != Kind::Ident {
+        if file.in_stringify(at) || !code[at].is("mod") || code[at + 1].kind != Kind::Ident {
             continue;
         }
         let mut path = parent.clone();
@@ -67,20 +67,25 @@ fn references(
         close: &close,
         modules,
     };
-    for at in 0..code.len() {
-        let name = code[at].text;
-        let foreign = crates.contains(name) && own.as_deref() != Some(name);
-        let inside = at >= 2 && code[at - 1].is(":") && code[at - 2].is(":");
-        if !foreign || inside {
+    for (at, token) in code.iter().enumerate() {
+        if !foreign_root(file, crates, own.as_deref(), at) {
             continue;
         }
         let mut private = Vec::new();
-        walk.path(at + 1, &[name.to_string()], &mut private);
+        walk.path(at + 1, &[token.text.to_string()], &mut private);
         for (line, module) in private {
             let message = format!("path into the private module {module}");
             findings.push(Finding::new("private-path", file.path, line, message));
         }
     }
+}
+
+fn foreign_root(file: &File<'_>, crates: &BTreeSet<String>, own: Option<&str>, at: usize) -> bool {
+    let code = &file.code;
+    let name = code[at].text;
+    let foreign = crates.contains(name) && own != Some(name);
+    let inside = at >= 2 && code[at - 1].is(":") && code[at - 2].is(":");
+    !file.in_stringify(at) && foreign && !inside
 }
 
 struct Walk<'a> {

@@ -1,6 +1,7 @@
 mod limits;
 mod repository;
 mod rules;
+mod stringify;
 
 use std::path::Path;
 use std::process::Command;
@@ -226,4 +227,14 @@ fn test_only_items_are_exempt_to_their_end() {
 #[test]
 fn a_symlinked_source_is_a_tool_error() {
     rules::symlinked_source();
+}
+
+#[test]
+fn stringify_arguments_do_not_trigger_word_or_path_rules() {
+    stringify::permitted_examples();
+}
+
+#[test]
+fn real_and_shadowed_stringify_violations_still_fail() {
+    stringify::rejected_cases();
 }
