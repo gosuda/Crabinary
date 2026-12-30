@@ -37,6 +37,3 @@ can have promotions. The script attaches these contracts to the same model
 bodies and requires 1,000 generated inputs per model before replaying both
 proofs. The theorems cover the models. The comparison with the compiler
 covers the records tested.
-
-CI caches the installed tools and reruns the checks on each revision.
-Keep the existing offline gate and its vendored dependencies unchanged.
