@@ -114,6 +114,8 @@ pub(super) struct File<'a> {
     pub(super) code: Vec<Token<'a>>,
     /// The stream without comments.
     pub(super) literal: Vec<Token<'a>>,
+    /// Parallel to `code`: whether each token sits inside a standard `stringify!` invocation.
+    stringify_args: Vec<bool>,
     /// Source addresses of the first and last token of each test-only element.
     test_spans: Vec<(usize, usize)>,
     whole_test: bool,
@@ -128,6 +130,11 @@ impl File<'_> {
                 .test_spans
                 .iter()
                 .any(|&(from, to)| (from..=to).contains(&at))
+    }
+
+    /// Whether `self.code[at]` lies inside a standard `stringify!` argument tree.
+    pub(super) fn in_stringify(&self, at: usize) -> bool {
+        self.stringify_args.get(at).copied().unwrap_or(false)
     }
 }
 
@@ -171,12 +178,16 @@ pub(super) fn parse(sources: &[(String, String)]) -> Result<Vec<File<'_>>, Failu
         let close = groups(&literal).map_err(failure)?;
         let marked = test_code::items(path, &literal, &close);
         test_modules.extend(marked.modules);
+        let code = lex::stripped(&all);
+        let code_close = groups(&code).map_err(failure)?;
+        let stringify_args = stringify_arg_mask(&code, &code_close);
         files.push(File {
             path,
             text,
-            code: lex::stripped(&all),
+            code,
             literal,
             all,
+            stringify_args,
             test_spans: marked.spans,
             whole_test: marked.file || path.split('/').nth(2) == Some("tests"),
         });
@@ -191,4 +202,75 @@ pub(super) fn parse(sources: &[(String, String)]) -> Result<Vec<File<'_>>, Failu
 fn under(path: &str, module: &str) -> bool {
     path.strip_prefix(module)
         .is_some_and(|rest| rest == ".rs" || rest.starts_with('/'))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StringifyPrefix {
+    Bare,
+    Std,
+    Other,
+}
+
+fn stringify_arg_mask(code: &[Token<'_>], close: &[usize]) -> Vec<bool> {
+    let mut mask = vec![false; code.len()];
+    let mut shadowed = false;
+    let mut at = 0;
+    while at < code.len() {
+        shadowed |= defines_stringify(code, at);
+        if let Some(open) = stringify_open(code, at, shadowed) {
+            let end = close[open];
+            mask[open + 1..end].fill(true);
+            at = end + 1;
+            continue;
+        }
+        at += 1;
+    }
+    mask
+}
+
+fn defines_stringify(code: &[Token<'_>], at: usize) -> bool {
+    at >= 2 && code[at - 2].is("macro_rules") && code[at - 1].is("!") && code[at].is("stringify")
+}
+
+fn stringify_open(code: &[Token<'_>], at: usize, shadowed: bool) -> Option<usize> {
+    let invoke = code[at].is("stringify") && code.get(at + 1).is_some_and(|t| t.is("!"));
+    let open = invoke.then_some(at + 2)?;
+    let delimited = code
+        .get(open)
+        .is_some_and(|t| t.kind == Kind::Punct && matches!(t.text, "(" | "[" | "{"));
+    if !delimited {
+        return None;
+    }
+    let prefix = stringify_prefix(code, at);
+    let standard = prefix == StringifyPrefix::Std || (prefix == StringifyPrefix::Bare && !shadowed);
+    standard.then_some(open)
+}
+
+fn stringify_prefix(code: &[Token<'_>], at: usize) -> StringifyPrefix {
+    if at < 2 || !is_path_sep(code, at - 2) {
+        return StringifyPrefix::Bare;
+    }
+    if is_std_stringify_root(code, at) {
+        StringifyPrefix::Std
+    } else {
+        StringifyPrefix::Other
+    }
+}
+
+fn is_std_stringify_root(code: &[Token<'_>], at: usize) -> bool {
+    if at < 3 || code[at - 3].kind != Kind::Ident || !matches!(code[at - 3].text, "core" | "std") {
+        return false;
+    }
+    if at < 5 || !is_path_sep(code, at - 5) {
+        return true;
+    }
+    at == 5 || !continues_path(code[at - 6])
+}
+
+fn continues_path(token: Token<'_>) -> bool {
+    matches!(token.kind, Kind::Ident | Kind::Number) || matches!(token.text, ")" | ">" | "]")
+}
+
+fn is_path_sep(code: &[Token<'_>], at: usize) -> bool {
+    code[at].is(":") && code[at + 1].is(":")
 }

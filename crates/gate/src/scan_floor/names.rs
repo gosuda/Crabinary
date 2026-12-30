@@ -312,6 +312,9 @@ fn receipt_test(file: &File<'_>, token: &Token<'_>) -> bool {
 /// The type name `Overlay` and the unfinished-code macros.
 fn words(file: &File<'_>, findings: &mut Vec<Finding>) {
     for (at, token) in file.code.iter().enumerate() {
+        if file.in_stringify(at) {
+            continue;
+        }
         let banged = file.code.get(at + 1).is_some_and(|t| t.is("!"));
         if token.is("Overlay") {
             let message = "the type name Overlay is forbidden";
