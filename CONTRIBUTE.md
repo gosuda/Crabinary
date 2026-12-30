@@ -22,3 +22,20 @@ Run `./scripts/check` before committing. For performance comparisons keep
 paired observations together. Pass a separate latency buffer to `p95` because
 selection reorders it. Report correctness failures separately and preserve
 the raw measurements, cache state and confidence interval.
+
+## Check instance table bounds
+
+Run `scripts/verify_instance` with [Verificable 0.4.0 and its proof tools](https://github.com/gosuda/verificable/blob/v0.4.0/README.md#install-the-proof-tools)
+on `PATH` and with `jq` installed. Install the tools outside this vendored
+workspace. To inspect the extracted Lean, pass a new directory under a
+private parent, for example `scripts/verify_instance "$HOME/instance-proof"`.
+
+The Rust tests compare the instance verifier with two independent models.
+A relocation must fit all eight bytes in its allocation. Fixed arguments
+and promotions must cover the signature exactly. Only a variadic signature
+can have promotions. The script attaches these contracts to the same model
+bodies, tests generated inputs and replays both proofs. The theorems cover
+the models. The comparison with the compiler covers the records tested.
+
+CI caches the installed tools and reruns the checks on each revision.
+Keep the existing offline gate and its vendored dependencies unchanged.

@@ -6,6 +6,8 @@ use receipt::digest::Digest;
 use receipt::keys::UnitKey;
 use std::path::PathBuf;
 
+mod restart_lookup;
+
 fn temp_store(tag: &str) -> (Store<'static>, PathBuf) {
     temp_store_with(tag, &TEST_PATH_CODEC)
 }
