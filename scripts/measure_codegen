@@ -43,6 +43,12 @@ rustc_bin="$(rustc --print sysroot)/bin/rustc"
 cd "$temp/run"
 printf '%s\n' '{"capabilities":["generate.abi-i128","generate.atomics","generate.core","generate.unwind"],"capability":"generate.core","front":"ReferenceFront","lane":"ProductCode"}' >candidate.json
 
+check_product_report() {
+    jq -se 'length == 1 and .[0].done.generation == "ProductCode" and
+            .[0].done.front == "ReferenceFront" and (.[0].done.outputs | length > 0)' \
+        report.json >/dev/null || return 2
+}
+
 compile_unit() {
     local arm=$1 output=$2 stats=$3 adapter=$CRABINARY_ADAPTER_PATH
     if [[ $arm == base ]]; then adapter=$base_adapter; fi
@@ -56,9 +62,7 @@ compile_unit() {
             rm -f "$output"
             return "$status"
         }
-    jq -se 'length == 1 and .[0].done.generation == "ProductCode" and
-            .[0].done.front == "ReferenceFront" and (.[0].done.outputs | length > 0)' \
-        report.json >/dev/null || return 2
+    check_product_report || return 2
     test -s "$output"
 }
 
@@ -221,8 +225,15 @@ measure() {
             sample base "$pair"
         fi
     done
+    if [[ $compare_gate == yes ]]; then gate_series; fi
     touch "$temp/$name.validated"
 }
+
+compare_gate=no
+if [[ ${2:-} == --startup ]] && ! git -C "$repo" diff --quiet "$base" HEAD -- crates/gate/src/generate/process.rs; then
+    source "$repo/scripts/codegen/gate.sh"
+    compare_gate=yes
+fi
 
 failed=0
 run_case() {

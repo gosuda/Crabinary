@@ -22,7 +22,7 @@ startup_unit() (
         if [[ $arm == inherited ]]; then count=1; fi
         awk -v count="$count" '
             /^role-reexec$/ {reexec++}
-            /^role-load / && NF == 4 && $2 > 0 && $3 > 0 && $4 > 0 {load++}
+            /^role-load / && NF == 5 && $2 > 0 && $3 > 0 && $4 > 0 && $5 > 0 {load++}
             END {exit !(load == 1 && reexec + 0 == count)}
         ' launch.log
         echo "startup-trace $name $order $arm $(grep '^role-load ' launch.log | cut -d' ' -f2-)"
@@ -69,10 +69,20 @@ startup_series wall fnv_calls 2024 "$repo/scripts/codegen/fnv_calls.rs"
     END { exit sites != 1 }' role.rs >role.new
     mv role.new role.rs
     awk '
+        /^fn open_driver\(\) -> Result<\(\), LoadError> \{$/ {
+            print "fn open_driver() -> Result<std::time::Instant, LoadError> {"
+            sites++; next
+        }
+        /^    load_driver\(&path\)$/ {
+            print "    let located = std::time::Instant::now();"
+            print "    load_driver(&path)?;"
+            print "    Ok(located)"
+            sites++; next
+        }
         /^    pub fn load_copy\(/ { active = 1 }
         active && /^        open_driver\(\)\?;/ {
             print "        let begin = std::time::Instant::now();"
-            print
+            print "        let located = open_driver()?;"
             print "        let driver = std::time::Instant::now();"
             sites++; next
         }
@@ -80,11 +90,11 @@ startup_series wall fnv_calls 2024 "$repo/scripts/codegen/fnv_calls.rs"
             print "        let verified = std::time::Instant::now();"
             print
             print "        let loaded = std::time::Instant::now();"
-            print "        eprintln!(\"role-load {} {} {}\", (driver - begin).as_nanos(), (verified - driver).as_nanos(), (loaded - verified).as_nanos());"
+            print "        eprintln!(\"role-load {} {} {} {}\", (located - begin).as_nanos(), (driver - located).as_nanos(), (verified - driver).as_nanos(), (loaded - verified).as_nanos());"
             sites++; active = 0; next
         }
         { print }
-        END { exit sites != 2 || active }
+        END { exit sites != 4 || active }
     ' role/loader.rs >loader.new
     mv loader.new role/loader.rs
 )

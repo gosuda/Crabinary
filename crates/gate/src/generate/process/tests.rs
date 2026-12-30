@@ -235,3 +235,33 @@ fn check_recorded_tunables() {
     assert_eq!(value("GLIBC_TUNABLES"), Some("recorded"));
     assert_eq!(value("CRABINARY_FORCE_LANE"), Some("ReferenceCode"));
 }
+
+#[test]
+fn closed_stdout_does_not_hide_a_later_failure() {
+    check_early_stdout();
+}
+
+fn check_early_stdout() {
+    let mut command = Command::new("sh");
+    command
+        .arg("-c")
+        .arg("printf first; exec 1>&-; sleep 0.05; printf last >&2; exit 7");
+    let output = run_within(&mut command, None, Duration::from_secs(5)).unwrap();
+    assert_eq!(output.status.code(), Some(7));
+    assert_eq!(output.stdout, b"first");
+    assert_eq!(output.stderr, b"last");
+}
+
+#[test]
+fn closed_pipes_do_not_cancel_the_deadline() {
+    check_closed_pipes();
+}
+
+fn check_closed_pipes() {
+    let mut command = Command::new("sh");
+    command.arg("-c").arg("exec 1>&- 2>&-; exec sleep 8");
+    let started = Instant::now();
+    let output = run_within(&mut command, None, Duration::from_millis(200)).unwrap();
+    assert!(!output.status.success());
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
