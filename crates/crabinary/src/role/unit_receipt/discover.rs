@@ -1,7 +1,7 @@
 //! Output file hashing, `(st_dev, st_ino)` identity recording, and compiler-observed source snapshotting for S1 unit receipts (D51).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
+use std::fs::File;
 use std::path::{Component, Path, PathBuf};
 
 use platform::artifact::{FileIdentity, file_identity};
@@ -21,11 +21,12 @@ pub(super) fn hash_and_stat_outputs(
 ) -> Result<Vec<IndexedOutput>, PathBuf> {
     let mut items = Vec::with_capacity(paths.len());
     for path in paths {
-        let bytes = fs::read(path).map_err(|_| receipts_dir.to_path_buf())?;
-        let meta = fs::metadata(path).map_err(|_| receipts_dir.to_path_buf())?;
+        let file = File::open(path).map_err(|_| receipts_dir.to_path_buf())?;
+        let digest = Digest::from_reader(&file).map_err(|_| receipts_dir.to_path_buf())?;
+        let meta = file.metadata().map_err(|_| receipts_dir.to_path_buf())?;
         items.push(IndexedOutput {
             relative_path: relative_output_path(path, target_dir),
-            digest: Digest::of(&bytes),
+            digest,
             identity: file_identity(&meta).ok(),
         });
     }
@@ -103,9 +104,9 @@ fn lookup_or_read_source(
         covered_keys.insert(canon);
         return Some(digest);
     }
-    let bytes = fs::read(path).ok()?;
+    let digest = Digest::from_reader(File::open(path).ok()?).ok()?;
     covered_keys.insert(norm);
-    Some(Digest::of(&bytes))
+    Some(digest)
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {
@@ -120,4 +121,37 @@ fn normalize_lexical(path: &Path) -> PathBuf {
         }
     }
     clean
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::io;
+    use std::path::Path;
+
+    use super::{Digest, file_identity, hash_and_stat_outputs, snapshot_source_inputs};
+
+    #[test]
+    fn receipts_use_observed_sources_before_reading_disk() -> io::Result<()> {
+        check_receipt_digests()
+    }
+
+    fn check_receipt_digests() -> io::Result<()> {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let path = root.join("Cargo.toml");
+        let paths = std::slice::from_ref(&path);
+        let disk = Digest::of(&fs::read(&path)?);
+        let outputs = hash_and_stat_outputs(paths, Some(root), root).unwrap();
+        assert_eq!(outputs[0].relative_path, "Cargo.toml");
+        assert_eq!(outputs[0].digest, disk);
+        let identity = file_identity(&fs::metadata(&path)?).ok();
+        assert_eq!(outputs[0].identity, identity);
+        let fallback = snapshot_source_inputs(paths, &[]);
+        assert_eq!(fallback[0].digest(), disk);
+        let observed = Digest::of(b"compiler input");
+        let snapshot = snapshot_source_inputs(paths, &[(path.clone(), observed)]);
+        assert_eq!(snapshot.len(), 1);
+        assert_eq!(snapshot[0].digest(), observed);
+        Ok(())
+    }
 }
