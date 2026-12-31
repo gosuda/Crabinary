@@ -1,0 +1,124 @@
+name: "Rebaseline S1"
+on:
+  workflow_dispatch:
+    inputs:
+      owner_yes_date:
+        description: "Owner approval UTC date (YYYY-MM-DD)"
+        required: true
+        type: string
+
+permissions:
+  contents: "read"
+
+concurrency:
+  group: "${{ github.workflow }}-${{ github.ref }}"
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  rebaseline:
+    runs-on: "depot-ubuntu-24.04"
+    timeout-minutes: 20
+    env:
+      CRABINARY_HOST_CLASS: "depot-ubuntu-24.04"
+    steps:
+      - uses: "actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1" # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: "Validate inputs and preconditions"
+        env:
+          CRABINARY_OWNER_YES_DATE: "${{ inputs.owner_yes_date }}"
+        run: |
+          set -eu
+          printf '%s\n' "$CRABINARY_OWNER_YES_DATE" | grep -Eq '^[0-9]{4}-[0-9]{2}-[0-9]{2}$' \
+            || { echo "failure: owner_yes_date must be YYYY-MM-DD" >&2; exit 2; }
+          resolved=$(date -u -d "$CRABINARY_OWNER_YES_DATE" +%Y-%m-%d 2>/dev/null) \
+            || { echo "failure: owner_yes_date is not a valid calendar date" >&2; exit 2; }
+          [ "$resolved" = "$CRABINARY_OWNER_YES_DATE" ] \
+            || { echo "failure: owner_yes_date is not a valid calendar date" >&2; exit 2; }
+          [ "$(cat crates/gate/stage 2>/dev/null)" = "S1" ] \
+            || { echo "failure: crates/gate/stage must be S1" >&2; exit 2; }
+          if [ -f crates/gate/measurements/s1.toml ] && grep -Eq '^\[rebaseline\][[:space:]]*$' crates/gate/measurements/s1.toml; then
+            echo "failure: crates/gate/measurements/s1.toml already contains [rebaseline]" >&2
+            exit 2
+          fi
+      - name: "Install hyperfine 2.0.0"
+        run: |
+          set -eu
+          mkdir -p "$HOME/.local/bin"
+          tmp_dir=$(mktemp -d)
+          trap 'rm -rf "$tmp_dir"' EXIT
+          curl -fsSL -o "$tmp_dir/hyperfine.tar.gz" \
+            "https://github.com/sharkdp/hyperfine/releases/download/v2.0.0/hyperfine-v2.0.0-x86_64-unknown-linux-gnu.tar.gz"
+          echo "ae2beda2ac99c098427e4f755244552daf20e514422889cca6d44421e2d93c87  $tmp_dir/hyperfine.tar.gz" | sha256sum -c -
+          tar -xzf "$tmp_dir/hyperfine.tar.gz" -C "$tmp_dir"
+          install -m 0755 "$tmp_dir/hyperfine-v2.0.0-x86_64-unknown-linux-gnu/hyperfine" "$HOME/.local/bin/hyperfine"
+          [ "$(hyperfine --version)" = "hyperfine 2.0.0" ]
+      - name: "Install pinned Rust and fetch locked dependencies"
+        run: |
+          set -eu
+          unset RUSTUP_TOOLCHAIN
+          rustup toolchain install --no-update --no-self-update
+          host=$(rustc --print host-tuple)
+          cargo fetch --locked --target "$host"
+      - name: "Offline namespace check"
+        run: |
+          set -eu
+          if unshare --user --map-current-user --net true; then
+            wrapper=unshare
+          elif bwrap --unshare-net --bind / / --dev /dev --proc /proc true; then
+            wrapper=bwrap
+          else
+            echo "infrastructure: the runner refuses the offline namespace" >&2; exit 1
+          fi
+          echo "CRABINARY_OFFLINE_WRAPPER=$wrapper" >> "$GITHUB_ENV"
+          export CRABINARY_OFFLINE_WRAPPER=$wrapper
+          probe=$(mktemp); chmod 0000 "$probe"
+          if scripts/offline cat "$probe" >/dev/null 2>&1; then
+            echo "infrastructure: offline namespace does not deny reads" >&2; rm -f "$probe"; exit 1
+          fi
+          rm -f "$probe"
+      - name: "Build gate and reference adapter"
+        run: |
+          set -eu
+          scripts/offline cargo build -p gate --locked --offline
+          adapter_out=$(mktemp)
+          trap 'rm -f "$adapter_out"' EXIT
+          scripts/offline ./scripts/build_adapter >"$adapter_out" || { cat "$adapter_out"; exit 1; }
+          cat "$adapter_out"
+          adapter_path=$(sed -n '$s/^adapter [0-9a-f]\{64\} //p' "$adapter_out")
+          [ -n "$adapter_path" ] || { echo "infrastructure: adapter build printed no adapter line" >&2; exit 2; }
+          echo "CRABINARY_ADAPTER_PATH=$adapter_path" >> "$GITHUB_ENV"
+      - name: "Run S1 rebaseline measurement"
+        env:
+          CRABINARY_OWNER_YES_DATE: "${{ inputs.owner_yes_date }}"
+        run: |
+          set -eu
+          scripts/offline ./scripts/measure_build rebaseline s1
+      - name: "Validate generated s1.toml"
+        env:
+          CRABINARY_OWNER_YES_DATE: "${{ inputs.owner_yes_date }}"
+        run: |
+          set -eu
+          file=crates/gate/measurements/s1.toml
+          [ -f "$file" ] || { echo "failure: $file was not created" >&2; exit 1; }
+          section=$(sed -n '/^\[rebaseline\]$/,/^\[/p' "$file")
+          head_sha=$(git rev-parse HEAD)
+          grep -Fqx "[rebaseline]" <<< "$section" || { echo "failure: missing [rebaseline] section" >&2; exit 1; }
+          grep -Fqx "host_class = \"depot-ubuntu-24.04\"" <<< "$section" || { echo "failure: invalid host_class" >&2; exit 1; }
+          grep -Fqx "measured_revision = \"$head_sha\"" <<< "$section" || { echo "failure: measured_revision mismatch" >&2; exit 1; }
+          grep -Fqx "owner_yes_date = \"$CRABINARY_OWNER_YES_DATE\"" <<< "$section" || { echo "failure: owner_yes_date mismatch" >&2; exit 1; }
+          grep -Eq '^measured_at = "[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z"$' <<< "$section" \
+            || { echo "failure: measured_at invalid" >&2; exit 1; }
+          grep -Eq '^median_s = [0-9]+(\.[0-9]+)?$' <<< "$section" || { echo "failure: median_s missing" >&2; exit 1; }
+          grep -Eq '^budget_s = [0-9]+$' <<< "$section" || { echo "failure: budget_s missing" >&2; exit 1; }
+          cat "$file"
+      - name: "Upload S1 rebaseline measurement"
+        uses: "actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9" # v7.0.2
+        with:
+          name: "measurement-s1-rebaseline"
+          path: "crates/gate/measurements/s1.toml"
+          if-no-files-found: "error"
