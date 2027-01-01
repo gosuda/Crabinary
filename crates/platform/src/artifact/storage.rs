@@ -73,35 +73,47 @@ mod tests {
     use super::*;
 
     #[test]
-    fn hard_link_reports_shared_identity_and_link_count() {
-        check_hard_link_reports_shared_identity_and_link_count();
+    fn hard_link_reports_shared_identity_and_link_count() -> io::Result<()> {
+        check_hard_link_reports_shared_identity_and_link_count()
     }
 
-    fn check_hard_link_reports_shared_identity_and_link_count() {
+    fn fixture_root() -> io::Result<std::path::PathBuf> {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
+            .map_err(io::Error::other)?
             .as_nanos();
-        let root = std::env::temp_dir().join(format!(
+        Ok(std::env::temp_dir().join(format!(
             "platform-storage-test-{}-{nanos}",
             std::process::id()
-        ));
+        )))
+    }
+
+    fn write_fixture(root: &std::path::Path) -> io::Result<()> {
         let original = root.join("a");
-        let linked = root.join("b");
-        let copied = root.join("c");
-        std::fs::create_dir_all(&root).unwrap();
-        std::fs::write(&original, b"bytes").unwrap();
-        std::fs::hard_link(&original, &linked).unwrap();
-        std::fs::write(&copied, b"bytes").unwrap();
-        let a = file_storage(&original.metadata().unwrap()).unwrap();
-        let b = file_storage(&linked.metadata().unwrap()).unwrap();
-        let c = file_storage(&copied.metadata().unwrap()).unwrap();
-        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root)?;
+        std::fs::write(&original, b"bytes")?;
+        std::fs::hard_link(&original, root.join("b"))?;
+        std::fs::write(root.join("c"), b"bytes")
+    }
+
+    fn read_fixture(root: &std::path::Path) -> io::Result<(FileStorage, FileStorage, FileStorage)> {
+        let a = file_storage(&root.join("a").metadata()?)?;
+        let b = file_storage(&root.join("b").metadata()?)?;
+        let c = file_storage(&root.join("c").metadata()?)?;
+        Ok((a, b, c))
+    }
+
+    fn check_hard_link_reports_shared_identity_and_link_count() -> io::Result<()> {
+        let root = fixture_root()?;
+        write_fixture(&root)?;
+        let (a, b, c) = read_fixture(&root)?;
+        let cleanup = std::fs::remove_dir_all(&root);
         assert_eq!(a.identity(), b.identity());
         assert_ne!(a.identity(), c.identity());
         assert!(a.links() >= 2);
         assert!(b.links() >= 2);
         assert_eq!(c.links(), 1);
         assert_eq!(a.allocated_bytes() % POSIX_BLOCK_BYTES, 0);
+        cleanup
     }
 }
