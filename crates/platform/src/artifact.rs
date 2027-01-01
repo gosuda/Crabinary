@@ -5,11 +5,13 @@ use std::path::{Path, PathBuf};
 
 mod cargo_home;
 mod search_path;
+mod storage;
 
 pub use cargo_home::cargo_home;
 pub use search_path::{
     dynamic_library_search_path, executable_search_path_with_first, search_path_entries,
 };
+pub use storage::{FileStorage, file_storage};
 
 /// The host tool used to inspect object symbols.
 #[cfg(target_os = "macos")]
@@ -151,13 +153,19 @@ fn candidates(directory: &Path, tool: &str) -> Vec<PathBuf> {
 ///
 /// Values compare metadata snapshots of live files on one host. The host may
 /// reuse one value after unlinking.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub struct FileIdentity {
     device: u64,
     node: u64,
 }
 
 impl FileIdentity {
+    /// Constructs a host storage identity from raw device and node values.
+    #[must_use]
+    pub const fn from_parts(device: u64, node: u64) -> Self {
+        Self { device, node }
+    }
+
     /// The decimal storage device identifier (`st_dev` on Unix).
     #[must_use]
     pub const fn device(self) -> u64 {

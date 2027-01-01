@@ -23,20 +23,50 @@ with the store before interpreting the result.
 
 ## Interpretation
 
-The scan reads each file once. It groups whole frames by length and SHA-256.
-Memory scales with the largest file and the number of distinct frames.
+The scan streams each unique inode once with a fixed 16 KiB read buffer. It
+groups whole frames by length and SHA-256, and verifies that the opened file
+identity and byte count match its metadata before counting it. Memory scales
+with the number of distinct frames and unique inodes, not with the largest file.
 
 | Field | Meaning |
 | --- | --- |
 | `files` | Number of file names |
 | `distinct_files` | Number of different length and digest pairs |
+| `duplicate_entries` | `files - distinct_files` |
 | `logical_bytes` | Sum of all file lengths |
 | `distinct_bytes` | Sum of one file length per pair |
-| `duplicate_bytes` | Difference between the two byte counts |
+| `duplicate_bytes` | `logical_bytes - distinct_bytes` |
+| `entry_name_bytes` | Sum of key file-name byte lengths (`64 * files` for valid SHA-256 hex keys; not filesystem dirent overhead) |
+
+When host storage metadata is available (Unix), the report also separates
+existing hard links from remaining whole-frame savings:
+
+| Field | Meaning |
+| --- | --- |
+| `unique_inodes` | Distinct `(st_dev, st_ino)` pairs in the snapshot |
+| `hard_linked_files` | `files - unique_inodes` (extra entries sharing an inode inside the snapshot) |
+| `external_link_inodes` | Unique inodes whose `st_nlink` exceeds links seen inside the snapshot |
+| `unique_logical_bytes` | Sum of lengths once per unique inode |
+| `hard_link_saved_bytes` | `logical_bytes - unique_logical_bytes` |
+| `reclaimable_logical_bytes` | Logical bytes freed by unlinking snapshot-only duplicates: per `(size, digest)` group, `sum(internal.size)` if any inode has external links, else `sum(internal.size) - size` |
+| `allocated_bytes` | Sum of `st_blocks * 512` once per unique inode |
+| `distinct_allocated_bytes` | Sum of the smallest observed `st_blocks * 512` across unique inodes per `(size, digest)` pair (regardless of external links) |
+| `reclaimable_allocated_bytes` | Allocated bytes freed by unlinking snapshot-only duplicates: per `(size, digest)` group, `sum(internal.allocated_bytes)` if any inode has external links, else `sum(internal.allocated_bytes) - min(internal.allocated_bytes)` (differs from `allocated_bytes - distinct_allocated_bytes` when external links hold inodes) |
+| `break_even_logical_bytes_per_file` | Floor of `reclaimable_logical_bytes / files` (assumes all `files` entries hold a reference; excludes directory/index metadata) |
+| `break_even_allocated_bytes_per_file` | Floor of `reclaimable_allocated_bytes / files` (assumes all `files` entries hold a reference; excludes directory/index metadata) |
+
+On hosts without stable inode, link-count and block metadata (such as Windows),
+the command prints `physical_metrics=unsupported` instead of emitting zeroed
+physical fields.
 
 For two copies of a three-byte file and a different three-byte file, the command
 reports nine logical bytes, six distinct bytes and three duplicate bytes.
-Same-sized files with different contents count separately.
+Same-sized files with different contents count separately. If the two matching
+entries are already hard-linked, `hard_link_saved_bytes` is three and
+`reclaimable_logical_bytes` is zero.
+
+Full-tree allocated blocks outside `instance/`, temporary peak staging and
+bytes written are not covered by this command and must be measured separately.
 
 Treat duplicate bytes as a ceiling on logical savings from sharing **whole**
 frames. Existing hard links already share physical space. Filesystem allocation,
